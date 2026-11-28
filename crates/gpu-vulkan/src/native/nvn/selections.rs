@@ -194,7 +194,7 @@ impl Program {
 }
 
 enum Binding {
-    Texture([u32; 2], bool),
+    Texture([u32; 2], resources::SampledMode),
     Image(u32, bool, nixe_shader_recompiler::types::ImageFormat, bool),
     Buffer(Range),
     Driver(Arc<[u8]>, bool),
@@ -443,7 +443,11 @@ impl NativeExecution<'_> {
                         continue;
                     }
                     let binding = if let Some(input) = input {
-                        let view = resources::descriptor_view(self, input, arrayed, writable)?;
+                        let mode = resources::SampledMode {
+                            arrayed,
+                            depth: false,
+                        };
+                        let view = resources::descriptor_view(self, input, mode, writable)?;
                         let view = self.residency.storage_image_view(view, format)?;
                         HostBinding::Image(self.residency.host_image(view)?)
                     } else {
@@ -456,17 +460,23 @@ impl NativeExecution<'_> {
                     slot,
                     ty,
                     bindless,
+                    depth,
                     ..
                 } => {
                     use nixe_shader_recompiler::types::TextureType as T;
-                    let arrayed =
-                        matches!(ty, T::ColorArray1D | T::ColorArray2D | T::ColorArrayCube);
+                    let mode = resources::SampledMode {
+                        arrayed: matches!(
+                            ty,
+                            T::ColorArray1D | T::ColorArray2D | T::ColorArrayCube
+                        ),
+                        depth,
+                    };
                     // Each texture instruction selects a view of its declared dimension.
                     // An unrelated handle may still occupy an unused conditional slot.
                     let dynamic;
                     let input = if bindless.is_some() {
                         let ids = descriptors.get(pipeline.descriptors.bindings[i]);
-                        if matches!(previous, Some(Binding::Texture(old, a)) if *old == ids && *a == arrayed)
+                        if matches!(previous, Some(Binding::Texture(old, m)) if *old == ids && *m == mode)
                         {
                             continue;
                         }
@@ -492,14 +502,14 @@ impl NativeExecution<'_> {
                         return Err(error("NVN2 bindless texture target changed pipeline type"));
                     }
                     let ids = typed.map_or([0; 2], |t| t.descriptor_ids());
-                    if matches!(previous, Some(Binding::Texture(old, a)) if *old == ids && *a == arrayed)
+                    if matches!(previous, Some(Binding::Texture(old, m)) if *old == ids && *m == mode)
                     {
                         continue;
                     }
                     (
-                        Binding::Texture(ids, arrayed),
+                        Binding::Texture(ids, mode),
                         match typed {
-                            Some(t) => resources::binding(self, t, arrayed)?,
+                            Some(t) => resources::binding(self, t, mode)?,
                             None => resources::null_binding(self)?,
                         },
                     )

@@ -232,6 +232,7 @@ impl Input {
                 ty,
                 scale_index,
                 bindless,
+                depth,
             } => {
                 for v in [
                     if bindless.is_some() { 7 } else { 1 },
@@ -239,6 +240,7 @@ impl Input {
                     slot,
                     ty as u32,
                     scale_index as u32,
+                    u32::from(depth),
                 ] {
                     word(out, v);
                 }
@@ -336,17 +338,28 @@ impl Input {
         };
         Some(match kind {
             0 => Self::Driver(stage, r.u32()?, r.u32()? as usize),
-            1 | 7 => Self::Texture {
-                stage,
-                slot: r.u32()?,
-                ty: TextureType::try_from(r.u32()?).ok()?,
-                scale_index: r.u32()? as usize,
-                bindless: if kind >= 7 {
-                    Some(get_handle(r)?)
-                } else {
-                    None
-                },
-            },
+            1 | 7 => {
+                let slot = r.u32()?;
+                let ty = TextureType::try_from(r.u32()?).ok()?;
+                let scale_index = r.u32()? as usize;
+                let depth = match r.u32()? {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                Self::Texture {
+                    stage,
+                    slot,
+                    ty,
+                    scale_index,
+                    depth,
+                    bindless: if kind >= 7 {
+                        Some(get_handle(r)?)
+                    } else {
+                        None
+                    },
+                }
+            }
             2 | 8 => Self::Image {
                 stage,
                 slot: r.u32()?,
@@ -614,7 +627,7 @@ impl NativeGpuExecution {
         let start = Instant::now();
         let profile = self.device_profile();
         let mut h = Sha256::new();
-        h.update(b"Nixe NVN artifact 4");
+        h.update(b"Nixe NVN artifact 5");
         h.update(ir::artifact::ARTIFACT_ABI_VERSION.to_le_bytes());
         h.update(profile.pipeline_cache_uuid);
         h.update(profile.driver_version.to_le_bytes());
@@ -705,6 +718,7 @@ mod native_reflection_tests {
                 ty: TextureType::Color2D,
                 scale_index: 1,
                 bindless: Some(key),
+                depth: true,
             },
             Input::TexelBuffer {
                 stage: 5,

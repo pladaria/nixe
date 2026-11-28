@@ -18,7 +18,7 @@ use cache_owners::{BufferCache, CacheOwners, TextureCache};
 pub(crate) mod commands;
 mod conversion;
 pub(crate) use conversion::stage as helper_stage;
-mod astc_bc7;
+mod astc_gpu;
 mod budget;
 mod cpu_readback;
 mod decoded_texture;
@@ -237,6 +237,8 @@ pub struct ResidencyStatistics {
     pub decoded_upload_commands: u64,
     pub astc_bc7_upload_commands: u64,
     pub astc_bc7_uploaded_bytes: u64,
+    pub astc_bc1_upload_commands: u64,
+    pub astc_bc1_uploaded_bytes: u64,
     /// Exact bytes transferred to host memory, excluding GPU-only realignment.
     pub native_readback_bytes: u64,
     pub canonical_readback_bytes: u64,
@@ -323,6 +325,7 @@ pub struct Residency<'a> {
 }
 pub(crate) struct ResidencyRuntime {
     quad_indices: quad_indices::QuadIndices,
+    astc: astc_gpu::AstcTranscode,
     pub(crate) buffer_bindings: bindings::BufferBindings,
     pub(crate) device: VulkanDevice,
     device_memory: nixe_memory::device_memory::DeviceMemory,
@@ -383,6 +386,7 @@ impl VulkanResidency {
             )),
             runtime: ResidencyRuntime {
                 quad_indices: Default::default(),
+                astc: Default::default(),
                 buffer_bindings: Default::default(),
                 device,
                 descriptors,

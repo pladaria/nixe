@@ -19,6 +19,7 @@ pub(super) enum Input {
         ty: TextureType,
         scale_index: usize,
         bindless: Option<HandleKey>,
+        depth: bool,
     },
     Image {
         stage: u32,
@@ -982,6 +983,7 @@ fn translate(
                         ty: t.texture_type,
                         scale_index: texture_base + binding.resource_index.0 as usize,
                         bindless: None,
+                        depth: t.is_depth,
                     }
                 }
                 ResourceSource::Texture(t)
@@ -992,6 +994,7 @@ fn translate(
                         slot: 0,
                         ty: t.texture_type,
                         scale_index: texture_base + binding.resource_index.0 as usize,
+                        depth: t.is_depth,
                         bindless: Some(HandleKey {
                             index: t.cbuf_index,
                             offset: t.cbuf_offset,

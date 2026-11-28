@@ -2,6 +2,7 @@
 use super::{Viewport, keyboard::KeyboardOverlay};
 use egui::{Color32, FontFamily, FontId, Rect, pos2, vec2};
 use nixe_applets::keyboard::{KeyboardHost, KeyboardSession};
+use nixe_gpu_vulkan::cache::CompilationCounts;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -9,6 +10,7 @@ use std::{
 use winit::{event::WindowEvent, window::Window};
 
 const VOLUME_DURATION: Duration = Duration::from_secs(2);
+const COMPILATION_LINGER: Duration = Duration::from_millis(200);
 
 mod icons {
     pub(super) use egui_phosphor::variants::fill::{SPEAKER_HIGH, SPEAKER_X};
@@ -34,7 +36,7 @@ pub(super) struct Overlay {
     keyboard: KeyboardOverlay,
     keyboard_host: Option<KeyboardHost>,
     volume: Option<VolumeNotice>,
-    pub(super) compilation: nixe_gpu_vulkan::cache::CompilationCounts,
+    compilation: CompilationNotice,
 }
 
 impl Overlay {
@@ -98,19 +100,29 @@ impl Overlay {
         });
     }
 
-    pub fn volume_deadline(&self) -> Option<Instant> {
-        self.volume.as_ref().map(|volume| volume.expires)
+    pub fn update_compilation(&mut self, counts: CompilationCounts, now: Instant) -> bool {
+        self.compilation.update(counts, now)
     }
 
-    pub fn expire_volume(&mut self, now: Instant) -> bool {
+    pub fn notice_deadline(&self) -> Option<Instant> {
+        self.volume
+            .iter()
+            .map(|volume| volume.expires)
+            .chain(self.compilation.hide_at)
+            .min()
+    }
+
+    pub fn expire_notices(&mut self, now: Instant) -> bool {
+        let compilation_expired = self.compilation.expire(now);
         if self
-            .volume_deadline()
-            .is_some_and(|deadline| now >= deadline)
+            .volume
+            .as_ref()
+            .is_some_and(|volume| now >= volume.expires)
         {
             self.volume = None;
             return true;
         }
-        false
+        compilation_expired
     }
 
     pub fn prepare(
@@ -118,10 +130,7 @@ impl Overlay {
         window: &Window,
         viewport: Viewport,
     ) -> Option<nixe_gpu_vulkan::presentation::UiFrame> {
-        if !self.keyboard_active()
-            && self.volume.is_none()
-            && self.compilation == Default::default()
-        {
+        if !self.keyboard_active() && self.volume.is_none() && !self.compilation.visible() {
             return None;
         }
         self.input.egui_input_mut().focused = window.has_focus();
@@ -144,27 +153,15 @@ impl Overlay {
             if let Some(host) = &self.keyboard_host {
                 self.keyboard.show(host, ctx);
             }
-            if self.compilation != Default::default() {
+            if self.compilation.visible() {
                 let px = ctx.pixels_per_point().recip();
                 let bottom = pos2(viewport.x + viewport.width, viewport.y + viewport.height) * px;
-                let mut lines = Vec::with_capacity(2);
-                for (n, verb, noun) in [
-                    (self.compilation.shaders, "Compiling", "shader"),
-                    (self.compilation.pipelines, "Building", "pipeline"),
-                ] {
-                    if n != 0 {
-                        lines.push(format!(
-                            "{verb} {n} {noun}{}",
-                            if n == 1 { "" } else { "s" }
-                        ));
-                    }
-                }
                 let painter = ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Tooltip,
                     egui::Id::new("compilation"),
                 ));
                 let galley = painter.layout_no_wrap(
-                    lines.join("\n"),
+                    self.compilation.label(),
                     FontId::proportional(17. * px),
                     Color32::WHITE,
                 );
@@ -185,6 +182,46 @@ impl Overlay {
             textures: output.textures_delta,
             pixels_per_point: pixels,
         })
+    }
+}
+
+#[derive(Default)]
+struct CompilationNotice {
+    counts: CompilationCounts,
+    hide_at: Option<Instant>,
+}
+
+impl CompilationNotice {
+    fn update(&mut self, counts: CompilationCounts, now: Instant) -> bool {
+        if self.counts == counts {
+            return false;
+        }
+        self.counts = counts;
+        self.hide_at = (counts == CompilationCounts::default()).then(|| now + COMPILATION_LINGER);
+        true
+    }
+
+    fn visible(&self) -> bool {
+        self.counts != CompilationCounts::default() || self.hide_at.is_some()
+    }
+
+    fn expire(&mut self, now: Instant) -> bool {
+        if self.hide_at.is_some_and(|deadline| now >= deadline) {
+            self.hide_at = None;
+            return true;
+        }
+        false
+    }
+
+    fn label(&self) -> String {
+        let CompilationCounts { shaders, pipelines } = self.counts;
+        let shader = if shaders == 1 { "shader" } else { "shaders" };
+        let pipeline = if pipelines == 1 {
+            "pipeline"
+        } else {
+            "pipelines"
+        };
+        format!("Compiling: {shaders} {shader}, {pipelines} {pipeline}")
     }
 }
 
@@ -229,5 +266,65 @@ impl VolumeNotice {
             );
             painter.rect_filled(filled, 3. * pixel, Color32::WHITE);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compilation_notice_keeps_zero_counts_visible_for_200_ms() {
+        let mut notice = CompilationNotice::default();
+        let start = Instant::now();
+        let idle = CompilationCounts::default();
+        assert!(!notice.update(idle, start));
+        assert!(!notice.visible());
+
+        assert!(notice.update(
+            CompilationCounts {
+                shaders: 12,
+                pipelines: 34,
+            },
+            start,
+        ));
+        assert_eq!(notice.label(), "Compiling: 12 shaders, 34 pipelines");
+        assert!(notice.visible());
+        assert_eq!(notice.hide_at, None);
+
+        let finished = start + Duration::from_secs(1);
+        let deadline = finished + Duration::from_millis(200);
+        assert!(notice.update(idle, finished));
+        assert_eq!(notice.label(), "Compiling: 0 shaders, 0 pipelines");
+        assert_eq!(notice.hide_at, Some(deadline));
+        assert!(!notice.update(idle, deadline - Duration::from_millis(1)));
+        assert!(!notice.expire(deadline - Duration::from_millis(1)));
+        assert!(notice.visible());
+        assert!(notice.expire(deadline));
+        assert!(!notice.visible());
+    }
+
+    #[test]
+    fn new_compilation_cancels_the_previous_hide_deadline() {
+        let mut notice = CompilationNotice::default();
+        let start = Instant::now();
+        let active = CompilationCounts {
+            shaders: 1,
+            pipelines: 0,
+        };
+        let idle = CompilationCounts::default();
+        notice.update(active, start);
+        let first_finish = start + Duration::from_millis(10);
+        notice.update(idle, first_finish);
+        let first_deadline = notice.hide_at.unwrap();
+
+        assert!(notice.update(active, first_finish + Duration::from_millis(100)));
+        assert_eq!(notice.label(), "Compiling: 1 shader, 0 pipelines");
+        assert_eq!(notice.hide_at, None);
+        assert!(!notice.expire(first_deadline));
+        assert!(notice.visible());
+
+        assert!(notice.update(idle, first_deadline));
+        assert_eq!(notice.hide_at, Some(first_deadline + COMPILATION_LINGER));
     }
 }

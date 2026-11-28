@@ -146,8 +146,7 @@ impl Presenter {
             .common
             .overlay
             .get_or_insert_with(|| overlay::Overlay::new(&self.common.window));
-        if overlay.compilation != counts {
-            overlay.compilation = counts;
+        if overlay.update_compilation(counts, Instant::now()) {
             self.redraw_pending = true;
         }
     }
@@ -164,7 +163,7 @@ impl Presenter {
             .common
             .overlay
             .as_mut()
-            .is_some_and(|overlay| overlay.expire_volume(now))
+            .is_some_and(|overlay| overlay.expire_notices(now))
         {
             self.redraw_pending = true;
             self.common.window.request_redraw();

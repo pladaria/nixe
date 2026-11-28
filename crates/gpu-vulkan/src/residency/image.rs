@@ -368,6 +368,9 @@ impl Residency<'_> {
         if entry.reactive_download && entry.gpu_modified {
             self.texture_cache.forget_nvn_readback(id);
         }
+        if self.uses_astc_transcode(id) {
+            return self.refresh_transcoded_astc(id);
+        }
         // Eden RefreshContents uploads the full CPU-modified image. Aliases are
         // synchronized separately by their image modification ticks.
         // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L1115-L1178

@@ -153,6 +153,9 @@ impl NativeGpuExecution {
             .access()
             .enable_sample_conversion((pipelines).clone());
         residency.access().enable_quad_indices((pipelines).clone());
+        residency
+            .access()
+            .enable_astc_transcode(Arc::clone(&pipelines));
         residency.access().enable_scaling(Arc::clone(&pipelines));
         residency
             .access()

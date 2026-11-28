@@ -301,6 +301,41 @@ impl NativeExecution<'_> {
         )
     }
 
+    pub(in crate::native) fn depth_comparison_description(
+        &self,
+        description: nixe_gpu::ImageDescription,
+    ) -> Result<nixe_gpu::ImageDescription, VulkanError> {
+        if self
+            .residency
+            .device()
+            .supports_depth_comparison(format(description.format()))
+        {
+            return Ok(description);
+        }
+        // The guest can compare single-channel color texels. Vulkan needs
+        // a comparison-capable format, so synchronize an equal-bit depth alias.
+        // https://github.com/Lucas-blip-png/dkb-pc-recomp/blob/fac48bcdc5ec0edd6296bc3672bdebb540d5958d/runtime/vk_exec_draw.c#L1993
+        let depth = match description.format() {
+            F::R32Float => F::Depth32Float,
+            F::R16Unorm => F::Depth16Unorm,
+            other => {
+                return Err(VulkanError::Compilation(
+                    format!("unsupported comparison image format {other:?}").into(),
+                ));
+            }
+        };
+        nixe_gpu::ImageDescription::new(
+            description.dimension(),
+            description.extent(),
+            depth,
+            nixe_gpu::ImageKind::DepthStencil,
+            description.mip_levels(),
+            description.array_layers(),
+            description.samples(),
+        )
+        .map_err(|error| VulkanError::Compilation(error.to_string().into()))
+    }
+
     pub(in crate::native) fn guest_sampler(
         &mut self,
         s: &nixe_gpu::SamplerDescription,

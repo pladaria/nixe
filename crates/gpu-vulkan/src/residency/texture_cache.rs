@@ -430,6 +430,7 @@ impl TextureCache {
         }
         let end = address + bytes;
         self.supersede_mixed_cpu_store(address, end);
+        let mut reconsider_format = smallvec::SmallVec::<[ImageId; 4]>::new();
         for page in address >> PAGE_BITS..=(end - 1) >> PAGE_BITS {
             let Some(ids) = self.image_pages.get(&page) else {
                 continue;
@@ -448,11 +449,21 @@ impl TextureCache {
                     .iter()
                     .any(|&(base, size)| base < end && address < base + size)
                 {
+                    if entry.decoded.is_some()
+                        && super::decoded_texture::opaque_astc_format(entry.description.format)
+                    {
+                        if !reconsider_format.contains(&id) {
+                            reconsider_format.push(id);
+                        }
+                    }
                     entry.dma.discard(dma_upload::DmaUse::Invalidate);
                     entry.synchronized = false;
                     entry.untrack_cpu(&self.device_memory);
                 }
             }
+        }
+        for id in reconsider_format {
+            self.delete_image(id);
         }
     }
 }

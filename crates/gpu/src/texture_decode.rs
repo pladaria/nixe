@@ -42,18 +42,7 @@ impl BlockDecoder {
         if format.astc_profile().is_none() {
             return self.decode_bc(format, width, height, blocks);
         }
-        self.decode_astc(format, width, height, blocks, false)
-    }
-
-    /// Decode ASTC LDR to the eight-bit components consumed by LDR encoders.
-    pub fn decode_astc_rgba8(
-        &mut self,
-        format: ImageFormat,
-        width: u32,
-        height: u32,
-        blocks: &[u8],
-    ) -> Result<&[u8], TextureDecodeError> {
-        self.decode_astc(format, width, height, blocks, true)
+        self.decode_astc(format, width, height, blocks)
     }
 
     fn decode_astc(
@@ -62,7 +51,6 @@ impl BlockDecoder {
         width: u32,
         height: u32,
         blocks: &[u8],
-        rgba8: bool,
     ) -> Result<&[u8], TextureDecodeError> {
         let srgb = format
             .astc_profile()
@@ -75,8 +63,7 @@ impl BlockDecoder {
         if width == 0 || height == 0 || blocks.len() as u64 != expected {
             return Err(unsupported("ASTC compressed block extent mismatch"));
         }
-        let rgba8 = rgba8 || srgb;
-        let pixel_bytes = if rgba8 { 4_u64 } else { 8 };
+        let pixel_bytes = if srgb { 4_u64 } else { 8 };
         let size = u64::from(width)
             .checked_mul(u64::from(height))
             .and_then(|n| n.checked_mul(pixel_bytes))
@@ -105,7 +92,7 @@ impl BlockDecoder {
             dim_x: width,
             dim_y: height,
             dim_z: 1,
-            data_type: if rgba8 {
+            data_type: if srgb {
                 bindings::astcenc_type_ASTCENC_TYPE_U8
             } else {
                 bindings::astcenc_type_ASTCENC_TYPE_F16

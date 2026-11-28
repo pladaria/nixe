@@ -1,6 +1,5 @@
 //! Encoded bytes stay canonical. A decoded, read-only sampled representation
 //! observes those bytes but never claims to contain re-encodable GPU producers.
-use super::astc_bc7::{self, AstcBc7};
 use super::*;
 use nixe_gpu::ImageFormat;
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -8,6 +7,33 @@ pub(super) struct DecodedImage {
     pub format: vk::Format,
     pub planes: Vec<ImagePlane>,
 }
+pub(super) fn opaque_astc_format(format: vk::Format) -> bool {
+    matches!(
+        format,
+        vk::Format::BC1_RGB_UNORM_BLOCK | vk::Format::BC1_RGB_SRGB_BLOCK
+    )
+}
+
+// ASTC LDR endpoint modes without alpha. A mixed endpoint-mode header can
+// place bits near the weights, so leave that case to the alpha-capable encoder.
+// https://registry.khronos.org/DataFormat/specs/1.4/dataformat.1.4.html#ASTC
+fn astc_block_is_opaque(block: &[u8]) -> bool {
+    let header = u32::from_le_bytes(block[..4].try_into().unwrap());
+    if header & 0x1ff == 0x1fc {
+        return header & 0xe00 == 0xc00 && block[14..16] == [0xff, 0xff];
+    }
+    let mode = if header >> 11 & 3 == 0 {
+        (header >> 13) & 15
+    } else {
+        let endpoint_modes = (header >> 23) & 63;
+        if endpoint_modes & 3 != 0 {
+            return false;
+        }
+        endpoint_modes >> 2
+    };
+    matches!(mode, 0 | 1 | 6 | 8 | 9)
+}
+
 pub(super) fn codec(format: vk::Format) -> Option<ImageFormat> {
     use ImageFormat::*;
     Some(match format {
@@ -78,6 +104,42 @@ fn decoded_format(format: ImageFormat) -> (vk::Format, u32) {
     }
 }
 impl Residency<'_> {
+    fn astc_is_opaque(
+        &self,
+        geometry: &[Arc<Footprint>],
+        planes: &[ImagePlane],
+    ) -> Result<bool, VulkanError> {
+        const SCAN_LIMIT: u64 = 64 << 20;
+        let bytes = planes
+            .iter()
+            .filter_map(|plane| plane.end())
+            .max()
+            .unwrap_or(0);
+        if bytes == 0 || bytes > SCAN_LIMIT {
+            return Ok(false);
+        }
+        let mut captured = vec![0; bytes as usize];
+        let mut pages = Vec::new();
+        for (footprint, plane) in geometry.iter().zip(planes) {
+            pages.clear();
+            footprint.observed_pages(footprint.mapping(), &mut pages)?;
+            let pins = nixe_gpu::physical::pin_selected_pages(pages.iter().cloned().collect())?;
+            self.runtime.memory.read_resources(&pins, |reader| {
+                footprint.capture_resource(reader, 0, &mut captured)
+            })?;
+            let begin = plane.offset as usize;
+            let end = plane.end().unwrap() as usize;
+            let row_bytes = plane.row_bytes() as usize;
+            if !captured[begin..end]
+                .chunks(plane.row_pitch as usize)
+                .all(|row| row[..row_bytes].chunks_exact(16).all(astc_block_is_opaque))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn sampled_format_properties(
         &self,
         description: NativeImageDescription,
@@ -98,17 +160,25 @@ impl Residency<'_> {
         }
     }
 
-    fn astc_bc7_format(
+    fn astc_sampling_format(
         &self,
         format: ImageFormat,
         mut description: NativeImageDescription,
         sparse: bool,
+        opaque: bool,
     ) -> Option<vk::Format> {
         let srgb = format.astc_profile()?;
-        if self.runtime.device.profile().core.texture_compression_bc == 0 {
+        if !self.can_transcode_astc()
+            || self.runtime.device.profile().core.texture_compression_bc == 0
+        {
             return None;
         }
-        description.format = astc_bc7::format(srgb)?;
+        description.format = match (opaque, srgb) {
+            (true, true) => vk::Format::BC1_RGB_SRGB_BLOCK,
+            (true, false) => vk::Format::BC1_RGB_UNORM_BLOCK,
+            (false, true) => vk::Format::BC7_SRGB_BLOCK,
+            (false, false) => vk::Format::BC7_UNORM_BLOCK,
+        };
         if sparse {
             description.flags |=
                 vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY;
@@ -268,9 +338,30 @@ impl Residency<'_> {
             guest_source.as_ref().map(|source| &source.info),
             &geometry,
         );
-        let (block_width, bytes) = if let Some(bc7) = self.astc_bc7_format(format, target, sparse) {
-            target.format = bc7;
-            (4, 16)
+        let opaque = self.can_transcode_astc()
+            && format.astc_profile().is_some()
+            && self.runtime.device.profile().core.texture_compression_bc != 0
+            && !sparse
+            && self.astc_is_opaque(&geometry, &planes)?;
+        let compressed = self
+            .astc_sampling_format(format, target, sparse, opaque)
+            .or_else(|| {
+                opaque
+                    .then(|| self.astc_sampling_format(format, target, sparse, false))
+                    .flatten()
+            });
+        let (block_width, bytes) = if let Some(compressed) = compressed {
+            // @SIMPLIFICATION: BC1 and BC7 approximate ASTC for host sampling.
+            // Guest memory and encoded copies keep the original ASTC blocks.
+            target.format = compressed;
+            (
+                4,
+                if opaque_astc_format(compressed) {
+                    8
+                } else {
+                    16
+                },
+            )
         } else {
             let (native, bytes) = decoded_format(format);
             target.format = native;
@@ -307,7 +398,6 @@ impl Residency<'_> {
         let geometry = image.contents.geometry.clone();
         let encoded = image.decoded.as_ref().unwrap().clone();
         let native = image.planes.clone();
-        let use_bc7 = astc_bc7::is_bc7(image.description.format);
         let bytes = encoded
             .planes
             .iter()
@@ -332,32 +422,8 @@ impl Residency<'_> {
             // Decode and upload each plane as one request; staging can grow
             // instead of splitting the image to fit a command-slot arena.
             let mut pixels = Vec::new();
-            let mut bc7 = AstcBc7::default();
-            let mut packed = Vec::new();
             for (source, target) in encoded.planes.iter().zip(native.iter().copied()) {
                 let rect = super::transfers::full_rect(*source);
-                if use_bc7 {
-                    let start = source.offset as usize;
-                    let end = source.end().expect("encoded plane") as usize;
-                    let blocks = &captured[start..end];
-                    let row_bytes = source.row_bytes() as usize;
-                    let pitch = source.row_pitch as usize;
-                    let blocks = if row_bytes == pitch {
-                        blocks
-                    } else {
-                        packed.clear();
-                        for row in blocks.chunks(pitch) {
-                            packed.extend_from_slice(&row[..row_bytes]);
-                        }
-                        packed.as_slice()
-                    };
-                    let output = bc7.transcode(&mut decoder, format, *source, rect, blocks)?;
-                    self.upload_image_rect(id, target, rect, output)?;
-                    self.runtime.statistics.decoded_upload_commands += 1;
-                    self.runtime.statistics.astc_bc7_upload_commands += 1;
-                    self.runtime.statistics.astc_bc7_uploaded_bytes += output.len() as u64;
-                    continue;
-                }
                 let (bw, bh) = (source.block_extent.width, source.block_extent.height);
                 let pixel_bytes = target.bytes_per_block as usize;
                 let pitch = source.extent.width as usize * pixel_bytes;
@@ -406,9 +472,23 @@ impl Residency<'_> {
             .device
             .submission
             .reserve_upload_aligned(pixels, u64::from(p.bytes_per_block.max(4)))?;
+        let buffer = self.runtime.device.submission.staging_buffer(&slice).handle;
+        self.copy_image_rect_from_buffer(id, p, rect, buffer, slice.offset)?;
+        self.runtime.statistics.cpu_uploaded_bytes += pixels.len() as u64;
+        Ok(())
+    }
+
+    pub(super) fn copy_image_rect_from_buffer(
+        &mut self,
+        id: ImageId,
+        p: ImagePlane,
+        rect: vk::Rect2D,
+        buffer: vk::Buffer,
+        offset: u64,
+    ) -> Result<(), VulkanError> {
         let (image, layout) = self.transfer_image(id, commands::plane_range(p))?;
         let region = vk::BufferImageCopy::default()
-            .buffer_offset(slice.offset)
+            .buffer_offset(offset)
             .image_subresource(p.layers())
             .image_offset(vk::Offset3D {
                 x: rect.offset.x,
@@ -422,14 +502,11 @@ impl Residency<'_> {
             });
         self.runtime.barriers.emit(&mut self.runtime.device)?;
         unsafe {
-            self.runtime.device.dispatch.copy_buffer_to_image(
-                self.runtime.device.submission.staging_buffer(&slice).handle,
-                image,
-                layout,
-                &[region],
-            );
+            self.runtime
+                .device
+                .dispatch
+                .copy_buffer_to_image(buffer, image, layout, &[region]);
         }
-        self.runtime.statistics.cpu_uploaded_bytes += pixels.len() as u64;
         Ok(())
     }
 }

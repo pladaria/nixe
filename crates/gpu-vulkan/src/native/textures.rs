@@ -195,36 +195,8 @@ impl NativeExecution<'_> {
             .as_ref()
             .unwrap()
             .clone();
-        // The guest can compare single-channel color texels. Vulkan requires
-        // depth-comparison format support. Select an equal-bit depth alias;
-        // the physical cache synchronizes it with prior GPU/CPU producers.
-        // https://github.com/Lucas-blip-png/dkb-pc-recomp/blob/fac48bcdc5ec0edd6296bc3672bdebb540d5958d/runtime/vk_exec_draw.c#L1993
         if depth {
-            use nixe_gpu::{ImageDescription, ImageFormat as F, ImageKind};
-            let d = info.description;
-            let native = super::images::format(d.format());
-            if !self.residency.device().supports_depth_comparison(native) {
-                let format = match d.format() {
-                    F::R32Float => F::Depth32Float,
-                    F::R16Unorm => F::Depth16Unorm,
-                    _ => {
-                        return Err(failed(format_args!(
-                            "unsupported comparison image format {:?}",
-                            d.format()
-                        )));
-                    }
-                };
-                info.description = ImageDescription::new(
-                    d.dimension(),
-                    d.extent(),
-                    format,
-                    ImageKind::DepthStencil,
-                    d.mip_levels(),
-                    d.array_layers(),
-                    d.samples(),
-                )
-                .map_err(failed)?;
-            }
+            info.description = self.depth_comparison_description(info.description)?;
         }
         let (image, base) = self.find_or_insert_image(&info, space)?;
         // A packed TIC selects depth or stencil through a format-specific

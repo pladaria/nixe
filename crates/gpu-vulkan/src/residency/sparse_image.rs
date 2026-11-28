@@ -6,8 +6,8 @@ use std::time::Duration;
 
 #[derive(Clone, Copy)]
 pub(super) struct Tile {
-    plane: usize,
-    rect: vk::Rect2D,
+    pub(super) plane: usize,
+    pub(super) rect: vk::Rect2D,
 }
 
 fn intersects(mapping: &PhysicalMapping, start: u64, end: u64) -> bool {
@@ -151,9 +151,13 @@ impl Residency<'_> {
                 tail_layers[source.array_layer as usize] = true;
                 continue;
             }
-            if !super::astc_bc7::is_bc7(description.format)
-                && (!tile.width.is_multiple_of(source.block_extent.width)
-                    || !tile.height.is_multiple_of(source.block_extent.height))
+            // The ASTC-to-BC7 shader can crop texels from guest blocks that
+            // straddle a host tile boundary.
+            if !matches!(
+                description.format,
+                vk::Format::BC7_UNORM_BLOCK | vk::Format::BC7_SRGB_BLOCK
+            ) && (!tile.width.is_multiple_of(source.block_extent.width)
+                || !tile.height.is_multiple_of(source.block_extent.height))
             {
                 return Err(VulkanError::InvalidResource(
                     "native sparse tile splits a guest compression block",
@@ -331,14 +335,12 @@ impl Residency<'_> {
         let geometry = entry.contents.geometry.clone();
         let planes = entry.planes.clone();
         let decoded = entry.decoded.clone();
-        let use_bc7 = super::astc_bc7::is_bc7(entry.description.format) && decoded.is_some();
         let codec = decoded
             .as_ref()
             .map(|image| super::decoded_texture::codec(image.format).unwrap());
         let mut decoder = std::mem::take(&mut self.texture_cache.decoder);
         let mut blocks = Vec::new();
         let mut strided = Vec::new();
-        let mut bc7 = super::astc_bc7::AstcBc7::default();
         let mut pending_bytes = 0;
         let result = (|| {
             for tile in tiles.iter() {
@@ -376,15 +378,7 @@ impl Residency<'_> {
                 {
                     destination.copy_from_slice(&source[..row_bytes]);
                 }
-                let pixels = if use_bc7 {
-                    bc7.transcode(
-                        &mut decoder,
-                        codec.unwrap(),
-                        source_plane,
-                        tile.rect,
-                        &blocks,
-                    )?
-                } else if let Some(codec) = codec {
+                let pixels = if let Some(codec) = codec {
                     decoder
                         .decode(
                             codec,
@@ -398,10 +392,6 @@ impl Residency<'_> {
                 };
                 self.upload_image_rect(id, target, tile.rect, pixels)?;
                 self.runtime.statistics.decoded_upload_commands += u64::from(codec.is_some());
-                if use_bc7 {
-                    self.runtime.statistics.astc_bc7_upload_commands += 1;
-                    self.runtime.statistics.astc_bc7_uploaded_bytes += pixels.len() as u64;
-                }
                 pending_bytes += pixels.len();
                 if pending_bytes >= 16 << 20 {
                     // Bound staging ownership during streaming. A large array

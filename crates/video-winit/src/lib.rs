@@ -1082,7 +1082,7 @@ impl ApplicationHandler<FrontendEvent> for PresenterApplication {
             let wake_at = presenter
                 .overlay
                 .as_ref()
-                .and_then(overlay::Overlay::volume_deadline)
+                .and_then(overlay::Overlay::notice_deadline)
                 .map_or(wake_at, |deadline| wake_at.min(deadline));
             let wake_at = self
                 .cursor_hide_at
