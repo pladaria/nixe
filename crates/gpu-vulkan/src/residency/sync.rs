@@ -145,7 +145,9 @@ impl Residency<'_> {
             | Stage::EARLY_FRAGMENT_TESTS
             | Stage::LATE_FRAGMENT_TESTS
             | Stage::COLOR_ATTACHMENT_OUTPUT;
-        let full = bits & 0x101 != 0;
+        // NVN2 barrier bit 9 emits WAIT_FOR_IDLE and INVALIDATE_RASTER_CACHE_NO_WFI.
+        // Vulkan provides raster cache visibility through the memory dependency.
+        let full = bits & 0x301 != 0;
         let indirect = bits & 8 != 0;
         if full || indirect {
             self.sync_query_values()?;

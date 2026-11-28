@@ -44,3 +44,6 @@ x11-dl = "2.21"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(all(any(target_arch = "aarch64", target_arch = "x86_64"), any(target_os = "macos", all(target_os = "linux", target_env = "gnu"), all(target_os = "windows", target_env = "msvc"))), all(target_arch = "aarch64", any(target_os = "android", target_os = "ios"))))'.dependencies]
+intel_tex_2 = "0.5.0"

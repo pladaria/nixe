@@ -18,6 +18,7 @@ use cache_owners::{BufferCache, CacheOwners, TextureCache};
 pub(crate) mod commands;
 mod conversion;
 pub(crate) use conversion::stage as helper_stage;
+mod astc_bc7;
 mod budget;
 mod cpu_readback;
 mod decoded_texture;
@@ -37,6 +38,7 @@ mod sample_readback;
 mod semaphore;
 pub(crate) use semaphore::semaphore_pipeline;
 mod scaling;
+mod sparse_image;
 mod texture_cache;
 mod texture_download;
 mod transfers;
@@ -104,6 +106,7 @@ struct BufferEntry {
     used: sync::UsageTracker,
 }
 pub(crate) struct ImageEntry {
+    sparse_uploads: Option<Arc<[sparse_image::Tile]>>,
     command_free: Option<[u64; 2]>,
     synchronized: bool,
     aliases_current: bool,
@@ -232,6 +235,8 @@ pub struct ResidencyStatistics {
     pub alias_copy_commands: u64,
     pub alias_copy_regions: u64,
     pub decoded_upload_commands: u64,
+    pub astc_bc7_upload_commands: u64,
+    pub astc_bc7_uploaded_bytes: u64,
     /// Exact bytes transferred to host memory, excluding GPU-only realignment.
     pub native_readback_bytes: u64,
     pub canonical_readback_bytes: u64,

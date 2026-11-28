@@ -72,5 +72,7 @@ pub fn neutral_stage(stage: Stage) -> crate::ShaderStage {
         Stage::Geometry => crate::ShaderStage::Geometry,
         Stage::Fragment => crate::ShaderStage::Fragment,
         Stage::Compute => crate::ShaderStage::Compute,
+        Stage::Task => crate::ShaderStage::Task,
+        Stage::Mesh => crate::ShaderStage::Mesh,
     }
 }

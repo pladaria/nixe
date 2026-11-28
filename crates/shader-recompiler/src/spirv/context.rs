@@ -94,6 +94,7 @@ pub struct EmitContext<'a> {
     pub opcode_rewrites: Vec<(Id, spirv::Op)>,
     pub uses_nonuniform: [bool; 4],
     pub non_uniform_ids: std::collections::HashSet<Id>,
+    pub(super) mesh: super::mesh::MeshObjects,
 }
 impl<'a> EmitContext<'a> {
     pub fn new(
@@ -140,6 +141,7 @@ impl<'a> EmitContext<'a> {
             opcode_rewrites: Vec::new(),
             uses_nonuniform: [false; 4],
             non_uniform_ids: std::collections::HashSet::new(),
+            mesh: super::mesh::MeshObjects::default(),
         };
         ctx.define_inputs(program)?;
         ctx.define_outputs(program)?;
@@ -202,6 +204,9 @@ impl<'a> EmitContext<'a> {
         ctx.define_narrow_storage_write(&program.info)?;
         ctx.define_global_accessors(&program.info)?;
         ctx.define_host_uniforms(&program.info)?;
+        if let Some(mesh) = &program.mesh {
+            ctx.define_mesh_memory(mesh)?;
+        }
         Ok(ctx)
     }
     pub fn const_u32(&mut self, value: u32) -> Result<Id> {
@@ -249,6 +254,7 @@ pub struct Objects {
     pub rescaling_push_constants: Id,
     pub instance_offset_push_constants: Id,
     pub instance_offset_member: Id,
+    pub mesh_first_workgroup_member: Id,
     pub rescaling_textures_type: Id,
     pub rescaling_images_type: Id,
     pub render_area_push_constant: Id,

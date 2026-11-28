@@ -89,6 +89,7 @@ struct Compiler {
     driver: Arc<DriverCache>,
     layouts: LayoutBuilder,
     feedback: bool,
+    mesh: Option<crate::profile::MeshSupport>,
     features: vk::PhysicalDeviceFeatures,
     limits: vk::PhysicalDeviceLimits,
     formats: [vk::FormatProperties; 185],
@@ -198,6 +199,7 @@ impl PipelineCompiler {
                 driver: Arc::new(DriverCache::new(device, config.directory.as_deref())?),
                 layouts: LayoutBuilder::new(device),
                 feedback: device.profile().pipeline_creation_feedback,
+                mesh: device.profile().mesh,
                 features: device.profile().core,
                 limits: device.profile().limits,
                 formats: device.profile().formats,
@@ -460,9 +462,7 @@ impl Compiler {
         state: Option<&GraphicsState>,
     ) -> Result<(), CompileError> {
         let compute = state.is_none();
-        if compute && (shader.stages.len() != 1 || shader.stages[0].stage != ShaderStage::Compute)
-            || !compute && !shader.stages.iter().any(|s| s.stage == ShaderStage::Vertex)
-        {
+        if compute && (shader.stages.len() != 1 || shader.stages[0].stage != ShaderStage::Compute) {
             return Err(CompileError::Failed(
                 "native pipeline has invalid shader stage set".into(),
             ));
@@ -512,6 +512,8 @@ impl Compiler {
                 ShaderStage::TessellationControl | ShaderStage::TessellationEvaluation
             ) && self.features.tessellation_shader == 0
                 || s.stage == ShaderStage::Geometry && self.features.geometry_shader == 0
+                || s.stage == ShaderStage::Mesh && self.mesh.is_none()
+                || s.stage == ShaderStage::Task && !self.mesh.is_some_and(|m| m.task)
             {
                 return Err(CompileError::Failed(
                     "shader stage requires an unavailable host feature".into(),
@@ -526,6 +528,20 @@ impl Compiler {
             {
                 return Err(CompileError::Failed(
                     "shader storage writes require the enabled stage stores/atomics feature".into(),
+                ));
+            }
+        }
+        if !compute {
+            use vk::ShaderStageFlags as S;
+            let mesh = stages.contains(S::MESH_EXT);
+            if (mesh
+                && stages.intersects(
+                    S::VERTEX | S::GEOMETRY | S::TESSELLATION_CONTROL | S::TESSELLATION_EVALUATION,
+                ))
+                || (!mesh && (!stages.contains(S::VERTEX) || stages.contains(S::TASK_EXT)))
+            {
+                return Err(CompileError::Failed(
+                    "native pipeline has invalid shader stage set".into(),
                 ));
             }
         }
@@ -701,7 +717,7 @@ impl Compiler {
                 };
             if !p.optimal_tiling_features.contains(required) {
                 return Err(CompileError::Failed(
-                    "color format lacks native attachment/blend support".into(),
+                    format!("native color format {format:?} lacks {required:?}").into(),
                 ));
             }
         }

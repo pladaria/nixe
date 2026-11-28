@@ -39,6 +39,7 @@ pub(crate) struct GsvState {
     pub frame: Option<GraphicsFrame>,
     pub display: Option<display::DisplayContext>,
     pub chat: Option<ChatContext>,
+    pub camera: Option<CameraContext>,
     pub video_decoder: Option<VideoContext>,
     pub video_encoder: Option<VideoContext>,
     pub video_images: std::collections::BTreeMap<u32, Arc<video_image::Image>>,
@@ -48,6 +49,13 @@ pub(crate) struct GsvState {
 pub(crate) struct ChatContext {
     pub initialized: bool,
     pub event: nixe_runtime::EventObject,
+    pub image_pools: std::collections::BTreeMap<u32, u32>,
+    pub metadata_pools: std::collections::BTreeMap<u64, u32>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CameraContext {
+    pub initialized: bool,
 }
 
 #[derive(Debug, Default)]
@@ -139,6 +147,7 @@ pub(crate) enum GsvInterface {
     Worker,
     Display,
     Chat(nixe_runtime::EventObject),
+    Camera(nixe_runtime::EventObject),
     VideoDecoderCreator,
     VideoEncoderCreator,
     VideoDecoder(Arc<video::Session>),

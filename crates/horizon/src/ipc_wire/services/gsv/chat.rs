@@ -25,6 +25,8 @@ pub(super) fn context(
             state.chat = Some(ChatContext {
                 initialized: false,
                 event: nixe_runtime::EventObject::new(process.kernel()),
+                image_pools: Default::default(),
+                metadata_pools: Default::default(),
             });
         }
         1202 => {
@@ -42,8 +44,18 @@ pub(super) fn context(
             return Ok(encode_tipc_response(0, &[], &[handle], &[])?);
         }
         1203 => {
-            if state.chat.take().is_none() {
-                return Err(IpcWireError::Malformed("GameChat context missing"));
+            let chat = state
+                .chat
+                .take()
+                .ok_or(IpcWireError::Malformed("GameChat context missing"))?;
+            if let Some(nvn) = state
+                .process
+                .as_ref()
+                .and_then(|process| process.nvn_session())
+            {
+                for (first, count) in chat.image_pools {
+                    nvn.unregister_native_images(first, count);
+                }
             }
         }
         _ => unreachable!(),
@@ -51,8 +63,132 @@ pub(super) fn context(
     Ok(encode_tipc_response(0, &[], &[], &[])?)
 }
 
+pub(super) fn images(
+    session: &crate::GsvSession,
+    request: TipcRequest<'_>,
+    hipc: &HipcRequest<'_>,
+) -> Result<Vec<u8>, IpcWireError> {
+    let data = request.data;
+    let expected = match request.command_id {
+        1211 => 72,
+        1212 => 4,
+        1291 => 68,
+        _ => unreachable!(),
+    };
+    if data.len() != expected || has_ipc_descriptors(hipc) {
+        return Err(IpcWireError::Malformed(
+            "invalid GameChat image pool request",
+        ));
+    }
+    let mut state = session.state.lock().unwrap();
+    if !state.chat.as_ref().is_some_and(|chat| chat.initialized) {
+        return Err(IpcWireError::Malformed(
+            "GameChat context is not initialized",
+        ));
+    }
+    let mut output = Vec::new();
+    if request.command_id == 1212 {
+        let first = request_u32(data, 0).unwrap();
+        let count = state
+            .chat
+            .as_mut()
+            .unwrap()
+            .image_pools
+            .remove(&first)
+            .ok_or(IpcWireError::Malformed("unknown GameChat image pool"))?;
+        if let Some(nvn) = state
+            .process
+            .as_ref()
+            .and_then(|process| process.nvn_session())
+        {
+            nvn.unregister_native_images(first, count);
+        }
+    } else {
+        // https://switchbrew.org/wiki/Switch_2%3A_GSV_services#UserSession
+        // SDK 21.4.0 MakeImagePreference uses the packed minus-one extent.
+        // @SIMPLIFICATION: the offline NVN2 camera pool uses linear RGBA8
+        // storage. The image views share that storage and no device writes frames.
+        let count = request_u32(data, 64).unwrap();
+        if request_u32(data, 0) != Some(0)
+            || request_u32(data, 4) != Some(1)
+            || data[12..64].iter().any(|&byte| byte != 0)
+            || !(1..=4).contains(&count)
+        {
+            return Err(IpcWireError::GraphicsService(
+                format!("unsupported GameChat image preference: {data:02x?}").into(),
+            ));
+        }
+        let extent = request_u32(data, 8).unwrap();
+        let width = (extent & 0xffff) + 1;
+        let height = (extent >> 16) + 1;
+        let pitch = (width * 4).next_multiple_of(64);
+        let bytes = (u64::from(pitch) * u64::from(height)).next_multiple_of(nixe_memory::PAGE_SIZE);
+        let total = bytes * u64::from(count);
+        if request.command_id == 1291 {
+            output.extend_from_slice(&total.to_le_bytes());
+            output.extend_from_slice(&nixe_memory::PAGE_SIZE.to_le_bytes());
+        } else {
+            let memory = request_u32(data, 68).unwrap();
+            let backing = state
+                .native_images
+                .memories
+                .get(&memory)
+                .and_then(|memory| memory.backing.as_ref())
+                .ok_or(IpcWireError::Malformed(
+                    "GameChat image pool requires bound memory",
+                ))?;
+            if backing.ranges.bytes() < total
+                || !backing.cpu.get().is_multiple_of(nixe_memory::PAGE_SIZE)
+            {
+                return Err(IpcWireError::Malformed(
+                    "invalid GameChat image pool backing",
+                ));
+            }
+            let last = state
+                .native_images
+                .next_image
+                .checked_add(count)
+                .ok_or(IpcWireError::HostResourceExhausted("native image IDs"))?;
+            let first = last - (count - 1);
+            let nvn = state
+                .process
+                .as_ref()
+                .and_then(|process| process.nvn_session())
+                .ok_or_else(|| {
+                    IpcWireError::GraphicsService("GameChat image import requires NVN2 HLE".into())
+                })?;
+            let ranges = std::sync::Arc::new(backing.ranges.clone());
+            nvn.register_native_images(
+                first,
+                (0..count).map(|index| {
+                    let offset = bytes * u64::from(index);
+                    nixe_nvn::native_image::Image {
+                        address: nixe_memory::GuestVirtualAddress::new(backing.cpu.get() + offset),
+                        backing: ranges.clone(),
+                        offset,
+                        bytes,
+                        width,
+                        height,
+                        pitch,
+                    }
+                }),
+            );
+            state.native_images.next_image = last;
+            state
+                .chat
+                .as_mut()
+                .unwrap()
+                .image_pools
+                .insert(first, count);
+            output.extend_from_slice(&first.to_le_bytes());
+        }
+    }
+    Ok(encode_tipc_response(0, &output, &[], &[])?)
+}
+
 pub(super) fn dispatch(
     process: &mut Request,
+    session: &crate::GsvSession,
     event: &nixe_runtime::EventObject,
     request: TipcRequest<'_>,
     hipc: &HipcRequest<'_>,
@@ -79,6 +215,49 @@ pub(super) fn dispatch(
             // eight-byte name and a client notification slot, with no output.
             // The reference accepts this registration with an empty success.
             // Offline displays have no incoming frames or notifications.
+            Ok(encode_tipc_response(0, &[], &[], &[])?)
+        }
+        (121, 20) => {
+            // SDK 21.4.0 CreateMetadataPool (sdk+0x6c0b40, .text ae5fd966b21c)
+            // uses the address of its MetadataPoolType as the pool key and
+            // allocates the event slot before the TIPC call at sdk+0x6c25dc.
+            let address = request_u64(request.data, 0).unwrap();
+            let count = request_u64(request.data, 8).unwrap();
+            let slot = request_u32(request.data, 16).unwrap();
+            if address == 0 || !(1..=4).contains(&count) || slot > 0x3ff {
+                return Err(IpcWireError::Malformed(
+                    "invalid GameChat metadata pool registration",
+                ));
+            }
+            let mut state = session.state.lock().unwrap();
+            let chat = state.chat.as_mut().filter(|chat| chat.initialized).ok_or(
+                IpcWireError::Malformed("GameChat context is not initialized"),
+            )?;
+            if chat.metadata_pools.contains_key(&address)
+                || chat
+                    .metadata_pools
+                    .values()
+                    .any(|&existing| existing == slot)
+            {
+                return Err(IpcWireError::Malformed("duplicate GameChat metadata pool"));
+            }
+            // @SIMPLIFICATION: with no video sources, registered metadata
+            // pools remain empty and their events stay unsignalled.
+            chat.metadata_pools.insert(address, slot);
+            Ok(encode_tipc_response(0, &[], &[], &[])?)
+        }
+        (122, 8) => {
+            // SDK 21.4.0 DestroyMetadataPool sends only the pool key.
+            let address = request_u64(request.data, 0).unwrap();
+            let mut state = session.state.lock().unwrap();
+            if state
+                .chat
+                .as_mut()
+                .and_then(|chat| chat.metadata_pools.remove(&address))
+                .is_none()
+            {
+                return Err(IpcWireError::Malformed("unknown GameChat metadata pool"));
+            }
             Ok(encode_tipc_response(0, &[], &[], &[])?)
         }
         _ => Err(IpcWireError::UnsupportedService(

@@ -106,6 +106,19 @@ pub struct EnvironmentMetadata {
     pub has_hle_macro_state: bool,
 }
 
+/// NVN2 inter-stage buffer and mesh output shape.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MeshShaderInfo {
+    pub payload_bytes: u32,
+    pub has_task: bool,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub primitive_vertices: u8,
+    pub max_launch_groups: u32,
+    pub vertex_header: ProgramHeader,
+    pub primitive_header: ProgramHeader,
+}
+
 impl EnvironmentMetadata {
     pub fn entry_address(&self) -> Result<ProgramOffset> {
         let header_size = if self.stage == Stage::Compute {
@@ -151,6 +164,9 @@ impl EnvironmentMetadata {
 
 pub trait Environment {
     fn metadata(&self) -> &EnvironmentMetadata;
+    fn mesh_shader_info(&self) -> Option<&MeshShaderInfo> {
+        None
+    }
     /// NVN2 compute programs locate their storage table per shader.
     fn nvn_storage_table(&self) -> Option<(u32, u8)> {
         None

@@ -62,6 +62,20 @@ pub enum Stage {
     Fragment = 4,
     Compute = 5,
     VertexA = 6,
+    Task = 7,
+    Mesh = 8,
+}
+
+impl Stage {
+    pub const fn uses_mesh_pipeline(self) -> bool {
+        matches!(self, Self::Task | Self::Mesh)
+    }
+    pub const fn graphics_order(self) -> u32 {
+        match self {
+            Self::Fragment => 9,
+            _ => self as u32,
+        }
+    }
 }
 
 impl TryFrom<u32> for Stage {
@@ -75,6 +89,8 @@ impl TryFrom<u32> for Stage {
             4 => Ok(Self::Fragment),
             5 => Ok(Self::Compute),
             6 => Ok(Self::VertexA),
+            7 => Ok(Self::Task),
+            8 => Ok(Self::Mesh),
             _ => Err(crate::CompileError::new(
                 crate::diagnostics::FailureCategory::InvalidArgument,
                 format!("Invalid Stage value {value:#x}"),

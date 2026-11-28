@@ -1,5 +1,6 @@
-//! GSV uses TIPC directly; CMIF domains never wrap its sub-sessions.
+//! GSV's supervisor uses TIPC and opens distinct device sessions.
 use super::prelude::*;
+mod camera;
 mod chat;
 mod display;
 mod gpu;
@@ -8,6 +9,7 @@ mod sparse;
 mod syncpt;
 mod video;
 use crate::ipc_wire::message::{TipcRequest, encode_tipc_response};
+pub(in crate::ipc_wire) use camera::dispatch as dispatch_camera;
 
 pub(in crate::ipc_wire) async fn dispatch_gsv(
     process: &mut Request,
@@ -26,7 +28,10 @@ pub(in crate::ipc_wire) async fn dispatch_gsv(
             return display::dispatch(process, session, request, hipc).await;
         }
         crate::gsv::GsvInterface::Chat(ref event) => {
-            return chat::dispatch(process, event, request, hipc);
+            return chat::dispatch(process, session, event, request, hipc);
+        }
+        crate::gsv::GsvInterface::Camera(_) => {
+            return Err(IpcWireError::Malformed("GSV camera requires CMIF requests"));
         }
         crate::gsv::GsvInterface::Gpu | crate::gsv::GsvInterface::Worker => {
             return gpu::dispatch(process, session, request, hipc).await;
@@ -43,8 +48,10 @@ pub(in crate::ipc_wire) async fn dispatch_gsv(
         }
     }
     match request.command_id {
+        601..=603 => camera::context(process, session, request, hipc),
         1201..=1203 => chat::context(process, session, request, hipc),
-        901..=903 | 1001..=1003 => video::context(process, session, request, hipc),
+        1211 | 1212 | 1291 => chat::images(session, request, hipc),
+        901..=903 | 906 | 1001..=1003 => video::context(process, session, request, hipc),
         911 | 912 | 961 | 991 => video::images(session, request, hipc),
         111 | 112 | 114 | 314 | 315 | 423 | 429 | 430 | 434 | 435 | 1510 => {
             image::dispatch(session, request, hipc)

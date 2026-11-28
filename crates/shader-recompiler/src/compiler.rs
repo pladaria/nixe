@@ -290,14 +290,14 @@ impl Compiler {
         for &id in ids {
             let stage = self.program(id)?.stage;
             if matches!(stage, Stage::VertexA | Stage::Compute)
-                || previous_stage.is_some_and(|prev| prev >= stage as u32)
+                || previous_stage.is_some_and(|prev| prev >= stage.graphics_order())
             {
                 return Err(CompileError::new(
                     FailureCategory::InvalidArgument,
                     "Graphics stages must be unique, merged and ordered",
                 ));
             }
-            previous_stage = Some(stage as u32);
+            previous_stage = Some(stage.graphics_order());
             programs.push(self.take(id)?);
         }
         let has_guest_geometry = programs.iter().any(|p| p.stage == Stage::Geometry);

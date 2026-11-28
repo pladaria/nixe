@@ -498,6 +498,8 @@ pub(super) fn stage_flags(stage: nixe_gpu::ShaderStage) -> vk::ShaderStageFlags 
         Geometry => vk::ShaderStageFlags::GEOMETRY,
         Fragment => vk::ShaderStageFlags::FRAGMENT,
         Compute => vk::ShaderStageFlags::COMPUTE,
+        Task => vk::ShaderStageFlags::TASK_EXT,
+        Mesh => vk::ShaderStageFlags::MESH_EXT,
     }
 }
 pub(super) fn buffer_alignment(kind: vk::DescriptorType, limits: &vk::PhysicalDeviceLimits) -> u64 {

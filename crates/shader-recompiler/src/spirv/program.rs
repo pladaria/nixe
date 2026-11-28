@@ -38,7 +38,12 @@ pub fn emit_spirv(
     };
     ctx.builder.memory_model(addressing, MemoryModel::GLSL450)?;
     ctx.define_matrix_functions(ir, &program)?;
-    let main = ctx.emit_main(ir, &program, settings.disable_shader_loop_safety_checks)?;
+    let body = ctx.emit_main(ir, &program, settings.disable_shader_loop_safety_checks)?;
+    let main = if let Some(mesh) = &program.mesh {
+        ctx.mesh_entry(mesh, body, program.execution.workgroup_size[0])?
+    } else {
+        body
+    };
     ctx.entry_point(&program, main)?;
     ctx.setup_capabilities(&program, main)?;
     ctx.patch_phis(ir)?;

@@ -597,6 +597,56 @@ impl Dispatch {
             Ok(())
         });
     }
+    pub unsafe fn cmd_draw_indirect_count(
+        &mut self,
+        (buffer, offset): (vk::Buffer, vk::DeviceSize),
+        (count_buffer, count_offset): (vk::Buffer, vk::DeviceSize),
+        max: u32,
+        stride: u32,
+        indexed: bool,
+    ) {
+        // https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdDrawIndexedIndirectCount.html
+        self.recorder.record(move |context| {
+            let command = context.command;
+            let device = &context.device;
+            unsafe {
+                if indexed {
+                    device.cmd_draw_indexed_indirect_count(
+                        command,
+                        buffer,
+                        offset,
+                        count_buffer,
+                        count_offset,
+                        max,
+                        stride,
+                    );
+                } else {
+                    device.cmd_draw_indirect_count(
+                        command,
+                        buffer,
+                        offset,
+                        count_buffer,
+                        count_offset,
+                        max,
+                        stride,
+                    );
+                }
+            }
+            Ok(())
+        });
+    }
+    pub unsafe fn cmd_draw_mesh_tasks(&mut self, count: u32) {
+        self.recorder.record(move |context| {
+            let draw = context.functions.mesh_tasks.ok_or(
+                crate::queue::progress::NativeFailure::Vulkan {
+                    operation: "vkCmdDrawMeshTasksEXT",
+                    result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+                },
+            )?;
+            unsafe { draw(context.command, count, 1, 1) };
+            Ok(())
+        });
+    }
     pub unsafe fn cmd_dispatch(&mut self, x: u32, y: u32, z: u32) {
         self.recorder.record(move |context| {
             let command = context.command;

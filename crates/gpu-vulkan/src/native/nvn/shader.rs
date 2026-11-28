@@ -212,7 +212,9 @@ pub(super) struct ShaderKey {
     color_types: [AttributeType; 8],
     topology: InputTopology,
     point_size: u32,
+    alpha_test: (CompareFunction, u32),
     minus_one_to_one: bool,
+    indirect_count: bool,
 }
 #[derive(Clone, Copy)]
 struct DynamicShape {
@@ -290,6 +292,8 @@ struct EnvironmentReader<'a, 'b> {
     residency: &'a mut Residency<'b>,
     dynamic_textures: Vec<(HandleKey, Option<Sampled>)>,
     compute: Option<ComputeLayout>,
+    indirect_count: bool,
+    mesh: Option<MeshShaderInfo>,
 }
 fn unsupported(s: impl Into<String>) -> ir::CompileError {
     ir::CompileError::new(ir::diagnostics::FailureCategory::Unsupported, s.into())
@@ -322,6 +326,8 @@ fn driver_pointer(stage: u32, offset: u32, compute: Option<ComputeLayout>) -> Op
         2 => 0x410,
         3 => 0x210,
         4 | 5 => 0x310,
+        6 => 0x670,
+        7 => 0x770,
         _ => return None,
     };
     if stage == 5
@@ -356,6 +362,9 @@ impl EnvironmentReader<'_, '_> {
 impl Environment for EnvironmentReader<'_, '_> {
     fn metadata(&self) -> &EnvironmentMetadata {
         &self.meta
+    }
+    fn mesh_shader_info(&self) -> Option<&MeshShaderInfo> {
+        self.mesh.as_ref()
     }
     fn nvn_storage_table(&self) -> Option<(u32, u8)> {
         self.compute
@@ -460,9 +469,19 @@ impl Environment for EnvironmentReader<'_, '_> {
     }
     fn get_replace_const_buffer(
         &mut self,
-        _: CbufIndex,
-        _: ByteOffset,
+        bank: CbufIndex,
+        offset: ByteOffset,
     ) -> ir::Result<Option<ReplaceConstant>> {
+        if self.indirect_count && bank.0 == 0 && offset.0 as usize == DRIVER_BASE_INSTANCE_OFFSET {
+            if self.stage != 0 {
+                return Err(unsupported(
+                    "NVN indirect-count base instance outside the vertex stage",
+                ));
+            }
+            // Read the base of the current draw, even if one GPU command
+            // executes many records with different first-instance values.
+            return Ok(Some(ReplaceConstant::BaseInstance));
+        }
         Ok(None)
     }
 }
@@ -472,6 +491,23 @@ pub(super) fn compile(
     mut state: GraphicsState,
     descriptors: &mut Descriptors,
 ) -> Result<Pipeline, VulkanError> {
+    // Alpha testing operates on the floating-point alpha of color output zero.
+    // https://github.com/seedds/nxnative/blob/a3663659342ef43afe1f29909c7c36d0cf7555be/dm/gfx/nvn/nvn_mtl.m#L8968-L8979
+    let alpha_test_func = if draw.raster.alpha_test == 0
+        || state
+            .colors
+            .first()
+            .is_some_and(|(format, _)| images::color_kind(*format) != 0)
+    {
+        CompareFunction::Always
+    } else {
+        CompareFunction::try_from(u32::from(draw.raster.alpha_test) - 1).map_err(error)?
+    };
+    let alpha_ref = if alpha_test_func == CompareFunction::Always {
+        0
+    } else {
+        draw.raster.alpha_ref
+    };
     let mut runtime = GraphicsRuntimeState {
         vertex_input_types: [AttributeType::Disabled; 32],
         input_topology: match draw.primitive {
@@ -489,6 +525,8 @@ pub(super) fn compile(
             }
         }),
         point_size: f32::from_bits(draw.raster.point_size),
+        alpha_test_func,
+        alpha_test_reference: f32::from_bits(alpha_ref),
         ndc_minus_one_to_one: draw.minus_one_to_one,
         ..Default::default()
     };
@@ -503,7 +541,9 @@ pub(super) fn compile(
         color_types: runtime.color_output_types,
         topology: runtime.input_topology,
         point_size: runtime.point_size.to_bits(),
+        alpha_test: (alpha_test_func, alpha_ref),
         minus_one_to_one: runtime.ndc_minus_one_to_one,
+        indirect_count: draw.indirect_count.is_some(),
     };
     let compiled = match native.state.nvn.shaders.get(&key) {
         Some(cached) if cached.accepts(&draw.bindings, &mut native.residency, descriptors) => {
@@ -515,6 +555,7 @@ pub(super) fn compile(
                 &draw.shaders,
                 &draw.bindings,
                 Some(&runtime),
+                key.indirect_count,
                 descriptors,
             )?);
             if key.shapes != compiled.usage.shapes {
@@ -526,11 +567,14 @@ pub(super) fn compile(
             compiled
         }
     };
-    state.retain_vertex_inputs(
+    let vertex_mask = if draw.mesh_tasks {
+        0
+    } else {
         compiled
             .vertex_mask
-            .ok_or_else(|| error("NVN graphics pipeline has no vertex shader"))?,
-    );
+            .ok_or_else(|| error("NVN graphics pipeline has no vertex shader"))?
+    };
+    state.retain_vertex_inputs(vertex_mask);
     let core = link(native, compiled, Some(&state))?;
     let pipeline = &core.native;
     let [width, height] = draw.extent();
@@ -565,6 +609,7 @@ fn translate(
     stages: &[nixe_nvn::Shader],
     bindings: &nixe_nvn::Bindings,
     graphics: Option<&GraphicsRuntimeState>,
+    indirect_count: bool,
     descriptors: &mut Descriptors,
 ) -> Result<Compiled, VulkanError> {
     let mut sparse_generation = bindings
@@ -632,7 +677,7 @@ fn translate(
         .nvn
         .archive
         .as_ref()
-        .map(|_| disk::source_key(&sources, graphics, resolution));
+        .map(|_| disk::source_key(&sources, graphics, resolution, indirect_count));
     if let Some((translation, shapes)) = key.as_ref().and_then(|key| {
         native
             .state
@@ -656,15 +701,21 @@ fn translate(
     let mut dynamic_shapes = Vec::new();
     let textures = &bindings.sampled.entries;
     let mut programs = smallvec::SmallVec::<[(Stage, ir::ProgramId); 2]>::new();
-    let mut constants = [Range::default(); 6];
+    let mut constants = [Range::default(); nixe_nvn::BUFFER_STAGES];
     let mut config = native.residency.device().profile().shader_compiler.clone();
     config.settings.resolution_info = resolution;
+    let payload_bytes = sources
+        .iter()
+        .filter(|source| matches!(source.shader.stage, 6 | 7))
+        .map(|source| u32::from(source.shader.mesh_layout().payload_bytes))
+        .max()
+        .unwrap_or(0);
     for source in &sources {
         let shader = &source.shader;
         let code = source.bytes.as_ref();
         let h = shader.header as usize;
         let id = shader.stage as usize;
-        let compute = (id == 5 && shader.isa == 1).then_some(shader.compute);
+        let compute = (id == 5 && shader.isa == 1).then(|| shader.compute_layout());
         let (stage, sph) = if id == 5 {
             (Stage::Compute, ir::header::ProgramHeader::default())
         } else {
@@ -678,9 +729,55 @@ fn translate(
                 2 => Stage::Geometry,
                 3 => Stage::TessellationControl,
                 4 => Stage::TessellationEval,
+                6 => Stage::Task,
+                7 => Stage::Mesh,
                 _ => return Err(error("invalid graphics shader stage")),
             };
             (stage, sph)
+        };
+        let mesh = if stage.uses_mesh_pipeline() {
+            let limits = native
+                .residency
+                .device()
+                .profile()
+                .mesh
+                .ok_or_else(|| error("NVN2 mesh pipeline requires VK_EXT_mesh_shader"))?;
+            let layout = shader.mesh_layout();
+            let task = stage == Stage::Task;
+            let has_task = layout.has_task != 0;
+            if (task || has_task) && !limits.task
+                || shader.group.contains(&0)
+                || u32::from(shader.group[0]) > limits.threads[usize::from(task)]
+                || payload_bytes > limits.payload_bytes
+                || u32::from(layout.max_vertices) > limits.mesh_output_vertices
+                || u32::from(layout.max_primitives) > limits.mesh_output_primitives
+            {
+                return Err(error(format!(
+                    "NVN2 {stage:?} shader at {:#x} exceeds mesh limits ({layout:?}, workgroup {:?})",
+                    shader.address, shader.group
+                )));
+            }
+            let primitive_header = if layout.per_primitive_header == 0 {
+                ir::header::ProgramHeader::default()
+            } else {
+                let offset = layout.per_primitive_header as usize;
+                let header = code
+                    .get(offset..offset + 0x50)
+                    .ok_or_else(|| error("truncated NVN2 per-primitive header"))?;
+                ir::header::ProgramHeader::from_bytes(header.try_into().unwrap())
+            };
+            Some(MeshShaderInfo {
+                payload_bytes,
+                has_task,
+                max_vertices: u32::from(layout.max_vertices),
+                max_primitives: u32::from(layout.max_primitives),
+                primitive_vertices: layout.primitive_vertices,
+                max_launch_groups: limits.groups[0],
+                vertex_header: sph.clone(),
+                primitive_header,
+            })
+        } else {
+            None
         };
         constants[id] = Range {
             address: shader.address + u64::from(shader.constants),
@@ -709,6 +806,7 @@ fn translate(
             start_address: ProgramOffset(shader.header),
             texture_bound_buffer: CbufIndex(2),
             is_proprietary_driver: true,
+            has_hle_macro_state: indirect_count,
             ..Default::default()
         };
         let mut env = EnvironmentReader {
@@ -722,6 +820,8 @@ fn translate(
             residency: &mut native.residency,
             dynamic_textures: Vec::new(),
             compute,
+            indirect_count,
+            mesh,
         };
         programs.push((
             stage,
@@ -745,7 +845,7 @@ fn translate(
         }));
     }
     // NVN orders its public stage indices differently from shader linkage.
-    programs.sort_unstable_by_key(|&(stage, _)| stage);
+    programs.sort_unstable_by_key(|&(stage, _)| stage.graphics_order());
     let ids: smallvec::SmallVec<[ir::ProgramId; 2]> =
         programs.into_iter().map(|(_, id)| id).collect();
     let shader = crate::cache::compile_guest(compiler, &ids, &config, graphics).map_err(error)?;
@@ -761,10 +861,12 @@ fn translate(
             nixe_gpu::ShaderStage::Fragment => 1,
             nixe_gpu::ShaderStage::Geometry => 2,
             nixe_gpu::ShaderStage::Compute => 5,
+            nixe_gpu::ShaderStage::Task => 6,
+            nixe_gpu::ShaderStage::Mesh => 7,
             _ => return Err(error("unsupported NVN shader stage")),
         };
         let metadata = stage.guest.as_ref().unwrap();
-        let compute = (id == 5 && ampere).then(|| sources[0].shader.compute);
+        let compute = (id == 5 && ampere).then(|| sources[0].shader.compute_layout());
         if resolution.active
             && (texture_base + metadata.info.texture_descriptors.len() > 128
                 || image_base + metadata.info.image_descriptors.len() > 64)
@@ -783,9 +885,11 @@ fn translate(
                 return Err(error("NVN descriptor arrays are unsupported"));
             }
             let source = match &binding.source {
-                ResourceSource::ConstantBuffer(c) if matches!(c.index.0, 0 | 2) => {
-                    Input::Driver(id, c.index.0, uniform_bound(c.index.0).min(2048) as usize)
-                }
+                ResourceSource::ConstantBuffer(c) if matches!(c.index.0, 0 | 2) => Input::Driver(
+                    id,
+                    c.index.0,
+                    uniform_bound(c.index.0).min(driver_bank_bytes(id, c.index.0)) as usize,
+                ),
                 ResourceSource::ConstantBuffer(c) if ampere && (24..32).contains(&c.index.0) => {
                     Input::Push(c.index.0 - 24)
                 }
@@ -1011,7 +1115,14 @@ pub(super) fn compute(
     bindings: &nixe_nvn::Bindings,
     descriptors: &mut Descriptors,
 ) -> Result<Program, VulkanError> {
-    let compiled = Rc::new(translate(owner, &[shader], bindings, None, descriptors)?);
+    let compiled = Rc::new(translate(
+        owner,
+        &[shader],
+        bindings,
+        None,
+        false,
+        descriptors,
+    )?);
     link(owner, compiled, None)
 }
 
@@ -1019,8 +1130,13 @@ pub(super) fn compute(
 // public uniform slots. Addresses here are guest GPU addresses.
 pub(super) const DRIVER_BASE_INSTANCE_OFFSET: usize = 0x644;
 
+// https://github.com/seedds/nxnative/blob/a3663659342ef43afe1f29909c7c36d0cf7555be/dm/gfx/nvn/dmsh_abi.h#L55-L56
+pub(super) fn dispatch_group_offset(ampere: bool) -> usize {
+    if ampere { 4 } else { 0x200 }
+}
+
 #[derive(Default)]
-pub(super) struct DriverBanks([[Option<DriverBank>; 2]; 6]);
+pub(super) struct DriverBanks([[Option<DriverBank>; 2]; nixe_nvn::BUFFER_STAGES]);
 enum DriverSource {
     Handles(Arc<nixe_nvn::TextureHandles>),
     Buffers { owner: u64, revision: u64 },
@@ -1066,7 +1182,7 @@ impl DriverBanks {
             return p.bytes.clone();
         }
         let bytes = if let Some(layout) = compute {
-            compute_uniform(layout, b, size)
+            compute_uniform(layout, b, groups, size)
         } else {
             driver_uniform(stage, bank, b, groups, first_instance, samples, size)
         };
@@ -1086,8 +1202,15 @@ impl DriverBanks {
     }
 }
 
-fn compute_uniform(layout: ComputeLayout, b: &nixe_nvn::Bindings, size: usize) -> Arc<[u8]> {
+fn compute_uniform(
+    layout: ComputeLayout,
+    b: &nixe_nvn::Bindings,
+    groups: [u32; 3],
+    size: usize,
+) -> Arc<[u8]> {
     let mut bytes = [0u8; 2048];
+    let dispatch = dispatch_group_offset(true);
+    bytes[dispatch..dispatch + 12].copy_from_slice(bytemuck::bytes_of(&groups));
     let mut offset = 16;
     for (index, words) in layout.roots.into_iter().enumerate() {
         let length = usize::from(words) * 4;
@@ -1136,7 +1259,7 @@ fn driver_uniform(
     samples: u32,
     size: usize,
 ) -> Arc<[u8]> {
-    let mut words = [0u32; 512];
+    let mut words = [0u32; 0x870 / 4];
     if bank == 2 {
         for &((s, slot), handle) in b.handles.iter() {
             if s == stage && slot < nixe_nvn::IMAGE_HANDLE_BASE_SLOT + nixe_nvn::IMAGE_HANDLE_SLOTS
@@ -1148,16 +1271,22 @@ fn driver_uniform(
         }
     } else {
         if stage == 5 {
-            words[0x200 / 4..0x20c / 4].copy_from_slice(&groups)
+            let dispatch = dispatch_group_offset(false) / 4;
+            words[dispatch..dispatch + 3].copy_from_slice(&groups)
         }
-        for (stage, storage, base) in [
+        for (selected, storage, base) in [
             (0, true, 0x110),
             (1, true, 0x510),
             (2, true, 0x410),
             (5, true, 0x310),
             (5, false, 0x210),
+            (6, true, 0x670),
+            (7, true, 0x770),
         ] {
-            for (slot, r) in b.buffers.stage_ranges(storage, stage) {
+            if selected >= 6 && stage != selected {
+                continue;
+            }
+            for (slot, r) in b.buffers.stage_ranges(storage, selected as usize) {
                 let at = base / 4 + 4 * slot;
                 words[at..at + 3].copy_from_slice(&[
                     r.address as u32,
@@ -1185,6 +1314,10 @@ fn driver_uniform(
         }
     }
     bytemuck::cast_slice(&words)[..size].into()
+}
+
+fn driver_bank_bytes(stage: u32, bank: u32) -> u64 {
+    if stage == 7 && bank == 0 { 0x870 } else { 2048 }
 }
 
 #[cfg(test)]

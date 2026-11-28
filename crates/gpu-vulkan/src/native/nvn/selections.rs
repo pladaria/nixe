@@ -166,7 +166,7 @@ pub(super) struct Program {
     sampled: Option<Arc<nixe_nvn::SampledBindings>>,
     handles: Option<Arc<nixe_nvn::TextureHandles>>,
     driver_revision: Option<u64>,
-    driver_args: ([u32; 3], Option<u32>, u32),
+    driver_args: (Option<[u32; 3]>, Option<u32>, u32),
     epoch: Epoch,
 }
 
@@ -238,7 +238,7 @@ impl NativeExecution<'_> {
         pipeline: &shader::Program,
         bindings: &Bindings,
         descriptors: &shader::Descriptors,
-        args: ([u32; 3], Option<u32>, u32),
+        args: (Option<[u32; 3]>, Option<u32>, u32),
     ) -> Result<(), VulkanError> {
         let epoch = (
             self.residency.device_memory().generation(),
@@ -367,7 +367,7 @@ impl NativeExecution<'_> {
                 shader::Input::Driver(stage, bank, size) => {
                     let compute = if stage == 5 && bank == 0 {
                         let shader = pipeline.usage.stages[0].shader;
-                        (shader.isa == 1).then_some(shader.compute)
+                        (shader.isa == 1).then(|| shader.compute_layout())
                     } else {
                         None
                     };
@@ -375,20 +375,39 @@ impl NativeExecution<'_> {
                         (stage, bank, selected.owner, compute),
                         size,
                         bindings,
-                        groups,
+                        groups.unwrap_or_default(),
                         first_instance.unwrap_or_default(),
                         samples,
                     );
-                    let offset = shader::DRIVER_BASE_INSTANCE_OFFSET;
-                    let indirect =
-                        first_instance.is_none() && bank == 0 && size >= offset + size_of::<u32>();
+                    use crate::residency::execution::IndirectUniform;
+                    let patch = if bank != 0 {
+                        None
+                    } else if stage == 5 && groups.is_none() {
+                        Some((
+                            shader::dispatch_group_offset(compute.is_some()),
+                            IndirectUniform::Groups,
+                        ))
+                    } else if first_instance.is_none() {
+                        Some((
+                            shader::DRIVER_BASE_INSTANCE_OFFSET,
+                            IndirectUniform::Instance,
+                        ))
+                    } else {
+                        None
+                    }
+                    .filter(|(offset, _)| size >= offset + size_of::<u32>());
+                    let indirect = patch.is_some();
                     if matches!(previous, Some(Binding::Driver(old, was_indirect)) if *was_indirect == indirect && Arc::ptr_eq(old, &bytes))
                     {
                         continue;
                     }
                     let key = Binding::Driver(bytes.clone(), indirect);
-                    let binding = if indirect {
-                        HostBinding::UniformBytesWithIndirectInstance { bytes, offset }
+                    let binding = if let Some((offset, field)) = patch {
+                        HostBinding::UniformBytesWithIndirect {
+                            bytes,
+                            offset,
+                            field,
+                        }
                     } else {
                         HostBinding::UniformBytes(bytes)
                     };
@@ -409,29 +428,28 @@ impl NativeExecution<'_> {
                     let dynamic;
                     let input = if bindless.is_some() {
                         let ids = descriptors.get(pipeline.descriptors.bindings[i]);
-                        if matches!(previous, Some(Binding::Image(old, a, f, w)) if (*old, *a, *f, *w) == (ids[0], arrayed, format, writable)) {
+                        if matches!(previous, Some(Binding::Image(old, a, f, w)) if (*old, *a, *f, *w) == (ids[0], arrayed, format, writable))
+                        {
                             continue;
                         }
                         dynamic = bindings.bindless.unwrap().resolve(ids);
                         dynamic.as_ref()
                     } else {
                         bindings.sampled.get(stage, slot)
-                    }.ok_or_else(|| {
-                        error(format!(
-                            "unbound NVN storage image at stage {stage}, row {slot}"
-                        ))
-                    })?;
-                    let id = input.descriptor_ids()[0];
+                    };
+                    let id = input.map_or(0, |input| input.descriptor_ids()[0]);
                     if matches!(previous, Some(Binding::Image(old, a, f, w)) if (*old, *a, *f, *w) == (id, arrayed, format, writable))
                     {
                         continue;
                     }
-                    let view = resources::descriptor_view(self, input, arrayed, writable)?;
-                    let view = self.residency.storage_image_view(view, format)?;
-                    (
-                        Binding::Image(id, arrayed, format, writable),
-                        HostBinding::Image(self.residency.host_image(view)?),
-                    )
+                    let binding = if let Some(input) = input {
+                        let view = resources::descriptor_view(self, input, arrayed, writable)?;
+                        let view = self.residency.storage_image_view(view, format)?;
+                        HostBinding::Image(self.residency.host_image(view)?)
+                    } else {
+                        HostBinding::NullImage
+                    };
+                    (Binding::Image(id, arrayed, format, writable), binding)
                 }
                 shader::Input::Texture {
                     stage,

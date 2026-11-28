@@ -297,16 +297,23 @@ impl EmitContext<'_> {
                 self.builder.decorate(id, D::PassthroughNV, &[])?;
             }
             if self.stage == Stage::Fragment {
-                let decoration =
-                    if matches!(ty, AttributeType::SignedInt | AttributeType::UnsignedInt) {
-                        Some(D::Flat)
-                    } else {
-                        match info.interpolation[index] {
-                            Interpolation::Smooth => None,
-                            Interpolation::Flat => Some(D::Flat),
-                            Interpolation::NoPerspective => Some(D::NoPerspective),
-                        }
-                    };
+                let primitive = self.runtime.per_primitive_inputs & (1 << index) != 0;
+                if primitive {
+                    self.builder.extension("SPV_EXT_mesh_shader")?;
+                    self.builder.capability(C::MeshShadingEXT)?;
+                    self.builder.decorate(id, D::PerPrimitiveEXT, &[])?;
+                }
+                let decoration = if primitive
+                    || matches!(ty, AttributeType::SignedInt | AttributeType::UnsignedInt)
+                {
+                    Some(D::Flat)
+                } else {
+                    match info.interpolation[index] {
+                        Interpolation::Smooth => None,
+                        Interpolation::Flat => Some(D::Flat),
+                        Interpolation::NoPerspective => Some(D::NoPerspective),
+                    }
+                };
                 if let Some(decoration) = decoration {
                     self.builder.decorate(id, decoration, &[])?;
                 }
@@ -361,6 +368,10 @@ impl EmitContext<'_> {
         Ok(())
     }
     pub(super) fn define_outputs(&mut self, p: &Program) -> Result<()> {
+        if p.stage.uses_mesh_pipeline() {
+            // Mesh outputs are arrays written by the workgroup epilogue.
+            return Ok(());
+        }
         let info = &p.info;
         let invocations = Some(p.execution.invocations);
         if self.runtime.convert_depth_mode

@@ -217,6 +217,10 @@ pub fn configure_stage(
             p.execution.workgroup_size = m.workgroup_size;
             p.execution.shared_memory_size = m.shared_memory_size;
         }
+        Stage::Task | Stage::Mesh => {
+            p.execution.workgroup_size = m.workgroup_size;
+            p.mesh = env.mesh_shader_info().cloned().map(Box::new);
+        }
         _ => (),
     }
     Ok(())

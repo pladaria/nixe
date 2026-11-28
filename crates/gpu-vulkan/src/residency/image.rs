@@ -64,7 +64,8 @@ impl Residency<'_> {
         // MakeImage enables storage whenever the native format or a compatible
         // mutable view supports it. Sampled and storage bindings share the image.
         // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_texture_cache.cpp#L218-L248
-        if description.usage.contains(vk::ImageUsageFlags::SAMPLED)
+        if decoded.is_none()
+            && description.usage.contains(vk::ImageUsageFlags::SAMPLED)
             && (description.samples == vk::SampleCountFlags::TYPE_1
                 || self
                     .runtime
@@ -192,23 +193,42 @@ impl Residency<'_> {
             return Ok(id);
         }
         let owner = Arc::clone(&self.runtime.device.owner);
-        let native = allocate_image_charged(
-            &owner,
+        let (native, sparse_uploads) = if super::sparse_image::uses_sparse_image(
             description,
-            AllocationMode::Managed,
-            "resident image",
-            |bytes| self.charge(bytes),
-        )?;
+            cached.as_ref().map(|cached| &cached.info),
+            &geometry,
+        ) {
+            description.flags |=
+                vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY;
+            let source = decoded
+                .as_ref()
+                .map_or(planes.as_slice(), |decoded| &decoded.planes);
+            let (native, tiles) = self.allocate_sparse_image(description, &geometry, source)?;
+            (native, Some(tiles))
+        } else {
+            (
+                allocate_image_charged(
+                    &owner,
+                    description,
+                    AllocationMode::Managed,
+                    "resident image",
+                    |bytes| self.charge(bytes),
+                )?,
+                None,
+            )
+        };
         let storage_write = cached
             .as_ref()
             .is_some_and(|cached| cached.storage_access());
-        let can_rescale = cached.as_ref().is_some_and(|cached| {
-            cached.can_rescale(
-                sync::native_image_aspects(description.format) != vk::ImageAspectFlags::COLOR,
-            )
-        });
+        let can_rescale = sparse_uploads.is_none()
+            && cached.as_ref().is_some_and(|cached| {
+                cached.can_rescale(
+                    sync::native_image_aspects(description.format) != vk::ImageAspectFlags::COLOR,
+                )
+            });
         let native = Arc::new(native);
         let id = self.texture_cache.images.insert(ImageEntry {
+            sparse_uploads,
             synchronized: false,
             aliases_current: true,
             aliases: Vec::new(),
@@ -351,6 +371,9 @@ impl Residency<'_> {
         // Eden RefreshContents uploads the full CPU-modified image. Aliases are
         // synchronized separately by their image modification ticks.
         // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L1115-L1178
+        if self.texture_cache.get(id).sparse_uploads.is_some() {
+            return self.refresh_sparse_image(id);
+        }
         if self.texture_cache.get(id).decoded.is_some() {
             return self.refresh_decoded_image(id);
         }

@@ -136,6 +136,8 @@ pub fn lower_pointer_tables(
         Stage::TessellationEval | Stage::Compute => 0x310,
         Stage::Geometry => 0x410,
         Stage::Fragment => 0x510,
+        Stage::Task => 0x670,
+        Stage::Mesh => 0x770,
     };
     let mut indices = BTreeMap::new();
     for (index, (span, written)) in tables {

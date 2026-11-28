@@ -14,6 +14,36 @@ impl EmitContext<'_> {
                     .execution_mode(main, M::LocalSize, &p.execution.workgroup_size)?;
                 E::GLCompute
             }
+            Stage::Task | Stage::Mesh => {
+                self.builder.extension("SPV_EXT_mesh_shader")?;
+                self.builder.capability(C::MeshShadingEXT)?;
+                self.builder
+                    .execution_mode(main, M::LocalSize, &p.execution.workgroup_size)?;
+                if let Some(mesh) = p.mesh.as_ref().filter(|_| self.stage == Stage::Mesh) {
+                    let topology = match mesh.primitive_vertices {
+                        1 => M::OutputPoints,
+                        2 => M::OutputLinesEXT,
+                        3 => M::OutputTrianglesEXT,
+                        _ => {
+                            return Err(CompileError::new(
+                                FailureCategory::Unsupported,
+                                "Invalid mesh output topology",
+                            ));
+                        }
+                    };
+                    self.builder.execution_mode(main, topology, &[])?;
+                    self.builder
+                        .execution_mode(main, M::OutputVertices, &[mesh.max_vertices])?;
+                    self.builder.execution_mode(
+                        main,
+                        M::OutputPrimitivesEXT,
+                        &[mesh.max_primitives],
+                    )?;
+                    E::MeshEXT
+                } else {
+                    E::TaskEXT
+                }
+            }
             Stage::VertexB => E::Vertex,
             Stage::TessellationControl => {
                 self.builder.capability(C::Tessellation)?;

@@ -713,6 +713,8 @@ pub enum ShaderStage {
     Geometry,
     Fragment,
     Compute,
+    Task,
+    Mesh,
 }
 
 /// Type of values stored by a query pool.

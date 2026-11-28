@@ -45,6 +45,7 @@ impl Drop for SamplerData {
 #[derive(Clone)]
 pub enum DescriptorResource {
     NullBuffer,
+    NullImage,
     TexelBuffer {
         buffer: Arc<AllocatedBuffer>,
         offset: u64,
@@ -71,6 +72,7 @@ pub enum DescriptorResource {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum ResourceKey {
     NullBuffer,
+    NullImage,
     TexelBuffer(u64, u64, u64, vk::Format, u32),
     Buffer(u64, u64, u64),
     Image(u64, vk::ImageLayout),
@@ -81,6 +83,7 @@ impl DescriptorResource {
     fn key(&self) -> ResourceKey {
         match self {
             Self::NullBuffer => ResourceKey::NullBuffer,
+            Self::NullImage => ResourceKey::NullImage,
             Self::TexelBuffer {
                 buffer,
                 offset,
@@ -114,7 +117,7 @@ impl DescriptorResource {
     }
     fn owner(&self) -> Option<&Arc<DeviceOwner>> {
         Some(match self {
-            Self::NullBuffer => return None,
+            Self::NullBuffer | Self::NullImage => return None,
             Self::Buffer { buffer, .. } | Self::TexelBuffer { buffer, .. } => &buffer.owner,
             Self::Image { view, .. } | Self::CombinedImageSampler { view, .. } => &view.image.owner,
             Self::Sampler(s) => &s.owner,
@@ -137,7 +140,9 @@ enum ResourceReferences {
 impl CachedResource {
     fn new(resource: &DescriptorResource) -> Self {
         let references = match resource {
-            DescriptorResource::NullBuffer => ResourceReferences::Null,
+            DescriptorResource::NullBuffer | DescriptorResource::NullImage => {
+                ResourceReferences::Null
+            }
             DescriptorResource::Buffer { buffer, .. }
             | DescriptorResource::TexelBuffer { buffer, .. } => {
                 ResourceReferences::Buffer(Arc::downgrade(buffer))
@@ -158,7 +163,10 @@ impl CachedResource {
     fn matches(&self, resource: &DescriptorResource) -> bool {
         self.key == resource.key()
             && match (&self.references, resource) {
-                (ResourceReferences::Null, DescriptorResource::NullBuffer) => true,
+                (
+                    ResourceReferences::Null,
+                    DescriptorResource::NullBuffer | DescriptorResource::NullImage,
+                ) => true,
                 (
                     ResourceReferences::Buffer(weak),
                     DescriptorResource::Buffer { buffer, .. }
@@ -354,6 +362,8 @@ impl DescriptorCache {
                     | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
                     DescriptorResource::NullBuffer,
                 ) if self.null_descriptor => {}
+                (vk::DescriptorType::STORAGE_IMAGE, DescriptorResource::NullImage)
+                    if self.null_descriptor => {}
                 (
                     kind @ (vk::DescriptorType::UNIFORM_TEXEL_BUFFER
                     | vk::DescriptorType::STORAGE_TEXEL_BUFFER),
@@ -503,6 +513,10 @@ impl DescriptorCache {
             match resource {
                 DescriptorResource::NullBuffer => {
                     entry.buffer = vk::DescriptorBufferInfo::default().range(vk::WHOLE_SIZE);
+                }
+                DescriptorResource::NullImage => {
+                    entry.image =
+                        vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL);
                 }
                 DescriptorResource::Buffer {
                     buffer,

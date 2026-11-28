@@ -28,6 +28,8 @@ impl FeatureSet {
             (Stage::Geometry, vk::ShaderStageFlags::GEOMETRY),
             (Stage::Fragment, vk::ShaderStageFlags::FRAGMENT),
             (Stage::Compute, vk::ShaderStageFlags::COMPUTE),
+            (Stage::Task, vk::ShaderStageFlags::TASK_EXT),
+            (Stage::Mesh, vk::ShaderStageFlags::MESH_EXT),
         ] {
             if subgroup.supported_stages.contains(flag) {
                 stages |= 1 << stage as u32;

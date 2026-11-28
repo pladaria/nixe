@@ -75,6 +75,10 @@ impl Compiler {
         s: &GraphicsState,
         metrics: &mut PipelineMetrics,
     ) -> Result<vk::Pipeline, CompileError> {
+        let mesh = modules
+            .handles
+            .iter()
+            .any(|(stage, _)| *stage == ShaderStage::Mesh);
         let stages: Vec<_> = modules
             .handles
             .iter()
@@ -212,6 +216,23 @@ impl Compiler {
             .logic_op_enable(s.logic_enabled)
             .logic_op(s.logic_op);
         let dynamic_states = self.dynamic_states(s);
+        let dynamic_states = if mesh {
+            dynamic_states
+                .into_vec()
+                .into_iter()
+                .filter(|&state| {
+                    !matches!(
+                        state,
+                        vk::DynamicState::PRIMITIVE_RESTART_ENABLE
+                            | vk::DynamicState::PRIMITIVE_TOPOLOGY
+                            | vk::DynamicState::VERTEX_INPUT_EXT
+                            | vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE
+                    )
+                })
+                .collect()
+        } else {
+            dynamic_states
+        };
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
         let mut pass_key = crate::render_pass::Key {
             samples: s.samples,
@@ -236,9 +257,12 @@ impl Compiler {
             .stages(&stages)
             .render_pass(render_pass)
             .subpass(0);
+        if !mesh {
+            info = info
+                .vertex_input_state(&vertex)
+                .input_assembly_state(&assembly);
+        }
         info = info
-            .vertex_input_state(&vertex)
-            .input_assembly_state(&assembly)
             .viewport_state(&viewport)
             .rasterization_state(&raster)
             .depth_stencil_state(&depth)

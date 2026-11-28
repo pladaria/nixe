@@ -69,8 +69,17 @@ const CALL_HOST: &[u32] = &[0xd4000001 | NVN_SVC << 5, 0xd65f03c0]; // svc; ret
 // Notify the resolver after the probe publishes all six constants.
 const QUERY_VERSION: usize = 128;
 const QUERY_VERSION_DONE: usize = QUERY_VERSION + 2 * 4;
-const DISPLAY_ENTRIES: usize = 256;
-const DISPLAY: [(&[u8], &str, nixe_nvn::Handler); 2] = [
+
+const fn guest_code_offset(count_calls: bool, counter_bytes: usize) -> usize {
+    if count_calls {
+        COUNTERS + SLOTS * counter_bytes
+    } else {
+        CAPTURE_CONTROL
+    }
+}
+
+const SWITCH2_EXPORT_ENTRIES: usize = 256;
+const SWITCH2_EXPORTS: &[(&[u8], &str, nixe_nvn::Handler)] = &[
     (
         b"_ZN2nn2vi20GetLatestFrameNumberEPmPKNS0_5LayerE",
         "vi::GetLatestFrameNumber",
@@ -80,6 +89,16 @@ const DISPLAY: [(&[u8], &str, nixe_nvn::Handler); 2] = [
         b"_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE",
         "vi::ListFrameHistory",
         nixe_nvn::display::list,
+    ),
+    (
+        b"_Z24nvnNativeImageInitializeP14NVNnativeImagePK21NVNnativeImageBuilder",
+        "nvnNativeImageInitialize",
+        nixe_nvn::native_image::initialize,
+    ),
+    (
+        b"_Z22nvnNativeImageFinalizeP14NVNnativeImage",
+        "nvnNativeImageFinalize",
+        nixe_nvn::native_image::finalize,
     ),
 ];
 const VERSION_WORDS: &[u32] = &[
@@ -205,12 +224,23 @@ impl NvnHooks {
                             .nso_u32_export(nso.metadata(), b"nvnPrivate0")
                             .map(GuestVirtualAddress::new)
                     });
-                    for (index, (symbol, name, _)) in DISPLAY.iter().enumerate() {
+                    for (index, (symbol, name, _)) in SWITCH2_EXPORTS.iter().enumerate() {
                         prepared.redirect_nso_export(nso.metadata(), symbol, |_| {
-                            log::debug!("NVN2 display export {name} in module {}", module.name());
-                            Some(base + (DISPLAY_ENTRIES + index * 8) as u64)
+                            log::debug!("NVN2 export {name} in module {}", module.name());
+                            Some(base + (SWITCH2_EXPORT_ENTRIES + index * 8) as u64)
                         });
                     }
+                    prepared.redirect_nso_export(
+                        nso.metadata(),
+                        b"_Z35nvnTextureInitializeFromNativeImageP10NVNtextureP14NVNnativeImage",
+                        |_| {
+                            let name = "nvnTextureInitializeFromNativeImage";
+                            let entry = nixe_nvn::guest_offset(true, name)
+                                .expect("native image texture guest entry");
+                            log::debug!("NVN2 export {name} in module {}", module.name());
+                            Some(base + (guest_code_offset(count_calls, 16) + entry) as u64)
+                        },
+                    );
                 }
             }
         }
@@ -235,12 +265,7 @@ impl NvnHooks {
     }
 
     fn guest_base(&self) -> u64 {
-        let offset = if self.count_calls {
-            COUNTERS + SLOTS * self.counter_bytes()
-        } else {
-            CAPTURE_CONTROL
-        };
-        self.base + offset as u64
+        self.base + guest_code_offset(self.count_calls, self.counter_bytes()) as u64
     }
 
     fn timed_hle(&self) -> Option<&Hle> {
@@ -296,8 +321,8 @@ impl NvnHooks {
         if let Some(hle) = &self.hle {
             emit(QUERY_VERSION, VERSION_WORDS);
             if hle.platform == TargetPlatform::Switch2 {
-                for index in 0..DISPLAY.len() {
-                    emit(DISPLAY_ENTRIES + index * 8, CALL_HOST);
+                for index in 0..SWITCH2_EXPORTS.len() {
+                    emit(SWITCH2_EXPORT_ENTRIES + index * 8, CALL_HOST);
                 }
             }
             for slot in 0..SLOTS {
@@ -549,9 +574,9 @@ impl NvnHooks {
             }
         } else if let Some(hle) = &self.hle
             && hle.platform == TargetPlatform::Switch2
-            && let Some(offset) = pc.checked_sub(self.base + DISPLAY_ENTRIES as u64)
+            && let Some(offset) = pc.checked_sub(self.base + SWITCH2_EXPORT_ENTRIES as u64)
             && offset.is_multiple_of(8)
-            && let Some((_, name, handler)) = DISPLAY.get((offset / 8) as usize)
+            && let Some((_, name, handler)) = SWITCH2_EXPORTS.get((offset / 8) as usize)
         {
             let call = nixe_nvn::Call {
                 session: &hle.session,

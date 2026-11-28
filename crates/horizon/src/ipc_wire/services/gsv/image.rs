@@ -51,6 +51,7 @@ pub(super) fn dispatch(
                 ));
             }
             memory.backing = Some(std::sync::Arc::new(crate::gsv::image::Backing {
+                cpu: address,
                 ranges,
                 gpu: None,
             }));
@@ -101,6 +102,7 @@ pub(super) fn dispatch(
                 .and_then(nixe_memory::CapturedMemory::new)
                 .map_err(|e| IpcWireError::GraphicsService(e.to_string().into()))?;
             memory.backing = Some(std::sync::Arc::new(crate::gsv::image::Backing {
+                cpu: nixe_memory::GuestVirtualAddress::new(address),
                 ranges,
                 gpu: Some(crate::gsv::image::GpuBacking { source, offset }),
             }));

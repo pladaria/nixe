@@ -35,8 +35,12 @@ pub(super) fn source_key(
     sources: &[nixe_nvn::StageSource],
     graphics: Option<&GraphicsRuntimeState>,
     resolution: crate::ResolutionScaling,
+    indirect_count: bool,
 ) -> Digest {
     let mut hash = Sha256::new();
+    if indirect_count {
+        hash.update(b"indirect-count base instance");
+    }
     hash.update(resolution.up_scale.to_le_bytes());
     hash.update(resolution.down_shift.to_le_bytes());
     for source in sources {
@@ -58,6 +62,11 @@ pub(super) fn source_key(
         hash.update(g.color_output_types.map(|t| t as u8));
         hash.update([g.input_topology as u8, g.ndc_minus_one_to_one as u8]);
         hash.update(g.point_size.to_bits().to_le_bytes());
+        if g.alpha_test_func != nixe_shader_recompiler::types::CompareFunction::Always {
+            hash.update(b"alpha test");
+            hash.update((g.alpha_test_func as u32).to_le_bytes());
+            hash.update(g.alpha_test_reference.to_bits().to_le_bytes());
+        }
     }
     hash.finalize().into()
 }
@@ -83,6 +92,8 @@ fn stage_kind(n: u32) -> Option<ShaderStage> {
         Geometry,
         Fragment,
         Compute,
+        Task,
+        Mesh,
     ]
     .get(n as usize)
     .copied()
@@ -603,7 +614,7 @@ impl NativeGpuExecution {
         let start = Instant::now();
         let profile = self.device_profile();
         let mut h = Sha256::new();
-        h.update(b"Nixe NVN artifact 3");
+        h.update(b"Nixe NVN artifact 4");
         h.update(ir::artifact::ARTIFACT_ABI_VERSION.to_le_bytes());
         h.update(profile.pipeline_cache_uuid);
         h.update(profile.driver_version.to_le_bytes());

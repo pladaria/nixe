@@ -142,7 +142,10 @@ impl HorizonIpcObject {
             Self::Vi(session) => services::vi_object_name(session.kind()),
             Self::NvDrv(_) => "nvdrv",
             Self::NvDrv2(_) => "NvDrv2",
-            Self::Gsv(_) => "GSV UserSession",
+            Self::Gsv(session) => match session.interface {
+                crate::gsv::GsvInterface::Camera(_) => "GSV CameraSession",
+                _ => "GSV UserSession",
+            },
             Self::Csrng => "csrng",
             Self::LogManager(_) => "lm",
             Self::Logger(_) => "ILogger",
@@ -457,7 +460,7 @@ pub(crate) async fn execute_request(
             services::dispatch_hid(process, hid, &resources.system.hid, request, hipc).await?
         }
         HorizonIpcObject::Friends(session) => {
-            services::dispatch_friends(process, session, request, hipc)?
+            services::dispatch_friends(process, session, request, hipc).await?
         }
         HorizonIpcObject::SharedFont(session) => {
             services::dispatch_shared_font(process, session, request, hipc)?
@@ -483,8 +486,8 @@ pub(crate) async fn execute_request(
         }
         HorizonIpcObject::Vi(vi) => services::dispatch_vi(process, vi, request, hipc).await?,
         HorizonIpcObject::Csrng => services::dispatch_csrng(process, request, hipc).await?,
-        HorizonIpcObject::Gsv(_) => {
-            return Err(IpcWireError::Malformed("GSV requires TIPC requests"));
+        HorizonIpcObject::Gsv(session) => {
+            services::dispatch_gsv_camera(process, session, request, hipc)?
         }
         HorizonIpcObject::NvDrv2(session) => {
             services::dispatch_nvdrv2(process, session, request, hipc).await?

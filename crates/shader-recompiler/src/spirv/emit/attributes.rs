@@ -104,7 +104,7 @@ impl EmitContext<'_> {
         };
         self.op(Op::Load, self.types.u32[0], &[object])
     }
-    fn get_attribute(&mut self, attr: A, vertex: Id, integer: bool) -> Result<Id> {
+    fn get_attribute(&mut self, attr: A, vertex: Id, integer: bool, centroid: bool) -> Result<Id> {
         let f = self.types.f32[0];
         if integer {
             if attr == A::Layer {
@@ -121,7 +121,14 @@ impl EmitContext<'_> {
             let element = self.const_u32(element)?;
             let pointer =
                 self.input_attr_pointer(generic.pointer, generic.id, vertex, &[element])?;
-            let value = self.op(Op::Load, generic.component, &[pointer])?;
+            let value = if centroid && generic.component == f && self.stage == Stage::Fragment {
+                self.builder
+                    .capability(spirv::Capability::InterpolationFunction)?;
+                self.builder
+                    .glsl(f, spirv::GlslStd450Op::InterpolateAtCentroid, &[pointer])?
+            } else {
+                self.op(Op::Load, generic.component, &[pointer])?
+            };
             return match generic.load {
                 InputLoad::None => Ok(value),
                 InputLoad::Bitcast => self.op(Op::Bitcast, f, &[value]),
@@ -278,7 +285,12 @@ impl EmitContext<'_> {
                     self.set_attribute(attr, value)?;
                     Id::NONE
                 } else {
-                    self.get_attribute(attr, value, inst.opcode() == O::GetAttributeU32)?
+                    self.get_attribute(
+                        attr,
+                        value,
+                        inst.opcode() == O::GetAttributeU32,
+                        inst.flags == 1,
+                    )?
                 }
             }
             O::GetAttributeIndexed => {

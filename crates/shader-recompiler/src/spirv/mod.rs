@@ -10,6 +10,7 @@ pub use context::{
     StoragePointers,
 };
 mod memory;
+mod mesh;
 
 mod buffers;
 

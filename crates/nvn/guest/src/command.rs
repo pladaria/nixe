@@ -383,6 +383,52 @@ pub fn indexed_indirect(c: &Call) -> Result<u64> {
     )
 }
 
+fn indirect_count(c: &Call, indexed: bool) -> Result<u64> {
+    // An indirect-count draw reads both its command records and the limiting
+    // count on the GPU. The index type and base address apply to every draw.
+    // https://github.com/scarletnx/ScarletNX/blob/6930e50f7902c879886860c9aa7bda49857ec23b/src/nx/gpu/nvn/nvn_cmd.c#L2265-L2295
+    let (op, indices, args, element) = if indexed {
+        (op::INDEXED_INDIRECT_COUNT, c.args[3], &c.args[4..], 20)
+    } else {
+        (op::ARRAYS_INDIRECT_COUNT, 0, &c.args[2..], 16)
+    };
+    let max = args[2] as i32;
+    if max <= 0 {
+        return Ok(0);
+    }
+    let stride = if args[3] == 0 {
+        element
+    } else {
+        u32::try_from(args[3]).map_err(|_| "invalid indirect draw stride")?
+    };
+    if stride < element || !stride.is_multiple_of(4) || (args[0] | args[1]) & 3 != 0 {
+        return Err("invalid indirect draw address or stride");
+    }
+    let ty = if indexed { c.args[2] } else { 0 };
+    record(c, op, &[pair(c.args[1], ty), indices, args[0], args[1], pair(max as u64, stride.into())])
+}
+
+pub fn indexed_indirect_count(c: &Call) -> Result<u64> {
+    indirect_count(c, true)
+}
+
+pub fn arrays_indirect_count(c: &Call) -> Result<u64> {
+    indirect_count(c, false)
+}
+
+pub fn mesh_tasks(c: &Call) -> Result<u64> {
+    // https://github.com/scarletnx/ScarletNX/blob/6930e50f7902c879886860c9aa7bda49857ec23b/src/nx/gpu/nvn/nvn_cmd.c#L1037-L1058
+    let first = c.args[1] as i32;
+    let count = c.args[2] as i32;
+    if first < 0 || count < 0 {
+        return Err("invalid NVN2 mesh task range");
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+    record(c, op::MESH_TASKS, &[pair(first as u64, count as u64)])
+}
+
 pub fn dispatch_indirect(c: &Call) -> Result<u64> {
     record(c, op::DISPATCH_INDIRECT, &[c.args[1]])
 }
@@ -513,7 +559,7 @@ pub fn program_ampere(c: &Call) -> Result<u64> {
         for (index, &shader) in stages.iter().enumerate() {
             c.write(
                 dst + 8 + (index * stride) as u64,
-                &shader.expand(p.compute, p.compute_local_memory_size),
+                &shader.expand(&p),
             )?;
         }
     }
@@ -717,6 +763,9 @@ pub fn offset(c: &Call) -> Result<u64> {
 bind_state!(poly, POLY, u32);
 pub fn blend_color(c: &Call) -> Result<u64> {
     record(c, op::BLEND_COLOR, &c.read::<[u64; 2]>(c.args[1])?)
+}
+pub fn alpha_ref(c: &Call) -> Result<u64> {
+    record(c, op::ALPHA_REF, &[u64::from(c.float[0].to_bits())])
 }
 pub fn depth_range(c: &Call) -> Result<u64> {
     let transform = depth_transform([c.float[0], c.float[1]], depth_clip_mode(c)?);

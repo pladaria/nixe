@@ -147,6 +147,38 @@ fn set_ampere_shaders(c: &Call, count: u32, data: u64, stride: u64) -> Result<u6
                 AmpereShader::COMPUTE | (z - 1) << 20 | (y - 1) << 10 | (x - 1),
                 shared,
             )
+        } else if matches!(u32::from(kind), AmpereShader::TASK | AmpereShader::MESH) {
+            // NVN2 task/mesh SPHs use older stage tags. The control section
+            // identifies the stage and supplies workgroup/output metadata.
+            // https://github.com/scarletnx/ScarletNX/blob/6930e50f7902c879886860c9aa7bda49857ec23b/src/nx/gpu/nvn/nvn_section.h#L43-L80
+            let [threads, payload]: [u16; 2] = c.read(control + 0x58)?;
+            if !(1..=1024).contains(&threads) || instructions < 0x80 {
+                return Err(format!("invalid NVN2 task/mesh header for stage {kind}").into());
+            }
+            if u32::from(kind) == AmpereShader::MESH {
+                let [has_task, primitive_vertices]: [u8; 2] = c.read(control + 0x5e)?;
+                let [max_vertices, max_primitives]: [u16; 2] = c.read(control + 0x60)?;
+                let [header, header_bytes]: [u32; 2] = c.read(control + 0x64)?;
+                if (header_bytes != 0 && (header_bytes < 0x50 || header > bytes - 0x50))
+                    || !matches!(primitive_vertices, 1..=3)
+                    || max_vertices == 0
+                    || max_primitives == 0
+                {
+                    return Err(format!("invalid NVN2 mesh output declaration {max_vertices} vertices, {max_primitives} primitives of width {primitive_vertices}, header {header:#x}/{header_bytes:#x}").into());
+                }
+                program.mesh = MeshLayout {
+                    per_primitive_header: if header_bytes != 0 { header } else { 0 },
+                    max_vertices,
+                    max_primitives,
+                    payload_bytes: 0,
+                    primitive_vertices,
+                    has_task,
+                };
+            }
+            (
+                u32::from(kind),
+                u32::from(threads) << 16 | u32::from(payload),
+            )
         } else {
             if kind > 5 || instructions < 0x80 {
                 return Err(format!("unsupported NVN2 program stage {kind}").into());

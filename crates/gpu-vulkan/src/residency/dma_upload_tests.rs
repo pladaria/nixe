@@ -64,9 +64,51 @@ fn info(address: u64, format: ImageFormat, w: u32, h: u32, layout: ImageMemoryLa
         maybe_unaligned_layer_stride: 4096,
         size: 4096,
         packing: ImagePacking::Native,
+        sparse: false,
         storage: false,
         sample_grid: [1, 1],
     }
+}
+
+#[test]
+fn image_budget_reclaims_unused_original_storage() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4096)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(memory, device, 1, BufferDownloadPolicy::OnRead)?;
+    let mut residency = cache.access();
+    let image = residency.insert_guest_image(
+        &info(
+            address,
+            ImageFormat::R32Uint,
+            16,
+            16,
+            ImageMemoryLayout::PitchLinear {
+                row_pitch: 128,
+                layer_stride: 4096,
+            },
+        ),
+        &SPACE,
+    )?;
+    let allocated = residency.allocated_bytes();
+    assert!(allocated > 1);
+    for _ in 0..32 {
+        residency.maintain_budget(true)?;
+    }
+    assert!(!residency.texture_cache.binding_current(image));
+    assert!(residency.allocated_bytes() < allocated);
+    drop(residency);
+    validation.check()
 }
 
 #[test]

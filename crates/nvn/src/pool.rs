@@ -161,6 +161,38 @@ pub fn initialize_ampere(c: &Call) -> Result<u64> {
     initialize_pool::<true>(c)
 }
 
+pub(super) fn initialize_native(
+    c: &Call,
+    address: GuestVirtualAddress,
+    bytes: u64,
+    ranges: Vec<nixe_memory::AllocationRange>,
+) -> Result<()> {
+    let mapping = c
+        .session
+        .graphics()?
+        .heap
+        .map(ranges.into(), bytes, Some((c.memory.identity(), address)))
+        .map_err(|e| e.to_string())?;
+    c.write(
+        c.args[0],
+        &Pool {
+            cpu: address.get(),
+            gpu: mapping.address(),
+            bytes,
+            flags: 0x21, // CPU no access, GPU cached.
+            padding: 0,
+        },
+    )?;
+    c.session.pools.lock().unwrap().insert(
+        c.args[0],
+        Mapping::Physical {
+            pin: mapping,
+            exported: None,
+        },
+    );
+    Ok(())
+}
+
 fn initialize_pool<const FIXED: bool>(c: &Call) -> Result<u64> {
     let b: Builder = c.read(c.args[1])?;
     if b.flags & 0x200 != 0 {

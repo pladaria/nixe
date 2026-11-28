@@ -236,6 +236,7 @@ pub(super) fn info(t: Texture, sampled: bool) -> Result<ImageInfo, VulkanError> 
         maybe_unaligned_layer_stride: l.layer_stride,
         size,
         packing: ImagePacking::Native,
+        sparse: t.flags & 0x20 != 0,
         storage: false,
         sample_grid: grid,
     })

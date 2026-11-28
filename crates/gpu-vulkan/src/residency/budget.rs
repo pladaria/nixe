@@ -124,11 +124,13 @@ impl Residency<'_> {
             Resource::Buffer(id) => Arc::strong_count(&self.buffer_cache.get(id).native) == 1,
             Resource::Image(id) => {
                 let entry = self.texture_cache.get(id);
+                // The selected image is held by both `native` and its original
+                // or scaled backing field, in addition to its cached views.
                 entry
                     .views
                     .iter()
                     .all(|&id| Arc::strong_count(&self.texture_cache.views[id].native) == 1)
-                    && Arc::strong_count(&entry.native) == 1 + entry.views.len()
+                    && Arc::strong_count(&entry.native) == 2 + entry.views.len()
             }
         }
     }

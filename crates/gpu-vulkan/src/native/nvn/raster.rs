@@ -6,7 +6,9 @@ pub(super) fn apply(state: &mut GraphicsState, d: &nixe_nvn::Draw) -> Result<(),
     let r = d.raster;
     for (slot, (format, blend)) in Arc::make_mut(&mut state.colors).iter_mut().enumerate() {
         let [_, sr, dr, sa, da, er, ea, advanced] = r.blend[slot];
-        blend.enabled = (r.blend_enable >> slot) & 1 != 0;
+        // NVIDIA's color pipeline bypasses blending for integer attachments.
+        // https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4830-L4840
+        blend.enabled = (r.blend_enable >> slot) & 1 != 0 && images::color_kind(*format) == 0;
         blend.write_mask = vk::ColorComponentFlags::from_raw((r.channel_mask >> (4 * slot)) & 15);
         if advanced != 0 {
             if blend.enabled && *format != vk::Format::UNDEFINED {

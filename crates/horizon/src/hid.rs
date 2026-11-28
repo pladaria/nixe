@@ -16,6 +16,8 @@ use nixe_runtime::{
 mod console;
 use console::SevenSixAxis;
 mod jcms;
+mod nmouse;
+pub(crate) use nmouse::NMOUSE_MEMORY_SIZE;
 
 const HID_SHARED_MEMORY_SIZE: usize = 0x40000;
 const TOUCH_SCREEN_OFFSET: usize = 0x400;
@@ -100,6 +102,7 @@ struct HidState {
     completion_events: Mutex<Option<nixe_runtime::ExternalEventSender>>,
     motion_settings: OnceLock<[nixe_input::MotionSettings; nixe_input::MAX_PLAYERS]>,
     jcms: Mutex<Option<Arc<nixe_runtime::TransferMemoryObject>>>,
+    nmouse: Mutex<Option<nmouse::Nmouse>>,
 }
 
 impl Drop for HidState {
@@ -328,6 +331,7 @@ impl HidSystem {
                 completion_events: Mutex::new(None),
                 motion_settings: OnceLock::new(),
                 jcms: Mutex::new(None),
+                nmouse: Mutex::new(None),
             }),
             producer: Arc::new(Mutex::new(HidProducer {
                 sampling_number: 0,

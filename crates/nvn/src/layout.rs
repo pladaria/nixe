@@ -25,6 +25,18 @@ struct StorageLayout {
     alignment: u32,
 }
 
+fn sparse_block_shape(target: u8, bytes: u32) -> Option<(u32, u32)> {
+    match (target == 2, bytes) {
+        (true, 1 | 2) => Some((2, 5)),
+        (true, 4) => Some((2, 4)),
+        (true, 8 | 16) => Some((1, 4)),
+        (false, 1) => Some((5, 0)),
+        (false, 2 | 4) => Some((4, 0)),
+        (false, 8 | 16) => Some((3, 0)),
+        _ => None,
+    }
+}
+
 impl Texture {
     pub(crate) fn block(&self) -> core::result::Result<(u32, u32, u32), &'static str> {
         const ASTC: [(u32, u32); 14] = [
@@ -146,6 +158,56 @@ impl Texture {
         self.calculate_layout(|_: &mut (), _| {}).map(|_| ())
     }
 
+    pub fn sparse_tile_layout(&self) -> core::result::Result<[u32; 8], &'static str> {
+        // NVNtextureSparseTileLayout reports full 64 KiB tiles in texels,
+        // followed by 16 reserved bytes. Smaller levels are in the mip tail.
+        // https://github.com/seedds/nxnative/blob/a3663659342ef43afe1f29909c7c36d0cf7555be/docs/reference/nvn-objects.md#the-sparse-tile-layout-of-a-texture
+        let mut layout = [0; 8];
+        if self.flags & 0x70 != 0x20 || !matches!(self.target, 1 | 2 | 4 | 8 | 9) {
+            return Ok(layout);
+        }
+        let (bytes, block_width, block_height) = self.block()?;
+        let Some((mut block_rows, mut block_slices)) = sparse_block_shape(self.target, bytes)
+        else {
+            return Ok(layout);
+        };
+        let mut columns = (128_u32 >> (block_rows + block_slices)).max(1);
+        if let Some(packaged) = self.packaged_layout() {
+            block_rows = packaged & 15;
+            block_slices = packaged >> 4 & 15;
+            let packed_columns = packaged >> 8 & 15;
+            if block_rows > 5 || block_slices > 5 || packed_columns > 7 {
+                return Err("invalid packaged texture geometry");
+            }
+            columns = if packed_columns > 0 {
+                1 << packed_columns
+            } else {
+                (128_u32 >> (block_rows + block_slices)).max(1)
+            };
+        }
+        let row_blocks = columns * 64 / bytes;
+        let tile_rows = 8 << block_rows;
+        let tile_depth = 1 << block_slices;
+        let depth = if self.target == 2 { self.depth } else { 1 };
+        let mut tiled_levels = 0;
+        for level in 0..self.levels.max(1).min(32) {
+            if (self.width >> level).div_ceil(block_width) < row_blocks
+                || (self.height >> level).div_ceil(block_height) < tile_rows
+                || (depth >> level).max(1) < tile_depth
+            {
+                break;
+            }
+            tiled_levels += 1;
+        }
+        layout[..4].copy_from_slice(&[
+            tiled_levels,
+            row_blocks * block_width,
+            tile_rows * block_height,
+            tile_depth,
+        ]);
+        Ok(layout)
+    }
+
     fn calculate_layout<Mips: Default>(
         &self,
         push_mip: impl Fn(&mut Mips, Mip),
@@ -240,24 +302,7 @@ impl Texture {
             auto(rows.div_ceil(bh) * 3 / 16)
         };
         let mut td = if self.target == 2 { auto(z + z / 2) } else { 0 };
-        let sparse_shape = if self.target == 2 {
-            match bpp {
-                1 | 2 => (2, 5),
-                4 => (2, 4),
-                8 | 16 => (1, 4),
-                _ => (th, td),
-            }
-        } else {
-            (
-                match bpp {
-                    1 => 5,
-                    2 | 4 => 4,
-                    8 | 16 => 3,
-                    _ => th,
-                },
-                0,
-            )
-        };
+        let sparse_shape = sparse_block_shape(self.target, bpp).unwrap_or((th, td));
         let large = |x: u32, y: u32| {
             row >= (128 >> (x + y)) * 64 && rows.div_ceil(bh) >= 8 << x && z >= 1 << y
         };
@@ -343,5 +388,30 @@ impl Texture {
             },
             mips,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_astc_array_reports_tiled_levels_per_layer() {
+        let texture = Texture {
+            width: 8192,
+            height: 8192,
+            depth: 68,
+            levels: 12,
+            target: 4,
+            flags: 0x20,
+            format: 0x80,
+            ..Default::default()
+        };
+        assert_eq!(
+            texture.sparse_tile_layout().unwrap(),
+            [5, 512, 512, 1, 0, 0, 0, 0]
+        );
+        let layout = texture.layout().unwrap();
+        assert_eq!(layout.mips[5].offset % 65536, 0);
     }
 }

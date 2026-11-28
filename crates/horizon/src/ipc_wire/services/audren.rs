@@ -294,10 +294,10 @@ pub(in crate::ipc_wire) async fn dispatch_audio_renderer(
     if matches!(command, 4 | 10) {
         return dispatch_update(process, session, request, hipc).await;
     }
-    if !matches!(command, 0..=3 | 5..=9) {
+    if !matches!(command, 0..=3 | 5..=9 | 12 | 13) {
         return unsupported_service_command("IAudioRenderer", command);
     }
-    if has_ipc_descriptors(hipc) || (command == 8 && !request.has_payload_size(4)) {
+    if has_ipc_descriptors(hipc) || (matches!(command, 8 | 12) && !request.has_payload_size(4)) {
         return cmif_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
     }
     let state = &session.0;
@@ -334,6 +334,15 @@ pub(in crate::ipc_wire) async fn dispatch_audio_renderer(
             return semantic_success(request.token, false, &[], &[], &[], None);
         }
         9 => *state.rendering_time_limit.lock().unwrap(),
+        12 => {
+            // https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/core/hle/service/audio/audio_renderer.cpp#L135-L145
+            // @SIMPLIFICATION The host mixer has no guest ADSP command-time estimator.
+            // Preserve the client's multiplier for readback and mix all active voices.
+            *state.voice_drop_parameter.lock().unwrap() =
+                f32::from_bits(request_u32(request.data, 0).unwrap());
+            return semantic_success(request.token, false, &[], &[], &[], None);
+        }
+        13 => state.voice_drop_parameter.lock().unwrap().to_bits(),
         _ => unreachable!(),
     };
     semantic_success(request.token, false, &value.to_le_bytes(), &[], &[], None)

@@ -1,5 +1,8 @@
 use super::*;
 
+const BUILDER_STORAGE_OFFSET: u64 = 8 + size_of::<Texture>() as u64;
+const PACKAGED_DATA_OFFSET: u64 = BUILDER_STORAGE_OFFSET + 16;
+
 pub fn set_device(c: &Call) -> Result<u64> {
     c.write(c.args[0], &c.args[1])?;
     Ok(0)
@@ -14,7 +17,7 @@ pub fn defaults(c: &Call) -> Result<u64> {
             ..Default::default()
         },
     )?;
-    c.write(c.args[0] + 8 + size_of::<Texture>() as u64, &[0u64; 2])?;
+    c.write(c.args[0] + BUILDER_STORAGE_OFFSET, &[0u64; 3])?;
     Ok(0)
 }
 macro_rules! setter {
@@ -59,7 +62,7 @@ fn dimensions(c: &Call, height: u32, depth: u32) -> Result<u64> {
 }
 pub fn storage(c: &Call) -> Result<u64> {
     c.write(
-        c.args[0] + 8 + size_of::<Texture>() as u64,
+        c.args[0] + BUILDER_STORAGE_OFFSET,
         &[c.args[2], c.args[1]],
     )?;
     Ok(0)
@@ -82,7 +85,7 @@ pub fn initialize_ampere(c: &Call) -> Result<u64> {
 
 fn initialize_texture<const AMPERE: bool>(c: &Call) -> Result<u64> {
     let builder = c.args[1];
-    let [offset, pool]: [u64; 2] = c.read(builder + 8 + size_of::<Texture>() as u64)?;
+    let [offset, pool]: [u64; 2] = c.read(builder + BUILDER_STORAGE_OFFSET)?;
     if pool == 0 {
         return Ok(0);
     }
@@ -98,17 +101,91 @@ fn initialize_texture<const AMPERE: bool>(c: &Call) -> Result<u64> {
     if AMPERE && c.read::<u32>(device)? & 0x10000 == 0 {
         t.use_ampere_gob_order();
     }
-    t.validate_layout()?;
-    t.address = p
+    initialize_storage(c, t, p, pool, offset, device)
+}
+
+pub fn initialize_native(c: &Call) -> Result<u64> {
+    // Expose the same memory as the GSV image, using its linear row pitch.
+    let pool = c.args[1];
+    let view: NativeImageView = c.read(pool + NATIVE_IMAGE_VIEW_OFFSET)?;
+    let texture = Texture {
+        stride: view.pitch,
+        width: view.width,
+        height: view.height,
+        flags: 0x10,
+        format: view.format as u16,
+        levels: 1,
+        target: 1,
+        depth: 1,
+        swizzle: [2, 3, 4, 5],
+        ..Default::default()
+    };
+    initialize_storage(c, texture, c.read(pool)?, pool, 0, view.device)
+}
+
+fn initialize_storage(
+    c: &Call,
+    mut texture: Texture,
+    p: Pool,
+    pool: u64,
+    offset: u64,
+    device: u64,
+) -> Result<u64> {
+    texture.validate_layout()?;
+    texture.address = p
         .gpu
         .checked_add(offset)
         .ok_or("texture address overflows")?;
-    c.write(c.args[0], &t)?;
+    c.write(c.args[0], &texture)?;
     c.write(
         c.args[0] + size_of::<Texture>() as u64,
         &[p.cpu + offset, offset, pool, device],
     )?;
     Ok(1)
+}
+
+pub fn get_swizzle(c: &Call) -> Result<u64> {
+    let texture: Texture = c.read(c.args[0])?;
+    for (&output, value) in c.args[1..5].iter().zip(texture.swizzle) {
+        if output != 0 {
+            c.write(output, &u32::from(value))?;
+        }
+    }
+    Ok(0)
+}
+
+pub fn get_stride(c: &Call) -> Result<u64> {
+    // https://github.com/seedds/nxnative/blob/a3663659342ef43afe1f29909c7c36d0cf7555be/dm/gfx/nvn/hle_nvn.c#L655
+    let texture: Texture = c.read(c.args[0])?;
+    Ok(if texture.flags & 0x50 != 0 {
+        texture.stride.into()
+    } else {
+        0
+    })
+}
+
+pub fn get_memory_pool(c: &Call) -> Result<u64> {
+    c.read(c.args[0] + size_of::<Texture>() as u64 + 16)
+}
+
+pub fn get_memory_offset(c: &Call) -> Result<u64> {
+    c.read(c.args[0] + size_of::<Texture>() as u64 + 8)
+}
+
+pub fn sparse_tile_layout(c: &Call) -> Result<u64> {
+    c.write(
+        c.args[1],
+        &c.read::<Texture>(c.args[0])?.sparse_tile_layout()?,
+    )?;
+    Ok(0)
+}
+
+pub fn builder_sparse_tile_layout(c: &Call) -> Result<u64> {
+    c.write(
+        c.args[1],
+        &c.read::<Texture>(c.args[0] + 8)?.sparse_tile_layout()?,
+    )?;
+    Ok(0)
 }
 
 setter!(depth, depth, u32);
@@ -118,6 +195,15 @@ setter!(stencil, stencil, u32);
 pub fn get_flags(c: &Call) -> Result<u64> {
     Ok(c.read::<Texture>(c.args[0])?.flags.into())
 }
+pub fn packaged_data(c: &Call) -> Result<u64> {
+    c.write(c.args[0] + PACKAGED_DATA_OFFSET, &c.args[1])?;
+    Ok(0)
+}
+
+pub fn get_packaged_data(c: &Call) -> Result<u64> {
+    c.read(c.args[0] + PACKAGED_DATA_OFFSET)
+}
+
 pub fn packaged(c: &Call) -> Result<u64> {
     let value = if c.args[1] == 0 {
         0

@@ -410,6 +410,8 @@ pub fn collect_shader_info<E: Environment>(env: &E, ir: &Ir, program: &mut Progr
         Stage::TessellationEval | Stage::Compute => 0x310,
         Stage::Geometry => 0x410,
         Stage::Fragment => 0x510,
+        Stage::Task => 0x670,
+        Stage::Mesh => 0x770,
     };
     let (base, count) = env.nvn_storage_table().unwrap_or((default_base, 16));
     program.info.nvn_buffer_base = base;

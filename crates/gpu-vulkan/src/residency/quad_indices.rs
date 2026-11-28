@@ -146,7 +146,7 @@ impl Residency<'_> {
                     binding,
                 ))
             }
-            Draw::Indirect { .. } => Err(VulkanError::InvalidResource(
+            Draw::Indirect { .. } | Draw::Mesh { .. } => Err(VulkanError::InvalidResource(
                 "quad indirect assembly requires the native indirect conversion pass",
             )),
         }

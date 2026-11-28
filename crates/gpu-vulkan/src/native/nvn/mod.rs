@@ -177,7 +177,7 @@ impl NativeGpuExecution {
                 continue;
             };
             if let Operation::Barrier(flags) = op {
-                if flags & !0x1ff != 0 {
+                if flags & !0x3ff != 0 {
                     return Err(runtime(error(format!(
                         "unsupported NVN barrier bits {flags:#x}"
                     ))));
@@ -186,8 +186,9 @@ impl NativeGpuExecution {
                     n.residency.invalidate_nvn_uniforms();
                 }
                 // Cache invalidations are covered by coherent shader/descriptor and
-                // resource reads. State changes between two orders issue no GPU work.
-                order |= flags & 0x10f;
+                // resource reads. NVN2 bit 9 also waits for idle before invalidating
+                // the raster cache, so it carries an execution dependency.
+                order |= flags & 0x30f;
                 continue;
             }
             if order != 0 {
@@ -532,6 +533,29 @@ impl NativeExecution<'_> {
         if d.indirect.is_none() && d.count == 0 {
             return Ok(());
         }
+        if d.mesh_tasks {
+            let mesh = self.residency.device().profile().mesh.ok_or_else(|| {
+                error("NVN2 mesh draws require VK_EXT_mesh_shader with 32-lane subgroups")
+            })?;
+            let task = d.shaders.iter().any(|s| s.stage == 6);
+            if (task && !mesh.task) || d.count > mesh.groups[usize::from(task)] {
+                return Err(error("NVN2 mesh draw exceeds host workgroup limits"));
+            }
+        }
+        if d.indirect_count.is_some() && !self.residency.device().profile().shader_draw_parameters {
+            return Err(error(
+                "NVN indirect-count draws require shaderDrawParameters",
+            ));
+        }
+        let quad_topology = match d.primitive {
+            7 | 8 => Some(d.primitive),
+            _ => None,
+        };
+        if quad_topology.is_some() && d.primitive_restart.is_some() {
+            return Err(error(
+                "NVN quad assembly with primitive restart is unsupported",
+            ));
+        }
         if let (Some(index), Some((kind, _, _))) = (d.primitive_restart, d.indices) {
             let fixed = match kind {
                 0 => u8::MAX.into(),
@@ -581,7 +605,7 @@ impl NativeExecution<'_> {
                 0 => vk::PrimitiveTopology::POINT_LIST,
                 1 => vk::PrimitiveTopology::LINE_LIST,
                 3 => vk::PrimitiveTopology::LINE_STRIP,
-                4 => vk::PrimitiveTopology::TRIANGLE_LIST,
+                4 | 7 | 8 => vk::PrimitiveTopology::TRIANGLE_LIST,
                 5 => vk::PrimitiveTopology::TRIANGLE_STRIP,
                 6 => vk::PrimitiveTopology::TRIANGLE_FAN,
                 k => return Err(error(format!("unsupported NVN primitive {k}"))),
@@ -667,7 +691,7 @@ impl NativeExecution<'_> {
             let generation = self.residency.device_memory().generation();
             let epoch = (generation, revision);
             selections.invalidate(epoch);
-            let draw = if let Some((index_type, address, vertex_offset)) = d.indices {
+            if let Some((index_type, address, _)) = d.indices {
                 let (kind, stride) = match index_type {
                     0 => (vk::IndexType::UINT8_EXT, 1),
                     1 => (vk::IndexType::UINT16, 2),
@@ -696,30 +720,57 @@ impl NativeExecution<'_> {
                     size: b.size,
                     kind,
                 }))?;
-                if let Some(address) = d.indirect {
-                    let size = size_of::<vk::DrawIndexedIndirectCommand>() as u32;
-                    let args = self.residency.device_buffer(
-                        address,
-                        u64::from(size),
+            }
+            let draw = if d.mesh_tasks {
+                Draw::Mesh { groups: d.count }
+            } else if let Some(address) = d.indirect {
+                let indexed = d.indices.is_some();
+                let size = if indexed {
+                    size_of::<vk::DrawIndexedIndirectCommand>()
+                } else {
+                    size_of::<vk::DrawIndirectCommand>()
+                } as u32;
+                let (count, stride, count_buffer) = if let Some(draw_count) = d.indirect_count {
+                    if draw_count.max == 0 || draw_count.stride < size {
+                        return Err(error("invalid NVN indirect-count draw extent"));
+                    }
+                    let count_args = self.residency.device_buffer(
+                        draw_count.address.get(),
+                        4,
                         vk::BufferUsageFlags::INDIRECT_BUFFER,
                         true,
                         false,
                     )?;
-                    Draw::Indirect {
-                        buffer: args.buffer,
-                        offset: args.offset,
-                        count: 1,
-                        stride: size,
-                        indexed: true,
-                    }
+                    (
+                        draw_count.max,
+                        draw_count.stride,
+                        Some((count_args.buffer, count_args.offset)),
+                    )
                 } else {
-                    Draw::Indexed {
-                        indices: d.count,
-                        instances: d.instances,
-                        first_index: 0,
-                        vertex_offset,
-                        first_instance: d.first_instance,
-                    }
+                    (1, size, None)
+                };
+                let args = self.residency.device_buffer(
+                    address,
+                    u64::from(count - 1) * u64::from(stride) + u64::from(size),
+                    vk::BufferUsageFlags::INDIRECT_BUFFER,
+                    true,
+                    false,
+                )?;
+                Draw::Indirect {
+                    buffer: args.buffer,
+                    offset: args.offset,
+                    count_buffer,
+                    count,
+                    stride,
+                    indexed,
+                }
+            } else if let Some((_, _, vertex_offset)) = d.indices {
+                Draw::Indexed {
+                    indices: d.count,
+                    instances: d.instances,
+                    first_index: 0,
+                    vertex_offset,
+                    first_instance: d.first_instance,
                 }
             } else {
                 Draw::Direct {
@@ -735,8 +786,9 @@ impl NativeExecution<'_> {
                 &d.bindings,
                 &descriptors,
                 (
-                    [0; 3],
-                    d.indirect.is_none().then_some(d.first_instance),
+                    Some([0; 3]),
+                    (d.indirect.is_none() || d.indirect_count.is_some())
+                        .then_some(d.first_instance),
                     d.samples,
                 ),
             )?;
@@ -814,6 +866,9 @@ impl NativeExecution<'_> {
         if rescaled {
             constants.set_render_scale(resolution);
         }
+        if d.mesh_tasks {
+            constants.set_mesh_first_workgroup(d.first);
+        }
         self.residency.draw_bound(
             selections.graphics.program.as_ref().unwrap(),
             &params,
@@ -826,6 +881,7 @@ impl NativeExecution<'_> {
                     pipeline.native.identity(),
                 )),
                 predicate,
+                quad_topology,
                 parameter_owner: Some(pipeline.id),
                 count_samples: selections.count_samples,
                 sample_reports_on_cpu: self.state.nvn.sample_reports_on_cpu(),
@@ -867,40 +923,34 @@ impl NativeExecution<'_> {
         };
         pipeline.publish_usage(b);
         pipeline.prepare_descriptors(b, &mut self.residency, &mut descriptors)?;
-        let (dispatch, groups) = match dispatch {
-            nixe_nvn::Dispatch::Direct(groups) => (crate::Dispatch::Direct(groups), groups),
-            nixe_nvn::Dispatch::Indirect(address) => {
-                if pipeline
-                    .inputs
-                    .iter()
-                    .any(|input| matches!(input, shader::Input::Driver(5, 0, _)))
-                {
-                    return Err(error(
-                        "indirect NVN dispatch requires a GPU-sourced driver constant bank",
-                    ));
-                }
-                let args = self.residency.device_buffer(
-                    address,
-                    size_of::<vk::DispatchIndirectCommand>() as u64,
-                    vk::BufferUsageFlags::INDIRECT_BUFFER,
-                    true,
-                    false,
-                )?;
-                (
-                    crate::Dispatch::Indirect {
-                        buffer: args.buffer,
-                        offset: args.offset,
-                    },
-                    [0; 3],
-                )
-            }
+        let groups = match dispatch {
+            nixe_nvn::Dispatch::Direct(groups) => Some(groups),
+            nixe_nvn::Dispatch::Indirect(_) => None,
         };
         let scaling = self.residency.resolution().active;
-        let push = loop {
+        let (native_dispatch, push) = loop {
             let epoch = (
                 self.residency.device_memory().generation(),
                 self.residency.texture_cache.binding_revision,
             );
+            // Resolving a shader binding can merge the storage containing the
+            // indirect arguments. Reselect it with the rest of the bindings.
+            let native_dispatch = match dispatch {
+                nixe_nvn::Dispatch::Direct(groups) => crate::Dispatch::Direct(groups),
+                nixe_nvn::Dispatch::Indirect(address) => {
+                    let args = self.residency.device_buffer(
+                        address,
+                        size_of::<vk::DispatchIndirectCommand>() as u64,
+                        vk::BufferUsageFlags::INDIRECT_BUFFER,
+                        true,
+                        false,
+                    )?;
+                    crate::Dispatch::Indirect {
+                        buffer: args.buffer,
+                        offset: args.offset,
+                    }
+                }
+            };
             self.nvn_bindings(selected, &pipeline, b, &descriptors, (groups, Some(0), 1))?;
             if epoch
                 != (
@@ -911,15 +961,15 @@ impl NativeExecution<'_> {
                 continue;
             }
             if !scaling {
-                break state::ShaderConstants::default();
+                break (native_dispatch, state::ShaderConstants::default());
             }
             if let Some(constants) = self.nvn_scaled_images(selected, &pipeline)? {
-                break constants;
+                break (native_dispatch, constants);
             }
         };
         self.residency.dispatch_bound(
             selected.program.as_ref().unwrap(),
-            dispatch,
+            native_dispatch,
             &push.as_bytes()[..pipeline.push],
             scaling,
         )?;

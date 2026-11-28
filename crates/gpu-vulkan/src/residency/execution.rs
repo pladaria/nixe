@@ -80,6 +80,8 @@ fn shader_stage(stage: nixe_gpu::ShaderStage) -> vk::PipelineStageFlags2 {
         ShaderStage::Geometry => vk::PipelineStageFlags2::GEOMETRY_SHADER,
         ShaderStage::Fragment => vk::PipelineStageFlags2::FRAGMENT_SHADER,
         ShaderStage::Compute => vk::PipelineStageFlags2::COMPUTE_SHADER,
+        ShaderStage::Task => vk::PipelineStageFlags2::TASK_SHADER_EXT,
+        ShaderStage::Mesh => vk::PipelineStageFlags2::MESH_SHADER_EXT,
     }
 }
 
@@ -134,6 +136,7 @@ mod tests {
         let draw = Draw::Indirect {
             buffer: args.buffer,
             offset: args.offset,
+            count_buffer: None,
             count: 1,
             stride: size as u32,
             indexed: true,
@@ -149,7 +152,12 @@ mod tests {
         let mut joined = Vec::new();
         for (index, value) in values.into_iter().enumerate() {
             r.fill_buffer(args.buffer, args.offset + first_instance as u64, 4, value)?;
-            let slice = r.stream_indirect_instance_uniform(&template, field, Some(draw))?;
+            let slice = r.stream_indirect_uniform(
+                &template,
+                field,
+                IndirectUniform::Instance,
+                UniformSource::Draw(draw),
+            )?;
             let offset = output.offset + (index * template.len()) as u64;
             let target = r.use_buffer(output.buffer, offset, slice.size)?;
             unsafe {
@@ -196,12 +204,14 @@ pub struct HostImage {
 pub enum HostBinding {
     /// Immutable host constants streamed when the command is recorded.
     UniformBytes(Arc<[u8]>),
-    /// Host constants with the base instance supplied by one indexed indirect draw.
-    UniformBytesWithIndirectInstance {
+    /// Host constants updated from a GPU indirect command in queue order.
+    UniformBytesWithIndirect {
         bytes: Arc<[u8]>,
         offset: usize,
+        field: IndirectUniform,
     },
     NullBuffer,
+    NullImage,
     PointerTable(Arc<super::pointer_table::PointerTableBinding>),
     TexelBuffer {
         buffer: HostBuffer,
@@ -221,6 +231,17 @@ pub enum HostBinding {
         sampler: Sampler,
     },
     Sampler(Sampler),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndirectUniform {
+    Instance,
+    Groups,
+}
+
+#[derive(Clone, Copy)]
+enum UniformSource {
+    Draw(Draw),
+    Compute(Dispatch),
 }
 #[derive(Clone, Copy)]
 enum HostBindingAccess<'a> {
@@ -333,8 +354,9 @@ impl Residency<'_> {
                 })
             }
             HostBinding::NullBuffer
+            | HostBinding::NullImage
             | HostBinding::UniformBytes(_)
-            | HostBinding::UniformBytesWithIndirectInstance { .. }
+            | HostBinding::UniformBytesWithIndirect { .. }
             | HostBinding::Sampler(_)
             | HostBinding::PointerTable(_) => None,
         }
@@ -347,9 +369,8 @@ impl Residency<'_> {
         let mut resource = match &program.bindings[index] {
             HostBinding::NullBuffer
             | HostBinding::UniformBytes(_)
-            | HostBinding::UniformBytesWithIndirectInstance { .. } => {
-                DescriptorResource::NullBuffer
-            }
+            | HostBinding::UniformBytesWithIndirect { .. } => DescriptorResource::NullBuffer,
+            HostBinding::NullImage => DescriptorResource::NullImage,
             HostBinding::Buffer {
                 buffer,
                 offset,
@@ -529,10 +550,10 @@ impl Residency<'_> {
         stats.descriptor_payload_captures += 1;
         Ok(data)
     }
-    fn stream_graphics(
+    fn stream_uniforms(
         &mut self,
         program: &HostProgram,
-        draw: Option<Draw>,
+        command: UniformSource,
     ) -> Result<DescriptorQueue, VulkanError> {
         self.runtime.streamed_uses.clear();
         if program.bindings.is_empty() || program.pipeline.layout.uniform_bindings.is_empty() {
@@ -639,8 +660,12 @@ impl Residency<'_> {
                     };
                     (None, 0, bytes.len() as u64, Some(slice))
                 }
-                HostBinding::UniformBytesWithIndirectInstance { bytes, offset } => {
-                    let slice = self.stream_indirect_instance_uniform(bytes, *offset, draw)?;
+                HostBinding::UniformBytesWithIndirect {
+                    bytes,
+                    offset,
+                    field,
+                } => {
+                    let slice = self.stream_indirect_uniform(bytes, *offset, *field, command)?;
                     (None, 0, bytes.len() as u64, Some(slice))
                 }
                 HostBinding::NullBuffer => (None, 0, 0, None),
@@ -1033,7 +1058,7 @@ impl Residency<'_> {
                 return Ok(self.runtime.device.current_work());
             }
         }
-        let streams = self.stream_graphics(program, None)?;
+        let streams = self.stream_uniforms(program, UniformSource::Compute(dispatch))?;
         self.host_program_access(program, images_prepared)?;
         let indirect = match dispatch {
             Dispatch::Indirect { buffer, offset } => {
@@ -1095,32 +1120,52 @@ impl Residency<'_> {
         self.use_buffer(buffer, offset, size)
     }
 
-    fn stream_indirect_instance_uniform(
+    fn stream_indirect_uniform(
         &mut self,
         bytes: &[u8],
         offset: usize,
-        draw: Option<Draw>,
+        field: IndirectUniform,
+        command: UniformSource,
     ) -> Result<crate::queue::Slice, VulkanError> {
-        let Some(Draw::Indirect {
-            buffer,
-            offset: arguments,
-            count: 1,
-            indexed: true,
-            ..
-        }) = draw
-        else {
-            return Err(VulkanError::InvalidResource(
-                "indirect instance uniform requires one indexed indirect draw",
-            ));
+        let (buffer, arguments, command_bytes, field_offset, field_size) = match (field, command) {
+            (
+                IndirectUniform::Instance,
+                UniformSource::Draw(Draw::Indirect {
+                    buffer,
+                    offset,
+                    count_buffer: None,
+                    count: 1,
+                    indexed: true,
+                    ..
+                }),
+            ) => (
+                buffer,
+                offset,
+                size_of::<vk::DrawIndexedIndirectCommand>() as u64,
+                std::mem::offset_of!(vk::DrawIndexedIndirectCommand, first_instance) as u64,
+                4,
+            ),
+            (
+                IndirectUniform::Groups,
+                UniformSource::Compute(Dispatch::Indirect {
+                    buffer,
+                    offset: arguments,
+                }),
+            ) => (
+                buffer,
+                arguments,
+                size_of::<vk::DispatchIndirectCommand>() as u64,
+                0,
+                (bytes.len() - offset).min(size_of::<vk::DispatchIndirectCommand>()) as u64,
+            ),
+            _ => {
+                return Err(VulkanError::InvalidResource(
+                    "GPU uniform field does not match its indirect command",
+                ));
+            }
         };
-        let instance_offset = std::mem::offset_of!(vk::DrawIndexedIndirectCommand, first_instance);
-        let field_size = size_of::<u32>() as u64;
         self.runtime.device.end_rendering()?;
-        let source = self.indirect_buffer(
-            buffer,
-            arguments,
-            size_of::<vk::DrawIndexedIndirectCommand>() as u64,
-        )?;
+        let source = self.indirect_buffer(buffer, arguments, command_bytes)?;
         self.runtime.barriers.emit(&mut self.runtime.device)?;
         let device = &mut self.runtime.device;
         let alignment = device.profile().limits.min_uniform_buffer_offset_alignment;
@@ -1134,7 +1179,7 @@ impl Residency<'_> {
                 source,
                 slice.buffer,
                 &[vk::BufferCopy::default()
-                    .src_offset(arguments + instance_offset as u64)
+                    .src_offset(arguments + field_offset)
                     .dst_offset(slice.offset + offset as u64)
                     .size(field_size)],
                 true,

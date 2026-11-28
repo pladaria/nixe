@@ -13,10 +13,18 @@ pub(super) fn context(
     let operation = request.command_id % 100;
     let valid_input = match operation {
         1..=3 => request.data.is_empty(),
+        6 => request.data.len() == 12,
         _ => false,
     };
     if !valid_input || has_ipc_descriptors(hipc) {
         return Err(IpcWireError::Malformed("invalid GSV video context request"));
+    }
+    if operation == 6 {
+        // @SPECULATIVE The versioned creator returns the same decoder interface
+        // as command 902. The meaning of the first byte is unverified.
+        // https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/core/hle/service/nx2_gsv.h#L4296-L4314
+        let version = request_u64(request.data, 4).unwrap();
+        log::debug!("GSV open versioned decoder creator: version={version:#x}");
     }
     let mut state = session.state.lock().unwrap();
     if !state.context_created {

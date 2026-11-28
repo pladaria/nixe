@@ -35,6 +35,7 @@ use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 #[derive(Clone, Copy, Debug)]
 enum FrontendEvent {
+    Start,
     Compilation,
     FrameAvailable,
     StopRequested,
@@ -296,6 +297,14 @@ impl WindowFrontend {
         stop_handler: impl FnOnce() + 'static,
     ) -> Result<Option<WindowState>, WindowError> {
         self.application.stop_handler = Some(Box::new(stop_handler));
+        if self.application.start_handler.is_some() {
+            // Vulkan bootstrap may have drained the window events. Queue the
+            // guest start before entering the waiting event loop.
+            self.control
+                .proxy
+                .send_event(FrontendEvent::Start)
+                .map_err(WindowError::event_loop)?;
+        }
         let Self {
             event_loop,
             mut application,
@@ -701,9 +710,6 @@ impl PresenterApplication {
 
 impl ApplicationHandler<FrontendEvent> for PresenterApplication {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
-        if let Some(start) = self.start_handler.take() {
-            start();
-        }
         if let StartCause::ResumeTimeReached {
             requested_resume, ..
         } = cause
@@ -737,6 +743,11 @@ impl ApplicationHandler<FrontendEvent> for PresenterApplication {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: FrontendEvent) {
         match event {
+            FrontendEvent::Start => {
+                if let Some(start) = self.start_handler.take() {
+                    start();
+                }
+            }
             FrontendEvent::FrameAvailable => {
                 self.frame_wakeup_pending.store(false, Ordering::Release);
                 if let Some(presenter) = &self.presenter {

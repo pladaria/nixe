@@ -23,6 +23,7 @@ pub(crate) struct Memory {
 
 #[derive(Debug)]
 pub(crate) struct Backing {
+    pub cpu: nixe_memory::GuestVirtualAddress,
     pub ranges: nixe_memory::CapturedMemory,
     pub gpu: Option<GpuBacking>,
 }

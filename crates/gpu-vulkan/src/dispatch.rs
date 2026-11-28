@@ -25,6 +25,7 @@ struct Functions {
     feedback: Option<vk::PFN_vkCmdSetAttachmentFeedbackLoopEnableEXT>,
     vertex_input: Option<vk::PFN_vkCmdSetVertexInputEXT>,
     vertex_buffers2: Option<vk::PFN_vkCmdBindVertexBuffers2>,
+    mesh_tasks: Option<vk::PFN_vkCmdDrawMeshTasksEXT>,
     blending: Option<BlendingDispatch>,
     push_descriptor: Option<vk::PFN_vkCmdPushDescriptorSetWithTemplateKHR>,
 }
@@ -163,6 +164,11 @@ impl Dispatch {
                 state2,
                 depth_clamp,
                 feedback,
+                mesh_tasks: profile.mesh.map(|_| {
+                    ash::ext::mesh_shader::Device::new(instance, device)
+                        .fp()
+                        .cmd_draw_mesh_tasks_ext
+                }),
                 vertex_buffers2: dynamic.then(|| match path {
                     ApiPath::Core13 => device.fp_v1_3().cmd_bind_vertex_buffers2,
                     ApiPath::Khr12 => {

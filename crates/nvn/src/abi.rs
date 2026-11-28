@@ -123,7 +123,7 @@ pub struct AmpereProgram {
     pub stages: [AmpereShader; 5],
     pub compute: ComputeLayout,
     pub compute_local_memory_size: u32,
-    pub padding: u32,
+    pub mesh: MeshLayout,
 }
 
 // The NVN2 program object has 160 bytes. Compute workgroups fit three
@@ -140,6 +140,8 @@ pub struct AmpereShader {
 }
 impl AmpereShader {
     pub const COMPUTE: u32 = 1 << 31;
+    pub const TASK: u32 = 6;
+    pub const MESH: u32 = 7;
 }
 
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
@@ -174,8 +176,29 @@ pub struct Shader {
     pub group: [u16; 3],
     pub isa: u8,
     pub early_fragment_tests: u8,
-    pub compute: ComputeLayout,
+    pub stage_layout: [u8; 16],
     pub local_memory_size: u32,
+}
+
+impl Shader {
+    pub fn compute_layout(self) -> ComputeLayout {
+        bytemuck::cast(self.stage_layout)
+    }
+
+    pub fn mesh_layout(self) -> MeshLayout {
+        bytemuck::pod_read_unaligned(&self.stage_layout[..size_of::<MeshLayout>()])
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, Hash, PartialEq, Eq, Pod, Zeroable)]
+#[repr(C)]
+pub struct MeshLayout {
+    pub per_primitive_header: u32,
+    pub max_vertices: u16,
+    pub max_primitives: u16,
+    pub payload_bytes: u16,
+    pub primitive_vertices: u8,
+    pub has_task: u8,
 }
 
 // NVN2 compute c[0]: a driver header, padded push blocks, then resource tables.
@@ -246,6 +269,18 @@ pub struct Pool {
     pub bytes: u64,
     pub flags: u32,
     pub padding: u32,
+}
+
+pub const NATIVE_IMAGE_VIEW_OFFSET: u64 = 0x100;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct NativeImageView {
+    pub device: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub format: u32,
 }
 
 #[repr(C)]
@@ -408,6 +443,9 @@ pub(crate) fn needs_capture(tag: u32) -> bool {
             | op::INDEXED
             | op::DISPATCH
             | op::INDEXED_INDIRECT
+            | op::INDEXED_INDIRECT_COUNT
+            | op::ARRAYS_INDIRECT_COUNT
+            | op::MESH_TASKS
             | op::DISPATCH_INDIRECT
             | op::FENCE_SYNC
     )
@@ -475,6 +513,10 @@ pub(crate) mod op {
     pub const WAIT_EVENT: u32 = 56;
     pub const SIGNAL_EVENT: u32 = 57;
     pub const PRIMITIVE_RESTART: u32 = 58;
+    pub const INDEXED_INDIRECT_COUNT: u32 = 59;
+    pub const ARRAYS_INDIRECT_COUNT: u32 = 60;
+    pub const MESH_TASKS: u32 = 61;
+    pub const ALPHA_REF: u32 = 62;
 }
 
 pub const BLEND: [u8; 8] = [0, 2, 1, 2, 1, 1, 1, 0];

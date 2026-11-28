@@ -119,6 +119,7 @@ impl AttachmentInfo {
             } else {
                 ImagePacking::Native
             },
+            sparse: false,
             storage: false,
             sample_grid: match samples {
                 SampleCount::One => [1, 1],

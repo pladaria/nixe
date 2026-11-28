@@ -2,7 +2,7 @@
 use crate::{VulkanDevice, VulkanError, device::DeviceOwner};
 use ash::vk;
 use gpu_allocator::{
-    MemoryLocation,
+    AllocationError, MemoryLocation,
     vulkan::{Allocation, AllocationCreateDesc, AllocationScheme},
 };
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,52 @@ pub struct AllocatedImage {
     pub(crate) handle: vk::Image,
     allocation: Option<Allocation>,
     pub(crate) charge: Option<AllocationCharge>,
+}
+
+fn allocate_memory(
+    owner: &DeviceOwner,
+    mut request: AllocationCreateDesc<'_>,
+) -> Result<Allocation, VulkanError> {
+    let mut allocator = owner
+        .allocator
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let allocator = allocator.as_mut().expect("device allocator initialized");
+    match allocator.allocate(&request) {
+        Err(AllocationError::OutOfMemory) if request.location == MemoryLocation::GpuOnly => {
+            // Some discrete devices allow GPU resources in a system-memory heap.
+            // Retry the same resource using only compatible non-local types.
+            let memory = unsafe {
+                owner
+                    .instance
+                    .instance
+                    .get_physical_device_memory_properties(owner.physical)
+            };
+            for (index, ty) in memory.memory_types[..memory.memory_type_count as usize]
+                .iter()
+                .enumerate()
+            {
+                if memory.memory_heaps[ty.heap_index as usize]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                {
+                    request.requirements.memory_type_bits &= !(1 << index);
+                }
+            }
+            if request.requirements.memory_type_bits == 0 {
+                return Err(AllocationError::OutOfMemory.into());
+            }
+            request.location = MemoryLocation::Unknown;
+            let allocation = allocator.allocate(&request)?;
+            log::debug!(
+                "Vulkan allocated {} ({} MiB) in non-local memory after exhausting device memory",
+                request.name,
+                request.requirements.size >> 20
+            );
+            Ok(allocation)
+        }
+        result => Ok(result?),
+    }
 }
 
 pub(crate) fn aligned_host_requirements(
@@ -195,19 +241,16 @@ pub(crate) fn allocate_buffer_charged(
         AllocationScheme::GpuAllocatorManaged
     };
     buffer.charge = charge(requirements.size)?;
-    let allocation = owner
-        .allocator
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_mut()
-        .expect("device allocator initialized")
-        .allocate(&AllocationCreateDesc {
+    let allocation = allocate_memory(
+        owner,
+        AllocationCreateDesc {
             name: label,
             requirements,
             location,
             linear: true,
             allocation_scheme: scheme,
-        })?;
+        },
+    )?;
     if allocation
         .memory_properties()
         .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
@@ -596,6 +639,28 @@ pub(crate) fn allocate_image_charged(
     label: &str,
     charge: impl FnOnce(u64) -> Result<Option<AllocationCharge>, VulkanError>,
 ) -> Result<AllocatedImage, VulkanError> {
+    let mut image = create_unbound_image(owner, description)?;
+    let mut dedicated = vk::MemoryDedicatedRequirements::default();
+    let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+    unsafe {
+        owner.device.get_image_memory_requirements2(
+            &vk::ImageMemoryRequirementsInfo2::default().image(image.handle),
+            &mut requirements,
+        );
+    }
+    let requirements = requirements.memory_requirements;
+    let dedicated =
+        mode == AllocationMode::Dedicated || dedicated.requires_dedicated_allocation != 0;
+    let (memory, offset) = image.allocate_storage(requirements, dedicated, label, charge)?;
+    unsafe { owner.device.bind_image_memory(image.handle, memory, offset) }
+        .map_err(|e| VulkanError::vk("vkBindImageMemory", e))?;
+    Ok(image)
+}
+
+pub(crate) fn create_unbound_image(
+    owner: &Arc<DeviceOwner>,
+    description: NativeImageDescription,
+) -> Result<AllocatedImage, VulkanError> {
     let d = description;
     if d.extent.width == 0
         || d.extent.height == 0
@@ -655,59 +720,49 @@ pub(crate) fn allocate_image_charged(
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let handle = unsafe { owner.device.create_image(&info, None) }
         .map_err(|e| VulkanError::vk("vkCreateImage", e))?;
-    let mut image = AllocatedImage {
+    Ok(AllocatedImage {
         owner: Arc::clone(owner),
         handle,
         allocation: None,
         charge: None,
-    };
-    let mut dedicated = vk::MemoryDedicatedRequirements::default();
-    let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
-    unsafe {
-        owner.device.get_image_memory_requirements2(
-            &vk::ImageMemoryRequirementsInfo2::default().image(handle),
-            &mut requirements,
-        );
-    }
-    image.charge = charge(requirements.memory_requirements.size)?;
-    image.allocation = Some(
-        owner
-            .allocator
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-            .expect("allocator")
-            .allocate(&AllocationCreateDesc {
+    })
+}
+
+impl AllocatedImage {
+    pub(crate) fn allocate_storage(
+        &mut self,
+        requirements: vk::MemoryRequirements,
+        dedicated: bool,
+        label: &str,
+        charge: impl FnOnce(u64) -> Result<Option<AllocationCharge>, VulkanError>,
+    ) -> Result<(vk::DeviceMemory, u64), VulkanError> {
+        self.charge = charge(requirements.size)?;
+        self.allocation = Some(allocate_memory(
+            &self.owner,
+            AllocationCreateDesc {
                 name: label,
-                requirements: requirements.memory_requirements,
+                requirements,
                 location: MemoryLocation::GpuOnly,
                 linear: false,
-                allocation_scheme: if mode == AllocationMode::Dedicated
-                    || dedicated.requires_dedicated_allocation != 0
-                {
-                    AllocationScheme::DedicatedImage(handle)
+                allocation_scheme: if dedicated {
+                    AllocationScheme::DedicatedImage(self.handle)
                 } else {
                     AllocationScheme::GpuAllocatorManaged
                 },
-            })?,
-    );
-    let allocation = image.allocation.as_ref().expect("allocated image");
-    if allocation
-        .memory_properties()
-        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-    {
-        owner
-            .local_allocation_bytes
-            .fetch_add(allocation.size(), std::sync::atomic::Ordering::Relaxed);
+            },
+        )?);
+        let allocation = self.allocation.as_ref().expect("allocated image");
+        if allocation
+            .memory_properties()
+            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        {
+            self.owner
+                .local_allocation_bytes
+                .fetch_add(allocation.size(), std::sync::atomic::Ordering::Relaxed);
+        }
+        self.owner.name(self.handle, label)?;
+        Ok((unsafe { allocation.memory() }, allocation.offset()))
     }
-    unsafe {
-        owner
-            .device
-            .bind_image_memory(handle, allocation.memory(), allocation.offset())
-    }
-    .map_err(|e| VulkanError::vk("vkBindImageMemory", e))?;
-    owner.name(handle, label)?;
-    Ok(image)
 }
 
 impl AllocatedImage {

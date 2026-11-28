@@ -41,6 +41,7 @@ pub struct DeviceProfile {
     pub core: vk::PhysicalDeviceFeatures,
     pub formats: [vk::FormatProperties; 185],
     pub null_descriptor: bool,
+    pub sparse_image_zero: bool,
     pub float_controls: FloatControls,
     pub subgroup: SubgroupSupport,
     pub dynamic_state: DynamicStateSupport,
@@ -54,6 +55,9 @@ pub struct DeviceProfile {
     pub transform_feedback: bool,
     pub provoking_vertex_last: bool,
     pub conditional_rendering: bool,
+    pub draw_indirect_count: bool,
+    pub shader_draw_parameters: bool,
+    pub mesh: Option<MeshSupport>,
     pub index_uint8: bool,
     pub primitive_restart: [bool; 2], // list, patch list
     pub fill_rectangle: bool,
@@ -69,6 +73,15 @@ pub struct DeviceProfile {
     pub swapchain_mutable_format: bool,
     pub portability: Option<PortabilitySupport>,
     pub enabled_extensions: Vec<String>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct MeshSupport {
+    pub task: bool,
+    pub groups: [u32; 2],
+    pub threads: [u32; 2],
+    pub payload_bytes: u32,
+    pub mesh_output_vertices: u32,
+    pub mesh_output_primitives: u32,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct TexelBufferAlignment {
@@ -317,6 +330,7 @@ optional_features! {
     feedback_layout: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static> => fixed!(ash::ext::attachment_feedback_loop_layout::NAME),
     feedback_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static> => fixed!(ash::ext::attachment_feedback_loop_dynamic_state::NAME),
     conditional: vk::PhysicalDeviceConditionalRenderingFeaturesEXT<'static> => |_, e: &ExtensionSet| supported(e, ash::ext::conditional_rendering::NAME),
+    mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static> => fixed!(ash::ext::mesh_shader::NAME),
     index8: vk::PhysicalDeviceIndexTypeUint8FeaturesKHR<'static> => |_, e: &ExtensionSet| supported(e, ash::khr::index_type_uint8::NAME).or_else(|| supported(e, ash::ext::index_type_uint8::NAME)),
     list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static> => fixed!(ash::ext::primitive_topology_list_restart::NAME),
     custom_border: vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static> => fixed!(ash::ext::custom_border_color::NAME),
@@ -378,15 +392,19 @@ impl FeatureSet {
             );
         self.descriptors.descriptor_buffer_capture_replay = vk::FALSE;
         self.descriptors.descriptor_buffer_push_descriptors = vk::FALSE;
+        self.mesh.multiview_mesh_shader = vk::FALSE;
+        self.mesh.primitive_fragment_shading_rate_mesh_shader = vk::FALSE;
+        self.mesh.mesh_shader_queries = vk::FALSE;
         self.core.robust_buffer_access = vk::FALSE;
         self.robustness2.robust_buffer_access2 = vk::FALSE;
         self.robustness2.robust_image_access2 = vk::FALSE;
         // MultiRange buffers alias fully bound storage on the graphics queue.
         // The runtime also checks that queue's SPARSE_BINDING capability.
-        self.core.sparse_binding &= self.core.sparse_residency_aliased;
+        self.core.sparse_binding &=
+            self.core.sparse_residency_aliased | self.core.sparse_residency_image2_d;
         self.core.sparse_residency_aliased &= self.core.sparse_binding;
         self.core.sparse_residency_buffer = vk::FALSE;
-        self.core.sparse_residency_image2_d = vk::FALSE;
+        self.core.sparse_residency_image2_d &= self.core.sparse_binding;
         self.core.sparse_residency_image3_d = vk::FALSE;
         self.core.sparse_residency2_samples = vk::FALSE;
         self.core.sparse_residency4_samples = vk::FALSE;
@@ -453,6 +471,7 @@ impl FeatureSet {
         let mut id = vk::PhysicalDeviceIDProperties::default();
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut subgroup_control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let mut mesh = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
         let mut descriptors = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
         let mut push = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
         let mut vertex_divisor = vk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT::default();
@@ -469,6 +488,9 @@ impl FeatureSet {
         }
         if self.chains.subgroup {
             props = props.push_next(&mut subgroup_control);
+        }
+        if self.chains.mesh {
+            props = props.push_next(&mut mesh);
         }
         if self.names.contains(&ash::ext::descriptor_buffer::NAME) {
             props = props.push_next(&mut descriptors);
@@ -545,6 +567,7 @@ impl FeatureSet {
                 )
             }),
             null_descriptor: self.robustness2.null_descriptor != 0,
+            sparse_image_zero: properties.sparse_properties.residency_non_resident_strict != 0,
             float_controls: FloatControls {
                 // Mixed-width repair may need different denormal modes. Select
                 // native half conversion only with independent host guarantees.
@@ -636,6 +659,26 @@ impl FeatureSet {
             transform_feedback: self.feedback.transform_feedback != 0,
             provoking_vertex_last: self.provoking.provoking_vertex_last != 0,
             conditional_rendering: self.conditional.conditional_rendering != 0,
+            draw_indirect_count: self.v12.draw_indirect_count != 0,
+            shader_draw_parameters: self.v11.shader_draw_parameters != 0,
+            mesh: (self.mesh.mesh_shader != 0 && subgroup.subgroup_size == 32).then_some(
+                MeshSupport {
+                    task: self.mesh.task_shader != 0,
+                    groups: [
+                        mesh.max_mesh_work_group_count[0].min(mesh.max_mesh_work_group_total_count),
+                        mesh.max_task_work_group_count[0].min(mesh.max_task_work_group_total_count),
+                    ],
+                    threads: [
+                        mesh.max_mesh_work_group_invocations
+                            .min(mesh.max_mesh_work_group_size[0]),
+                        mesh.max_task_work_group_invocations
+                            .min(mesh.max_task_work_group_size[0]),
+                    ],
+                    payload_bytes: mesh.max_task_payload_size,
+                    mesh_output_vertices: mesh.max_mesh_output_vertices,
+                    mesh_output_primitives: mesh.max_mesh_output_primitives,
+                },
+            ),
             index_uint8: self.index8.index_type_uint8 != 0,
             primitive_restart: [
                 self.list_restart.primitive_topology_list_restart != 0,

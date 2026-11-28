@@ -36,6 +36,8 @@ pub struct DrawPipeline {
     pub attributes: SmallVec<[u32; 4]>,
     pub primitive: u32,
     pub primitive_restart: Option<u32>,
+    pub indirect_count: bool,
+    pub mesh_tasks: bool,
     pub upper_left: bool,
     pub minus_one_to_one: bool,
     pub samples: u32,
@@ -76,6 +78,7 @@ pub struct Draw<'a> {
     pub blend_color: [f32; 4],
     pub indices: Option<(u32, u64, i32)>,
     pub indirect: Option<u64>,
+    pub indirect_count: Option<IndirectCount>,
 
     pub vertices: &'a [(u32, Range)],
 
@@ -83,6 +86,13 @@ pub struct Draw<'a> {
     pub count: u32,
     pub first_instance: u32,
     pub instances: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IndirectCount {
+    pub address: std::num::NonZeroU64,
+    pub max: u32,
+    pub stride: u32,
 }
 impl std::ops::Deref for Draw<'_> {
     type Target = DrawPipeline;
@@ -196,7 +206,16 @@ fn is_dispatch(tag: u32) -> bool {
 }
 
 fn uses_bindings(tag: u32) -> bool {
-    is_dispatch(tag) || matches!(tag, op::DRAW | op::INDEXED | op::INDEXED_INDIRECT)
+    is_dispatch(tag)
+        || matches!(
+            tag,
+            op::DRAW
+                | op::INDEXED
+                | op::INDEXED_INDIRECT
+                | op::INDEXED_INDIRECT_COUNT
+                | op::ARRAYS_INDIRECT_COUNT
+                | op::MESH_TASKS
+        )
 }
 #[derive(Debug)]
 struct BindingRun {
@@ -373,6 +392,7 @@ pub struct Record<'a> {
 pub(crate) struct Capture {
     bindings: [bindings::BindingState; 2],
     shaders: SmallVec<[Shader; 2]>,
+    mesh_tasks: bool,
     blocks: block_cache::Blocks,
     #[cfg(feature = "execution-trace")]
     capture_counts: [u64; 4],
@@ -612,12 +632,16 @@ impl Capture {
             }
             op::PROGRAM if n >= 1 && (n - 1).is_multiple_of(size_of::<Shader>() / 8) => {
                 select_stages(&mut self.shaders, w);
-                self.bindings[0]
-                    .select_shaders(self.shaders.iter().copied().filter(|s| s.stage != 5));
+                self.bindings[0].select_shaders(graphics_stages(&self.shaders, self.mesh_tasks));
                 self.bindings[1]
                     .select_shaders(self.shaders.iter().copied().filter(|s| s.stage == 5));
             }
             op if uses_bindings(op) => {
+                if !is_dispatch(op) && self.mesh_tasks != (op == op::MESH_TASKS) {
+                    self.mesh_tasks = op == op::MESH_TASKS;
+                    self.bindings[0]
+                        .select_shaders(graphics_stages(&self.shaders, self.mesh_tasks));
+                }
                 // Descriptor capture can enter coherent memory or lock a registry.
                 reader.release();
                 let current = self.bindings[usize::from(is_dispatch(op))].snapshot(
@@ -650,6 +674,16 @@ fn select_stages(shaders: &mut SmallVec<[Shader; 2]>, w: &[u64]) {
             .copied(),
     );
     shaders.sort_by_key(|s| s.stage);
+}
+
+fn graphics_stages(shaders: &[Shader], mesh: bool) -> impl Iterator<Item = Shader> + Clone + '_ {
+    shaders.iter().copied().filter(move |s| {
+        if mesh {
+            matches!(s.stage, 1 | AmpereShader::TASK | AmpereShader::MESH)
+        } else {
+            s.stage < 5
+        }
+    })
 }
 
 #[derive(Default)]
@@ -887,8 +921,10 @@ impl CommandState {
             }
             op::COLOR if n == 1 => {
                 self.raster.blend_enable = w[0] as u32 & 255;
-                self.raster.logic = (w[0] >> 8) as u8
+                self.raster.logic = (w[0] >> 8) as u8;
+                self.raster.alpha_test = (w[0] >> 16) as u8;
             }
+            op::ALPHA_REF if n == 1 => self.raster.alpha_ref = w[0] as u32,
             op::MASK if n == 1 => self.raster.channel_mask = w[0] as u32,
             op::POLY if n == 1 => self.raster.polygon = (w[0] as u32).to_le_bytes(),
             op::DEPTH if n == 1 => {
@@ -981,7 +1017,7 @@ impl CommandState {
             }
             op::PROGRAM if n >= 1 && (n - 1).is_multiple_of(size_of::<Shader>() / 8) => {
                 select_stages(&mut self.shaders, w);
-                let graphics = self.shaders.iter().copied().filter(|s| s.stage != 5);
+                let graphics = graphics_stages(&self.shaders, self.pipeline.mesh_tasks);
                 if !graphics.clone().eq(self.pipeline.shaders.iter().copied()) {
                     let pipeline = Arc::make_mut(&mut self.pipeline);
                     pipeline.shaders.clear();
@@ -1053,9 +1089,17 @@ impl CommandState {
             op::TEXTURE if n == 2 => {}
             op::TEXTURES if n >= 2 => {}
             op::DEFERRED if n == 4 => {}
-            op::DRAW | op::INDEXED | op::INDEXED_INDIRECT
+            op::DRAW
+            | op::INDEXED
+            | op::INDEXED_INDIRECT
+            | op::INDEXED_INDIRECT_COUNT
+            | op::ARRAYS_INDIRECT_COUNT
+            | op::MESH_TASKS
                 if ((op == op::DRAW || op == op::INDEXED_INDIRECT) && n == 3)
-                    || (op == op::INDEXED && n == 4) =>
+                    || (op == op::INDEXED && n == 4)
+                    || (op == op::MESH_TASKS && n == 1)
+                    || (matches!(op, op::INDEXED_INDIRECT_COUNT | op::ARRAYS_INDIRECT_COUNT)
+                        && n == 5) =>
             {
                 let bindings = Bindings {
                     textures: bindings.unwrap(),
@@ -1063,15 +1107,35 @@ impl CommandState {
                     bindless: self.bindless.as_ref().map(bindings::BindlessState::pools),
                 };
                 let shapes = &bindings.sampled.shapes;
-                let primitive = w[0] as u32;
-                let primitive_restart = if op == op::DRAW {
-                    None
+                let mesh_tasks = op == op::MESH_TASKS;
+                let primitive = if mesh_tasks {
+                    let mesh = self
+                        .shaders
+                        .iter()
+                        .find(|s| s.stage == AmpereShader::MESH)
+                        .ok_or("NVN2 mesh task draw without a mesh shader")?;
+                    match mesh.mesh_layout().primitive_vertices {
+                        1 => 0,
+                        2 => 1,
+                        3 => 4,
+                        _ => return Err("invalid NVN2 mesh output topology".into()),
+                    }
                 } else {
-                    self.primitive_restart
+                    w[0] as u32
                 };
+                let primitive_restart =
+                    if matches!(op, op::DRAW | op::ARRAYS_INDIRECT_COUNT | op::MESH_TASKS) {
+                        None
+                    } else {
+                        self.primitive_restart
+                    };
+                let indirect_count =
+                    matches!(op, op::INDEXED_INDIRECT_COUNT | op::ARRAYS_INDIRECT_COUNT);
                 if self.pipeline.raster != self.raster
                     || self.pipeline.primitive != primitive
                     || self.pipeline.primitive_restart != primitive_restart
+                    || self.pipeline.indirect_count != indirect_count
+                    || self.pipeline.mesh_tasks != mesh_tasks
                     || !(Arc::ptr_eq(&self.pipeline.shapes, shapes)
                         || self.pipeline.shapes == *shapes)
                 {
@@ -1079,11 +1143,31 @@ impl CommandState {
                     pipeline.raster = self.raster;
                     pipeline.primitive = primitive;
                     pipeline.primitive_restart = primitive_restart;
+                    pipeline.indirect_count = indirect_count;
+                    if pipeline.mesh_tasks != mesh_tasks {
+                        pipeline.mesh_tasks = mesh_tasks;
+                        pipeline.shaders.clear();
+                        pipeline
+                            .shaders
+                            .extend(graphics_stages(&self.shaders, mesh_tasks));
+                    }
                     pipeline.shapes = shapes.clone();
                 }
-                let indirect = (op == op::INDEXED_INDIRECT).then_some(w[2]);
+                let indirect = (op == op::INDEXED_INDIRECT || indirect_count).then(|| w[2]);
+                let indirect_count = if indirect_count {
+                    Some(IndirectCount {
+                        address: std::num::NonZeroU64::new(w[3])
+                            .ok_or("null indirect draw count address")?,
+                        max: w[4] as u32,
+                        stride: (w[4] >> 32) as u32,
+                    })
+                } else {
+                    None
+                };
                 let (first, count, first_instance, instances) = if indirect.is_some() {
                     (0, 0, 0, 0)
+                } else if mesh_tasks {
+                    (w[0] as u32, (w[0] >> 32) as u32, 0, 1)
                 } else {
                     (
                         (w[0] >> 32) as u32,
@@ -1102,10 +1186,13 @@ impl CommandState {
                     blend_color: self.blend_color,
                     indices: match op {
                         op::INDEXED => Some(((w[0] >> 32) as u32, w[2], (w[1] >> 32) as i32)),
-                        op::INDEXED_INDIRECT => Some(((w[0] >> 32) as u32, w[1], 0)),
+                        op::INDEXED_INDIRECT | op::INDEXED_INDIRECT_COUNT => {
+                            Some(((w[0] >> 32) as u32, w[1], 0))
+                        }
                         _ => None,
                     },
                     indirect,
+                    indirect_count,
                     vertices: &self.vertices,
                     first,
                     count,
@@ -1259,6 +1346,46 @@ mod tests {
             (draw.count, draw.first_instance, draw.instances),
             (6, 17, 2)
         );
+    }
+
+    #[test]
+    fn indirect_count_draw_retains_separate_buffers_and_uses_index_restart_only_when_indexed() {
+        let mut state = CommandState::new(&Submission::default());
+        state.primitive_restart = Some(0xffff);
+        let bindings = bindings::CapturedBindings::default();
+        let indices = 0x1c_0012_8000;
+        let arguments = 0x1c_28b0_ba50;
+        let count_address = 0x1c_ffa0_0040;
+        for (tag, indexed) in [
+            (op::INDEXED_INDIRECT_COUNT, true),
+            (op::ARRAYS_INDIRECT_COUNT, false),
+        ] {
+            let args = [
+                5 | (1 << 32),
+                indices,
+                arguments,
+                count_address,
+                (24 << 32) | 3,
+            ];
+            let Some(Operation::Draw(draw)) = state
+                .apply(Record {
+                    tag,
+                    args: &args,
+                    bindings: Some(&bindings),
+                })
+                .unwrap()
+            else {
+                panic!("expected indirect-count draw");
+            };
+            assert_eq!(draw.indirect, Some(arguments));
+            assert_eq!(draw.indices, indexed.then_some((1, indices, 0)));
+            assert_eq!(draw.primitive_restart, indexed.then_some(0xffff));
+            let count = draw.indirect_count.unwrap();
+            assert_eq!(
+                (count.address.get(), count.max, count.stride),
+                (count_address, 3, 24)
+            );
+        }
     }
 
     #[test]

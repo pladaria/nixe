@@ -45,10 +45,14 @@ impl Instruction {
                 self.opcode(),
                 0xc82
                     | 0x882
+                    | 0x883
+                    | 0x89c
                     | 0x88c
                     | 0x28c
                     | 0x290
                     | 0x890
+                    | 0x291
+                    | 0x891
                     | 0x292
                     | 0x892
                     | 0x2a4

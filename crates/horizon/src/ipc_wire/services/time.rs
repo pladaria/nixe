@@ -15,6 +15,7 @@ enum TimeServiceCommand {
     TimeZoneService,
     StandardLocalSystemClock,
     SharedMemoryNativeHandle,
+    IsStandardNetworkSystemClockAccuracySufficient,
     CalculateMonotonicSystemClockBaseTimePoint,
 }
 
@@ -27,6 +28,7 @@ impl TimeServiceCommand {
             3 => Some(Self::TimeZoneService),
             4 => Some(Self::StandardLocalSystemClock),
             20 => Some(Self::SharedMemoryNativeHandle),
+            200 => Some(Self::IsStandardNetworkSystemClockAccuracySufficient),
             300 => Some(Self::CalculateMonotonicSystemClockBaseTimePoint),
             _ => None,
         }
@@ -196,6 +198,28 @@ fn dispatch_time_root(
                 HorizonIpcResult::SUCCESS,
                 &[],
                 &[handle],
+                &[],
+            );
+        }
+        TimeServiceCommand::IsStandardNetworkSystemClockAccuracySufficient => {
+            if !request.has_payload_size(0) || has_ipc_descriptors(hipc) {
+                return time_response(
+                    session,
+                    request.token,
+                    HorizonIpcResult::CMIF_INVALID_IN_HEADER,
+                    &[],
+                    &[],
+                    &[],
+                );
+            }
+            // The locally seeded system clock has no network synchronization.
+            // https://switchbrew.org/wiki/Glue_services#time:a,_time:r,_time:u
+            return time_response(
+                session,
+                request.token,
+                HorizonIpcResult::SUCCESS,
+                &[0],
+                &[],
                 &[],
             );
         }

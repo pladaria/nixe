@@ -4,18 +4,20 @@ use super::*;
 impl HostBinding {
     fn same_selection(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::NullBuffer, Self::NullBuffer) => true,
+            (Self::NullBuffer, Self::NullBuffer) | (Self::NullImage, Self::NullImage) => true,
             (Self::UniformBytes(a), Self::UniformBytes(b)) => Arc::ptr_eq(a, b),
             (
-                Self::UniformBytesWithIndirectInstance {
+                Self::UniformBytesWithIndirect {
                     bytes: a,
                     offset: x,
+                    field: f,
                 },
-                Self::UniformBytesWithIndirectInstance {
+                Self::UniformBytesWithIndirect {
                     bytes: b,
                     offset: y,
+                    field: g,
                 },
-            ) => x == y && Arc::ptr_eq(a, b),
+            ) => x == y && f == g && Arc::ptr_eq(a, b),
             (Self::PointerTable(a), Self::PointerTable(b)) => Arc::ptr_eq(a, b),
             (
                 Self::Buffer {
@@ -128,13 +130,16 @@ impl Residency<'_> {
                             .image_view(view.native.handle)
                             .image_layout(vk::ImageLayout::GENERAL),
                     },
+                    HostBinding::NullImage => crate::cache::DescriptorEntry {
+                        image: vk::DescriptorImageInfo::default()
+                            .image_layout(vk::ImageLayout::GENERAL),
+                    },
                     HostBinding::Sampler(sampler) => crate::cache::DescriptorEntry {
                         image: vk::DescriptorImageInfo::default()
                             .sampler(sampler.handle)
                             .image_layout(vk::ImageLayout::GENERAL),
                     },
-                    HostBinding::UniformBytes(_)
-                    | HostBinding::UniformBytesWithIndirectInstance { .. } => {
+                    HostBinding::UniformBytes(_) | HostBinding::UniformBytesWithIndirect { .. } => {
                         crate::cache::DescriptorEntry {
                             buffer: Default::default(),
                         }
@@ -304,7 +309,7 @@ impl Residency<'_> {
     ) -> Result<(), VulkanError> {
         match binding {
             HostBinding::UniformBytes(bytes)
-            | HostBinding::UniformBytesWithIndirectInstance { bytes, .. } => {
+            | HostBinding::UniformBytesWithIndirect { bytes, .. } => {
                 if !matches!(
                     kind,
                     vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
@@ -315,14 +320,14 @@ impl Residency<'_> {
                         "invalid inline uniform binding",
                     ));
                 }
-                if let HostBinding::UniformBytesWithIndirectInstance { offset, .. } = binding
+                if let HostBinding::UniformBytesWithIndirect { offset, .. } = binding
                     && (!offset.is_multiple_of(4)
                         || bytes
                             .get(*offset..)
-                            .is_none_or(|tail| tail.len() < size_of::<u32>()))
+                            .is_none_or(|tail| tail.is_empty() || !tail.len().is_multiple_of(4)))
                 {
                     return Err(VulkanError::InvalidResource(
-                        "indirect instance field exceeds uniform binding",
+                        "invalid indirect uniform field extent",
                     ));
                 }
             }
@@ -338,6 +343,15 @@ impl Residency<'_> {
                 {
                     return Err(VulkanError::InvalidResource(
                         "null buffer descriptor is not supported for this binding",
+                    ));
+                }
+            }
+            HostBinding::NullImage => {
+                if kind != vk::DescriptorType::STORAGE_IMAGE
+                    || !self.runtime.device.profile().null_descriptor
+                {
+                    return Err(VulkanError::InvalidResource(
+                        "null storage image requires nullDescriptor",
                     ));
                 }
             }

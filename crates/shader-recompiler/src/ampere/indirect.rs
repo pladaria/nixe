@@ -158,7 +158,9 @@ fn writes_register(i: Instruction, pc: ProgramOffset, register: Register) -> Res
     }
     let uniform_words = match i.opcode() {
         0xc82 | 0x882 | 0x290 | 0x890 | 0x292 | 0x892 | 0x2a4 | 0x4a4 | 0x8a4 | 0x899 | 0x299
-        | 0x499 | 0x287 | 0x887 | 0x2bd | 0x2be | 0x2bf | 0x3c2 | 0x3c4 | 0x9c3 | 0x886 => 1,
+        | 0x499 | 0x287 | 0x887 | 0x2bd | 0x2be | 0x2bf | 0x3c2 | 0x3c4 | 0x9c3 | 0x886 | 0x883 => {
+            1
+        }
         0x2a5 => 2,
         0xab9 | 0xabb => {
             if i.bits(73, 3) == 5 {
@@ -167,7 +169,7 @@ fn writes_register(i: Instruction, pc: ProgramOffset, register: Register) -> Res
                 1
             }
         }
-        0x28c | 0x88c | 0x958 => 0,
+        0x28c | 0x88c | 0x89c | 0x958 => 0,
         _ => {
             // Classify recognized general instructions below as well: unknown
             // opcodes must never be silently crossed in any register namespace.
@@ -186,7 +188,9 @@ fn writes_register(i: Instruction, pc: ProgramOffset, register: Register) -> Res
             (i.bits(16, 8)..i.bits(16, 8) + uniform_words).contains(&register)
         }
         Register::UniformPredicate(register) => match i.opcode() {
-            0x28c | 0x88c | 0x290 | 0x890 => [i.bits(81, 3), i.bits(84, 3)].contains(&register),
+            0x28c | 0x88c | 0x290 | 0x890 | 0x89c => {
+                [i.bits(81, 3), i.bits(84, 3)].contains(&register)
+            }
             0x292 | 0x892 | 0x886 => i.bits(81, 3) == register,
             _ => false,
         },
@@ -269,17 +273,21 @@ fn definitions(
             "Native branch requires a 32-bit direct constant table",
         ));
     }
-    let (shift_pc, shift) = flow.definition(load_pc, register_file(load.bits(24, 8)))?;
-    if shift.opcode() != if uniform { 0x899 } else { 0x819 }
-        || shift.bits(32, 32) != 2
-        || shift.bits(64, 32) != if uniform { 0x0800063f } else { 0x6ff }
-    {
+    let (scale_pc, scale) = flow.definition(load_pc, register_file(load.bits(24, 8)))?;
+    let scale_mode = (scale.opcode(), scale.bits(32, 32), scale.bits(64, 32));
+    let word_offset = if uniform {
+        scale_mode == (0x899, 2, 0x0800_063f)
+    } else {
+        // SHF.L by two or IMAD with a scale of four and a zero addend.
+        matches!(scale_mode, (0x819, 2, 0x6ff) | (0x824, 4, 0x078e_00ff))
+    };
+    if !word_offset {
         return Err(unsupported(
             "Native branch-table index is not a word offset",
         ));
     }
-    let (limit_pc, limit) = flow.definition(shift_pc, register_file(shift.bits(24, 8)))?;
-    let mut definitions = vec![load_pc, shift_pc, limit_pc];
+    let (limit_pc, limit) = flow.definition(scale_pc, register_file(scale.bits(24, 8)))?;
+    let mut definitions = vec![load_pc, scale_pc, limit_pc];
     if uniform {
         // UISETP.LT.U32 + USEL computes min(index, bound). Prove the
         // predicate and value through every reaching path, including writes
@@ -386,22 +394,25 @@ mod tests {
         // Bound R1, scale it into R2, then load the branch displacement into R0.
         let bound = 0x7817 | (1 << 16) | (3u128 << 32) | (0x0380_0000u128 << 64);
         let shift = 0x7819 | (2 << 16) | (1 << 24) | (2u128 << 32) | (0x6ffu128 << 64);
+        let multiply = 0x7824 | (2 << 16) | (1 << 24) | (4u128 << 32) | (0x078e_00ffu128 << 64);
         let load = 0x7b82 | (2 << 24) | (0x800u128 << 64);
         let depbar = 0x791a | (0x8000u128 << 32);
         let branch = Instruction(0x7949 | (0xe0u128 << 82));
-        let code = [bound, shift, load, depbar, branch.0]
-            .into_iter()
-            .enumerate()
-            .map(|(index, word)| (ProgramOffset(index as u32 * 16), Instruction(word)))
-            .collect();
-        let calls = BTreeMap::new();
-        let flow =
-            Definitions::new(&code, &calls, &BTreeMap::new(), ProgramOffset(0), None).unwrap();
-        let (sources, _, max_index) = definitions(&flow, ProgramOffset(64), branch).unwrap();
-        assert_eq!(
-            sources,
-            [ProgramOffset(32), ProgramOffset(16), ProgramOffset(0)]
-        );
-        assert_eq!(max_index, 3);
+        for scale in [shift, multiply] {
+            let code = [bound, scale, load, depbar, branch.0]
+                .into_iter()
+                .enumerate()
+                .map(|(index, word)| (ProgramOffset(index as u32 * 16), Instruction(word)))
+                .collect();
+            let calls = BTreeMap::new();
+            let flow =
+                Definitions::new(&code, &calls, &BTreeMap::new(), ProgramOffset(0), None).unwrap();
+            let (sources, _, max_index) = definitions(&flow, ProgramOffset(64), branch).unwrap();
+            assert_eq!(
+                sources,
+                [ProgramOffset(32), ProgramOffset(16), ProgramOffset(0)]
+            );
+            assert_eq!(max_index, 3);
+        }
     }
 }

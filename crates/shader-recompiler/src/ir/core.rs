@@ -165,6 +165,7 @@ pub struct Program {
     pub info: ShaderInfo,
     pub stage: Stage,
     pub execution: ExecutionMetadata,
+    pub mesh: Option<Box<crate::environment::MeshShaderInfo>>,
 }
 
 impl Program {
@@ -176,6 +177,7 @@ impl Program {
             info: ShaderInfo::default(),
             stage,
             execution: ExecutionMetadata::default(),
+            mesh: None,
         }
     }
 }

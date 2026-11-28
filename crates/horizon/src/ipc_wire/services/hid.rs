@@ -46,6 +46,12 @@ enum HidCommand {
     FinalizeJcms,
     StartJcms,
     StopJcms,
+    InitializeNmouse,
+    InitializeNmouse2,
+    FinalizeNmouse,
+    SetNmousePointerRanges,
+    GetNmousePointerRanges,
+    SetMergedNmouseSourceTypes,
     SetTouchScreenOutputRanges,
     SetMouseLibraryVersion,
 }
@@ -97,6 +103,12 @@ impl HidCommand {
             3111 => Some(Self::FinalizeJcms),
             3112 => Some(Self::StartJcms),
             3113 => Some(Self::StopJcms),
+            3130 => Some(Self::InitializeNmouse),
+            3131 => Some(Self::FinalizeNmouse),
+            3132 => Some(Self::SetNmousePointerRanges),
+            3133 => Some(Self::GetNmousePointerRanges),
+            3138 => Some(Self::SetMergedNmouseSourceTypes),
+            3139 => Some(Self::InitializeNmouse2),
             1004 => Some(Self::SetTouchScreenOutputRanges),
             3150 => Some(Self::SetMouseLibraryVersion),
             _ => None,
@@ -130,6 +142,107 @@ pub(in crate::ipc_wire) async fn dispatch_hid(
     };
 
     match command {
+        HidCommand::InitializeNmouse | HidCommand::InitializeNmouse2 => {
+            // https://switchbrew.org/wiki/HID_services#InitializeNmouse2
+            if process.cpu().platform() != nixe_cpu::platform::TargetPlatform::Switch2 {
+                return unsupported_service_command("hid", request.command_id);
+            }
+            let with_mode = command == HidCommand::InitializeNmouse2;
+            let size_offset = if with_mode { 24 } else { 16 };
+            if hipc.pid.is_none()
+                || hipc.copy_handles.len() != 1
+                || !hipc.move_handles.is_empty()
+                || !hipc.send_statics.is_empty()
+                || !hipc.send_buffers.is_empty()
+                || !hipc.receive_buffers.is_empty()
+                || !hipc.exchange_buffers.is_empty()
+                || hipc.receive_statics != ReceiveStatics::None
+                || !request.has_payload_size(size_offset + 8)
+            {
+                return cmif_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+            }
+            let Some(memory) = process.copy_handle::<TransferMemoryObject>(0) else {
+                return cmif_error(request.token, HorizonIpcResult::SF_PRECONDITION_VIOLATION);
+            };
+            let width = request_u32(request.data, 4).unwrap() as i32;
+            let height = request_u32(request.data, 8).unwrap() as i32;
+            if width <= 0
+                || height <= 0
+                || memory.size() < crate::hid::NMOUSE_MEMORY_SIZE
+                || request_u64(request.data, size_offset) != Some(memory.size())
+                || memory.permissions() != nixe_memory::MemoryPermissions::READ
+            {
+                return cmif_error(request.token, HorizonIpcResult::SF_PRECONDITION_VIOLATION);
+            }
+            hid_system
+                .initialize_nmouse(memory.clone(), width, height)
+                .await
+                .map_err(|fault| IpcWireError::GuestAccess {
+                    address: memory.address(),
+                    bytes: crate::hid::NMOUSE_MEMORY_SIZE,
+                    fault,
+                })?;
+            semantic_success(request.token, false, &[], &[], &[], None)
+        }
+        HidCommand::FinalizeNmouse
+        | HidCommand::SetNmousePointerRanges
+        | HidCommand::GetNmousePointerRanges
+        | HidCommand::SetMergedNmouseSourceTypes => {
+            // https://switchbrew.org/wiki/HID_services#FinalizeNmouse
+            if process.cpu().platform() != nixe_cpu::platform::TargetPlatform::Switch2 {
+                return unsupported_service_command("hid", request.command_id);
+            }
+            let payload_size = match command {
+                HidCommand::SetNmousePointerRanges | HidCommand::SetMergedNmouseSourceTypes => 16,
+                _ => 8,
+            };
+            if hipc.pid.is_none()
+                || has_ipc_descriptors_other_than_pid(hipc)
+                || !request.has_payload_size(payload_size)
+            {
+                return cmif_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+            }
+            match command {
+                HidCommand::FinalizeNmouse => hid_system.finalize_nmouse(),
+                HidCommand::SetNmousePointerRanges => {
+                    let width = request_u32(request.data, 0).unwrap() as i32;
+                    let height = request_u32(request.data, 4).unwrap() as i32;
+                    if width <= 0
+                        || height <= 0
+                        || !hid_system.set_nmouse_pointer_ranges(width, height)
+                    {
+                        return cmif_error(
+                            request.token,
+                            HorizonIpcResult::SF_PRECONDITION_VIOLATION,
+                        );
+                    }
+                }
+                HidCommand::GetNmousePointerRanges => {
+                    let Some((width, height)) = hid_system.nmouse_pointer_ranges() else {
+                        return cmif_error(
+                            request.token,
+                            HorizonIpcResult::SF_PRECONDITION_VIOLATION,
+                        );
+                    };
+                    let mut output = [0; 8];
+                    output[..4].copy_from_slice(&width.to_le_bytes());
+                    output[4..].copy_from_slice(&height.to_le_bytes());
+                    return semantic_success(request.token, false, &output, &[], &[], None);
+                }
+                HidCommand::SetMergedNmouseSourceTypes => {
+                    // @SIMPLIFICATION: the merged pointer has no mouse sources.
+                    // Changing the source mask leaves its sample FIFO empty.
+                    if hid_system.nmouse_pointer_ranges().is_none() {
+                        return cmif_error(
+                            request.token,
+                            HorizonIpcResult::SF_PRECONDITION_VIOLATION,
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+            semantic_success(request.token, false, &[], &[], &[], None)
+        }
         HidCommand::SetMouseLibraryVersion => {
             // https://switchbrew.org/wiki/HID_services#SetMouseLibraryVersion
             if !request.has_payload_size(8)

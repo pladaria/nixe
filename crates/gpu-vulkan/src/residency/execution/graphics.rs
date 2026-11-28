@@ -11,6 +11,7 @@ pub(crate) struct HostDrawState<'a> {
     pub parameter_owner: Option<u64>,
     pub geometry_owner: Option<crate::queue::GeometryOwner>,
     pub predicate: Option<&'a Arc<crate::memory::AllocatedBuffer>>,
+    pub quad_topology: Option<u32>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VertexBuffer {
@@ -49,9 +50,13 @@ pub enum Draw {
         vertex_offset: i32,
         first_instance: u32,
     },
+    Mesh {
+        groups: u32,
+    },
     Indirect {
         buffer: BufferId,
         offset: u64,
+        count_buffer: Option<(BufferId, u64)>,
         count: u32,
         stride: u32,
         indexed: bool,
@@ -69,6 +74,7 @@ impl Draw {
                 indices, instances, ..
             } => indices == 0 || instances == 0,
             Self::Indirect { count, .. } => count == 0,
+            Self::Mesh { groups } => groups == 0,
         }
     }
 }
@@ -828,6 +834,7 @@ impl Residency<'_> {
             parameter_owner,
             geometry_owner,
             predicate,
+            quad_topology,
         }: HostDrawState<'_>,
     ) -> Result<WorkTicket, VulkanError> {
         // Host utilities accept independently constructed pipeline/framebuffer
@@ -858,28 +865,44 @@ impl Residency<'_> {
                 .constructing
                 .push(Resource::Buffer(index.buffer));
         }
-        self.runtime
-            .constructing
-            .extend(std::iter::once(&draw).filter_map(|draw| match draw {
-                Draw::Indirect { buffer, .. } => Some(Resource::Buffer(*buffer)),
-                _ => None,
-            }));
+        if let Draw::Indirect {
+            buffer,
+            count_buffer,
+            ..
+        } = draw
+        {
+            self.runtime.constructing.push(Resource::Buffer(buffer));
+            if let Some((count, _)) = count_buffer {
+                self.runtime.constructing.push(Resource::Buffer(count));
+            }
+        }
         let result = (|| {
+            let (draw, native_index) = if let Some(topology) = quad_topology {
+                self.assemble_quads(topology, draw, None)?
+            } else {
+                (draw, None)
+            };
             if !draw.is_empty() {
                 let enabled = parameters
                     .state
                     .vertex_bindings
                     .iter()
                     .fold(0u32, |mask, binding| mask | (1 << binding.binding));
-                self.bind_host_geometry_buffers(geometry_owner, enabled, draw, None, |binding| {
-                    parameters
-                        .state
-                        .vertex_bindings
-                        .iter()
-                        .find(|v| v.binding == binding)
-                        .expect("enabled host vertex input")
-                        .stride
-                })?;
+                self.bind_host_geometry_buffers(
+                    geometry_owner,
+                    enabled,
+                    draw,
+                    native_index.as_ref(),
+                    |binding| {
+                        parameters
+                            .state
+                            .vertex_bindings
+                            .iter()
+                            .find(|v| v.binding == binding)
+                            .expect("enabled host vertex input")
+                            .stride
+                    },
+                )?;
             }
             let mut descriptors = if draw.is_empty() {
                 DescriptorQueue {
@@ -888,7 +911,7 @@ impl Residency<'_> {
                     update: None,
                 }
             } else {
-                let descriptors = self.stream_graphics(program, Some(draw))?;
+                let descriptors = self.stream_uniforms(program, UniformSource::Draw(draw))?;
                 self.host_program_access(program, images_prepared)?;
                 descriptors
             };
@@ -1019,15 +1042,19 @@ impl Residency<'_> {
             if let Draw::Indirect {
                 buffer,
                 offset,
+                count_buffer,
                 count,
                 stride,
                 indexed,
             } = draw
             {
                 let element = if indexed { 20 } else { 16 };
-                if count > self.runtime.device.profile().limits.max_draw_indirect_count
-                    || count > 1 && self.runtime.device.profile().core.multi_draw_indirect == 0
-                    || count > 1 && (stride < element || !stride.is_multiple_of(4))
+                let profile = self.runtime.device.profile();
+                if count > profile.limits.max_draw_indirect_count
+                    || count > 1 && profile.core.multi_draw_indirect == 0
+                    || (count > 1 || count_buffer.is_some())
+                        && (stride < element || !stride.is_multiple_of(4))
+                    || count_buffer.is_some() && !profile.draw_indirect_count
                 {
                     return Err(VulkanError::InvalidResource(
                         "indirect draw count/stride exceeds enabled native multiDrawIndirect contract",
@@ -1047,11 +1074,18 @@ impl Residency<'_> {
                         "indirect draws require drawIndirectFirstInstance",
                     ));
                 }
-                Some(self.indirect_buffer(
+                let args = self.indirect_buffer(
                     buffer,
                     offset,
                     u64::from(count - 1) * u64::from(stride) + u64::from(element),
-                )?)
+                )?;
+                let count_args = count_buffer
+                    .map(|(buffer, offset)| {
+                        self.indirect_buffer(buffer, offset, 4)
+                            .map(|buffer| (buffer, offset))
+                    })
+                    .transpose()?;
+                Some((args, count_args))
             } else {
                 None
             }
@@ -1134,6 +1168,7 @@ impl Residency<'_> {
                                         indices, instances, ..
                                     } => (1, indices, instances),
                                     Draw::Indirect { count, .. } => (2, count, 0),
+                                    Draw::Mesh { groups } => (3, groups, 1),
                                 };
                                 nixe_gpu::trace::event(
                                     "gpu_draw_sample",
@@ -1170,6 +1205,7 @@ impl Residency<'_> {
                                     vertex_offset,
                                     first_instance,
                                 ),
+                                Draw::Mesh { groups } => raw.cmd_draw_mesh_tasks(groups),
                                 Draw::Indirect {
                                     offset,
                                     count,
@@ -1177,20 +1213,19 @@ impl Residency<'_> {
                                     indexed,
                                     ..
                                 } => {
-                                    if indexed {
-                                        raw.cmd_draw_indexed_indirect(
-                                            indirect.unwrap(),
-                                            offset,
+                                    let (args, count_args) = indirect.unwrap();
+                                    if let Some(count_args) = count_args {
+                                        raw.cmd_draw_indirect_count(
+                                            (args, offset),
+                                            count_args,
                                             count,
                                             stride,
+                                            indexed,
                                         );
+                                    } else if indexed {
+                                        raw.cmd_draw_indexed_indirect(args, offset, count, stride);
                                     } else {
-                                        raw.cmd_draw_indirect(
-                                            indirect.unwrap(),
-                                            offset,
-                                            count,
-                                            stride,
-                                        );
+                                        raw.cmd_draw_indirect(args, offset, count, stride);
                                     }
                                 }
                             }
