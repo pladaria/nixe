@@ -15,13 +15,15 @@ use std::{
 };
 
 const STRIP_ROWS: u32 = 64;
-const SYNC_BATCH_BYTES: u64 = 8 << 20;
+const BATCH_OUTPUT_BYTES: u64 = 8 << 20;
+const IN_FLIGHT_BYTES: u64 = 32 << 20;
 
 #[derive(Default)]
 pub(super) struct AstcTranscode {
     compiler: Option<Arc<PipelineCompiler>>,
     pipeline: Option<NativePipeline>,
     scratch: Capture,
+    uploads: super::budget::UploadBudget,
 }
 
 #[derive(Default)]
@@ -94,29 +96,42 @@ impl Residency<'_> {
         let started = Instant::now();
         let regions = self.astc_regions(id);
         let region_count = regions.len();
-        let mut pending_bytes = 0;
+        let mut input_bytes = 0;
+        let mut output_bytes = 0;
         let mut total_bytes = 0;
         let mut batches = 0;
         let mut wait = Duration::ZERO;
         for (index, region) in regions.into_iter().enumerate() {
-            let bytes = self.transcode_astc_region(id, region)?;
-            pending_bytes += bytes;
-            total_bytes += bytes;
-            if pending_bytes >= SYNC_BATCH_BYTES || index + 1 == region_count {
-                // Bound staging usage on large imports and complete the entire
-                // texture before its resident representation can be used.
-                let waiting = Instant::now();
+            let (source, encoded) = self.transcode_astc_region(id, region)?;
+            input_bytes += source;
+            output_bytes += encoded;
+            total_bytes += encoded;
+            if output_bytes >= BATCH_OUTPUT_BYTES || index + 1 == region_count {
+                // Copies and later uses are ordered on the native graphics queue.
+                // https://github.com/zortos293/Lichii/blob/d17f0eee/src/video_core/renderer_vulkan/vk_compute_pass.cpp#L819-L827
                 let work = self.flush()?;
-                self.runtime.device.wait_for_work(work, Duration::MAX)?;
-                wait += waiting.elapsed();
+                let elapsed = self.runtime.astc.uploads.submitted(
+                    &mut self.runtime.device,
+                    work,
+                    input_bytes + output_bytes,
+                    IN_FLIGHT_BYTES,
+                )?;
+                nixe_gpu::trace::event(
+                    "nvn_astc_upload_batch",
+                    output_bytes,
+                    elapsed.as_nanos() as u64,
+                    input_bytes,
+                );
+                wait += elapsed;
                 batches += 1;
-                pending_bytes = 0;
+                input_bytes = 0;
+                output_bytes = 0;
             }
         }
         let entry = &mut self.texture_cache.images[id];
         entry.synchronized = true;
         log::debug!(
-            "ASTC conversion complete: image={} mips={} format={:?} bytes={} regions={} batches={} elapsed_ms={:.2} wait_ms={:.2}",
+            "ASTC conversion submitted: image={} mips={} format={:?} bytes={} regions={} batches={} elapsed_ms={:.2} budget_wait_ms={:.2}",
             id.value(),
             entry.description.mip_levels,
             entry.description.format,
@@ -157,7 +172,11 @@ impl Residency<'_> {
         regions
     }
 
-    fn transcode_astc_region(&mut self, id: ImageId, region: Region) -> Result<u64, VulkanError> {
+    fn transcode_astc_region(
+        &mut self,
+        id: ImageId,
+        region: Region,
+    ) -> Result<(u64, u64), VulkanError> {
         let entry = self.texture_cache.get(id);
         let decoded = entry.decoded.as_ref().unwrap();
         let source = decoded.planes[region.plane];
@@ -211,7 +230,8 @@ impl Residency<'_> {
                 u32::from(srgb),
                 u32::from(bc1),
             ];
-            self.encode_astc_blocks(id, plane, region.rect, push, &scratch.packed)
+            let output = self.encode_astc_blocks(id, plane, region.rect, push, &scratch.packed)?;
+            Ok((scratch.packed.len() as u64, output))
         })();
         self.runtime.astc.scratch = scratch;
         result
