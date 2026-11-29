@@ -333,6 +333,8 @@ impl TextureCache {
             texture_download::PendingDownload::Image(image) if *image == id)
         });
         let entry = self.images.erase(id);
+        self.physical_retirement
+            .remove(id, &entry.contents.geometry);
         let views = view_ids
             .iter()
             .map(|&id| self.views.erase(id).native)

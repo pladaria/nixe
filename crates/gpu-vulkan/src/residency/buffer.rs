@@ -425,6 +425,9 @@ impl Residency<'_> {
             usage,
             used: sync::UsageTracker::new(bytes),
         });
+        self.buffer_cache
+            .physical_retirement
+            .register(id, &geometry);
         self.runtime.statistics.buffer_allocations += 1;
         self.touch(Resource::Buffer(id));
         Ok(id)

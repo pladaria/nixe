@@ -266,6 +266,9 @@ impl Residency<'_> {
             initialized: false,
             decoded,
         });
+        self.texture_cache
+            .physical_retirement
+            .register(id, &geometry);
         self.texture_cache.register_image_mappings(id);
         // Keep existing image representations and their independent write history.
         // Registering an array must not replace a previously resident layer.

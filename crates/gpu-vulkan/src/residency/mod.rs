@@ -631,6 +631,9 @@ impl Residency<'_> {
                     self.buffer_cache.cpu_read_ranges.subtract(address, bytes);
                 }
                 let entry = self.buffer_cache.buffers.erase(id);
+                self.buffer_cache
+                    .physical_retirement
+                    .remove(id, &entry.contents.geometry);
                 if let Some(address) = entry.device_address {
                     self.buffer_cache
                         .buffer_index
@@ -661,9 +664,11 @@ impl Residency<'_> {
         extents: &[nixe_memory::Extent],
     ) -> Result<(), VulkanError> {
         self.check_machine(machine)?;
+        #[cfg(feature = "execution-trace")]
+        let started = nixe_gpu::trace::active().then(std::time::Instant::now);
         self.realize_clears_overlapping(extents.iter().copied())?;
-        // Allocation retirement is cold. Accepted downloads retain their own
-        // input pins; cached entries keep weak mappings and can now be deleted.
+        // Accepted downloads retain their own pins. Retire the cached slots
+        // whose physical footprints actually intersect the retired spans.
         let overlaps = |contents: &Contents| {
             contents.geometry.iter().any(|geometry| {
                 geometry.mapping().spans().iter().any(|span| {
@@ -675,19 +680,35 @@ impl Residency<'_> {
                 })
             })
         };
-        let mut retired = Vec::new();
-        for (id, entry) in self.buffer_cache.buffers.iter() {
-            if overlaps(&entry.contents) {
+        let buffers = self.buffer_cache.physical_retirement.candidates(allocation);
+        let images = self
+            .texture_cache
+            .physical_retirement
+            .candidates(allocation);
+        let mut retired = smallvec::SmallVec::<[Resource; 8]>::new();
+        for &id in buffers {
+            if overlaps(&self.buffer_cache.get(id).contents) {
                 retired.push(Resource::Buffer(id));
             }
         }
-        for (id, entry) in self.texture_cache.images.iter() {
-            if overlaps(&entry.contents) {
+        for &id in images {
+            if overlaps(&self.texture_cache.get(id).contents) {
                 retired.push(Resource::Image(id));
             }
         }
+        #[cfg(feature = "execution-trace")]
+        let (candidates, removed) = (buffers.len() + images.len(), retired.len());
         for resource in retired {
             self.retire_entry(resource)?;
+        }
+        #[cfg(feature = "execution-trace")]
+        if let Some(started) = started {
+            nixe_gpu::trace::event(
+                "nvn_physical_retire",
+                candidates as u64,
+                removed as u64,
+                started.elapsed().as_nanos() as u64,
+            );
         }
         Ok(())
     }
