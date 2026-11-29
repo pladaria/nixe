@@ -146,7 +146,7 @@ impl NativeGpuExecution {
         queue: u64,
         commands: &mut nixe_nvn::Submission,
         cursor: &mut nixe_nvn::SubmissionCursor,
-    ) -> Result<Option<nixe_nvn::event::EventWait>, BackendRuntimeError> {
+    ) -> Result<scheduler::Replay, BackendRuntimeError> {
         if !self.state.nvn.initialized {
             self.create_channel(u64::MAX, 32, 5, 18);
             self.state.nvn.initialized = true;
@@ -227,16 +227,37 @@ impl NativeGpuExecution {
                     if n.residency.has_recorded_work() {
                         n.flush()?;
                     }
-                    return Ok(Some(wait));
+                    return Ok(scheduler::Replay::Paused(Some(wait)));
                 }
                 continue;
             }
-            n.issue_nvn(queue, op, &mut selections)?;
+            let can_resume = if let Operation::SignalEvent {
+                address,
+                mode,
+                value,
+                location,
+                flags,
+            } = op
+            {
+                n.signal_nvn_event(address, mode, value, location, flags)
+                    .map_err(runtime)?
+            } else {
+                n.issue_nvn(queue, op, &mut selections)?;
+                false
+            };
             let device = n.residency.device_mut();
             if device.submission.nvn_prefix_full(&device.dispatch) {
                 n.flush()?;
             } else {
                 n.submit_nvn_prefix_at_pass_end()?;
+            }
+            if can_resume {
+                // The native queue already orders the signal before the consumer.
+                // Let that queue resume before recording the producer's suffix.
+                // https://github.com/seedds/nxnative/blob/a366365/dm/gfx/nvn/nvn_queue.inc#L138-L146
+                nixe_gpu::trace::event("nvn_event_replay_yield", queue, 0, 0);
+                n.state.nvn.queues.insert(queue, (state, selections));
+                return Ok(scheduler::Replay::Paused(None));
             }
         }
         if order != 0 {
@@ -245,7 +266,7 @@ impl NativeGpuExecution {
         n.state.nvn.queues.insert(queue, (state, selections));
         let device = n.residency.device_mut();
         device.submission.finish_nvn_list(&device.dispatch);
-        Ok(None)
+        Ok(scheduler::Replay::Done)
     }
 }
 impl NativeExecution<'_> {
@@ -270,18 +291,10 @@ impl NativeExecution<'_> {
         selections: &mut selections::Queue,
     ) -> Result<(), BackendRuntimeError> {
         match op {
-            Operation::FenceSync(_) | Operation::WaitEvent { .. } => {
+            Operation::FenceSync(_)
+            | Operation::WaitEvent { .. }
+            | Operation::SignalEvent { .. } => {
                 unreachable!("sync records are issued by the queue owner")
-            }
-            Operation::SignalEvent {
-                address,
-                mode,
-                value,
-                location,
-                flags,
-            } => {
-                self.signal_nvn_event(address, mode, value, location, flags)
-                    .map_err(runtime)?;
             }
             Operation::ClearImage {
                 texture,

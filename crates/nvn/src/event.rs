@@ -179,12 +179,20 @@ impl EventSignals {
         true
     }
 
-    pub fn record(&self, word: &EventWord, signal: Signal, value: u32) -> u64 {
+    pub fn record(&self, word: &EventWord, signal: Signal, value: u32) -> (u64, bool) {
         let mut words = self.0.lock().unwrap();
         let state = words.entry(word.physical.get()).or_default();
         let serial = state.pending.map_or(state.completed, |(serial, _)| serial) + 1;
-        state.pending = Some((serial, matches!(signal, Signal::Write).then_some(value)));
-        serial
+        let next = matches!(signal, Signal::Write).then_some(value);
+        state.pending = Some((serial, next));
+        let can_resume = next.is_some_and(|value| {
+            state
+                .waiting
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|latch| latch.predicate.matches(value))
+        });
+        (serial, can_resume)
     }
 
     pub fn publish(&self, word: EventWord, signal: Signal, payload: u32, serial: Option<u64>) {
@@ -240,4 +248,39 @@ pub fn signal(c: &Call) -> Result<u64> {
         .events
         .publish(word, signal, c.args[2] as u32, None);
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nixe_memory::{Machine, PAGE_SIZE};
+
+    #[test]
+    fn a_matching_gpu_write_can_resume_replay_before_cpu_publication() {
+        let machine = Machine::new(PAGE_SIZE).unwrap();
+        let allocation = machine
+            .account(PAGE_SIZE)
+            .unwrap()
+            .allocate(PAGE_SIZE)
+            .unwrap();
+        let input = AllocationRange::new(allocation.pin(), 0, PAGE_SIZE).unwrap();
+        let device = DeviceMemory::new(machine, 32);
+        let address = 0x10000;
+        let _map = device.map(address, Arc::from([input]), true).unwrap();
+        let word = || EventWord::capture(&device, address).unwrap();
+
+        let events = EventSignals::default();
+        let wait = events.wait(word(), 1, 3).unwrap().unwrap();
+        let (_, can_resume) = events.record(&word(), Signal::Write, 2);
+        assert!(!can_resume);
+        let (_, can_resume) = events.record(&word(), Signal::Add, 1);
+        assert!(!can_resume);
+        let (serial, can_resume) = events.record(&word(), Signal::Write, 3);
+        assert!(can_resume);
+        assert!(events.ready(&wait));
+        assert_eq!(word().load(), 0);
+
+        events.publish(word(), Signal::Write, 3, Some(serial));
+        assert_eq!(word().load(), 3);
+    }
 }
