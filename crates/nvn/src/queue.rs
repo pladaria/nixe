@@ -55,15 +55,30 @@ pub enum PendingWait {
     Acquire(Duration),
     Fence(Arc<Fence>, u64),
     QueueFinish(Arc<Fence>),
+    PoolDrain(Arc<Fence>, crate::pool::Update, [u64; 8]),
 }
 
 impl PendingWait {
-    pub fn complete(self, timed_out: bool) -> Result<u64> {
+    pub fn complete(
+        self,
+        timed_out: bool,
+        session: &Session,
+        memory: &AddressSpace,
+    ) -> Result<u64> {
         match self {
             Self::Acquire(_) => Ok(0),
             Self::Fence(_, _) if timed_out => Ok(2),
             Self::Fence(f, _) => f.completion().map(|()| 1),
             Self::QueueFinish(f) => f.completion().map(|()| 0),
+            Self::PoolDrain(f, update, args) => {
+                f.completion()?;
+                update.finish(&Call {
+                    session,
+                    memory,
+                    args,
+                    pending: Default::default(),
+                })
+            }
         }
     }
 }
@@ -356,7 +371,7 @@ mod tests {
         fn submit(&self, _: u64, _: Submission) -> Result<()> {
             unreachable!()
         }
-        fn drain(&self) -> Result<()> {
+        fn drain(&self) -> Result<Option<Arc<Fence>>> {
             unreachable!()
         }
         fn finalize_queue(&self, _: u64) -> Result<()> {
@@ -421,7 +436,10 @@ mod tests {
                 assert!(receipt.result().is_none());
                 assert!(session.queues.lock().unwrap().syncs.is_empty());
                 receipt.signal(result.clone());
-                assert_eq!(pending.complete(false), result.map(|()| 0));
+                assert_eq!(
+                    pending.complete(false, &session, &space),
+                    result.map(|()| 0)
+                );
             }
         }
     }

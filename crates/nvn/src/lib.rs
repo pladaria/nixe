@@ -49,7 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub type Result<T> = std::result::Result<T, Box<str>>;
 pub trait Backend: Send + Sync {
     fn submit(&self, queue: u64, commands: Submission) -> Result<()>;
-    fn drain(&self) -> Result<()>;
+    /// Wait for earlier lists to resolve their resources, returning a receipt if pending.
+    fn drain(&self) -> Result<Option<Arc<Fence>>>;
     fn finalize_queue(&self, queue: u64) -> Result<()>;
     fn acquire_fence(&self, fence: Arc<Fence>) -> Result<()>;
     fn fence(&self, queue: u64, fence: Arc<Fence>, flush_for_cpu: bool) -> Result<()>;

@@ -153,6 +153,7 @@ pub(crate) enum Svc {
 }
 
 pub(crate) fn wait_on_guest(
+    hooks: &NvnHooks,
     context: &mut crate::ExceptionDispatchContext<'_>,
     pending: nixe_nvn::PendingWait,
 ) -> Result<(), Box<str>> {
@@ -164,7 +165,9 @@ pub(crate) fn wait_on_guest(
         PendingWait::Fence(f, ns) => f
             .event(scheduler)
             .map(|event| (Some(event), (*ns != u64::MAX).then_some(*ns))),
-        PendingWait::QueueFinish(f) => f.event(scheduler).map(|event| (Some(event), None)),
+        PendingWait::QueueFinish(f) | PendingWait::PoolDrain(f, ..) => {
+            f.event(scheduler).map(|event| (Some(event), None))
+        }
     };
     let expired = if let Some((event, timeout)) = wait {
         let start = scheduler
@@ -183,7 +186,8 @@ pub(crate) fn wait_on_guest(
     } else {
         false // The GPU receipt resolved before its event was needed.
     };
-    let value = pending.complete(expired)?;
+    let session = &hooks.hle.as_ref().expect("NVN HLE wait").session;
+    let value = pending.complete(expired, session, context.process().memory().space())?;
     context.thread_mut().state_mut().write_x(
         A64Register::General(A64GeneralRegister::new(0).unwrap()),
         value,

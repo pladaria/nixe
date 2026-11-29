@@ -98,8 +98,10 @@ struct Request {
 }
 
 pub fn map_virtual(c: &Call) -> Result<u64> {
-    // Previously submitted lists must resolve their GPU addresses before unmapping.
-    c.session.graphics()?.backend.drain()?;
+    Update::MapVirtual.begin(c)
+}
+
+fn map_virtual_after_drain(c: &Call) -> Result<u64> {
     let dest: Pool = c.read(c.args[0])?;
     let device = c.session.graphics()?.heap.device();
     let mut mappings = c.session.pools.lock().unwrap();
@@ -276,8 +278,36 @@ pub(crate) fn slot(c: &Call, pointer: u64, index: u32) -> Result<u64> {
     pool.slot(index)
 }
 pub fn finalize(c: &Call) -> Result<u64> {
-    // Previously submitted lists must resolve their GPU addresses before unmapping.
-    c.session.graphics()?.backend.drain()?;
+    Update::Finalize.begin(c)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Update {
+    MapVirtual,
+    Finalize,
+}
+
+impl Update {
+    fn begin(self, c: &Call) -> Result<u64> {
+        // Previously submitted lists must resolve their GPU addresses before unmapping.
+        if let Some(fence) = c.session.graphics()?.backend.drain()? {
+            c.pending
+                .set(Some(PendingWait::PoolDrain(fence, self, c.args)));
+            Ok(0)
+        } else {
+            self.finish(c)
+        }
+    }
+
+    pub(crate) fn finish(self, c: &Call) -> Result<u64> {
+        match self {
+            Self::MapVirtual => map_virtual_after_drain(c),
+            Self::Finalize => finalize_after_drain(c),
+        }
+    }
+}
+
+fn finalize_after_drain(c: &Call) -> Result<u64> {
     let mut mappings = c.session.pools.lock().unwrap();
     mappings.bounds = None;
     mappings.objects.remove(&c.args[0]);
@@ -305,7 +335,7 @@ pub(crate) fn surface_handle(c: &Call, object: u64) -> Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::PoolBounds;
+    use super::*;
 
     #[test]
     fn unsized_pointer_stops_at_pool_end_or_sparse_hole() {
@@ -316,5 +346,25 @@ mod tests {
         assert_eq!(pools.remaining(200), Some(100));
         assert_eq!(pools.remaining(300), None);
         assert_eq!(pools.remaining(425), Some(25));
+    }
+
+    #[test]
+    fn failed_drain_preserves_pool_mappings() {
+        let machine = nixe_memory::Machine::new(nixe_memory::PAGE_SIZE * 2).unwrap();
+        let space = AddressSpace::new(machine, nixe_memory::AddressWidth::Bits32).unwrap();
+        let session = Session::for_platform(TargetPlatform::Switch2);
+        session.pools.lock().unwrap().snapshot();
+
+        let complete = |result| {
+            let fence = Arc::new(Fence::default());
+            fence.signal(result);
+            PendingWait::PoolDrain(fence, Update::Finalize, [0; 8])
+                .complete(false, &session, &space)
+        };
+        assert!(complete(Err("GPU owner stopped".into())).is_err());
+        assert!(session.pools.lock().unwrap().bounds.is_some());
+
+        assert_eq!(complete(Ok(())), Ok(0));
+        assert!(session.pools.lock().unwrap().bounds.is_none());
     }
 }

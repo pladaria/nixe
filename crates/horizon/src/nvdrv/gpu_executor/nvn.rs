@@ -41,7 +41,7 @@ impl Client {
             GpuSubmissionAdmission::Ready(permit) => Some(permit),
             GpuSubmissionAdmission::Pending(_) => None,
         };
-        let wait = permit.is_none() || matches!(work, Work::Drain);
+        let wait = permit.is_none() || matches!(work, Work::Drain(None));
         let (reply, done) = if wait {
             let (tx, rx) = mpsc::sync_channel(1);
             (Some(tx), Some(rx))
@@ -72,8 +72,9 @@ impl nixe_nvn::Backend for Client {
     fn submit(&self, queue: u64, ops: Submission) -> nixe_nvn::Result<()> {
         self.execute(Work::Submit(queue, ops))
     }
-    fn drain(&self) -> nixe_nvn::Result<()> {
-        self.execute(Work::Drain)
+    fn drain(&self) -> nixe_nvn::Result<Option<Arc<Fence>>> {
+        self.execute(Work::Drain(None))?;
+        Ok(None)
     }
     fn finalize_queue(&self, queue: u64) -> nixe_nvn::Result<()> {
         self.execute(Work::FinalizeQueue(queue))

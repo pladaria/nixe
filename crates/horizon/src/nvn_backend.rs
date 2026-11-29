@@ -6,7 +6,7 @@ use std::sync::{Arc, mpsc};
 pub(crate) enum Work {
     Submit(u64, Submission),
     Flush(u64),
-    Drain,
+    Drain(Option<nixe_gpu::FenceAction>),
     FinalizeQueue(u64),
     Fence(u64, nixe_gpu::FenceAction, bool),
     AcquireFence(nixe_gpu::FenceAction),
@@ -29,7 +29,15 @@ impl Work {
         reply: Option<mpsc::SyncSender<nixe_nvn::Result<()>>>,
     ) -> Result<(), BackendRuntimeError> {
         let result = match self {
-            Self::Drain => {
+            Self::Drain(Some(action)) => {
+                backend.nvn_drain(Box::new(move || {
+                    let _ = action(Ok(()));
+                }));
+                // Backpressure only waits for the owner to accept the drain.
+                // An earlier parked list can need work from another guest thread.
+                Ok(())
+            }
+            Self::Drain(None) => {
                 if let Some(reply) = reply {
                     backend.nvn_drain(Box::new(move || {
                         let _ = reply.send(Ok(()));

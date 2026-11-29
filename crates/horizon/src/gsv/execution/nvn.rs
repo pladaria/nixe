@@ -31,7 +31,7 @@ impl Request {
                 bytes,
                 budget: budget.clone(),
             });
-        let (reply, done) = if permit.is_none() || matches!(work, Work::Drain) {
+        let (reply, done) = if permit.is_none() {
             let (sender, receiver) = mpsc::sync_channel(1);
             (Some(sender), Some(receiver))
         } else {
@@ -83,8 +83,10 @@ impl Backend for Client {
     fn submit(&self, queue: u64, commands: Submission) -> Result<()> {
         self.execute(Work::Submit(queue, commands))
     }
-    fn drain(&self) -> Result<()> {
-        self.execute(Work::Drain)
+    fn drain(&self) -> Result<Option<Arc<Fence>>> {
+        let fence = Arc::new(Fence::default());
+        self.execute(Work::Drain(Some(nvn_fence_action(fence.clone()))))?;
+        Ok(Some(fence))
     }
     fn finalize_queue(&self, queue: u64) -> Result<()> {
         self.execute(Work::FinalizeQueue(queue))

@@ -406,7 +406,7 @@ pub(crate) fn run_guest<D: ExceptionDispatcher>(
                                     thread_context,
                                     generation,
                                 );
-                                wait_on_guest(&mut context, wait)?;
+                                wait_on_guest(hooks, &mut context, wait)?;
                                 Ok(true)
                             }
                         });
