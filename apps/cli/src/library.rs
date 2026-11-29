@@ -175,6 +175,14 @@ impl Library {
             .iter()
             .position(|title| title.identifier.matches(candidate))
             .or_else(|| self.titles.iter().position(|title| title.name == candidate))
+            .or_else(|| {
+                // Titles publish their NACP name verbatim, which is often fully
+                // upper case; accept user-typed names in any capitalization.
+                let candidate = candidate.to_lowercase();
+                self.titles
+                    .iter()
+                    .position(|title| title.name.to_lowercase() == candidate)
+            })
     }
 }
 
@@ -446,7 +454,48 @@ mod tests {
                 .to_string(),
             "nro:SECOND"
         );
-        assert!(library.find("friendly name").is_none());
+        assert!(library.find("friendly name").is_some());
+        assert!(library.find("unknown title").is_none());
+    }
+
+    #[test]
+    fn finds_titles_by_name_ignoring_capitalization() {
+        let library = test_library(vec![
+            homebrew("FIRST", "SUPER MARIO ODYSSEY"),
+            homebrew("SECOND", "Zelda"),
+        ]);
+
+        assert_eq!(
+            library
+                .find("Super Mario Odyssey")
+                .unwrap()
+                .identifier
+                .to_string(),
+            "nro:FIRST",
+            "names published in upper case must match a capitalized query"
+        );
+        assert_eq!(
+            library.find("super mario odyssey").unwrap().name,
+            "SUPER MARIO ODYSSEY"
+        );
+        assert_eq!(library.find("ZELDA").unwrap().name, "Zelda");
+    }
+
+    #[test]
+    fn prefers_the_exact_name_over_a_case_insensitive_match() {
+        let library = test_library(vec![
+            homebrew("FIRST", "zelda"),
+            homebrew("SECOND", "Zelda"),
+        ]);
+
+        assert_eq!(
+            library.find("Zelda").unwrap().identifier.to_string(),
+            "nro:SECOND"
+        );
+        assert_eq!(
+            library.find("zelda").unwrap().identifier.to_string(),
+            "nro:FIRST"
+        );
     }
 
     #[test]
