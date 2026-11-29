@@ -105,13 +105,25 @@ impl PlayerInput {
                 || selected.kind != controller.kind
                 || !std::sync::Arc::ptr_eq(&selected.name, &controller.name)
         }) {
+            let mapping = profiles
+                .matching_profile(&controller.name, controller.kind)
+                .map(|(name, profile)| (name.into(), profile.clone()));
+            if mapping.is_none() {
+                // A connected gamepad without a profile produces no emulated
+                // input at all, so report the selector needed to map it.
+                log::warn!(
+                    "gamepad {:?} (type {}) matches no input profile; add [input.profiles.<name>] with device = {:?} and type = {:?}",
+                    &*controller.name,
+                    controller.kind.identifier(),
+                    &*controller.name,
+                    controller.kind.identifier(),
+                );
+            }
             self.selected = Some(SelectedProfile {
                 id: controller.id,
                 name: controller.name.clone(),
                 kind: controller.kind,
-                mapping: profiles
-                    .matching_profile(&controller.name, controller.kind)
-                    .map(|(name, profile)| (name.into(), profile.clone())),
+                mapping,
             });
             self.motion = motion::MotionInput::default();
             self.last_sample = None;
@@ -141,5 +153,105 @@ impl PlayerInput {
             profile_name: profile_name.clone(),
             state,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn controller(name: &str, kind: ControllerKind) -> ControllerState {
+        ControllerState {
+            id: ControllerId::new(1),
+            name: name.into(),
+            kind,
+            buttons: ButtonSet::default(),
+            button_labels: FaceButtonLabels::default(),
+            dpad: DPadState::default(),
+            left_stick: StickState::default(),
+            right_stick: StickState::default(),
+            triggers: TriggerState::default(),
+            motion: MotionState::default(),
+        }
+    }
+
+    fn stadia_profiles() -> GamepadProfiles {
+        let profile = GamepadProfile {
+            device: "Google Stadia Controller".to_owned(),
+            controller_type: ControllerKind::Standard,
+            a: Some(Button::East),
+            b: Some(Button::South),
+            x: Some(Button::North),
+            y: Some(Button::West),
+            plus: Some(Button::Start),
+            minus: Some(Button::Back),
+            home: Some(Button::Guide),
+            capture: None,
+            l: Some(Button::LeftShoulder),
+            r: Some(Button::RightShoulder),
+            leftstick: Some(Button::LeftStick),
+            rightstick: Some(Button::RightStick),
+            dpup: Some(Button::DPadUp),
+            dpdown: Some(Button::DPadDown),
+            dpleft: Some(Button::DPadLeft),
+            dpright: Some(Button::DPadRight),
+            zl: Some(Axis::LeftTrigger),
+            zr: Some(Axis::RightTrigger),
+            leftx: Some(Axis::LeftX),
+            lefty: Some(Axis::LeftY),
+            rightx: Some(Axis::RightX),
+            righty: Some(Axis::RightY),
+            gyroscope: None,
+            accelerometer: None,
+        };
+        GamepadProfiles::new(std::collections::BTreeMap::from([(
+            "stadia".to_owned(),
+            profile,
+        )]))
+    }
+
+    #[test]
+    fn maps_a_gamepad_through_its_profile() {
+        let profiles = stadia_profiles();
+        let mut player = PlayerInput::default();
+        let mut state = controller("Google Stadia Controller", ControllerKind::Standard);
+        state.buttons.set(Button::East, true);
+
+        let mapped = player
+            .map(Some(state), &profiles, std::time::Instant::now())
+            .expect("profiled gamepad produces an emulated state");
+        assert_eq!(&*mapped.profile_name, "stadia");
+        assert!(mapped.state.buttons.a, "east maps to the emulated A button");
+        assert!(!mapped.state.buttons.b);
+    }
+
+    #[test]
+    fn ignores_a_gamepad_without_a_matching_profile() {
+        let profiles = stadia_profiles();
+        let mut player = PlayerInput::default();
+
+        assert!(
+            player
+                .map(
+                    Some(controller("Other pad", ControllerKind::Standard)),
+                    &profiles,
+                    std::time::Instant::now()
+                )
+                .is_none(),
+            "a device name outside every profile selector must not reach the guest"
+        );
+        assert!(
+            player
+                .map(
+                    Some(controller(
+                        "Google Stadia Controller",
+                        ControllerKind::Xbox360
+                    )),
+                    &profiles,
+                    std::time::Instant::now()
+                )
+                .is_none(),
+            "the controller type is part of the selector"
+        );
     }
 }

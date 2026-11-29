@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vp9.h"
 #include "../video/decoder.h"
+#include <algorithm>
 #include <cstring>
 #include <memory>
 extern "C" {

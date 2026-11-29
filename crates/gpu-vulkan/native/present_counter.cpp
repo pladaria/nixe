@@ -5,6 +5,18 @@
 // https://vulkan.lunarg.com/doc/view/latest/linux/LoaderLayerInterface.html
 #include <vulkan/vk_layer.h>
 
+// VK_LAYER_EXPORT was removed from Vulkan-Headers' vk_layer.h after 1.2.x;
+// layers are expected to declare it themselves.
+#ifndef VK_LAYER_EXPORT
+#if defined(_WIN32)
+#define VK_LAYER_EXPORT __declspec(dllexport)
+#elif defined(__GNUC__) && __GNUC__ >= 4
+#define VK_LAYER_EXPORT __attribute__((visibility("default")))
+#else
+#define VK_LAYER_EXPORT
+#endif
+#endif
+
 #include <atomic>
 #include <cstring>
 #include <mutex>
