@@ -642,10 +642,9 @@ impl Capture {
                     self.bindings[0]
                         .select_shaders(graphics_stages(&self.shaders, self.mesh_tasks));
                 }
-                // Descriptor capture can enter coherent memory or lock a registry.
-                reader.release();
                 let current = self.bindings[usize::from(is_dispatch(op))].snapshot(
                     c,
+                    reader,
                     self.texture_pool,
                     self.sampler_pool,
                 )?;

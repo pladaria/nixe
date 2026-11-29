@@ -9,6 +9,7 @@ nixe-scheduler.workspace = true
 nixe-memory.workspace = true
 nixe-cpu.workspace = true
 bytemuck = { workspace = true, features = ["derive"] }
+rustc-hash.workspace = true
 smallvec = "1"
 
 [features]

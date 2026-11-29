@@ -3,7 +3,7 @@ use super::{
     Call, DescriptorPool, DescriptorRegistry, Range, Result, Sampler, Shader, ShaderUsage, Texture,
     UsageSlot,
 };
-use nixe_memory::GuestVirtualAddress;
+use nixe_memory::{GuestVirtualAddress, ReadBatch};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
@@ -295,11 +295,14 @@ impl BindingState {
         }
         self.shaders.clear();
         self.shaders.extend(shaders);
-        self.current.usage_slot = self
-            .programs
-            .entry(self.shaders.clone())
-            .or_default()
-            .clone();
+        self.current.usage_slot = match self.programs.get(&self.shaders) {
+            Some(usage) => usage.clone(),
+            None => {
+                let usage = UsageSlot::default();
+                self.programs.insert(self.shaders.clone(), usage.clone());
+                usage
+            }
+        };
     }
 
     pub fn bind_texture(&mut self, stage: u32, slot: u32, handle: u64) {
@@ -314,7 +317,16 @@ impl BindingState {
             (Err(i), false) => Arc::make_mut(handles).insert(i, (key, handle)),
             _ => return,
         }
-        self.addresses_dirty = true;
+        // Keep every raw handle for driver constants. Only the slots read by
+        // the current projection affect its descriptor addresses. A projection
+        // change or a full capture rebuilds from the complete handle table.
+        if !self.addresses_dirty {
+            self.addresses_dirty = self.projected.as_ref().is_none_or(|shapes| {
+                shapes
+                    .binary_search_by_key(&key, |&(stage, slot, _, _)| (stage, slot))
+                    .is_ok()
+            });
+        }
     }
 
     pub fn pool_changed(&mut self) {
@@ -324,6 +336,7 @@ impl BindingState {
     pub fn snapshot(
         &mut self,
         c: &Call,
+        reader: &mut ReadBatch<'_>,
         texture_pool: DescriptorPool,
         sampler_pool: DescriptorPool,
     ) -> Result<&CapturedBindings> {
@@ -331,7 +344,7 @@ impl BindingState {
         if let Some(usage) = &known
             && usage.current(c.session.graphics()?.heap.device())
         {
-            self.capture(c, texture_pool, sampler_pool, Some(&usage.shapes))?;
+            self.capture(c, reader, texture_pool, sampler_pool, Some(&usage.shapes))?;
             if self.current.sampled.shapes == usage.shapes
                 || self
                     .current
@@ -349,7 +362,7 @@ impl BindingState {
             self.programs.insert(self.shaders.clone(), slot.clone());
             self.current.usage_slot = slot;
         }
-        self.capture(c, texture_pool, sampler_pool, None)?;
+        self.capture(c, reader, texture_pool, sampler_pool, None)?;
         self.current.captured = None;
         Ok(&self.current)
     }
@@ -357,6 +370,7 @@ impl BindingState {
     fn capture(
         &mut self,
         c: &Call,
+        reader: &mut ReadBatch<'_>,
         texture_pool: DescriptorPool,
         sampler_pool: DescriptorPool,
         projection: Option<&Arc<[TextureShape]>>,
@@ -416,8 +430,7 @@ impl BindingState {
         // entering the coherency owner for a pending GPU write or a split mapping.
         let mut remaining = self.words.as_mut_slice();
         while !remaining.is_empty() {
-            let n = c
-                .memory
+            let n = reader
                 .read_direct_words(remaining)
                 .map_err(|e| e.to_string())?;
             let Some((slow, tail)) = remaining[n..].split_first_mut() else {
@@ -452,6 +465,9 @@ impl BindingState {
             return Ok(());
         }
 
+        // Registry locks may be held by a thread entering guest memory. Keep
+        // the shared admission only across direct reads and unchanged bindings.
+        reader.release();
         let sampled = Arc::make_mut(&mut self.current.sampled);
         let mut shapes_changed = sampled.entries.len() != self.active.len();
         sampled.entries.truncate(self.active.len());
@@ -565,10 +581,16 @@ mod tests {
         let sampled_handle = (1 << 20) | 1;
         let mut state = BindingState::default();
         state.bind_texture(1, 0, sampled_handle);
-        let first = state.snapshot(&c, textures, samplers).unwrap().clone();
+        let first = state
+            .snapshot(&c, &mut space.read_batch(), textures, samplers)
+            .unwrap()
+            .clone();
         state.bind_texture(1, 0, sampled_handle);
         c.write(0x4020, &new_id).unwrap();
-        let changed = state.snapshot(&c, textures, samplers).unwrap().clone();
+        let changed = state
+            .snapshot(&c, &mut space.read_batch(), textures, samplers)
+            .unwrap()
+            .clone();
         assert_eq!(first.sampled.get(1, 0).unwrap().texture, texture);
         assert_eq!(changed.sampled.get(1, 0).unwrap().texture, new_texture);
         assert!(Arc::ptr_eq(&changed.sampled.shapes, &first.sampled.shapes));
@@ -576,14 +598,23 @@ mod tests {
         // handle remains visible to ordinary reads of driver constant bank 2.
         state.bind_texture(1, 4, sampled_handle);
         let used: Arc<[TextureShape]> = Arc::from([changed.sampled.get(1, 0).unwrap().shape()]);
-        state.capture(&c, textures, samplers, Some(&used)).unwrap();
+        state
+            .capture(&c, &mut space.read_batch(), textures, samplers, Some(&used))
+            .unwrap();
         assert_eq!(state.words.len(), 2);
         assert_eq!(state.current.handles.len(), 2);
         assert!(state.current.sampled.get(1, 4).is_none());
+        state.bind_texture(1, 4, 1);
+        assert!(!state.addresses_dirty);
         c.write(0x4020, &id).unwrap();
-        state.capture(&c, textures, samplers, Some(&used)).unwrap();
+        state
+            .capture(&c, &mut space.read_batch(), textures, samplers, Some(&used))
+            .unwrap();
         assert_eq!(state.current.sampled.get(1, 0).unwrap().texture, texture);
-        state.capture(&c, textures, samplers, None).unwrap();
+        assert_eq!(state.current.handles[1], ((1, 4), 1));
+        state
+            .capture(&c, &mut space.read_batch(), textures, samplers, None)
+            .unwrap();
         assert_eq!(state.current.sampled.get(1, 4).unwrap().texture, texture);
         state.bind_texture(1, 4, 0);
         // A descriptor word spanning two pages must still use the coherent read path.
@@ -598,21 +629,34 @@ mod tests {
         )
         .unwrap();
         state.pool_changed();
-        let switched = state.snapshot(&c, split, samplers).unwrap().clone();
+        let switched = state
+            .snapshot(&c, &mut space.read_batch(), split, samplers)
+            .unwrap()
+            .clone();
         assert_eq!(switched.sampled.get(1, 0).unwrap().texture, typed);
         assert_ne!(switched.sampled.shapes, changed.sampled.shapes);
         state.bind_texture(1, 0, 0);
-        let unbound = state.snapshot(&c, split, samplers).unwrap().clone();
+        let unbound = state
+            .snapshot(&c, &mut space.read_batch(), split, samplers)
+            .unwrap()
+            .clone();
         assert!(unbound.sampled.entries.is_empty());
 
         // Compute may bind an image and fetch its texels without a sampler pool.
         state.bind_texture(5, 0, (1 << 32) | 1);
         state.bind_texture(5, crate::IMAGE_HANDLE_BASE_SLOT, 1);
         c.write(0x1800, &u32::MAX).unwrap();
-        state.snapshot(&c, textures, samplers).unwrap();
+        state
+            .snapshot(&c, &mut space.read_batch(), textures, samplers)
+            .unwrap();
         state.pool_changed();
         let images = state
-            .snapshot(&c, textures, DescriptorPool::default())
+            .snapshot(
+                &c,
+                &mut space.read_batch(),
+                textures,
+                DescriptorPool::default(),
+            )
             .unwrap()
             .clone();
         for row in [0, crate::IMAGE_HANDLE_BASE_SLOT] {
@@ -627,7 +671,7 @@ mod tests {
         state.bind_texture(5, 0, sampled_handle);
         assert!(
             state
-                .snapshot(&c, textures, samplers)
+                .snapshot(&c, &mut space.read_batch(), textures, samplers)
                 .unwrap_err()
                 .contains("unknown sampler descriptor")
         );

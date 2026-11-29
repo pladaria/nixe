@@ -52,7 +52,7 @@ fn known_timestamp_readbacks_keep_producer_order_and_handle_overwrites() -> Resu
     for value in [8u64, 0x1234_abcd_ffff_ffff] {
         let data: [u8; 16] = bytemuck::cast([0u64, value]);
         r.write_buffer(buffer.buffer, buffer.offset, &data)?;
-        r.remember_nvn_timestamp(address, data, memory.generation());
+        r.remember_nvn_timestamp(address, data, memory.generation(), false)?;
         if value == 8 {
             let work = r.flush()?;
             assert_eq!(ram(address + 8)?, 7);
@@ -69,13 +69,38 @@ fn known_timestamp_readbacks_keep_producer_order_and_handle_overwrites() -> Resu
     }
     let data: [u8; 16] = bytemuck::cast([0u64, 10]);
     r.write_buffer(buffer.buffer, buffer.offset, &data)?;
-    r.remember_nvn_timestamp(address, data, memory.generation());
+    r.remember_nvn_timestamp(address, data, memory.generation(), false)?;
     r.fill_buffer(buffer.buffer, buffer.offset + 16, 4, 11)?;
     let native_bytes = r.buffer_cache.native_readback_bytes;
     r.read_buffer_memory(address + 8, 8)?;
     assert_eq!(r.buffer_cache.native_readback_bytes - native_bytes, 4);
     assert_eq!(ram(address + 8)?, 10);
     assert_eq!(ram(address + 16)?, 11);
+
+    let data: [u8; 16] = bytemuck::cast([0u64, 12]);
+    r.write_buffer(buffer.buffer, buffer.offset, &data)?;
+    r.remember_nvn_timestamp(address, data, memory.generation(), true)?;
+    let work = r.flush()?;
+    assert_eq!(ram(address + 8)?, 10);
+    r.device_mut()
+        .wait_for_work(work, std::time::Duration::MAX)?;
+    r.progress_native_work()?;
+    assert!(!r.buffer_cache.read_needs_download(address, 16));
+    assert_eq!(ram(address + 8)?, 12);
+    assert_eq!(r.buffer_cache.native_readback_bytes, native_bytes + 4);
+
+    let data: [u8; 16] = bytemuck::cast([0u64, 13]);
+    r.write_buffer(buffer.buffer, buffer.offset, &data)?;
+    r.remember_nvn_timestamp(address, data, memory.generation(), true)?;
+    r.fill_buffer(buffer.buffer, buffer.offset + 8, 4, 14)?;
+    let work = r.flush()?;
+    r.device_mut()
+        .wait_for_work(work, std::time::Duration::MAX)?;
+    r.progress_native_work()?;
+    assert!(r.buffer_cache.read_needs_download(address, 16));
+    assert_eq!(ram(address + 8)?, 12);
+    r.read_buffer_memory(address + 8, 8)?;
+    assert_eq!(ram(address + 8)?, 14);
     drop(r);
     drop(cache);
     validation.check()

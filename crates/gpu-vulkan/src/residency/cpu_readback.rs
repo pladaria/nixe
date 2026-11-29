@@ -365,6 +365,14 @@ impl Residency<'_> {
     pub(crate) fn progress_native_work(&mut self) -> Result<(), VulkanError> {
         let completed = self.runtime.device.poll_progress()?;
         self.buffer_cache.publish_nvn_samples(completed)?;
+        if self
+            .caches
+            .nvn_report_work
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.buffer_cache
+                .publish_nvn_timestamps(&self.caches.progress)?;
+        }
         self.buffer_cache.publish_completed_reads()
     }
 

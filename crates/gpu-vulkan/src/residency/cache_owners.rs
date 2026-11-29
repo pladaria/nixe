@@ -5,7 +5,7 @@ use super::*;
 pub(crate) struct CacheOwners {
     pub(super) ordered_store_pages: nixe_gpu::page_filter::PageFilter,
     pub(super) query_pages: nixe_gpu::page_filter::PageFilter,
-    pub(crate) nvn_sample_batches: std::sync::atomic::AtomicBool,
+    pub(crate) nvn_report_work: std::sync::atomic::AtomicBool,
     uniform_sync: Arc<std::sync::atomic::AtomicU64>,
     pub(super) command_pages: Arc<command_pages::CommandPages>,
     pub(crate) shader_cache: nixe_gpu::shader_memory::ShaderCache,
@@ -79,7 +79,7 @@ impl CacheOwners {
                     .ilog2(),
             ),
             query_pages: nixe_gpu::page_filter::PageFilter::new(device.address_bits()),
-            nvn_sample_batches: Default::default(),
+            nvn_report_work: Default::default(),
             command_pages,
             progress: Arc::clone(&progress),
             timeline,

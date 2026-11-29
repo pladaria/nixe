@@ -1598,6 +1598,7 @@ dependencies = [
  "nixe-cpu",
  "nixe-memory",
  "nixe-scheduler",
+ "rustc-hash",
  "smallvec",
 ]
 

@@ -404,16 +404,16 @@ impl HorizonSvcDispatcher {
                 super::access::wait_future(context, response, None)?.map_err(fault)
             })();
             match completed {
-                Ok(SyncRequestResult::Success) => {
-                    result(context, HorizonKernelResult::SUCCESS);
+                Ok(SyncRequestResult::Reply(reply)) => {
+                    result(context, reply);
                     resume()
                 }
                 Ok(SyncRequestResult::AppletExitRequested) => {
                     terminate(ExceptionTerminationScope::Process)
                 }
-                Ok(SyncRequestResult::SessionClosed) => ExceptionDispatchOutcome::Fault(
-                    runtime_fault("service close result was not consumed by its server"),
-                ),
+                Ok(SyncRequestResult::Close(_)) => ExceptionDispatchOutcome::Fault(runtime_fault(
+                    "service close result was not consumed by its server",
+                )),
                 Err(fault) => reject(context, fault),
             }
         }

@@ -75,6 +75,33 @@ impl<'a> ReadBatch<'a> {
         self.space.read_into(start, destination)
     }
 
+    /// Read the ordinary-RAM prefix of a scatter list using this batch.
+    /// Release admission before a cached or cross-page word is read separately.
+    pub fn read_direct_words(
+        &mut self,
+        words: &mut [(GuestVirtualAddress, u32)],
+    ) -> Result<usize, MemoryError> {
+        if words.is_empty() {
+            return Ok(0);
+        }
+        self.admit(words.len().saturating_mul(size_of::<u32>()))?;
+        for (index, (address, word)) in words.iter_mut().enumerate() {
+            self.space.range(*address, 4)?;
+            let at = address.get();
+            let entry = if at % PAGE_SIZE <= PAGE_SIZE - 4 {
+                self.direct_entry(*address)?
+            } else {
+                None
+            };
+            let Some(entry) = entry else {
+                self.release();
+                return Ok(index);
+            };
+            *word = unsafe { crate::raw::read_value(entry_pointer(entry, at), 4) } as u32;
+        }
+        Ok(words.len())
+    }
+
     /// Compare a retained snapshot against ordinary RAM. Cached pages and
     /// unaligned ranges require the caller's coherent read path.
     pub fn compare_words(

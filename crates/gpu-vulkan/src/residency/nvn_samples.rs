@@ -323,7 +323,7 @@ impl Residency<'_> {
                 events,
             });
             self.caches
-                .nvn_sample_batches
+                .nvn_report_work
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         Ok(())

@@ -25,10 +25,10 @@ enum DownloadSource {
     Vulkan(crate::ReadbackTicket),
     Host(WorkTicket, Arc<crate::queue::progress::SubmissionProgress>),
 }
-#[derive(Clone, Copy)]
 pub(super) struct TimestampWrite {
     work: WorkTicket,
     bytes: [u8; 16],
+    target: Option<nixe_memory::AllocationRange>,
 }
 // Reactive reads retain the requested snapshot even after a newer GPU write.
 // Fence copies instead discard bytes superseded by either CPU or GPU writes.
@@ -476,6 +476,59 @@ impl BufferCache {
         }
         Ok(())
     }
+
+    pub(crate) fn publish_nvn_timestamps(
+        &mut self,
+        progress: &Arc<crate::queue::progress::SubmissionProgress>,
+    ) -> Result<(), VulkanError> {
+        if self.timestamp_writes.is_empty() {
+            return Ok(());
+        }
+        let generation = self.timestamp_mapping_generation;
+        if generation != self.device_memory.generation() {
+            self.timestamp_writes.clear();
+            return Ok(());
+        }
+        let completed = progress.completed();
+        let mut ready = smallvec::SmallVec::<[(u64, u64); 8]>::new();
+        for (&address, timestamp) in &self.timestamp_writes {
+            if timestamp.target.is_some() && timestamp.work.tick() <= completed {
+                ready.push((timestamp.work.tick(), address));
+            }
+        }
+        if ready.is_empty() {
+            return Ok(());
+        }
+        self.publish_completed_reads()?;
+        ready.sort_unstable();
+        for (_, address) in ready {
+            if generation != self.device_memory.generation() {
+                break;
+            }
+            if self.pending_read(address, 16).is_some() {
+                continue;
+            }
+            let timestamp = self.timestamp_writes.remove(&address).unwrap();
+            if !self.gpu_modified_ranges.contains(address, 16) {
+                continue;
+            }
+            // Use the fence publication rules for overlapping CPU stores and
+            // release the read trap only after the completed bytes land.
+            let download = Download::new(
+                DownloadSource::Host(timestamp.work, Arc::clone(progress)),
+                vec![Publication {
+                    address,
+                    bytes: 16,
+                    inputs: vec![(0, timestamp.target.unwrap())],
+                    source: PublicationSource::Timestamp(timestamp.bytes, 0),
+                }],
+            );
+            self.publish_fence_download(download)?;
+            nixe_gpu::trace::event("nvn_timestamp_publish", address, timestamp.work.tick(), 16);
+        }
+        Ok(())
+    }
+
     pub(crate) fn pop_async_flush(&mut self) -> Result<(), VulkanError> {
         self.publish_completed_reads()?;
         if let Some(Some(download)) = self.buffer_downloads.pop_front() {
@@ -602,7 +655,8 @@ impl Residency<'_> {
         address: u64,
         bytes: [u8; 16],
         generation: u64,
-    ) {
+        publish_on_completion: bool,
+    ) -> Result<(), VulkanError> {
         const MAX_TIMESTAMPS: usize = 64;
         let page = address & !(nixe_memory::PAGE_SIZE - 1);
         // Only keep reports on pages already observed in a reactive CPU read.
@@ -613,13 +667,30 @@ impl Residency<'_> {
                 .binary_search_by_key(&page, |entry| entry.address)
                 .is_err()
         {
-            return;
+            return Ok(());
         }
         let memory = &self.runtime.device_memory;
         let mut aliased = false;
         memory.apply_device_aliases(address, 16, |_, _| aliased = true);
         if aliased || memory.generation() != generation {
-            return;
+            return Ok(());
+        }
+        let target = if publish_on_completion
+            && self.buffer_cache.download_policy == BufferDownloadPolicy::OnRead
+        {
+            let mapping = memory.read_mapping(address, 16)?;
+            let mut pins = mapping.pin(0, 16)?;
+            if memory.generation() != generation {
+                return Ok(());
+            }
+            (pins.len() == 1).then(|| pins.pop().unwrap())
+        } else {
+            None
+        };
+        if target.is_some() {
+            self.caches
+                .nvn_report_work
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         let writes = &mut *self.buffer_cache;
         if writes.timestamp_mapping_generation != generation {
@@ -634,8 +705,10 @@ impl Residency<'_> {
             TimestampWrite {
                 work: self.runtime.device.current_work(),
                 bytes,
+                target,
             },
         );
+        Ok(())
     }
 
     /// Record exact dirty intervals in one staging reservation, grouped by

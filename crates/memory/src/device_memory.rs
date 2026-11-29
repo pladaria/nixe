@@ -1381,7 +1381,15 @@ mod tests {
             .update_pages_cached_count(cached, PAGE_SIZE, 1)
             .unwrap();
         let mut words = [(first, 0), (second, 0), (first, 0)];
-        assert_eq!(space.read_direct_words(&mut words).unwrap(), 1);
+        let mut batch = space.read_batch();
+        let mut header = [0; 4];
+        batch
+            .read_into(first, &mut header)
+            .unwrap()
+            .into_ready()
+            .unwrap();
+        assert_eq!(u32::from_ne_bytes(header), 17);
+        assert_eq!(batch.read_direct_words(&mut words).unwrap(), 1);
         assert_eq!(words.map(|(_, word)| word), [17, 0, 0]);
         device
             .update_pages_cached_count(cached, PAGE_SIZE, -1)

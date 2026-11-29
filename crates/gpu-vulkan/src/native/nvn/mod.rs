@@ -356,9 +356,12 @@ impl NativeExecution<'_> {
                 }
                 let report: [u8; 16] = bytemuck::cast([0u64, ticks]);
                 let generation = self.residency.device_memory().generation();
+                let publish_on_completion =
+                    matches!(self.state.nvn.clock, Some(ReportClock::Ampere(_)));
                 self.write_nvn_buffer(address, &report).map_err(runtime)?;
                 self.residency
-                    .remember_nvn_timestamp(address, report, generation);
+                    .remember_nvn_timestamp(address, report, generation, publish_on_completion)
+                    .map_err(runtime)?;
                 self.state
                     .nvn
                     .conditions

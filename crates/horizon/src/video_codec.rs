@@ -254,41 +254,36 @@ impl Decoder {
             9 => "VP9",
             _ => return Err(format!("unsupported video codec {codec}")),
         };
-        let device = match device {
-            Some(uuid) => match unsafe { nixe_video_hardware_supported(codec, uuid.as_ptr()) } {
-                1 => Some(uuid),
-                0 => None,
-                _ => {
-                    return Err(format!(
-                        "cannot query hardware video decoding: {}",
+        if let Some(uuid) = device {
+            match unsafe { nixe_video_hardware_supported(codec, uuid.as_ptr()) } {
+                1 => {
+                    let raw = unsafe { nixe_decoder_create(codec, uuid.as_ptr()) };
+                    if !raw.is_null() {
+                        log::info!("{name} decoder selected: CUDA/NVDEC hardware, retained frames");
+                        return Ok(Self { raw });
+                    }
+                    log::warn!(
+                        "cannot initialize FFmpeg {name} hardware decoder: {}. Using software decoding",
                         video_error()
-                    ));
+                    );
                 }
-            },
-            None => None,
-        };
-        let raw = unsafe {
-            nixe_decoder_create(
-                codec,
-                device
-                    .as_ref()
-                    .map_or(std::ptr::null(), |uuid| uuid.as_ptr()),
-            )
-        };
+                0 => {}
+                _ => {
+                    log::warn!(
+                        "cannot query {name} hardware decoding: {}. Using software decoding",
+                        video_error()
+                    );
+                }
+            }
+        }
+        let raw = unsafe { nixe_decoder_create(codec, std::ptr::null()) };
         if raw.is_null() {
             return Err(format!(
-                "cannot initialize FFmpeg {name} decoder: {}",
+                "cannot initialize FFmpeg {name} software decoder: {}",
                 video_error()
             ));
         }
-        log::info!(
-            "{name} decoder selected: {}",
-            if device.is_some() {
-                "CUDA/NVDEC hardware, retained frames"
-            } else {
-                "software"
-            }
-        );
+        log::info!("{name} decoder selected: software");
         Ok(Self { raw })
     }
     /// The NVDEC reconstruction bridge feeds the same owned codec context.

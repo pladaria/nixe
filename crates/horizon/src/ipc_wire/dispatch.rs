@@ -13,8 +13,8 @@ use super::{IpcWireError, UnsupportedServiceOperation};
 use crate::ipc_wire::request::Request;
 use crate::ipc_wire::resources::ServiceResources;
 
-use crate::HorizonIpcObject;
 use crate::object::{NetworkInterfaceObject, TimeObject};
+use crate::{HorizonIpcObject, HorizonKernelResult};
 
 #[cfg(test)]
 use crate::{IpcService, IpcSession, NvDrvSession, SystemSettingsSession};
@@ -191,7 +191,11 @@ pub(crate) async fn execute_request(
                     "TIPC session close contains payload or descriptors",
                 ));
             }
-            return Ok(SyncRequestResult::SessionClosed);
+            // The SDK expects SessionClosed from the TIPC close send before
+            // releasing its handle with CloseHandle.
+            return Ok(SyncRequestResult::Close(
+                HorizonKernelResult::SESSION_CLOSED,
+            ));
         }
         debug_assert!(hipc.command_type >= TIPC_COMMAND_REQUEST_BASE);
         let request =
@@ -245,7 +249,7 @@ pub(crate) async fn execute_request(
         };
         process.write_response(response).await?;
         process.publish_handles()?;
-        return Ok(SyncRequestResult::Success);
+        return Ok(SyncRequestResult::Reply(HorizonKernelResult::SUCCESS));
     }
     let request = CmifRequest::decode(hipc, target.is_domain()).map_err(|error| {
         if error.0 == "unsupported HIPC command type for CMIF" {
@@ -299,11 +303,15 @@ pub(crate) async fn execute_request(
         // lifetimes must stay distinct: Nintendo SDK treats a failed
         // CloseHandle after this request as a fatal invariant violation.
         // https://github.com/switchbrew/libnx/blob/dbcc1beafc6b47b5ffbeb8ba82463a7d45da40bb/nx/include/switch/sf/service.h#L195-L209
-        return Ok(trace_completion(SyncRequestResult::SessionClosed));
+        return Ok(trace_completion(SyncRequestResult::Close(
+            HorizonKernelResult::SUCCESS,
+        )));
     }
     if super::control::dispatch_control(process, handle, target, &request).await? {
         process.publish_handles()?;
-        return Ok(trace_completion(SyncRequestResult::Success));
+        return Ok(trace_completion(SyncRequestResult::Reply(
+            HorizonKernelResult::SUCCESS,
+        )));
     }
     let applet_exit_requested = match target {
         HorizonIpcObject::Applet(session) => {
@@ -557,15 +565,15 @@ pub(crate) async fn execute_request(
     let outcome = if applet_exit_requested {
         SyncRequestResult::AppletExitRequested
     } else {
-        SyncRequestResult::Success
+        SyncRequestResult::Reply(HorizonKernelResult::SUCCESS)
     };
     Ok(trace_completion(outcome))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SyncRequestResult {
-    Success,
-    SessionClosed,
+    Reply(HorizonKernelResult),
+    Close(HorizonKernelResult),
     AppletExitRequested,
 }
 

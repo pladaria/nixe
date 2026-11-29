@@ -194,13 +194,12 @@ impl FenceManager {
                                 }
                             }
                         }
-                        if caches.nvn_sample_batches.load(Ordering::Acquire) {
-                            caches
-                                .buffer_cache
-                                .lock()
-                                .unwrap()
+                        if caches.nvn_report_work.load(Ordering::Acquire) {
+                            let mut buffers = caches.buffer_cache.lock().unwrap();
+                            buffers
                                 .publish_nvn_samples(pending.completed())
                                 .map_err(failure)?;
+                            buffers.publish_nvn_timestamps(&pending).map_err(failure)?;
                         }
                         if fence.flushes {
                             caches.pop_async_flushes().map_err(failure)?;

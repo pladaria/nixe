@@ -240,6 +240,7 @@ pub fn event(name: &'static str, a: u64, b: u64, c: u64) {
                 | "nvn_queue_flush"
                 | "nvn_readback_stage"
                 | "nvn_readback_hit"
+                | "nvn_timestamp_publish"
                 | "nvn_early_submit"
                 | "vulkan_submit_site"
                 | "frame_queue"

@@ -1099,24 +1099,7 @@ impl AddressSpace {
         &self,
         words: &mut [(GuestVirtualAddress, u32)],
     ) -> Result<usize, MemoryError> {
-        let _access = self.quiescence.enter_host()?;
-        for (i, (address, word)) in words.iter_mut().enumerate() {
-            self.range(*address, 4)?;
-            let at = address.get();
-            if at % PAGE_SIZE > PAGE_SIZE - 4 {
-                return Ok(i);
-            }
-            // Admission retains the PTE and its backing until the scalar load completes.
-            let entry = unsafe { self.raw_entry(at) };
-            if entry & READ_MARKED != 0 || entry == 0 {
-                require_entry(entry, *address, MemoryPermissions::READ)?;
-                if entry_cached(entry) {
-                    return Ok(i);
-                }
-            }
-            *word = unsafe { crate::raw::read_value(entry_pointer(entry, at), 4) } as u32;
-        }
-        Ok(words.len())
+        self.read_batch().read_direct_words(words)
     }
 
     pub fn read_batch(&self) -> ReadBatch<'_> {

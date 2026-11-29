@@ -431,11 +431,11 @@ impl ServiceSession {
         let (wake, retired, closed) = {
             let mut state = self.state.lock().unwrap();
             let retired = match &result {
-                Ok(SyncRequestResult::SessionClosed) => {
+                Ok(SyncRequestResult::Close(close_result)) => {
                     let retired = state.close(IpcWireError::Kernel(
                         crate::HorizonKernelResult::SESSION_CLOSED,
                     ));
-                    result = Ok(SyncRequestResult::Success);
+                    result = Ok(SyncRequestResult::Reply(*close_result));
                     retired
                 }
                 Err(error)
