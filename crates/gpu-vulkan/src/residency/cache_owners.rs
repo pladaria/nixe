@@ -14,6 +14,7 @@ pub(crate) struct CacheOwners {
     pub(super) timeline: Arc<crate::queue::progress::Timeline>,
     pub(crate) query_cache: std::sync::Mutex<query::QueryCache>,
     pub(crate) buffer_cache: std::sync::Mutex<BufferCache>,
+    pub(crate) waiting_cpu_writers: std::sync::atomic::AtomicUsize,
     pending_buffer_reads: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) texture_cache: std::sync::Mutex<TextureCache>,
     gpu_invalidations: Arc<virtual_range_cache::Invalidations>,
@@ -87,6 +88,7 @@ impl CacheOwners {
             device_memory: device.clone(),
             query_cache: std::sync::Mutex::new(query::QueryCache::new(Arc::clone(&uniform_sync))),
             buffer_cache: std::sync::Mutex::new(buffer_cache),
+            waiting_cpu_writers: Default::default(),
             pending_buffer_reads,
             texture_cache: std::sync::Mutex::new(TextureCache::new(
                 device,
@@ -238,7 +240,17 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
     }
     fn on_cpu_write(&self, address: u64, bytes: u64) -> bool {
         {
-            let mut cache = self.buffer_cache.lock().unwrap();
+            use std::sync::{TryLockError, atomic::Ordering};
+            let mut cache = match self.buffer_cache.try_lock() {
+                Ok(cache) => cache,
+                Err(TryLockError::WouldBlock) => {
+                    self.waiting_cpu_writers.fetch_add(1, Ordering::Relaxed);
+                    let cache = self.buffer_cache.lock();
+                    self.waiting_cpu_writers.fetch_sub(1, Ordering::Relaxed);
+                    cache.unwrap()
+                }
+                Err(TryLockError::Poisoned(error)) => panic!("buffer cache lock poisoned: {error}"),
+            };
             if cache.nvn_sample_producer(address, bytes).is_some() {
                 return true;
             }

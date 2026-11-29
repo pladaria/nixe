@@ -156,6 +156,7 @@ impl NativeGpuExecution {
             self.bind_channel(u64::MAX);
         }
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self).map_err(BackendRuntimeError::Memory)?;
+        let caches = Arc::clone(&self.residency.caches);
         let mut n = self.execution();
         n.residency.invalidate_nvn_uniforms();
         n.state.nvn.conditions.begin_list();
@@ -169,7 +170,24 @@ impl NativeGpuExecution {
         selections.graphics.use_pools(&commands.pool_bounds);
         selections.compute.use_pools(&commands.pool_bounds);
         let mut order = 0;
+        const RECORDS_PER_RESIDENCY_CHECK: u8 = 64;
+        let mut records = 0;
         while let Some(record) = commands.next_record(cursor) {
+            if records == RECORDS_PER_RESIDENCY_CHECK {
+                records = 0;
+                if caches
+                    .waiting_cpu_writers
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != 0
+                {
+                    // Release residency between complete operations. The recorder retains
+                    // the resources used so far and continues with the same Vulkan batch.
+                    drop(n);
+                    std::thread::yield_now();
+                    n = self.execution();
+                }
+            }
+            records += 1;
             let Some(op) = state
                 .apply(record.map_err(|e| runtime(error(e)))?)
                 .map_err(|e| runtime(error(e)))?
