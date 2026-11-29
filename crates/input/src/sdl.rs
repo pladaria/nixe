@@ -182,7 +182,7 @@ impl DeviceVibration {
                 && open.gamepad.connected()
             {
                 if self.vibration_dirty {
-                    log::trace!(
+                    log::debug!(
                         "controller vibration output: device={} values={:?}",
                         open.name,
                         self.vibration.values
