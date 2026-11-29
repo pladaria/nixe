@@ -9,6 +9,7 @@ impl PresenterState {
         game_title: Option<String>,
         smooth_motion: Option<SmoothMotion>,
     ) -> Self {
+        let overlay = overlay::Overlay::new(&window);
         Self {
             window,
             backend_name,
@@ -19,7 +20,7 @@ impl PresenterState {
             smooth_motion: smooth_motion.map(PresentationRate::new),
             displayed_title: String::new(),
             paused: false,
-            overlay: None,
+            overlay,
             redraw_at: Instant::now(),
             screenshots: None,
         }
@@ -58,12 +59,52 @@ impl Presenter {
         }
     }
 
-    pub(super) fn cycle_anti_aliasing(&self) {
+    pub(super) fn cycle_anti_aliasing(&mut self) {
         self.client.cycle_anti_aliasing();
+        self.request_ui_redraw();
     }
 
-    pub(super) fn cycle_resolution(&self) {
+    pub(super) fn cycle_scaling_filter(&mut self) {
+        self.client.cycle_scaling_filter();
+        self.request_ui_redraw();
+    }
+
+    pub(super) fn cycle_resolution(&mut self) {
         self.client.cycle_resolution();
+        self.request_ui_redraw();
+    }
+
+    pub(super) fn set_video_setting(
+        &mut self,
+        setting: nixe_gpu_vulkan::presentation::VideoSetting,
+    ) {
+        self.client.set_video_setting(setting);
+        self.request_ui_redraw();
+    }
+
+    pub(super) fn request_ui_redraw(&mut self) {
+        self.redraw_pending = true;
+        self.window.request_redraw();
+    }
+
+    pub(super) fn overlay_event(&mut self, event: &WindowEvent) -> bool {
+        let (repaint, capture) = self.common.overlay.event(&self.common.window, event);
+        if repaint {
+            self.request_ui_redraw();
+        }
+        capture
+    }
+
+    fn menu_inset(&self) -> u32 {
+        if self.window.fullscreen().is_some() {
+            0
+        } else {
+            (f64::from(menu::HEIGHT) * self.window.scale_factor()).round() as u32
+        }
+    }
+
+    fn top_inset(&self) -> u32 {
+        self.menu_inset().min(self.size[1].saturating_sub(1))
     }
 
     pub(super) fn stop(&self) {
@@ -86,10 +127,12 @@ impl Presenter {
         } else {
             [width, height]
         };
+        self.overlay.invalidate();
         self.redraw_pending = true;
     }
     pub(super) fn resize_to_frame(&mut self) {
         if let Some((width, height)) = self.common.frame_dimensions {
+            let height = height.saturating_add(self.menu_inset());
             self.common.requested_frame_size = Some((width, height));
             self.common.window.set_maximized(false);
             // Let the requested render size exceed the monitor's work area.
@@ -111,15 +154,22 @@ impl Presenter {
         map_touch_position(position, self.viewport())
     }
     fn viewport(&self) -> Viewport {
-        letterbox_viewport(
+        let top_inset = self.top_inset();
+        let mut viewport = letterbox_viewport(
             self.common
                 .frame_dimensions
                 .unwrap_or((TOUCH_SCREEN_WIDTH, TOUCH_SCREEN_HEIGHT)),
-            (self.size[0], self.size[1]),
-        )
+            (self.size[0], self.size[1] - top_inset),
+        );
+        viewport.y += top_inset as f32;
+        viewport
     }
     pub(super) fn bind_frame(&mut self, frame: Arc<PresentationFrame>) -> Result<(), WindowError> {
-        self.common.frame_dimensions = Some((frame.width(), frame.height()));
+        let dimensions = Some((frame.width(), frame.height()));
+        if self.common.frame_dimensions != dimensions {
+            self.common.frame_dimensions = dimensions;
+            self.overlay.invalidate();
+        }
         self.pending = Some(frame);
         self.redraw_pending = true;
         Ok(())
@@ -129,44 +179,24 @@ impl Presenter {
         request: Arc<nixe_applets::keyboard::KeyboardSession>,
         host: nixe_applets::keyboard::KeyboardHost,
     ) {
-        self.common
-            .overlay
-            .get_or_insert_with(|| overlay::Overlay::new(&self.common.window))
-            .open_keyboard(request, host);
+        self.common.overlay.open_keyboard(request, host);
         self.redraw_pending = true;
     }
     pub(super) fn compilation_changed(
         &mut self,
         counts: nixe_gpu_vulkan::cache::CompilationCounts,
     ) {
-        if counts == Default::default() && self.common.overlay.is_none() {
-            return;
-        }
-        let overlay = self
-            .common
-            .overlay
-            .get_or_insert_with(|| overlay::Overlay::new(&self.common.window));
-        if overlay.update_compilation(counts, Instant::now()) {
-            self.redraw_pending = true;
+        if self.overlay.update_compilation(counts, Instant::now()) {
+            self.request_ui_redraw();
         }
     }
     pub(super) fn show_volume(&mut self, volume: u8) {
-        self.common
-            .overlay
-            .get_or_insert_with(|| overlay::Overlay::new(&self.common.window))
-            .show_volume(volume, Instant::now());
-        self.redraw_pending = true;
-        self.common.window.request_redraw();
+        self.overlay.show_volume(volume, Instant::now());
+        self.request_ui_redraw();
     }
     pub(super) fn expire_overlays(&mut self, now: Instant) {
-        if self
-            .common
-            .overlay
-            .as_mut()
-            .is_some_and(|overlay| overlay.expire_notices(now))
-        {
-            self.redraw_pending = true;
-            self.common.window.request_redraw();
+        if self.overlay.expire_notices(now) {
+            self.request_ui_redraw();
         }
     }
     pub(super) fn needs_retry(&self) -> bool {
@@ -190,6 +220,7 @@ impl Presenter {
         } else {
             [size.width, size.height]
         };
+        self.overlay.invalidate();
         self.redraw_pending = true;
     }
     fn poll(&mut self) {
@@ -209,7 +240,7 @@ impl Presenter {
             self.update_title();
         }
     }
-    pub(super) fn redraw(&mut self) -> Result<(), WindowError> {
+    pub(super) fn redraw(&mut self) -> Result<Option<menu::Action>, WindowError> {
         self.poll();
         let admitted = self
             .client
@@ -222,25 +253,25 @@ impl Presenter {
                 .screenshots
                 .as_ref()
                 .is_some_and(screenshot::Screenshots::has_request)
-            && !self
-                .common
-                .overlay
-                .as_ref()
-                .is_some_and(overlay::Overlay::keyboard_active)
+            && !self.overlay.keyboard_active()
         {
-            return Ok(());
+            return Ok(None);
         }
         if !admitted {
             self.redraw_pending = true;
             self.common.redraw_at = Instant::now() + Duration::from_millis(1);
-            return Ok(());
+            return Ok(None);
         }
         let viewport = self.viewport();
-        let ui = self
-            .common
-            .overlay
-            .as_mut()
-            .and_then(|overlay| overlay.prepare(&self.common.window, viewport));
+        let (ui, action) = self.common.overlay.prepare(
+            &self.common.window,
+            viewport,
+            menu::State {
+                fullscreen: self.common.window.fullscreen().is_some(),
+                video: self.client.video_settings(),
+                resolution_scales: self.client.resolution_scales(),
+            },
+        );
         // The GPU owner retains the last completed composition. Capturing
         // it does not require a new guest frame, including during host pause.
         let screenshot = self
@@ -252,17 +283,16 @@ impl Presenter {
             .submit(HostFrame {
                 frame: self.pending.take(),
                 size: self.size,
+                top_inset: self.top_inset(),
                 ui,
                 screenshot,
             })
             .map_err(|e| WindowError::new("Vulkan presentation", e))?;
-        if let Some(overlay) = &mut self.common.overlay {
-            overlay.dispatch_submission();
-        }
+        self.overlay.dispatch_submission();
         self.redraw_pending = false;
         self.common.redraw_at = Instant::now() + Duration::from_millis(16);
         self.refresh_title(Instant::now());
-        Ok(())
+        Ok(action)
     }
 }
 impl Drop for Presenter {
@@ -281,10 +311,21 @@ impl WindowFrontend {
         let backend_name = match self.application.graphics_emulation {
             Some(GraphicsEmulation::NvnHle) => "Vulkan (NVN HLE)",
             Some(GraphicsEmulation::Nvn2Hle) => "Vulkan (NVN2 HLE)",
-            Some(GraphicsEmulation::LowLevel) => "Vulkan (GPU LLE)",
+            Some(GraphicsEmulation::LowLevel | GraphicsEmulation::Switch2LowLevel) => {
+                "Vulkan (GPU LLE)"
+            }
             None => "Vulkan",
         };
         let resolution_scale = options.resolution_scale;
+        let video_settings = nixe_gpu_vulkan::presentation::VideoSettings {
+            resolution_scale,
+            scaling_filter: options.scaling_filter,
+            anti_aliasing: options.anti_aliasing,
+        };
+        let switch2 = matches!(
+            self.application.graphics_emulation,
+            Some(GraphicsEmulation::Nvn2Hle | GraphicsEmulation::Switch2LowLevel)
+        );
         let mut attributes = WindowAttributes::default()
             .with_title(window_title(
                 self.application.game_title.as_deref(),
@@ -295,7 +336,7 @@ impl WindowFrontend {
                 None,
                 self.application.smooth_motion.is_some(),
             ))
-            .with_inner_size(LogicalSize::new(1280., 720.))
+            .with_inner_size(LogicalSize::new(1280., 720. + f64::from(menu::HEIGHT)))
             .with_min_inner_size(LogicalSize::new(320., 180.));
         if let Some(state) = self.application.initial_window_state {
             attributes = attributes.with_inner_size(PhysicalSize::new(state.width, state.height));
@@ -331,7 +372,7 @@ impl WindowFrontend {
             ));
         }
         let size = window.inner_size();
-        let client = PresentationClient::new(resolution_scale);
+        let client = PresentationClient::new(video_settings, switch2);
         let proxy = self.control.proxy.clone();
         client.set_notifier(Arc::new(move || {
             let _ = proxy.send_event(FrontendEvent::FrameAvailable);

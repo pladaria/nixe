@@ -36,6 +36,7 @@ enum HidCommand {
     StopLrAssignmentMode,
     SetNpadHandheldActivationMode,
     GetNpadHandheldActivationMode,
+    SwapNpadAssignment,
     GetVibrationDeviceInfo,
     SendVibrationValue,
     SendVibrationValueInMode,
@@ -93,6 +94,7 @@ impl HidCommand {
             127 => Some(Self::StopLrAssignmentMode),
             128 => Some(Self::SetNpadHandheldActivationMode),
             129 => Some(Self::GetNpadHandheldActivationMode),
+            130 => Some(Self::SwapNpadAssignment),
             200 => Some(Self::GetVibrationDeviceInfo),
             201 => Some(Self::SendVibrationValue),
             203 => Some(Self::CreateActiveVibrationDeviceList),
@@ -775,6 +777,7 @@ pub(in crate::ipc_wire) async fn dispatch_hid(
             }
             semantic_success(request.token, false, &[], &[], &[], None)
         }
+        HidCommand::SwapNpadAssignment => swap_npad_assignment(hid_system, request, hipc),
         // u32 Npad ID and aligned u64 ARUID, with PID and no buffers.
         // https://switchbrew.org/wiki/HID_services#DisconnectNpad
         HidCommand::DisconnectNpad => {
@@ -786,14 +789,7 @@ pub(in crate::ipc_wire) async fn dispatch_hid(
             }
             let id = request_u32(request.data, 0).unwrap();
             log::trace!("hid disconnect Npad requested: id={id:#x}");
-            let disconnected = hid_system
-                .disconnect_npad(id)
-                .map_err(|error| match error {
-                    crate::HidInputError::Memory(error) => IpcWireError::SystemMemory(error),
-                    crate::HidInputError::Vibration(error) => {
-                        IpcWireError::InputBackend(error.to_string().into_boxed_str())
-                    }
-                })?;
+            let disconnected = hid_system.disconnect_npad(id).map_err(input_error)?;
             if !disconnected {
                 return cmif_error(request.token, HorizonIpcResult::HID_INVALID_NPAD_ID);
             }
@@ -984,9 +980,164 @@ fn send_vibration_values(
     semantic_success(request.token, false, &[], &[], &[], None)
 }
 
+// Two u32 Npad IDs and a u64 ARUID, with PID and no buffers.
+// https://github.com/switchbrew/libnx/blob/dbcc1beafc6b47b5ffbeb8ba82463a7d45da40bb/nx/source/services/hid.c#L965-L967
+fn swap_npad_assignment(
+    hid_system: &HidSystem,
+    request: CmifRequest<'_>,
+    hipc: &HipcRequest<'_>,
+) -> Result<(Vec<u8>, Option<u32>), IpcWireError> {
+    if hipc.pid.is_none()
+        || !request.has_payload_size(16)
+        || has_ipc_descriptors_other_than_pid(hipc)
+    {
+        return cmif_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+    }
+    let first = request_u32(request.data, 0).unwrap();
+    let second = request_u32(request.data, 4).unwrap();
+    let result = hid_system
+        .swap_npad_assignment(first, second)
+        .map_err(input_error)?;
+    log::debug!(
+        "hid swap Npad assignment: first={first:#x} second={second:#x} result={:#x}",
+        result.raw()
+    );
+    if result != HorizonIpcResult::SUCCESS {
+        return cmif_error(request.token, result);
+    }
+    semantic_success(request.token, false, &[], &[], &[], None)
+}
+
+fn input_error(error: crate::HidInputError) -> IpcWireError {
+    match error {
+        crate::HidInputError::Memory(error) => IpcWireError::SystemMemory(error),
+        crate::HidInputError::Vibration(error) => {
+            IpcWireError::InputBackend(error.to_string().into_boxed_str())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    fn swap_packet(first: u32, second: u32) -> [u8; 84] {
+        let mut packet = [0; 84];
+        packet[..4].copy_from_slice(&6u32.to_le_bytes());
+        packet[4..8].copy_from_slice(&0x8000_0010u32.to_le_bytes());
+        packet[8..12].copy_from_slice(&1u32.to_le_bytes());
+        packet[12..20].copy_from_slice(&42u64.to_le_bytes());
+        packet[32..36].copy_from_slice(b"SFCI");
+        packet[36..40].copy_from_slice(&1u32.to_le_bytes());
+        packet[40..44].copy_from_slice(&130u32.to_le_bytes());
+        packet[48..52].copy_from_slice(&first.to_le_bytes());
+        packet[52..56].copy_from_slice(&second.to_le_bytes());
+        packet[56..64].copy_from_slice(&42u64.to_le_bytes());
+        packet
+    }
+
+    #[test]
+    fn swap_npad_assignment_publishes_and_retains_the_new_order() {
+        let machine = crate::test_memory::machine();
+        let hid = HidSystem::new(
+            &machine.account(machine.arena().capacity()).unwrap(),
+            &crate::test_memory::kernel(),
+        )
+        .unwrap();
+        hid.activate_npad();
+        hid.set_supported_npad_style_set(1);
+        assert!(hid.set_supported_npad_ids([0, 1]));
+        let mut sample = nixe_input::EmulatedControllerState::default();
+        sample.buttons.a = true;
+        let mut inputs = [None; nixe_input::MAX_PLAYERS];
+        inputs[0] = Some(sample);
+        hid.publish(&inputs, Duration::ZERO).unwrap();
+        let memory = hid.shared_memory();
+        let read = |offset| {
+            let nixe_memory::Access::Ready(bytes) = memory.read(offset, 8).unwrap() else {
+                panic!("unmapped HID memory must be directly readable");
+            };
+            u64::from_le_bytes(bytes.as_ref().try_into().unwrap())
+        };
+        let buttons = |slot: usize| {
+            let base = 0x9a00 + slot * 0x5000;
+            if read(base) as u32 == 0 {
+                return None;
+            }
+            let lifo = base + 0x28;
+            Some(read(lifo + 0x20 + read(lifo + 0x10) as usize * 0x30 + 0x10))
+        };
+        assert_eq!((buttons(0), buttons(1)), (Some(1), None));
+        hid.set_gyroscope_drift_mode(0x0002_0003, 2).unwrap();
+
+        let first_event = hid.acquire_style_event(0).unwrap();
+        let second_event = hid.acquire_style_event(1).unwrap();
+        first_event.clear();
+        second_event.clear();
+        let packet = swap_packet(0, 1);
+        let hipc = HipcRequest::decode(&packet).unwrap();
+        let request = CmifRequest::decode(&hipc, false).unwrap();
+        assert_eq!(
+            HidCommand::decode(request.command_id),
+            Some(HidCommand::SwapNpadAssignment)
+        );
+        assert_eq!(
+            swap_npad_assignment(&hid, request, &hipc).unwrap(),
+            semantic_success(0, false, &[], &[], &[], None).unwrap()
+        );
+        assert_eq!((buttons(0), buttons(1)), (None, Some(1)));
+        assert!(first_event.is_signalled());
+        assert!(second_event.is_signalled());
+        assert_eq!(hid.gyroscope_drift_mode(0x0002_0103).unwrap(), 2);
+
+        sample.buttons.a = false;
+        sample.buttons.b = true;
+        inputs[0] = Some(sample);
+        hid.publish(&inputs, Duration::ZERO).unwrap();
+        assert_eq!((buttons(0), buttons(1)), (None, Some(2)));
+
+        sample.buttons.b = false;
+        sample.buttons.x = true;
+        inputs[1] = Some(sample);
+        hid.publish(&inputs, Duration::ZERO).unwrap();
+        assert_eq!((buttons(0), buttons(1)), (Some(4), Some(2)));
+        first_event.clear();
+        second_event.clear();
+        let request = CmifRequest::decode(&hipc, false).unwrap();
+        swap_npad_assignment(&hid, request, &hipc).unwrap();
+        assert_eq!((buttons(0), buttons(1)), (Some(2), Some(4)));
+        assert!(first_event.is_signalled());
+        assert!(second_event.is_signalled());
+    }
+
+    #[test]
+    fn swap_npad_assignment_checks_pid_ids_and_supported_style() {
+        let machine = crate::test_memory::machine();
+        let hid = HidSystem::new(
+            &machine.account(machine.arena().capacity()).unwrap(),
+            &crate::test_memory::kernel(),
+        )
+        .unwrap();
+        for (first, second, send_pid, expected) in [
+            (0, 1, false, HorizonIpcResult::CMIF_INVALID_IN_HEADER),
+            (0x10, 42, true, HorizonIpcResult::HID_INVALID_NPAD_ID),
+            (0, 1, true, HorizonIpcResult::HID_NPAD_NOT_CONNECTED),
+            (0, 0x10, true, HorizonIpcResult::SUCCESS),
+            (0x20, 1, true, HorizonIpcResult::SUCCESS),
+        ] {
+            let packet = swap_packet(first, second);
+            let mut hipc = HipcRequest::decode(&packet).unwrap();
+            if !send_pid {
+                hipc.pid = None;
+            }
+            let request = CmifRequest::decode(&hipc, false).unwrap();
+            assert_eq!(
+                swap_npad_assignment(&hid, request, &hipc).unwrap(),
+                cmif_error(0, expected).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn vibration_in_mode_uses_a_pid_and_the_mode_first_layout() {

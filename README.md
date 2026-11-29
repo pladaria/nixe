@@ -102,16 +102,6 @@ Run a title by its ID or name:
 cargo cli run <id | name>
 ```
 
-Hotkeys:
-
-- Numpad <kbd>+</kbd> / <kbd>-</kbd>: adjust volume in steps of 10; show the volume indicator for two seconds
-- <kbd>S</kbd>: save a screenshot as a PNG file (see `nixe.toml` for the screenshots directory)
-- <kbd>P</kbd>: pause or resume the emulation
-- <kbd>F</kbd>: toggle fullscreen; <kbd>Esc</kbd> also returns to windowed mode
-- <kbd>R</kbd>: cycle render resolution through `1×`, `1.5×`, `2×` and `3×` for the current session
-- <kbd>A</kbd>: cycle antialiasing through `none`, `FXAA` and `SMAA` for the current session
-- <kbd>1</kbd>: resize the window to the current render resolution
-
 ## Acknowledgements
 
 Nixe is grateful to the projects and communities whose work has helped make this emulator possible:

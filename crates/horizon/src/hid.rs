@@ -136,6 +136,7 @@ struct HidProducer {
     npads: [NpadProducer; nixe_input::MAX_PLAYERS],
     controllers: nixe_input::EmulatedControllerStates,
     pending_controllers: Option<Duration>,
+    pending_npad_style_changes: u16,
     latest_touch: Option<(EmulatedTouchScreenState, Duration)>,
 }
 
@@ -147,10 +148,16 @@ struct NpadProducer {
     full_key: Lifo,
     system_ext: Lifo,
     six_axis: Lifo,
+    assignment: NpadAssignment,
     connected: bool,
+    six_axis_at_rest: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct NpadAssignment {
+    host_slot: usize,
     full_key_connected: bool,
     host_connected: bool,
-    six_axis_at_rest: bool,
 }
 
 #[derive(Debug, Default)]
@@ -349,12 +356,17 @@ impl HidSystem {
                 capture: Lifo::default(),
                 publication: Publication::default(),
                 npads: std::array::from_fn(|slot| NpadProducer {
-                    full_key_connected: slot == 0,
+                    assignment: NpadAssignment {
+                        host_slot: slot,
+                        full_key_connected: slot == 0,
+                        host_connected: false,
+                    },
                     six_axis_at_rest: true,
                     ..NpadProducer::default()
                 }),
                 controllers: [None; nixe_input::MAX_PLAYERS],
                 pending_controllers: None,
+                pending_npad_style_changes: 0,
                 latest_touch: None,
             })),
         })
@@ -387,7 +399,7 @@ impl HidSystem {
         handle: u32,
         mode: u32,
     ) -> Result<(), crate::HorizonIpcResult> {
-        let key = six_axis_key(handle)?;
+        let key = self.six_axis_settings_key(handle)?;
         self.state
             .configuration
             .lock()
@@ -411,7 +423,7 @@ impl HidSystem {
     }
 
     pub(crate) fn gyroscope_drift_mode(&self, handle: u32) -> Result<u32, crate::HorizonIpcResult> {
-        let key = six_axis_key(handle)?;
+        let key = self.six_axis_settings_key(handle)?;
         Ok(*self
             .state
             .configuration
@@ -421,6 +433,17 @@ impl HidSystem {
             .get(&key)
             .unwrap_or(&1))
     }
+
+    fn six_axis_settings_key(&self, handle: u32) -> Result<(u8, u8, u8), crate::HorizonIpcResult> {
+        let (id, style, device) = six_axis_key(handle)?;
+        let producer = self.producer.lock().unwrap();
+        let host_id = producer
+            .npads
+            .get(usize::from(id))
+            .map_or(id, |npad| npad.assignment.host_slot as u8);
+        Ok((host_id, style, device))
+    }
+
     pub(crate) fn six_axis_sensor_at_rest(
         &self,
         handle: u32,
@@ -439,6 +462,7 @@ impl HidSystem {
         &self,
         values: &[(u32, nixe_input::VibrationValue)],
     ) -> Option<Result<(), nixe_input::VibrationError>> {
+        let producer = self.producer.lock().unwrap();
         let outputs = self.state.vibration_output.lock().unwrap();
         let outputs = outputs.as_ref()?;
         let mut actuators = [[None; 2]; nixe_input::MAX_PLAYERS];
@@ -449,9 +473,11 @@ impl HidSystem {
                 && slot < nixe_input::MAX_PLAYERS
                 && self.state.connected[slot].load(Ordering::Acquire)
             {
-                actuators[slot][usize::from(device_index)] = Some(value);
+                let host_slot = producer.npads[slot].assignment.host_slot;
+                actuators[host_slot][usize::from(device_index)] = Some(value);
             }
         }
+        drop(producer);
         Some((|| {
             for (output, values) in outputs.iter().zip(actuators) {
                 if values.iter().any(Option::is_some) {
@@ -476,7 +502,7 @@ impl HidSystem {
         if keep_connected {
             let producer = self.producer.lock().unwrap();
             for (slot, npad) in producer.npads.iter().enumerate() {
-                if npad.full_key_connected && count < max {
+                if npad.assignment.full_key_connected && count < max {
                     selected[slot] = true;
                     count += 1;
                 }
@@ -496,7 +522,7 @@ impl HidSystem {
         {
             let mut producer = self.producer.lock().unwrap();
             for (npad, selected) in producer.npads.iter_mut().zip(selected) {
-                npad.full_key_connected = selected;
+                npad.assignment.full_key_connected = selected;
             }
             producer.pending_controllers.get_or_insert(Duration::ZERO);
         }
@@ -526,7 +552,10 @@ impl HidSystem {
                 signal |= std::mem::take(&mut producer.publication.signal_style);
                 if let Some(delta) = producer.pending_controllers.take() {
                     let sample = producer.controllers;
-                    let mut publication = Publication::default();
+                    let mut publication = Publication {
+                        signal_style: std::mem::take(&mut producer.pending_npad_style_changes),
+                        ..Publication::default()
+                    };
                     producer.prepare_controllers(&self.state, &mut publication, &sample, delta)?;
                     if let Some((touch, delta)) = producer.latest_touch.take() {
                         producer.prepare_touch(&self.state, &mut publication, &touch, delta);
@@ -558,7 +587,7 @@ impl HidSystem {
             let mut producer = self.producer.lock().unwrap();
             producer.controllers = *states;
             producer.pending_controllers = Some(delta);
-            producer.npads[0].full_key_connected
+            producer.npads[0].assignment.full_key_connected
         };
         self.update_nfc_connection(connected);
         self.poll_publication()
@@ -626,7 +655,7 @@ impl HidSystem {
         if index < nixe_input::MAX_PLAYERS {
             {
                 let mut producer = self.producer.lock().unwrap();
-                producer.npads[index].full_key_connected = false;
+                producer.npads[index].assignment.full_key_connected = false;
                 producer.pending_controllers.get_or_insert(Duration::ZERO);
             }
             if index == 0 {
@@ -643,6 +672,39 @@ impl HidSystem {
             event.signal();
         }
         Ok(true)
+    }
+
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/hid_core/resources/npad/npad.cpp#L985-L1012
+    pub(crate) fn swap_npad_assignment(
+        &self,
+        first: u32,
+        second: u32,
+    ) -> Result<crate::HorizonIpcResult, HidInputError> {
+        use crate::HorizonIpcResult as ResultCode;
+        let (Some(first), Some(second)) = (npad_index(first), npad_index(second)) else {
+            return Ok(ResultCode::HID_INVALID_NPAD_ID);
+        };
+        if first >= nixe_input::MAX_PLAYERS || second >= nixe_input::MAX_PLAYERS {
+            return Ok(ResultCode::SUCCESS);
+        }
+        let first_player_connected = {
+            let mut producer = self.producer.lock().unwrap();
+            let first_assignment = producer.npads[first].assignment;
+            let second_assignment = producer.npads[second].assignment;
+            if (first_assignment.full_key_connected || second_assignment.full_key_connected)
+                && self.supported_npad_style_set() & NPAD_STYLE_FULL_KEY == 0
+            {
+                return Ok(ResultCode::HID_NPAD_NOT_CONNECTED);
+            }
+            producer.npads[first].assignment = second_assignment;
+            producer.npads[second].assignment = first_assignment;
+            producer.pending_npad_style_changes |= (1 << first) | (1 << second);
+            producer.pending_controllers.get_or_insert(Duration::ZERO);
+            producer.npads[0].assignment.full_key_connected
+        };
+        self.update_nfc_connection(first_player_connected);
+        self.poll_publication()?;
+        Ok(ResultCode::SUCCESS)
     }
 
     pub(crate) fn activate_npad(&self) {
@@ -947,14 +1009,18 @@ impl HidProducer {
     ) -> Result<(), HidInputError> {
         let configuration = system.configuration.lock().unwrap();
         self.prepare_peripherals(system, &configuration, writes, states[0].as_ref(), delta)?;
-        for (slot, (npad, state)) in self.npads.iter_mut().zip(states).enumerate() {
-            npad.prepare(system, &configuration, writes, slot, state.as_ref(), delta)?;
+        let assigned_states = self
+            .npads
+            .each_ref()
+            .map(|npad| states[npad.assignment.host_slot].as_ref());
+        for (slot, (npad, state)) in self.npads.iter_mut().zip(assigned_states).enumerate() {
+            npad.prepare(system, &configuration, writes, slot, state, delta)?;
         }
         self.sampling_number = self.sampling_number.saturating_add(1);
         let pressed = |home| {
-            self.npads.iter().zip(states).any(|(npad, state)| {
+            self.npads.iter().zip(assigned_states).any(|(npad, state)| {
                 npad.connected
-                    && state.as_ref().is_some_and(|state| {
+                    && state.is_some_and(|state| {
                         if home {
                             state.buttons.home
                         } else {
@@ -1082,13 +1148,13 @@ impl NpadProducer {
         state: Option<&EmulatedControllerState>,
         delta: Duration,
     ) -> Result<(), HidInputError> {
-        if state.is_some() && !self.host_connected {
-            self.full_key_connected = true;
+        if state.is_some() && !self.assignment.host_connected {
+            self.assignment.full_key_connected = true;
         }
-        self.host_connected = state.is_some();
+        self.assignment.host_connected = state.is_some();
         let base = NPAD_OFFSET + slot * NPAD_ENTRY_SIZE;
         let publish_npad = configuration.npad_active
-            && self.full_key_connected
+            && self.assignment.full_key_connected
             && configuration.supported_style_set & NPAD_STYLE_FULL_KEY != 0
             && configuration.supported_ids.contains(&(slot as u32));
         let publish_six_axis = configuration
@@ -1101,7 +1167,7 @@ impl NpadProducer {
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .map(|outputs| outputs[slot].clone())
+                    .map(|outputs| outputs[self.assignment.host_slot].clone())
                 {
                     output.stop()?;
                 }

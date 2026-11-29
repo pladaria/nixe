@@ -1,5 +1,5 @@
-//! Shared host UI rendering; inactive overlays do not produce egui frames.
-use super::{Viewport, keyboard::KeyboardOverlay};
+//! Host menu and overlays share an egui frame and retain unchanged meshes.
+use super::{Viewport, keyboard::KeyboardOverlay, menu};
 use egui::{Color32, FontFamily, FontId, Rect, pos2, vec2};
 use nixe_applets::keyboard::{KeyboardHost, KeyboardSession};
 use nixe_gpu_vulkan::cache::CompilationCounts;
@@ -7,7 +7,11 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use winit::{event::WindowEvent, window::Window};
+use winit::{
+    event::WindowEvent,
+    keyboard::{KeyCode, PhysicalKey},
+    window::Window,
+};
 
 const VOLUME_DURATION: Duration = Duration::from_secs(2);
 const COMPILATION_LINGER: Duration = Duration::from_millis(200);
@@ -37,6 +41,10 @@ pub(super) struct Overlay {
     keyboard_host: Option<KeyboardHost>,
     volume: Option<VolumeNotice>,
     compilation: CompilationNotice,
+    dirty: bool,
+    repaint_at: Option<Instant>,
+    pointer_y: Option<f64>,
+    menu_state: Option<menu::State>,
 }
 
 impl Overlay {
@@ -73,20 +81,98 @@ impl Overlay {
             keyboard_host: None,
             volume: None,
             compilation: Default::default(),
+            dirty: true,
+            repaint_at: None,
+            pointer_y: None,
+            menu_state: None,
         }
     }
 
     pub fn open_keyboard(&mut self, session: Arc<KeyboardSession>, host: KeyboardHost) {
+        egui::Popup::close_all(&self.ctx);
         self.keyboard.open(session);
         self.keyboard_host = Some(host);
+        self.invalidate();
     }
 
     pub fn keyboard_active(&self) -> bool {
         self.keyboard.active()
     }
 
-    pub fn event(&mut self, window: &Window, event: &WindowEvent) {
-        let _ = self.input.on_window_event(window, event);
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    fn menu_height(window: &Window) -> f64 {
+        f64::from(menu::HEIGHT) * window.scale_factor()
+    }
+
+    pub fn event(&mut self, window: &Window, event: &WindowEvent) -> (bool, bool) {
+        let menu_open = egui::Popup::is_any_open(&self.ctx);
+        let height = Self::menu_height(window);
+        let was_over_bar = self.pointer_y.is_some_and(|y| y < height);
+        if let WindowEvent::CursorMoved { position, .. } = event {
+            self.pointer_y = Some(position.y);
+        } else if matches!(
+            event,
+            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false)
+        ) {
+            self.pointer_y = None;
+        }
+        let over_bar = self.pointer_y.is_some_and(|y| y < height);
+        let keyboard = self.keyboard_active();
+        let (feed, capture) = match event {
+            WindowEvent::CursorMoved { .. } => (
+                keyboard || menu_open || was_over_bar || over_bar,
+                keyboard || menu_open || over_bar,
+            ),
+            WindowEvent::CursorLeft { .. } => (keyboard || menu_open || was_over_bar, keyboard),
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => {
+                let capture = keyboard || menu_open || over_bar;
+                (capture, capture)
+            }
+            WindowEvent::Touch(touch) => {
+                let capture = keyboard || menu_open || touch.location.y < height;
+                (capture, capture)
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let visible = window.fullscreen().is_none() || over_bar || menu_open;
+                let key = event.physical_key;
+                let capture = keyboard
+                    || (visible && key == PhysicalKey::Code(KeyCode::Tab))
+                    || (menu_open
+                        && matches!(
+                            key,
+                            PhysicalKey::Code(
+                                KeyCode::Escape
+                                    | KeyCode::ArrowUp
+                                    | KeyCode::ArrowDown
+                                    | KeyCode::ArrowLeft
+                                    | KeyCode::ArrowRight
+                            )
+                        ))
+                    || (visible
+                        && self.ctx.egui_wants_keyboard_input()
+                        && matches!(key, PhysicalKey::Code(KeyCode::Enter | KeyCode::Space)));
+                (capture, capture)
+            }
+            WindowEvent::Ime(_) => (keyboard, keyboard),
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    egui::Popup::close_all(&self.ctx);
+                }
+                (true, false)
+            }
+            WindowEvent::ModifiersChanged(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                (true, false)
+            }
+            _ => (false, false),
+        };
+        if feed {
+            let _ = self.input.on_window_event(window, event);
+            self.invalidate();
+        }
+        (feed, capture)
     }
 
     pub fn dispatch_submission(&mut self) {
@@ -98,10 +184,13 @@ impl Overlay {
             value,
             expires: now + VOLUME_DURATION,
         });
+        self.invalidate();
     }
 
     pub fn update_compilation(&mut self, counts: CompilationCounts, now: Instant) -> bool {
-        self.compilation.update(counts, now)
+        let changed = self.compilation.update(counts, now);
+        self.dirty |= changed;
+        changed
     }
 
     pub fn notice_deadline(&self) -> Option<Instant> {
@@ -109,30 +198,53 @@ impl Overlay {
             .iter()
             .map(|volume| volume.expires)
             .chain(self.compilation.hide_at)
+            .chain(self.repaint_at)
             .min()
     }
 
     pub fn expire_notices(&mut self, now: Instant) -> bool {
-        let compilation_expired = self.compilation.expire(now);
-        if self
+        let volume_expired = self
             .volume
             .as_ref()
-            .is_some_and(|volume| now >= volume.expires)
-        {
+            .is_some_and(|volume| now >= volume.expires);
+        if volume_expired {
             self.volume = None;
-            return true;
         }
-        compilation_expired
+        let repaint = self.repaint_at.is_some_and(|deadline| now >= deadline);
+        if repaint {
+            self.repaint_at = None;
+        }
+        let changed = self.compilation.expire(now) || volume_expired || repaint;
+        self.dirty |= changed;
+        changed
     }
 
     pub fn prepare(
         &mut self,
         window: &Window,
         viewport: Viewport,
-    ) -> Option<nixe_gpu_vulkan::presentation::UiFrame> {
-        if !self.keyboard_active() && self.volume.is_none() && !self.compilation.visible() {
-            return None;
+        state: menu::State,
+    ) -> (
+        Option<nixe_gpu_vulkan::presentation::UiFrame>,
+        Option<menu::Action>,
+    ) {
+        let state_changed = self.menu_state != Some(state);
+        if !self.dirty && !state_changed && !self.keyboard_active() {
+            return (None, None);
         }
+        if self
+            .menu_state
+            .is_some_and(|old| old.fullscreen != state.fullscreen)
+        {
+            egui::Popup::close_all(&self.ctx);
+        }
+        self.menu_state = Some(state);
+        self.dirty = false;
+        let bar_visible = !state.fullscreen
+            || self
+                .pointer_y
+                .is_some_and(|y| y < Self::menu_height(window))
+            || egui::Popup::is_any_open(&self.ctx);
         self.input.egui_input_mut().focused = window.has_focus();
         egui_winit::update_viewport_info(
             self.input
@@ -148,7 +260,11 @@ impl Overlay {
         if let Some(host) = &self.keyboard_host {
             self.keyboard.prepare(host, window, &mut input);
         }
+        let mut action = None;
         let output = self.ctx.run_ui(input, |root| {
+            if bar_visible && let Some(selected) = menu::show(root, state) {
+                action = Some(selected);
+            }
             let ctx = root.ctx();
             if let Some(host) = &self.keyboard_host {
                 self.keyboard.show(host, ctx);
@@ -176,12 +292,25 @@ impl Overlay {
         });
         self.input
             .handle_platform_output(window, output.platform_output);
+        self.repaint_at = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .and_then(|output| Instant::now().checked_add(output.repaint_delay));
         let pixels = output.pixels_per_point;
-        Some(nixe_gpu_vulkan::presentation::UiFrame {
-            primitives: self.ctx.tessellate(output.shapes, pixels),
-            textures: output.textures_delta,
-            pixels_per_point: pixels,
-        })
+        let menu_bar_only = !state.fullscreen
+            && !egui::Popup::is_any_open(&self.ctx)
+            && !self.keyboard_active()
+            && self.volume.is_none()
+            && !self.compilation.visible();
+        (
+            Some(nixe_gpu_vulkan::presentation::UiFrame {
+                primitives: self.ctx.tessellate(output.shapes, pixels),
+                textures: output.textures_delta,
+                pixels_per_point: pixels,
+                menu_bar_only,
+            }),
+            action,
+        )
     }
 }
 

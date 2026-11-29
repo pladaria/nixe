@@ -212,6 +212,28 @@ impl NativeGpuExecution {
             log::debug!("presentation during pipeline warmup: {e}");
         }
     }
+
+    fn service_video_settings(&mut self) -> Result<Option<crate::ResolutionScaling>, VulkanError> {
+        let Some(host) = &self.state.host else {
+            return Ok(None);
+        };
+        let Some(settings) = host.client.take_video_settings() else {
+            return Ok(None);
+        };
+        self.state.frames.set_video_settings(settings);
+        let resolution = settings.resolution_scale;
+        if self.residency.device().resolution_scale == resolution {
+            return Ok(None);
+        }
+        self.residency.access().change_resolution(resolution)?;
+        self.state.nvn.change_resolution();
+        self.state.last_draw = None;
+        log::info!(
+            "render resolution scale changed to {}x",
+            resolution.up_factor
+        );
+        Ok(Some(resolution))
+    }
     pub fn cache_monitor(&self) -> CacheMonitor {
         CacheMonitor::new([
             ("shader cache", self.shader_cache().cache_counters()),
@@ -729,13 +751,18 @@ impl NativeExecution<'_> {
         };
         // Eden's display layer composites at the window size. Keep the actual
         // render dimensions independent of this presentation canvas.
-        let extent = self
+        let (extent, top_inset) = self
             .state
             .host
             .as_ref()
-            .map(|h| h.client.output_size())
-            .filter(|s| !s.contains(&0))
-            .unwrap_or_else(|| render_extent.map(|v| self.residency.resolution().scale(v)));
+            .map(|h| h.client.output_layout())
+            .filter(|(size, _)| !size.contains(&0))
+            .unwrap_or_else(|| {
+                (
+                    render_extent.map(|v| self.residency.resolution().scale(v)),
+                    0,
+                )
+            });
         let format = self
             .state
             .host
@@ -751,6 +778,7 @@ impl NativeExecution<'_> {
                 self.state.host.as_mut(),
                 request,
                 extent,
+                top_inset,
                 format,
             )
             .map_err(runtime)?;

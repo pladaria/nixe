@@ -340,7 +340,7 @@ impl ScreenRenderer {
         target: &Arc<crate::render_pass::Framebuffer>,
         extent: vk::Extent2D,
         format: vk::Format,
-        letterbox: bool,
+        viewport: Option<nixe_gpu::FrameCrop>,
         filter: ScalingFilter,
     ) -> Result<(), VulkanError> {
         if frame.crop.width == 0
@@ -361,20 +361,12 @@ impl ScreenRenderer {
             ));
         }
         let mut parameters = GraphicsParameters::new(state(format, false), extent);
-        if letterbox {
-            let [width, height] = frame.dimensions().map(u64::from);
-            let ow = u64::from(extent.width);
-            let oh = u64::from(extent.height);
-            let (w, h) = if ow * height <= oh * width {
-                (ow, ow * height / width)
-            } else {
-                (oh * width / height, oh)
-            };
+        if let Some(viewport) = viewport {
             parameters.viewports[0] = vk::Viewport {
-                x: ((ow - w) / 2) as f32,
-                y: ((oh - h) / 2) as f32,
-                width: w as f32,
-                height: h as f32,
+                x: viewport.left as f32,
+                y: viewport.top as f32,
+                width: viewport.width as f32,
+                height: viewport.height as f32,
                 min_depth: 0.,
                 max_depth: 1.,
             };
@@ -578,6 +570,7 @@ impl ScreenRenderer {
         target: &Arc<crate::render_pass::Framebuffer>,
         extent: vk::Extent2D,
         format: vk::Format,
+        top_inset: u32,
     ) -> Result<(), VulkanError> {
         if !ui.pixels_per_point.is_finite() || ui.pixels_per_point <= 0. {
             return Err(VulkanError::InvalidResource("invalid UI pixel scale"));
@@ -656,12 +649,20 @@ impl ScreenRenderer {
                 .dispatch
                 .barrier(&vk::DependencyInfo::default().memory_barriers(&dependency));
         }
+        let render_height = if ui.menu_bar_only {
+            top_inset
+        } else {
+            extent.height
+        };
         cache.device_mut().begin_render_pass(
             target,
             target.key,
             vk::Rect2D {
                 offset: Default::default(),
-                extent,
+                extent: vk::Extent2D {
+                    width: extent.width,
+                    height: render_height,
+                },
             },
             &[],
         )?;
@@ -689,7 +690,7 @@ impl ScreenRenderer {
                     .max(egui::Vec2::ZERO);
                 let max = (clip.max.to_vec2() * ui.pixels_per_point)
                     .ceil()
-                    .min(egui::vec2(extent.width as f32, extent.height as f32));
+                    .min(egui::vec2(extent.width as f32, render_height as f32));
                 if max.x <= min.x || max.y <= min.y {
                     continue;
                 }

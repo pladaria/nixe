@@ -180,6 +180,7 @@ impl Endpoint {
                 .flush()
                 .map_err(|e| e.to_string().into_boxed_str())?;
         }
+        renderer.service_host_requests()?;
         renderer.progress().map_err(|e| e.to_string().into())
     }
 }

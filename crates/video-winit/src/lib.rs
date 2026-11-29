@@ -4,6 +4,7 @@
 pub mod metrics;
 
 mod keyboard;
+mod menu;
 mod native;
 mod overlay;
 mod screenshot;
@@ -113,6 +114,7 @@ pub enum GraphicsEmulation {
     NvnHle,
     Nvn2Hle,
     LowLevel,
+    Switch2LowLevel,
 }
 
 /// Main-thread owner of the window, input and UI state.
@@ -332,7 +334,7 @@ struct PresenterState {
     smooth_motion: Option<PresentationRate>,
     displayed_title: String,
     paused: bool,
-    overlay: Option<overlay::Overlay>,
+    overlay: overlay::Overlay,
     redraw_at: Instant,
     screenshots: Option<screenshot::Screenshots>,
 }
@@ -660,6 +662,24 @@ impl PresenterApplication {
         handler();
     }
 
+    fn toggle_fullscreen(&mut self) {
+        let Some(presenter) = &self.presenter else {
+            return;
+        };
+        let window = Arc::clone(&presenter.window);
+        if window.fullscreen().is_some() {
+            window.set_fullscreen(None);
+            self.show_cursor();
+        } else {
+            self.capture_window_state();
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            self.reset_cursor_timeout();
+        }
+        if let Some(presenter) = &mut self.presenter {
+            presenter.request_ui_redraw();
+        }
+    }
+
     fn capture_window_state(&mut self) {
         let Some(presenter) = &self.presenter else {
             return;
@@ -704,7 +724,13 @@ impl PresenterApplication {
         if let Some(frame) = self.mailbox.take_latest() {
             presenter.bind_frame(frame)?;
         }
-        presenter.redraw()
+        match presenter.redraw()? {
+            Some(menu::Action::Exit) => self.request_stop(),
+            Some(menu::Action::Fullscreen) => self.toggle_fullscreen(),
+            Some(menu::Action::Video(setting)) => presenter.set_video_setting(setting),
+            None => {}
+        }
+        Ok(())
     }
 }
 
@@ -827,7 +853,6 @@ impl ApplicationHandler<FrontendEvent> for PresenterApplication {
             }
             return;
         }
-        let event_window = self.presenter.as_ref().map(|p| Arc::clone(&p.window));
         let pause_pressed = match &event {
             WindowEvent::KeyboardInput {
                 event,
@@ -846,24 +871,21 @@ impl ApplicationHandler<FrontendEvent> for PresenterApplication {
             }
             _ => false,
         };
-        if let Some(presenter) = &mut self.presenter
-            && let Some(overlay) = &mut presenter.overlay
-            && overlay.keyboard_active()
+        if self
+            .presenter
+            .as_mut()
+            .is_some_and(|presenter| presenter.overlay_event(&event))
         {
-            overlay.event(event_window.as_ref().unwrap(), &event);
             if matches!(
                 event,
-                WindowEvent::KeyboardInput { .. }
-                    | WindowEvent::Ime(_)
-                    | WindowEvent::Touch(_)
+                WindowEvent::Touch(_)
                     | WindowEvent::MouseInput { .. }
                     | WindowEvent::CursorMoved { .. }
-                    | WindowEvent::CursorLeft { .. }
-                    | WindowEvent::MouseWheel { .. }
-            ) {
-                presenter.window.request_redraw();
-                return;
+            ) && (self.touch_tracker.mouse_pressed || !self.touch_tracker.native.is_empty())
+            {
+                self.touch_tracker.cancel_all(&self.touch_screen_writer);
             }
+            return;
         }
         match event {
             WindowEvent::KeyboardInput { .. } if pause_pressed => {
@@ -975,16 +997,16 @@ impl ApplicationHandler<FrontendEvent> for PresenterApplication {
                     && !event.repeat
                     && matches!(
                         event.physical_key,
-                        PhysicalKey::Code(KeyCode::KeyR | KeyCode::KeyA)
+                        PhysicalKey::Code(KeyCode::KeyR | KeyCode::KeyA | KeyCode::KeyF)
                     ) =>
             {
-                if let Some(presenter) = &self.presenter
+                if let Some(presenter) = &mut self.presenter
                     && presenter.window.has_focus()
                 {
-                    if event.physical_key == PhysicalKey::Code(KeyCode::KeyR) {
-                        presenter.cycle_resolution();
-                    } else {
-                        presenter.cycle_anti_aliasing();
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::KeyR) => presenter.cycle_resolution(),
+                        PhysicalKey::Code(KeyCode::KeyA) => presenter.cycle_anti_aliasing(),
+                        _ => presenter.cycle_scaling_filter(),
                     }
                 }
             }
@@ -1006,21 +1028,15 @@ impl ApplicationHandler<FrontendEvent> for PresenterApplication {
                     && !event.repeat
                     && matches!(
                         event.physical_key,
-                        PhysicalKey::Code(KeyCode::KeyF | KeyCode::Escape)
+                        PhysicalKey::Code(KeyCode::F11 | KeyCode::Escape)
                     ) =>
             {
-                if let Some(presenter) = &self.presenter
-                    && presenter.window.has_focus()
-                {
-                    let window = Arc::clone(&presenter.window);
-                    if window.fullscreen().is_some() {
-                        window.set_fullscreen(None);
-                        self.show_cursor();
-                    } else if event.physical_key == PhysicalKey::Code(KeyCode::KeyF) {
-                        self.capture_window_state();
-                        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                        self.reset_cursor_timeout();
-                    }
+                if self.presenter.as_ref().is_some_and(|presenter| {
+                    presenter.window.has_focus()
+                        && (presenter.window.fullscreen().is_some()
+                            || event.physical_key == PhysicalKey::Code(KeyCode::F11))
+                }) {
+                    self.toggle_fullscreen();
                 }
             }
             WindowEvent::KeyboardInput { event, .. }
@@ -1066,12 +1082,7 @@ impl ApplicationHandler<FrontendEvent> for PresenterApplication {
             let now = Instant::now();
             presenter.expire_overlays(now);
             presenter.refresh_title(now);
-            let wake_at = if presenter
-                .overlay
-                .as_ref()
-                .is_some_and(overlay::Overlay::keyboard_active)
-                || presenter.needs_retry()
-            {
+            let wake_at = if presenter.overlay.keyboard_active() || presenter.needs_retry() {
                 if now >= presenter.redraw_at {
                     presenter.window.request_redraw();
                 }
@@ -1081,8 +1092,7 @@ impl ApplicationHandler<FrontendEvent> for PresenterApplication {
             };
             let wake_at = presenter
                 .overlay
-                .as_ref()
-                .and_then(overlay::Overlay::notice_deadline)
+                .notice_deadline()
                 .map_or(wake_at, |deadline| wake_at.min(deadline));
             let wake_at = self
                 .cursor_hide_at

@@ -30,6 +30,8 @@ pub(crate) struct Frame {
     pub work: WorkTicket,
     last_use: WorkTicket,
     pub content: nixe_gpu::FrameCrop,
+    top_inset: u32,
+    ui_revision: Option<u64>,
     pub display_extent: [u32; 2],
     pub version: u64,
     generation: u32,
@@ -203,6 +205,8 @@ impl Frames {
                 width: extent[0],
                 height: extent[1],
             },
+            top_inset: 0,
+            ui_revision: None,
             display_extent: extent,
             version: 0,
             generation: self.generation,
@@ -368,12 +372,15 @@ impl Frames {
         cache.record_framebuffer_upload(size);
         Ok(image)
     }
-    pub fn cycle_anti_aliasing(&mut self, steps: u8) {
-        self.renderer.anti_aliasing = self.renderer.anti_aliasing.cycled(steps);
-        log::info!(
-            "anti-aliasing changed to {}",
-            self.renderer.anti_aliasing.name()
-        );
+    pub fn set_video_settings(&mut self, settings: VideoSettings) {
+        if self.renderer.filter != settings.scaling_filter {
+            self.renderer.filter = settings.scaling_filter;
+            log::info!("scaling filter changed to {:?}", settings.scaling_filter);
+        }
+        if self.renderer.anti_aliasing != settings.anti_aliasing {
+            self.renderer.anti_aliasing = settings.anti_aliasing;
+            log::info!("anti-aliasing changed to {}", settings.anti_aliasing.name());
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn render_layer(
@@ -384,13 +391,15 @@ impl Frames {
         slot: usize,
         layer: &render::LayerImage,
         mut filter: nixe_video::ScalingFilter,
+        top_inset: u32,
     ) -> Result<(), VulkanError> {
         let frame = self.frames[slot].as_mut().unwrap();
         let extent = frame.storage.extent;
+        let content_extent = [extent[0], extent[1] - top_inset];
         let view_format = frame.storage.framebuffer.key.colors[0];
         let filtered;
         let layer = if filter == nixe_video::ScalingFilter::Fsr {
-            let content = layer.content_rect(extent);
+            let content = layer.content_rect(content_extent);
             let mut size = [content.width, content.height];
             if layer.transform.rotate_90_clockwise {
                 size.swap(0, 1);
@@ -425,6 +434,8 @@ impl Frames {
         } else {
             layer
         };
+        let mut content = layer.content_rect(content_extent);
+        content.top += top_inset;
         let pipeline = self
             .renderer
             .screen_pipeline(pipelines, view_format, filter, layer)?;
@@ -450,10 +461,12 @@ impl Frames {
                 height: extent[1],
             },
             view_format,
-            true,
+            Some(content),
             filter,
         )?;
-        frame.content = layer.content_rect(extent);
+        frame.content = content;
+        frame.top_inset = top_inset;
+        frame.ui_revision = None;
         frame.display_extent = layer.dimensions();
         frame.work = cache.device_mut().current_work();
         frame.last_use = frame.work;
@@ -472,9 +485,10 @@ impl Frames {
         cache: &mut crate::residency::Residency<'_>,
         pipelines: &PipelineCompiler,
         descriptors: &mut DescriptorCache,
-        host: Option<&mut Host>,
+        mut host: Option<&mut Host>,
         source: NativePresentationImage,
         extent: [u32; 2],
+        top_inset: u32,
         format: vk::Format,
     ) -> Result<ResidentImage, VulkanError> {
         let source_format = match source.format {
@@ -573,7 +587,7 @@ impl Frames {
             )?;
             &antialiased
         };
-        if let Some(host) = host {
+        if let Some(host) = host.as_deref_mut() {
             host.capture_source(
                 cache,
                 &mut self.renderer,
@@ -590,7 +604,17 @@ impl Frames {
             layer,
             layer_image,
             self.renderer.filter,
+            top_inset,
         )?;
+        // A closed menu fits above the game crop. Draw it into this composition
+        // so windowed gameplay can use the same direct present path as fullscreen.
+        if let Some((ui, revision)) = host.and_then(|host| host.menu_bar(extent, top_inset)) {
+            self.draw_ui(cache, pipelines, descriptors, layer, ui, top_inset)?;
+            let frame = self.frames[layer].as_mut().unwrap();
+            frame.ui_revision = Some(revision);
+            frame.work = cache.device_mut().current_work();
+            frame.last_use = frame.work;
+        }
         let work = self.frames[layer].as_ref().unwrap().work;
         cache.device_mut().retire_image(native, work)?;
         if raw_source {
@@ -621,16 +645,21 @@ impl Frames {
         pipelines: &PipelineCompiler,
         descriptors: &mut DescriptorCache,
         image: Option<&ResidentImage>,
-        mut ui: Option<&mut UiFrame>,
+        ui: Option<(&mut UiFrame, u64)>,
         extent: [u32; 2],
+        top_inset: u32,
         format: vk::Format,
         sequence: Option<u64>,
     ) -> Result<PresentFrame, VulkanError> {
-        if ui.as_ref().is_none_or(|u| u.primitives.is_empty())
-            && let Some(image) = image
-        {
+        let ui = ui.filter(|(ui, _)| !ui.primitives.is_empty());
+        let ui_revision = ui.as_ref().map(|(_, revision)| *revision);
+        if let Some(image) = image {
             let frame = self.get(image)?;
-            if frame.storage.extent == extent && frame.storage.format == format {
+            if frame.storage.extent == extent
+                && frame.storage.format == format
+                && frame.top_inset == top_inset
+                && frame.ui_revision == ui_revision
+            {
                 return Ok(PresentFrame {
                     storage: Arc::clone(&frame.storage),
                     work: frame.work,
@@ -648,6 +677,7 @@ impl Frames {
                 slot,
                 &layer,
                 nixe_video::ScalingFilter::Bilinear,
+                top_inset,
             )?;
             let work = self.frames[slot].as_ref().unwrap().work;
             self.used(image, work)?;
@@ -689,27 +719,10 @@ impl Frames {
             }
             slot
         };
-        let frame = self.frames[slot].as_mut().unwrap();
-        if let Some(ui) = ui.as_mut()
-            && !ui.primitives.is_empty()
-        {
-            let view_format = frame.storage.framebuffer.key.colors[0];
-            let pipeline =
-                self.renderer
-                    .pipeline(pipelines, view_format, super::filters::Program::Ui)?;
-            self.renderer.ui(
-                cache,
-                descriptors,
-                pipeline,
-                ui,
-                &frame.storage.framebuffer,
-                vk::Extent2D {
-                    width: extent[0],
-                    height: extent[1],
-                },
-                view_format,
-            )?;
+        if let Some((ui, _)) = ui {
+            self.draw_ui(cache, pipelines, descriptors, slot, ui, top_inset)?;
         }
+        let frame = self.frames[slot].as_mut().unwrap();
         frame.work = cache.device_mut().current_work();
         frame.last_use = frame.work;
         cache
@@ -721,6 +734,35 @@ impl Frames {
             work: frame.work,
             sequence,
         })
+    }
+
+    fn draw_ui(
+        &mut self,
+        cache: &mut crate::residency::Residency<'_>,
+        pipelines: &PipelineCompiler,
+        descriptors: &mut DescriptorCache,
+        slot: usize,
+        ui: &mut UiFrame,
+        top_inset: u32,
+    ) -> Result<(), VulkanError> {
+        let storage = &self.frames[slot].as_ref().unwrap().storage;
+        let format = storage.framebuffer.key.colors[0];
+        let pipeline = self
+            .renderer
+            .pipeline(pipelines, format, super::filters::Program::Ui)?;
+        self.renderer.ui(
+            cache,
+            descriptors,
+            pipeline,
+            ui,
+            &storage.framebuffer,
+            vk::Extent2D {
+                width: storage.extent[0],
+                height: storage.extent[1],
+            },
+            format,
+            top_inset,
+        )
     }
 }
 

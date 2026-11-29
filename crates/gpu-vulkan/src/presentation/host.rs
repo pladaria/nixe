@@ -7,7 +7,9 @@ pub(crate) struct Host {
     chains: Presenter,
     source: Option<Source>,
     ui: Option<UiFrame>,
+    ui_revision: u64,
     size: [u32; 2],
+    top_inset: u32,
     dirty: bool,
     screenshot: Option<mpsc::Sender<Result<Screenshot, String>>>,
 }
@@ -22,13 +24,25 @@ impl Host {
             chains: Presenter::new(device, client.clone(), vsync)?,
             source: None,
             ui: None,
+            ui_revision: 0,
             size: [0, 0],
+            top_inset: 0,
             dirty: false,
             screenshot: None,
         })
     }
     pub fn output_format(&self) -> vk::Format {
         self.chains.format()
+    }
+
+    pub fn menu_bar(&mut self, size: [u32; 2], top_inset: u32) -> Option<(&mut UiFrame, u64)> {
+        if self.size != size || self.top_inset != top_inset || top_inset == 0 {
+            return None;
+        }
+        self.ui
+            .as_mut()
+            .filter(|ui| ui.menu_bar_only && !ui.primitives.is_empty())
+            .map(|ui| (ui, self.ui_revision))
     }
     pub fn service(
         &mut self,
@@ -47,21 +61,21 @@ impl Host {
         }
         if let Some(mut packet) = self.client.take() {
             self.size = packet.size;
+            self.top_inset = packet.top_inset;
             if let Some(frame) = packet.frame.take() {
                 self.source = Some(Source::from_frame(&frame));
                 // The immutable composed frame retains pixels. Release the
                 // Horizon slot lease now, independently of WSI availability.
             }
-            // Coalescing an unpresented UI frame must still consume its frees.
-            // Its texture uploads already ran on this owner, and any submitted
-            // draw retains its view through the ordinary graphics timeline.
-            if let Some(mut old_ui) = self.ui.take() {
-                frames.renderer.free_textures(&mut old_ui);
+            if let Some(mut ui) = packet.ui.take() {
+                // Coalescing an unpresented update still consumes its frees.
+                if let Some(mut old_ui) = self.ui.take() {
+                    frames.renderer.free_textures(&mut old_ui);
+                }
+                frames.renderer.update_textures(cache, &mut ui)?;
+                self.ui = Some(ui);
+                self.ui_revision += 1;
             }
-            if let Some(ui) = &mut packet.ui {
-                frames.renderer.update_textures(cache, ui)?;
-            }
-            self.ui = packet.ui.take();
             if packet.screenshot.is_some() {
                 self.screenshot = packet.screenshot.take();
             }
@@ -89,13 +103,15 @@ impl Host {
         if !self.dirty || self.size.contains(&0) || !self.chains.ready()? {
             return Ok(());
         }
+        let ui_revision = self.ui_revision;
         let frame = frames.prepare_present(
             cache,
             pipelines,
             descriptors,
             self.source.as_ref().map(|s| &s.image),
-            self.ui.as_mut(),
+            self.ui.as_mut().map(|ui| (ui, ui_revision)),
             self.size,
+            self.top_inset,
             self.chains.format(),
             self.source.as_ref().map(|s| s.sequence),
         )?;
@@ -154,7 +170,7 @@ impl Host {
                         height: extent[1],
                     },
                     vk::Format::R8G8B8A8_UNORM,
-                    false,
+                    None,
                     nixe_video::ScalingFilter::Bilinear,
                 )?;
                 render::transition(

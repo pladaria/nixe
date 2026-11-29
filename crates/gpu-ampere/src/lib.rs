@@ -47,6 +47,7 @@ impl Source {
 /// Canonical memory, cache ownership and queue/fence execution stay shared.
 pub trait Rasterizer: nixe_gpu::GpuExecution {
     fn command_memory(&self) -> std::sync::Arc<dyn nixe_gpu::command_memory::CommandMemory>;
+    fn service_host_requests(&mut self) -> Result<()>;
     fn write_constants(
         &mut self,
         source: Source,

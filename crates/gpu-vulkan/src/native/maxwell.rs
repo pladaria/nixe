@@ -234,42 +234,9 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
     fn service_host_requests(&mut self) -> Result<(), Error> {
         let mut renderer = self.renderer.borrow_mut();
         let renderer = renderer.as_mut().expect("installed renderer");
-        let Some(host) = &renderer.state.host else {
-            return Ok(());
-        };
-        let (steps, anti_aliasing_steps) = host.client.take_setting_steps();
-        if anti_aliasing_steps != 0 {
-            renderer
-                .state
-                .frames
-                .cycle_anti_aliasing(anti_aliasing_steps);
+        if let Some(resolution) = renderer.service_video_settings().map_err(compilation)? {
+            self.pipelines.change_resolution(resolution);
         }
-        if steps == 0 {
-            return Ok(());
-        }
-        let current = renderer.residency.device().resolution_scale;
-        let scales = crate::RESOLUTION_SCALES;
-        let index = scales
-            .iter()
-            .position(|scale| {
-                scale.up_scale == current.up_scale && scale.down_shift == current.down_shift
-            })
-            .ok_or_else(|| {
-                compilation("render resolution is outside the supported hotkey cycle")
-            })?;
-        let resolution = scales[(index + usize::from(steps)) % scales.len()];
-        renderer
-            .residency
-            .access()
-            .change_resolution(resolution)
-            .map_err(compilation)?;
-        self.pipelines.change_resolution(resolution);
-        renderer.state.nvn.change_resolution();
-        host.client.set_resolution_scale(resolution);
-        log::info!(
-            "render resolution scale changed to {}x",
-            resolution.up_factor
-        );
         Ok(())
     }
     fn report_samples_passed(

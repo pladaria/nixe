@@ -82,7 +82,7 @@ impl Targets {
                 &target.framebuffer,
                 extent(target.extent),
                 COLOR,
-                false,
+                None,
                 ScalingFilter::Nearest,
             )?;
             finish_target(cache, target)?;

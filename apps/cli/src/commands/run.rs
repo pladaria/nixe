@@ -380,7 +380,8 @@ fn run_machine(
     let graphics_emulation = match (hle, ampere) {
         (true, false) => GraphicsEmulation::NvnHle,
         (true, true) => GraphicsEmulation::Nvn2Hle,
-        (false, _) => GraphicsEmulation::LowLevel,
+        (false, false) => GraphicsEmulation::LowLevel,
+        (false, true) => GraphicsEmulation::Switch2LowLevel,
     };
     frontend = frontend.map(|frontend| {
         frontend

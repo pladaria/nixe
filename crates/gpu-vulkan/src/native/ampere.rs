@@ -33,6 +33,11 @@ impl model::Rasterizer for NativeGpuExecution {
     fn command_memory(&self) -> Arc<dyn nixe_gpu::command_memory::CommandMemory> {
         self.residency.caches.clone()
     }
+    fn service_host_requests(&mut self) -> model::Result<()> {
+        self.service_video_settings()
+            .map(|_| ())
+            .map_err(|e| e.to_string().into())
+    }
     fn write_constants(
         &mut self,
         source: model::Source,
