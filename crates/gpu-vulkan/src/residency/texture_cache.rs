@@ -400,38 +400,63 @@ impl TextureCache {
     /// CPU-modified. Preserve native producers and physical captures.
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L681-L698
     pub(crate) fn modify_gpu_memory(&mut self, address_space: u64, address: u64, bytes: u64) {
-        if bytes == 0 {
-            return;
-        }
-        let mut views = smallvec::SmallVec::<[ImageViewId; 16]>::new();
-        let mut discard = smallvec::SmallVec::<[ImageId; 16]>::new();
-        for page in address >> PAGE_BITS..(address + bytes).div_ceil(1 << PAGE_BITS) {
-            let Some(ids) = self.gpu_image_pages.get(&(address_space, page)) else {
+        let images = self.images_in_gpu_ranges(address_space, [(address, bytes)]);
+        self.invalidate_remapped_images(images);
+    }
+
+    pub(super) fn images_in_gpu_ranges(
+        &self,
+        address_space: u64,
+        ranges: impl IntoIterator<Item = (u64, u64)>,
+    ) -> smallvec::SmallVec<[ImageId; 16]> {
+        let mut images = smallvec::SmallVec::new();
+        for (address, bytes) in ranges {
+            if bytes == 0 {
                 continue;
-            };
-            for &id in ids {
-                let entry = &mut self.images[id];
-                let cached = entry.cached.as_mut().expect("registered GPU image");
-                if !cached.remapped
-                    && cached.info.address < address + bytes
-                    && address < cached.info.address + cached.info.size
-                {
-                    cached.remapped = true;
-                    if address_space == crate::native::NVN_IMAGE_SPACE_ID
-                        && cached.info.sparse
-                        && !entry.gpu_modified
+            }
+            let end = address + bytes;
+            for page in address >> PAGE_BITS..end.div_ceil(1 << PAGE_BITS) {
+                let Some(ids) = self.gpu_image_pages.get(&(address_space, page)) else {
+                    continue;
+                };
+                for &id in ids {
+                    let cached = self.images[id]
+                        .cached
+                        .as_ref()
+                        .expect("registered GPU image");
+                    if !cached.remapped
+                        && cached.info.address < end
+                        && address < cached.info.address + cached.info.size
+                        && !images.contains(&id)
                     {
-                        // This sparse snapshot has no writes to publish. Only
-                        // submitted GPU reads can still need its backing.
-                        discard.push(id);
-                        continue;
+                        images.push(id);
                     }
-                    views.extend_from_slice(&entry.views);
-                    entry.dma.discard(dma_upload::DmaUse::Invalidate);
-                    entry.synchronized = false;
-                    entry.untrack_cpu(&self.device_memory);
                 }
             }
+        }
+        images
+    }
+
+    pub(super) fn invalidate_remapped_images(&mut self, images: impl IntoIterator<Item = ImageId>) {
+        let mut views = smallvec::SmallVec::<[ImageViewId; 16]>::new();
+        let mut discard = smallvec::SmallVec::<[ImageId; 16]>::new();
+        for id in images {
+            let entry = &mut self.images[id];
+            let cached = entry.cached.as_mut().expect("registered GPU image");
+            cached.remapped = true;
+            if cached.address_space == crate::native::NVN_IMAGE_SPACE_ID
+                && cached.info.sparse
+                && !entry.gpu_modified
+            {
+                // This sparse snapshot has no writes to publish. Only
+                // submitted GPU reads can still need its backing.
+                discard.push(id);
+                continue;
+            }
+            views.extend_from_slice(&entry.views);
+            entry.dma.discard(dma_upload::DmaUse::Invalidate);
+            entry.synchronized = false;
+            entry.untrack_cpu(&self.device_memory);
         }
         // Reselect affected slots through FindImage, which excludes remapped entries.
         // Old image/map versions remain indexed for already committed physical uses.

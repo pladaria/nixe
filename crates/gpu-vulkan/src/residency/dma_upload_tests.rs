@@ -140,6 +140,109 @@ fn nvn_image_reselects_after_mapping_a_hole() -> Result<(), VulkanError> {
 }
 
 #[test]
+fn nvn_remap_patches_a_dense_image_without_replacing_its_view() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(1 << 20)?;
+    let memory = DeviceMemory::new(machine.clone(), 32);
+    let page = nixe_memory::PAGE_SIZE;
+    let base = 0x10000;
+    let allocation = machine.account(3 * page)?.allocate(3 * page)?;
+    let map = |tile, value| -> Result<_, nixe_memory::MemoryError> {
+        let range = AllocationRange::new(allocation.pin(), tile * page, page)?;
+        machine.write_resolved(std::slice::from_ref(&range), &vec![value; page as usize])?;
+        memory.map(base + tile * page, Arc::from([range]), true)
+    };
+    let _first = map(0, 0x51)?;
+    let _third = map(2, 0xa2)?;
+    let layout = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
+        block_width_log2: 0,
+        block_height_log2: 0,
+        block_depth_log2: 0,
+        layer_stride: 16 << 20,
+    });
+    let mut image = info(base, ImageFormat::R8Unorm, 4096, 4096, layout);
+    image.size = 16 << 20;
+    image.layer_stride = image.size;
+    image.maybe_unaligned_layer_stride = image.size;
+    image.sparse = true;
+    let space = Space(crate::native::NVN_IMAGE_SPACE_ID);
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let read_row = |r: &mut Residency<'_>, id| -> Result<Vec<u8>, VulkanError> {
+        let plane = r.texture_cache.get(id).planes[0];
+        let (source, range) = r.transfer_image(id, commands::plane_range(plane))?;
+        let (copy, bytes) = r
+            .runtime
+            .device
+            .submission
+            .reserve_readback_aligned(4096, 4)?;
+        r.runtime.barriers.emit(&mut r.runtime.device)?;
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(copy.offset)
+            .image_subresource(plane.layers())
+            .image_extent(vk::Extent3D {
+                width: 4096,
+                height: 1,
+                depth: 1,
+            });
+        unsafe {
+            r.runtime
+                .device
+                .dispatch
+                .copy_image_to_buffer(source, range, copy.buffer, &[region]);
+        }
+        let work = r.flush()?;
+        assert!(
+            r.runtime
+                .device
+                .wait_for_work(work, std::time::Duration::from_secs(5))?
+        );
+        Ok(bytes.completed()?.as_ref().to_vec())
+    };
+    let (id, view, native, initial) = {
+        let mut r = cache.access();
+        assert_eq!(r.find_image(&image, &space)?, None);
+        let id = r.insert_guest_image(&image, &space)?;
+        r.prepare_image(id, false, false)?;
+        let view = r.attachment_view(id, 0)?;
+        (
+            id,
+            view,
+            r.texture_cache.get(id).native.handle,
+            read_row(&mut r, id)?,
+        )
+    };
+    let tile_width = (page / 8) as usize;
+    assert_eq!(&initial[..tile_width], vec![0x51; tile_width]);
+    assert_eq!(&initial[tile_width..2 * tile_width], vec![0; tile_width]);
+    assert_eq!(
+        &initial[2 * tile_width..3 * tile_width],
+        vec![0xa2; tile_width]
+    );
+
+    let _second = map(1, 0x73)?;
+    let mut r = cache.access();
+    let uploaded_before = r.statistics().cpu_uploaded_bytes;
+    assert_eq!(r.find_image(&image, &space)?, Some((id, [0, 0])));
+    assert_eq!(r.texture_cache.get(id).native.handle, native);
+    assert_eq!(r.attachment_view(id, 0)?, view);
+    assert_eq!(r.statistics().cpu_uploaded_bytes - uploaded_before, page);
+    let mut expected = initial;
+    expected[tile_width..2 * tile_width].fill(0x73);
+    assert_eq!(read_row(&mut r, id)?, expected);
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
 fn encoded_copy_patches_a_partial_gpu_owned_bc6h_image() -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());

@@ -141,12 +141,8 @@ impl Residency<'_> {
         let mut seen = smallvec::SmallVec::<[SlotId; 16]>::new();
         for (address, bytes) in changed.iter() {
             self.buffer_cache.write_memory(address, bytes);
-            // NVN pools use device addresses directly. Filling a hole changes
-            // the image's captured footprint and sparse backing without an
-            // unmap callback for the previous image.
-            self.texture_cache
-                .modify_gpu_memory(crate::native::NVN_IMAGE_SPACE_ID, address, bytes);
         }
+        self.refresh_nvn_image_mappings(&changed)?;
         for (address, bytes) in changed.iter() {
             for page in address / CACHE_PAGE_SIZE..(address + bytes).div_ceil(CACHE_PAGE_SIZE) {
                 if let Some(slot) = self.buffer_cache.buffer_index.at(page * CACHE_PAGE_SIZE)

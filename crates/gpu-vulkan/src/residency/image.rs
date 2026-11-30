@@ -1,6 +1,7 @@
 //! Native image representations and persistent compatible views.
 use super::*;
 mod aliases;
+mod remap;
 
 #[derive(Clone)]
 pub(super) struct PlaneCopies {

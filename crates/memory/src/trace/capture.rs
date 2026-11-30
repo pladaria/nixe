@@ -244,6 +244,7 @@ pub fn event(name: &'static str, a: u64, b: u64, c: u64) {
                 | "nvn_event_replay_yield"
                 | "nvn_physical_retire"
                 | "nvn_astc_upload_batch"
+                | "nvn_image_remap"
                 | "nvn_early_submit"
                 | "vulkan_submit_site"
                 | "frame_queue"
