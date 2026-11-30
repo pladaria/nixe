@@ -313,6 +313,9 @@ impl TextureCache {
 }
 impl TextureCache {
     pub(super) fn delete_image(&mut self, id: ImageId) {
+        self.remove_image(id, false);
+    }
+    fn remove_image(&mut self, id: ImageId, remapped: bool) {
         if self.images[id].reactive_download {
             self.forget_nvn_readback(id);
         }
@@ -339,13 +342,30 @@ impl TextureCache {
             .iter()
             .map(|&id| self.views.erase(id).native)
             .collect();
-        self.retired
-            .push(entry.native, views, entry.contents.last_use);
-        self.retired
-            .push(entry.original, Vec::new(), entry.contents.last_use);
+        let retire = if remapped {
+            retirement::TextureRetirement::push_remapped
+        } else {
+            retirement::TextureRetirement::push
+        };
+        retire(
+            &mut self.retired,
+            entry.native,
+            views,
+            entry.contents.last_use,
+        );
+        retire(
+            &mut self.retired,
+            entry.original,
+            Vec::new(),
+            entry.contents.last_use,
+        );
         if let Some(scaled) = entry.scaled {
-            self.retired
-                .push(scaled, Vec::new(), entry.contents.last_use);
+            retire(
+                &mut self.retired,
+                scaled,
+                Vec::new(),
+                entry.contents.last_use,
+            );
         }
     }
     /// TextureCache::UnmapMemory unregisters actual DAddr overlaps and erases
@@ -377,13 +397,14 @@ impl TextureCache {
         }
     }
     /// UnmapGPUMemory marks actual overlapping GPU images remapped and
-    /// CPU-modified. Native producers and physical captures are not retired.
+    /// CPU-modified. Preserve native producers and physical captures.
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L681-L698
     pub(crate) fn modify_gpu_memory(&mut self, address_space: u64, address: u64, bytes: u64) {
         if bytes == 0 {
             return;
         }
         let mut views = smallvec::SmallVec::<[ImageViewId; 16]>::new();
+        let mut discard = smallvec::SmallVec::<[ImageId; 16]>::new();
         for page in address >> PAGE_BITS..(address + bytes).div_ceil(1 << PAGE_BITS) {
             let Some(ids) = self.gpu_image_pages.get(&(address_space, page)) else {
                 continue;
@@ -391,13 +412,21 @@ impl TextureCache {
             for &id in ids {
                 let entry = &mut self.images[id];
                 let cached = entry.cached.as_mut().expect("registered GPU image");
-                if cached.info.address < address + bytes
+                if !cached.remapped
+                    && cached.info.address < address + bytes
                     && address < cached.info.address + cached.info.size
                 {
-                    if !cached.remapped {
-                        views.extend_from_slice(&entry.views);
-                    }
                     cached.remapped = true;
+                    if address_space == crate::native::NVN_IMAGE_SPACE_ID
+                        && cached.info.sparse
+                        && !entry.gpu_modified
+                    {
+                        // This sparse snapshot has no writes to publish. Only
+                        // submitted GPU reads can still need its backing.
+                        discard.push(id);
+                        continue;
+                    }
+                    views.extend_from_slice(&entry.views);
                     entry.dma.discard(dma_upload::DmaUse::Invalidate);
                     entry.synchronized = false;
                     entry.untrack_cpu(&self.device_memory);
@@ -408,6 +437,9 @@ impl TextureCache {
         // Old image/map versions remain indexed for already committed physical uses.
         self.bindings.invalidate_image_views(&views);
         self.remove_framebuffers(&views);
+        for id in discard {
+            self.remove_image(id, true);
+        }
     }
     pub(super) fn advance_image_modification(&mut self, id: ImageId) {
         self.image_modification_tick = self
@@ -623,6 +655,9 @@ impl Residency<'_> {
         info: &ImageInfo,
         space: &(impl ImageAddressSpace + ?Sized),
     ) -> Result<Option<(ImageId, [u32; 2])>, VulkanError> {
+        if space.image_space_id() == crate::native::NVN_IMAGE_SPACE_ID {
+            self.invalidate_device_mappings()?;
+        }
         let cpu = match space.image_device_address(info.address)? {
             Some(cpu) => cpu,
             None => {

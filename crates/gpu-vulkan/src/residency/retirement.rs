@@ -104,6 +104,7 @@ struct Image {
 }
 pub(super) struct TextureRetirement {
     entries: [Vec<Image>; TICKS_TO_DESTROY],
+    remapped: Vec<Image>,
     framebuffers: [Vec<Arc<execution::PreparedTargets>>; TICKS_TO_DESTROY],
     index: usize,
     progress: Arc<crate::queue::progress::SubmissionProgress>,
@@ -112,6 +113,7 @@ impl TextureRetirement {
     pub(super) fn new(progress: Arc<crate::queue::progress::SubmissionProgress>) -> Self {
         Self {
             entries: std::array::from_fn(|_| Vec::new()),
+            remapped: Vec::new(),
             framebuffers: std::array::from_fn(|_| Vec::new()),
             index: 0,
             progress,
@@ -132,12 +134,31 @@ impl TextureRetirement {
     pub(super) fn push_framebuffer(&mut self, framebuffer: Arc<execution::PreparedTargets>) {
         self.framebuffers[self.index].push(framebuffer);
     }
+    pub(super) fn push_remapped(
+        &mut self,
+        native: Arc<AllocatedImage>,
+        views: Vec<Arc<crate::AllocatedImageView>>,
+        last_use: Option<WorkTicket>,
+    ) {
+        let completed = self.progress.completed();
+        self.remapped
+            .retain(|image| image.last_use.is_some_and(|work| work.tick() > completed));
+        if last_use.is_some_and(|work| work.tick() > completed) {
+            self.remapped.push(Image {
+                _native: native,
+                _views: views,
+                last_use,
+            });
+        }
+    }
     pub(super) fn tick(&mut self) {
         self.index = (self.index + 1) % TICKS_TO_DESTROY;
         // Native queue slots independently retain VkFramebuffer through GPU
         // completion, including work older than this cache retirement delay.
         self.framebuffers[self.index].clear();
         let completed = self.progress.completed();
+        self.remapped
+            .retain(|image| image.last_use.is_some_and(|work| work.tick() > completed));
         // Frame delay supplies cache retirement; the existing native timeline
         // protects genuinely pending work even if the GPU falls behind it.
         self.entries[self.index]

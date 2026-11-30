@@ -71,6 +71,75 @@ fn info(address: u64, format: ImageFormat, w: u32, h: u32, layout: ImageMemoryLa
 }
 
 #[test]
+fn nvn_image_reselects_after_mapping_a_hole() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let machine = Machine::new(16 << 20)?;
+    let memory = DeviceMemory::new(machine.clone(), 32);
+    let page = nixe_memory::PAGE_SIZE;
+    let base = 0x10000;
+    let account = machine.account(2 * page)?;
+    let allocation = account.allocate(2 * page)?;
+    let map = |offset| {
+        memory.map(
+            base + offset,
+            Arc::from([AllocationRange::new(allocation.pin(), offset, page)?]),
+            true,
+        )
+    };
+    let _first = map(0)?;
+    let layout = ImageMemoryLayout::PitchLinear {
+        row_pitch: 512,
+        layer_stride: 2 * page,
+    };
+    let mut image = info(base, ImageFormat::Rgba8Unorm, 128, 16, layout);
+    image.size = 2 * page;
+    image.layer_stride = image.size;
+    image.maybe_unaligned_layer_stride = image.size;
+    image.sparse = true;
+    let space = Space(crate::native::NVN_IMAGE_SPACE_ID);
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let original = {
+        let mut r = cache.access();
+        assert_eq!(r.find_image(&image, &space)?, None);
+        let original = r.insert_guest_image(&image, &space)?;
+        assert_eq!(r.find_image(&image, &space)?, Some((original, [0, 0])));
+        original
+    };
+    let _second = map(page)?;
+    let (cached, old_live, updated, selected, mapped_bytes) = {
+        let mut r = cache.access();
+        let cached = r.find_image(&image, &space)?;
+        let old_live = r.texture_cache.images.get(original).is_some();
+        let updated = r.insert_guest_image(&image, &space)?;
+        let mapped_bytes = r.texture_cache.get(updated).contents.geometry[0]
+            .mapping()
+            .spans()
+            .iter()
+            .map(|span| span.bytes)
+            .sum::<u64>();
+        (
+            cached,
+            old_live,
+            updated,
+            r.find_image(&image, &space)?,
+            mapped_bytes,
+        )
+    };
+    assert_eq!(cached, None);
+    assert!(!old_live);
+    assert_eq!(selected, Some((updated, [0, 0])));
+    assert_eq!(mapped_bytes, 2 * page);
+    Ok(())
+}
+
+#[test]
 fn encoded_copy_patches_a_partial_gpu_owned_bc6h_image() -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());
