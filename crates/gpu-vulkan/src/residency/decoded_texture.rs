@@ -224,7 +224,6 @@ impl Residency<'_> {
         &mut self,
         planes: [(u64, u64, nixe_gpu::physical::ImageFootprint); 2],
     ) -> Result<(), VulkanError> {
-        use nixe_gpu::native::GuestBufferRange;
         use nixe_gpu::physical::WriteDomain;
         let pitch = planes[0]
             .2
@@ -240,52 +239,27 @@ impl Residency<'_> {
         let memory = self.runtime.device_memory.clone();
         let build = |(address, size, mut plane): (_, _, nixe_gpu::physical::ImageFootprint)| {
             plane.native_row_pitch = pitch;
-            let start = u64::from(plane.rect.y) * pitch + u64::from(plane.rect.x) * element;
             let mapping = memory.read_mapping(address, size)?;
-            let footprint = Footprint::new(mapping, WriteDomain::Image(plane))?;
-            let bounds = footprint.bounds();
-            let range = GuestBufferRange {
-                address: address + bounds.start,
-                size: bounds.end - bounds.start,
-            };
-            let inputs = footprint.mapping().pin(bounds.start, range.size)?;
-            Ok::<_, VulkanError>((range, footprint, inputs, start))
+            Footprint::new(mapping, WriteDomain::Image(plane))
         };
         let [source, destination] = planes;
+        let source_address = source.0;
         let destination_address = destination.0;
-        let (read, source, source_pages, source_start) = build(source)?;
-        let (write, destination, destination_pages, destination_start) = build(destination)?;
-        self.flush_read_span(read.address, read.size)?;
-        // Preserve earlier writes that share the destination's physical pages.
-        self.flush_read_span(write.address, write.size)?;
+        let source_start =
+            source.2.native_base + u64::from(rect.y) * pitch + u64::from(rect.x) * element;
+        let source = build(source)?;
+        let destination = build(destination)?;
+        let bounds = source.bounds();
+        let source_pages = source
+            .mapping()
+            .pin(bounds.start, bounds.end - bounds.start)?;
+        self.flush_read_span(source_address + bounds.start, bounds.end - bounds.start)?;
         self.runtime
             .memory
             .read_resources(&source_pages, |reader| {
                 source.capture_resource(reader, source_start, &mut blocks)
             })?;
-        let mut physical = RangeSet::default();
-        let mut written = RangeSet::default();
-        for (index, span) in destination.mapping().spans().iter().enumerate() {
-            destination.visit(index, span.start, span.bytes, |part| {
-                physical.insert(part.start.get(), part.bytes);
-                written.insert(
-                    destination_address + span.logical + part.start.get() - span.start.get(),
-                    part.bytes,
-                );
-                true
-            })?;
-        }
-        self.texture_cache.supersede_image_downloads(&physical);
-        self.runtime
-            .memory
-            .write_resources(&destination_pages, |writer| {
-                destination.publish_resource(writer, destination_start, &blocks)
-            })?;
-        let mut aliases = written.clone();
-        for (address, bytes) in written.iter() {
-            memory.apply_device_aliases(address, bytes, |at, count| aliases.insert(at, count));
-        }
-        self.write_cpu_ranges(aliases.iter())
+        self.write_encoded_image(destination_address, destination, blocks)
     }
 
     /// Native BC handles non-block-aligned dimensions directly. Decode only when

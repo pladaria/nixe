@@ -287,6 +287,17 @@ impl Residency<'_> {
             .device
             .submission
             .reserve_readback_aligned(total, 64)?;
+        #[cfg(feature = "performance-counters")]
+        {
+            use nixe_gpu::metrics::{Counter, record};
+            record(Counter::TextureReadbackBatches, 1);
+            record(Counter::TextureReadbackRegions, descriptions.len() as u64);
+            record(Counter::TextureReadbackStagingBytes, total);
+            record(
+                Counter::TextureReadbacksOver4GiB,
+                u64::from(total > 4 << 30),
+            );
+        }
         let buffer = self.runtime.device.submission.staging_buffer(&slice).handle;
         let mut planes = Vec::new();
         for ((id, index, plane, offset, size), converted) in descriptions.into_iter().zip(converted)

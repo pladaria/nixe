@@ -71,6 +71,101 @@ fn info(address: u64, format: ImageFormat, w: u32, h: u32, layout: ImageMemoryLa
 }
 
 #[test]
+fn encoded_copy_patches_a_partial_gpu_owned_bc6h_image() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    if device.profile().core.texture_compression_bc == 0 {
+        return Ok(());
+    }
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let memory = DeviceMemory::new(machine.clone(), 32);
+    let layout = ImageMemoryLayout::BlockLinear(BlockLinearLayout {
+        block_width_log2: 0,
+        block_height_log2: 0,
+        block_depth_log2: 0,
+        layer_stride: 4096,
+    });
+    let [old, update, target] = [0x10000, 0x11000, 0x12000];
+    let account = machine.account(4096 * 3)?;
+    let mut mappings = Vec::new();
+    for (address, value) in [(old, 0x11), (update, 0x22), (target, 0x99)] {
+        let allocation = account.allocate(4096)?;
+        mappings.push((
+            memory.map(
+                address,
+                Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+                true,
+            )?,
+            allocation,
+        ));
+        memory.write_contiguous(address, WriteSource::Bytes(&[value; 4096]))?;
+    }
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let insert = |r: &mut Residency<'_>, address| {
+        r.insert_guest_image(
+            &info(address, ImageFormat::Bc6hRgbUfloat, 7, 6, layout),
+            &SPACE,
+        )
+    };
+    let old_id = insert(&mut r, old)?;
+    let target_id = insert(&mut r, target)?;
+    r.copy_image_regions(
+        old_id,
+        target_id,
+        &[(0, 0)],
+        vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D {
+                width: 7,
+                height: 6,
+            },
+        },
+        vk::Offset2D::default(),
+    )?;
+
+    let nixe_gpu::physical::WriteDomain::Image(full) =
+        r.texture_cache.get(target_id).contents.geometry[0].domain()
+    else {
+        unreachable!()
+    };
+    let patch = |x, y| ImageFootprint {
+        rect: ByteRect {
+            x,
+            y,
+            width: 1,
+            height: 1,
+        },
+        ..full
+    };
+    r.copy_encoded_planes([(update, 4096, patch(0, 0)), (target, 4096, patch(1, 1))])?;
+    assert_eq!(r.statistics().native_readback_bytes, 0);
+    assert!(r.texture_cache.get(target_id).dma.pending());
+    r.download_image_memory(target_id)?;
+    let mut blocks = [0; 64];
+    nixe_gpu::physical::WriteDomain::Image(ImageFootprint {
+        native_row_pitch: 32,
+        ..full
+    })
+    .capture(
+        |offset, bytes| memory.reader().read_block_unsafe(target + offset, bytes),
+        full.native_base,
+        &mut blocks,
+    )?;
+    assert_eq!(blocks[..48], [0x11; 48]);
+    assert_eq!(blocks[48..], [0x22; 16]);
+    drop(r);
+    validation.check()
+}
+
+#[test]
 fn image_budget_reclaims_unused_original_storage() -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());

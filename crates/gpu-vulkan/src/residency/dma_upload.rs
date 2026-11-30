@@ -3,16 +3,24 @@
 use super::*;
 use nixe_gpu::physical::WriteDomain;
 use nixe_memory::{ArenaOffset, Extent};
+use smallvec::SmallVec;
 use std::sync::Weak;
 
 struct UploadLayout {
     plane: Arc<Footprint>,
+    native_start: u64,
     ranges: Arc<RangeSet>,
     pins: Vec<nixe_memory::AllocationRange>,
 }
 
 impl UploadLayout {
     fn new(plane: Arc<Footprint>) -> Result<Self, VulkanError> {
+        let WriteDomain::Image(image) = plane.domain() else {
+            unreachable!("image upload has a plane footprint")
+        };
+        let native_start = image.native_base
+            + u64::from(image.rect.y) * image.native_row_pitch
+            + u64::from(image.rect.x) * u64::from(image.native_element_bytes);
         let mut ranges = RangeSet::default();
         let mut pins = Vec::new();
         for (index, span) in plane.mapping().spans().iter().enumerate() {
@@ -27,6 +35,7 @@ impl UploadLayout {
             .pin_into(bounds.start, bounds.end - bounds.start, &mut pins)?;
         Ok(Self {
             plane,
+            native_start,
             ranges: Arc::new(ranges),
             pins,
         })
@@ -60,16 +69,23 @@ impl Patch {
             regions: Vec::new(),
             bytes: 0,
         };
-        let WriteDomain::Image(source) = upload.plane.domain() else {
-            unreachable!()
-        };
         for (plane, target) in entry.planes.iter().zip(&entry.contents.geometry) {
-            if plane.block_extent.width != 1 || plane.block_extent.height != 1 {
-                return Ok(None);
-            }
-            let pixel = plane.bytes_per_block as usize;
+            let block_bytes = plane.bytes_per_block as usize;
+            let bw = plane.block_extent.width as usize;
+            let bh = plane.block_extent.height as usize;
+            let width = plane.extent.width as usize;
+            let height = plane.extent.height as usize;
             let mut runs = Vec::new();
-            for (ti, t) in target.mapping().spans().iter().enumerate() {
+            let bounds = target.bounds();
+            let spans = target.mapping().spans();
+            let first = spans.partition_point(|s| s.logical + s.bytes <= bounds.start);
+            for (ti, t) in spans.iter().enumerate().skip(first) {
+                if t.logical >= bounds.end {
+                    break;
+                }
+                if !upload.ranges.intersects(t.start.get(), t.bytes) {
+                    continue;
+                }
                 for (si, s) in upload.plane.mapping().spans().iter().enumerate() {
                     if t.allocation != s.allocation {
                         continue;
@@ -85,7 +101,7 @@ impl Patch {
                         .visit(si, ArenaOffset::new(start), stop - start, |src| {
                             if let Err(err) = target.visit(ti, src.start, src.bytes, |dst| {
                                 runs.push(CopyRun {
-                                    source: (src.native - source.native_base + dst.start.get()
+                                    source: (src.native - upload.native_start + dst.start.get()
                                         - src.start.get())
                                         as usize,
                                     destination: (dst.native - plane.offset) as usize,
@@ -109,7 +125,7 @@ impl Patch {
                 let start = runs[i].destination;
                 let row = start / plane.row_pitch as usize;
                 let x = start % plane.row_pitch as usize;
-                let offset = patch.bytes.next_multiple_of(pixel.max(4));
+                let offset = patch.bytes.next_multiple_of(block_bytes.max(4));
                 let mut end = start;
                 while i < runs.len()
                     && runs[i].destination == end
@@ -128,28 +144,31 @@ impl Patch {
                     }
                     i += 1;
                 }
-                if !x.is_multiple_of(pixel)
-                    || !(end - start).is_multiple_of(pixel)
-                    || x + end - start > plane.extent.width as usize * pixel
-                    || row >= plane.extent.height as usize
+                if !x.is_multiple_of(block_bytes)
+                    || !(end - start).is_multiple_of(block_bytes)
+                    || x + end - start > width.div_ceil(bw) * block_bytes
+                    || row >= height.div_ceil(bh)
                     || runs.get(i).is_some_and(|r| r.destination < end)
                 {
                     return Ok(None);
                 }
                 patch.bytes = offset + end - start;
-                let width = ((end - start) / pixel) as u32;
+                let texel_x = x / block_bytes * bw;
+                let texel_y = row * bh;
+                let copy_width = ((end - start) / block_bytes * bw).min(width - texel_x) as u32;
+                let copy_height = bh.min(height - texel_y) as u32;
                 let layers = plane.layers();
                 let region = vk::BufferImageCopy::default()
                     .buffer_offset(offset as u64)
                     .image_subresource(layers)
                     .image_offset(vk::Offset3D {
-                        x: (x / pixel) as i32,
-                        y: row as i32,
+                        x: texel_x as i32,
+                        y: texel_y as i32,
                         z: plane.depth_slice as i32,
                     })
                     .image_extent(vk::Extent3D {
-                        width,
-                        height: 1,
+                        width: copy_width,
+                        height: copy_height,
                         depth: 1,
                     });
                 if let Some(last) = patch.regions.last_mut()
@@ -158,13 +177,14 @@ impl Patch {
                     && last.image_subresource.base_array_layer == layers.base_array_layer
                     && last.image_offset.x == region.image_offset.x
                     && last.image_offset.z == region.image_offset.z
-                    && last.image_offset.y + last.image_extent.height as i32 == row as i32
-                    && last.image_extent.width == width
+                    && last.image_offset.y + last.image_extent.height as i32 == texel_y as i32
+                    && last.image_extent.width == copy_width
                     && last.buffer_offset
-                        + u64::from(width) * u64::from(last.image_extent.height) * pixel as u64
+                        + (end - start) as u64
+                            * u64::from(last.image_extent.height.div_ceil(bh as u32))
                         == offset as u64
                 {
-                    last.image_extent.height += 1;
+                    last.image_extent.height += copy_height;
                 } else {
                     patch.regions.push(region);
                 }
@@ -183,6 +203,20 @@ pub(super) struct DmaImage {
     pending: Vec<(Arc<Patch>, Arc<Vec<u8>>)>,
 }
 impl DmaImage {
+    fn push(&mut self, patch: Arc<Patch>, source: Arc<Vec<u8>>) {
+        self.pending.retain(|(prior, _)| {
+            let replaced = Arc::ptr_eq(&prior.ranges, &patch.ranges)
+                || prior
+                    .ranges
+                    .iter()
+                    .all(|(a, b)| patch.ranges.contains(a, b));
+            if replaced {
+                DmaUse::Superseded.record(prior.bytes);
+            }
+            !replaced
+        });
+        self.pending.push((patch, source));
+    }
     pub(super) fn pending(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -227,6 +261,128 @@ impl DmaUse {
 }
 
 impl Residency<'_> {
+    pub(super) fn write_encoded_image(
+        &mut self,
+        address: u64,
+        footprint: Arc<Footprint>,
+        source: Vec<u8>,
+    ) -> Result<(), VulkanError> {
+        let upload = Arc::new(UploadLayout::new(footprint)?);
+        let memory = self.runtime.device_memory.clone();
+        let mut writes = RangeSet::default();
+        for (start, bytes) in upload.ranges.iter() {
+            writes.extend(memory.device_ranges(Extent {
+                start: ArenaOffset::new(start),
+                bytes,
+            }));
+        }
+        for (start, bytes) in writes.iter() {
+            self.resolve_nvn_sample_access(start, bytes)?;
+            self.finish_buffer_reads(start, bytes)?;
+        }
+        let dirty = self.dirty_images_overlapping(&writes);
+        let mut patches = Vec::with_capacity(dirty.len());
+        for &id in &dirty {
+            let Some(patch) = Patch::build(&upload, self.texture_cache.get(id))? else {
+                // Some native layouts cannot accept the complete blocks that
+                // the copy writes. Preserve their existing authority first.
+                let bounds = upload.plane.bounds();
+                self.flush_read_span(address + bounds.start, bounds.end - bounds.start)?;
+                return self.publish_encoded_image(&upload, &writes, &[], &source);
+            };
+            if patch.bytes != 0 {
+                patches.push((id, Arc::new(patch)));
+            }
+        }
+        if patches.is_empty() {
+            return self.publish_encoded_image(&upload, &writes, &dirty, &source);
+        }
+        for &(id, _) in &patches {
+            self.mark_dma_mixed_authority(id);
+        }
+        let source = Arc::new(source);
+        self.publish_encoded_image(&upload, &writes, &dirty, &source)?;
+        for (id, patch) in patches {
+            self.texture_cache.images[id]
+                .dma
+                .push(patch, Arc::clone(&source));
+        }
+        Ok(())
+    }
+
+    fn publish_encoded_image(
+        &mut self,
+        upload: &UploadLayout,
+        writes: &RangeSet,
+        preserved: &[ImageId],
+        source: &[u8],
+    ) -> Result<(), VulkanError> {
+        {
+            let mut queries = self.caches.query_cache.lock().unwrap();
+            for (address, bytes) in writes.iter() {
+                queries.invalidate_region(address, bytes);
+            }
+        }
+        self.texture_cache.supersede_image_downloads(&upload.ranges);
+        self.runtime
+            .memory
+            .write_resources(&upload.pins, |writer| {
+                upload
+                    .plane
+                    .publish_resource(writer, upload.native_start, source)
+            })?;
+        self.invalidate_cpu_ranges(writes.iter(), RamWrite::MirroredImage)?;
+        for (address, bytes) in writes.iter() {
+            self.texture_cache
+                .invalidate_cpu_images::<false>(address, bytes, preserved);
+        }
+        Ok(())
+    }
+
+    fn dirty_images_overlapping(&self, writes: &RangeSet) -> SmallVec<[ImageId; 4]> {
+        let mut dirty = SmallVec::new();
+        for (address, size) in writes.iter() {
+            for page in address >> 20..=(address + size - 1) >> 20 {
+                if let Some(ids) = self.texture_cache.image_pages.get(&page) {
+                    for &id in ids {
+                        let entry = self.texture_cache.get(id);
+                        if entry.gpu_modified
+                            && entry.synchronized
+                            && !dirty.contains(&id)
+                            && entry.maps.iter().any(|&(a, b)| writes.intersects(a, b))
+                        {
+                            dirty.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        dirty
+    }
+
+    fn mark_dma_mixed_authority(&mut self, id: ImageId) {
+        let entry = &mut self.texture_cache.images[id];
+        if entry.dma.mixed_authority {
+            return;
+        }
+        // A CPU write may be reported in 64-byte groups. Keep partial stores
+        // ordered with preservation of neighboring native texels.
+        let mut previous = None;
+        for plane in &entry.contents.geometry {
+            let mapping = plane.mapping();
+            if previous.is_some_and(|last| Arc::ptr_eq(last, mapping)) {
+                continue;
+            }
+            for span in mapping.spans() {
+                self.caches
+                    .ordered_store_pages
+                    .mark(span.start.get(), span.bytes);
+            }
+            previous = Some(mapping);
+        }
+        entry.dma.mixed_authority = true;
+    }
+
     pub(super) fn apply_dma_patches(
         &mut self,
         id: ImageId,
@@ -391,19 +547,10 @@ impl Residency<'_> {
                 let Some(p) = Patch::build(&layout, entry)? else {
                     return Ok(false);
                 };
-                if p.bytes != 0 && !entry.dma.mixed_authority {
-                    // The CPU dirty journal rounds to 64 bytes. A partial store
-                    // on these pages must preserve the other native texels first.
-                    for plane in &entry.contents.geometry {
-                        for span in plane.mapping().spans() {
-                            self.caches
-                                .ordered_store_pages
-                                .mark(span.start.get(), span.bytes);
-                        }
-                    }
+                if p.bytes != 0 {
+                    self.mark_dma_mixed_authority(other);
                 }
                 let dma = &mut self.texture_cache.images[other].dma;
-                dma.mixed_authority |= p.bytes != 0;
                 let p = Arc::new(p);
                 let cached = &mut dma.cached;
                 cached.retain(|p| p.upload.strong_count() > 0);
@@ -437,19 +584,9 @@ impl Residency<'_> {
             }
         }
         for (other, patch) in patches {
-            let pending = &mut self.texture_cache.images[other].dma.pending;
-            pending.retain(|(prior, _)| {
-                let replaced = Arc::ptr_eq(&prior.ranges, &patch.ranges)
-                    || prior
-                        .ranges
-                        .iter()
-                        .all(|(a, b)| patch.ranges.contains(a, b));
-                if replaced {
-                    DmaUse::Superseded.record(prior.bytes);
-                }
-                !replaced
-            });
-            pending.push((patch, Arc::clone(&source)));
+            self.texture_cache.images[other]
+                .dma
+                .push(patch, Arc::clone(&source));
         }
         self.invalidate_cpu_ranges(device_ranges.iter(), RamWrite::MirroredImage)?;
         self.scale_image(id, false, true)?;

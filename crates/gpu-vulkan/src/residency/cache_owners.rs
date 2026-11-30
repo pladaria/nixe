@@ -272,7 +272,7 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
         self.texture_cache
             .lock()
             .unwrap()
-            .invalidate_cpu_images::<true>(address, bytes);
+            .invalidate_cpu_images::<true>(address, bytes, &[]);
         self.query_cache
             .lock()
             .unwrap()

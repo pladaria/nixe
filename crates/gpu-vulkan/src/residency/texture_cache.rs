@@ -420,12 +420,13 @@ impl TextureCache {
     /// contents CPU-modified. Already-modified images need no second update.
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L586-L597
     pub(super) fn write_memory(&mut self, address: u64, bytes: u64) {
-        self.invalidate_cpu_images::<false>(address, bytes);
+        self.invalidate_cpu_images::<false>(address, bytes, &[]);
     }
     pub(super) fn invalidate_cpu_images<const BEFORE_STORE: bool>(
         &mut self,
         address: u64,
         bytes: u64,
+        preserved: &[ImageId],
     ) {
         if !self.page_filter.any(address, bytes) {
             return;
@@ -438,6 +439,9 @@ impl TextureCache {
                 continue;
             };
             for &id in ids {
+                if preserved.contains(&id) {
+                    continue;
+                }
                 let entry = &mut self.images[id];
                 if !entry.synchronized
                     || (BEFORE_STORE && entry.gpu_modified && entry.dma.mixed_authority)

@@ -42,13 +42,16 @@ pub enum Counter {
     NativeChunkHandoffNanoseconds,
     MmeJitCompilations,
     NativeChunkEnqueueNanoseconds,
+    TextureReadbackBatches,
+    TextureReadbackRegions,
+    TextureReadbackStagingBytes,
+    TextureReadbacksOver4GiB,
 }
 
 #[cfg(feature = "performance-counters")]
-static COUNTERS: [std::sync::atomic::AtomicU64;
-    Counter::NativeChunkEnqueueNanoseconds as usize + 1] =
+static COUNTERS: [std::sync::atomic::AtomicU64; Counter::TextureReadbacksOver4GiB as usize + 1] =
     [const { std::sync::atomic::AtomicU64::new(0) };
-        Counter::NativeChunkEnqueueNanoseconds as usize + 1];
+        Counter::TextureReadbacksOver4GiB as usize + 1];
 
 #[inline]
 pub fn record(counter: Counter, amount: u64) {
@@ -101,6 +104,10 @@ pub fn snapshot() -> Vec<(&'static str, u64)> {
         "NativeChunkHandoffNanoseconds",
         "MmeJitCompilations",
         "NativeChunkEnqueueNanoseconds",
+        "TextureReadbackBatches",
+        "TextureReadbackRegions",
+        "TextureReadbackStagingBytes",
+        "TextureReadbacksOver4GiB",
     ];
     NAMES
         .iter()
