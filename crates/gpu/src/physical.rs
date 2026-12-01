@@ -550,12 +550,17 @@ impl ImageFootprint {
         .ok_or(MemoryError::Invalid(
             "image footprint storage size overflows",
         ))?;
-        let native_row = u64::from(self.columns) * u64::from(self.native_element_bytes);
+        // A cropped native copy can have a tightly packed row pitch while
+        // the guest layout still describes the full image.
+        let native_element = u64::from(self.native_element_bytes);
+        let native_row = u64::from(self.rect.width) * native_element;
+        let right = u64::from(self.rect.x + self.rect.width) * native_element;
         if self.native_element_bytes < self.aspect_bytes
             || self.native_row_pitch < native_row
             || self
                 .native_row_pitch
-                .checked_mul(u64::from(self.rows))
+                .checked_mul(u64::from(self.rect.y + self.rect.height - 1))
+                .and_then(|size| size.checked_add(right))
                 .and_then(|size| self.native_base.checked_add(size))
                 .is_none()
         {

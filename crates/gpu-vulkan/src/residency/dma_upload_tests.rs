@@ -1100,6 +1100,127 @@ fn inline_upload_preserves_gpu_texels_and_supersedes_an_earlier_fence() -> Resul
 }
 
 #[test]
+fn sparse_eviction_publishes_only_written_resident_tiles() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    if device.profile().core.texture_compression_bc == 0
+        || device.profile().core.sparse_residency_image2_d == 0
+        || !device.profile().sparse_image_zero
+    {
+        return Ok(());
+    }
+    let validation = device.validation_monitor();
+    let machine = Machine::new(1 << 20)?;
+    let memory = DeviceMemory::new(machine.clone(), 40);
+    let page = nixe_memory::PAGE_SIZE;
+    let account = machine.account(4 * page)?;
+    let source = 0x10000;
+    let target = 0x100000;
+    let layer_stride = 64 << 20;
+    let layers = 96;
+    let size = layer_stride * u64::from(layers);
+    let last_layer = target + layer_stride * u64::from(layers - 1);
+    let patch = last_layer + (32 << 20) + (16 << 10);
+    let mut mappings = Vec::new();
+    for (address, value) in [
+        (source, 0x11),
+        (target, 0x44),
+        (last_layer, 0x55),
+        (patch, 0x99),
+    ] {
+        let allocation = account.allocate(page)?;
+        mappings.push((
+            memory.map(
+                address,
+                Arc::from([AllocationRange::new(allocation.pin(), 0, page)?]),
+                true,
+            )?,
+            allocation,
+        ));
+        memory.write_contiguous(address, WriteSource::Bytes(&vec![value; page as usize]))?;
+    }
+    let layout = |layer_stride| {
+        ImageMemoryLayout::BlockLinear(BlockLinearLayout {
+            block_width_log2: 0,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+            layer_stride,
+        })
+    };
+    let format = ImageFormat::Bc6hRgbUfloat;
+    let mut sparse = info(target, format, 8192, 8192, layout(layer_stride));
+    sparse.description = ImageDescription::new(
+        ImageDimension::Two,
+        sparse.description.extent(),
+        format,
+        ImageKind::Color,
+        1,
+        layers,
+        SampleCount::One,
+    )
+    .unwrap();
+    sparse.sparse = true;
+    sparse.size = size;
+    sparse.layer_stride = layer_stride;
+    sparse.maybe_unaligned_layer_stride = layer_stride;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let input = r.insert_guest_image(&info(source, format, 4, 4, layout(page)), &SPACE)?;
+    let output = r.insert_guest_image(&sparse, &SPACE)?;
+    let offset = vk::Offset2D { x: 512, y: 4096 };
+    r.copy_image_regions(
+        input,
+        output,
+        &[(0, usize::from(layers - 1))],
+        vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D {
+                width: 4,
+                height: 4,
+            },
+        },
+        offset,
+    )?;
+    let entry = r.texture_cache.get(output);
+    let tiles = entry.sparse_uploads.as_ref().unwrap();
+    let writes = entry.sparse_written.as_ref().unwrap();
+    assert!(tiles.len() >= 3);
+    let dirty: Vec<_> = tiles
+        .iter()
+        .zip(writes)
+        .filter_map(|(tile, &write)| write.then_some(tile))
+        .collect();
+    let [tile] = dirty.as_slice() else {
+        panic!("expected one written sparse tile")
+    };
+    let bytes = u64::from(tile.rect.extent.width.div_ceil(4))
+        * u64::from(tile.rect.extent.height.div_ceil(4))
+        * 16;
+    r.download_image_memory(output)?;
+    assert_eq!(r.statistics().native_readback_bytes, bytes);
+    let mut contents = vec![0; page as usize];
+    memory.reader().read_block_unsafe(patch, &mut contents)?;
+    assert_eq!(&contents[..16], &[0x11; 16]);
+    assert!(contents[16..].iter().all(|&b| b == 0x99));
+    memory
+        .reader()
+        .read_block_unsafe(last_layer, &mut contents)?;
+    assert!(contents.iter().all(|&b| b == 0x55));
+    memory.reader().read_block_unsafe(target, &mut contents)?;
+    assert!(contents.iter().all(|&b| b == 0x44));
+    r.retire_entry(Resource::Image(output))?;
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
 fn astc_content_reuse_preserves_independent_images() -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());

@@ -107,6 +107,8 @@ struct BufferEntry {
 }
 pub(crate) struct ImageEntry {
     sparse_uploads: Option<Arc<[sparse_image::Tile]>>,
+    // Unknown write coverage leaves every resident tile potentially dirty.
+    sparse_written: Option<Vec<bool>>,
     command_free: Option<[u64; 2]>,
     synchronized: bool,
     aliases_current: bool,

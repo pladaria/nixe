@@ -779,6 +779,20 @@ impl Residency<'_> {
         Ok(found)
     }
     pub(super) fn mark_image_modified(&mut self, id: ImageId) -> Result<(), VulkanError> {
+        self.texture_cache.images[id].sparse_written = None;
+        self.record_image_modification(id)
+    }
+
+    pub(super) fn mark_image_regions_modified(
+        &mut self,
+        id: ImageId,
+        regions: impl IntoIterator<Item = (usize, vk::Rect2D)>,
+    ) -> Result<(), VulkanError> {
+        self.texture_cache.images[id].mark_sparse_write(regions);
+        self.record_image_modification(id)
+    }
+
+    fn record_image_modification(&mut self, id: ImageId) -> Result<(), VulkanError> {
         if self.texture_cache.get(id).decoded.is_some() {
             return Err(VulkanError::InvalidResource(
                 "decoded compressed textures are read-only; writes require the encoded canonical representation",

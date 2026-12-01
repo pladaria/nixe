@@ -10,6 +10,35 @@ pub(super) struct Tile {
     pub(super) rect: vk::Rect2D,
 }
 
+impl ImageEntry {
+    pub(super) fn mark_sparse_write(
+        &mut self,
+        regions: impl IntoIterator<Item = (usize, vk::Rect2D)>,
+    ) {
+        let Some(tiles) = &self.sparse_uploads else {
+            return;
+        };
+        if !self.gpu_modified {
+            self.sparse_written = Some(vec![false; tiles.len()]);
+        }
+        let Some(written) = &mut self.sparse_written else {
+            return;
+        };
+        for (plane, rect) in regions {
+            let first = tiles.partition_point(|tile| tile.plane < plane);
+            for (tile, dirty) in tiles[first..].iter().zip(&mut written[first..]) {
+                if tile.plane != plane {
+                    break;
+                }
+                *dirty |= rect.offset.x < tile.rect.offset.x + tile.rect.extent.width as i32
+                    && tile.rect.offset.x < rect.offset.x + rect.extent.width as i32
+                    && rect.offset.y < tile.rect.offset.y + tile.rect.extent.height as i32
+                    && tile.rect.offset.y < rect.offset.y + rect.extent.height as i32;
+            }
+        }
+    }
+}
+
 fn intersects(mapping: &PhysicalMapping, start: u64, end: u64) -> bool {
     let spans = mapping.spans();
     let first = spans.partition_point(|span| span.logical + span.bytes <= start);
@@ -326,6 +355,7 @@ impl Residency<'_> {
             uploads.len(),
             total >> 20
         );
+        uploads.sort_by_key(|tile| tile.plane);
         Ok((native, uploads.into()))
     }
 

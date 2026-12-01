@@ -230,6 +230,7 @@ impl Residency<'_> {
         let native = Arc::new(native);
         let id = self.texture_cache.images.insert(ImageEntry {
             sparse_uploads,
+            sparse_written: None,
             synchronized: false,
             astc_content: Vec::new(),
             aliases_current: true,
@@ -294,7 +295,8 @@ impl Residency<'_> {
         Some(image.current() && image.aliases_current)
     }
     /// Refresh CPU contents and aliases before consumption, or discard them
-    /// for a full clear. Modification belongs to the image, not its rectangles.
+    /// for a full clear. Image versions order alias copies. Sparse transfer
+    /// writes can also record the tiles that need publication on eviction.
     /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/texture_cache/texture_cache.h#L2523-L2553
     pub fn prepare_image(
         &mut self,

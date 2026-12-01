@@ -248,6 +248,7 @@ impl Residency<'_> {
             }
         }
         target.gpu_modified = modified;
+        target.sparse_written = None;
         Ok(())
     }
     pub(super) fn copy_alias_regions(
