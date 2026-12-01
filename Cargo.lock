@@ -1479,6 +1479,7 @@ dependencies = [
  "sha2",
  "smallvec",
  "tempfile",
+ "twox-hash",
  "x11-dl",
 ]
 

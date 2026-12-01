@@ -316,6 +316,7 @@ impl TextureCache {
         self.remove_image(id, false);
     }
     fn remove_image(&mut self, id: ImageId, remapped: bool) {
+        self.forget_astc_content(id);
         if self.images[id].reactive_download {
             self.forget_nvn_readback(id);
         }

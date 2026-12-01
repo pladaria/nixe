@@ -10,9 +10,12 @@ use nixe_gpu::{
     shader_module::{Binding, DescriptorKind, ResourceId},
 };
 use std::{
+    ops::Range,
     sync::OnceLock,
     time::{Duration, Instant},
 };
+
+use twox_hash::XxHash3_128;
 
 const STRIP_ROWS: u32 = 64;
 const BATCH_OUTPUT_BYTES: u64 = 8 << 20;
@@ -30,6 +33,115 @@ pub(super) struct AstcTranscode {
 struct Capture {
     strided: Vec<u8>,
     packed: Vec<u8>,
+    regions: Vec<CapturedRegion>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(super) struct ContentKey(u128);
+
+#[derive(Default)]
+pub(super) struct ContentIndex {
+    sources: HashMap<ContentKey, smallvec::SmallVec<[ImageId; 1]>>,
+}
+
+impl TextureCache {
+    pub(super) fn forget_astc_content(&mut self, id: ImageId) {
+        let keys = std::mem::take(&mut self.images[id].astc_content);
+        for key in keys {
+            let sources = self.astc_content.sources.get_mut(&key).unwrap();
+            sources.retain(|source| *source != id);
+            if sources.is_empty() {
+                self.astc_content.sources.remove(&key);
+            }
+        }
+    }
+
+    fn astc_content_source(&self, id: ImageId, key: ContentKey) -> Option<ImageId> {
+        self.astc_content
+            .sources
+            .get(&key)?
+            .iter()
+            .copied()
+            .find(|&source| {
+                let entry = self.get(source);
+                source != id
+                    && entry.current()
+                    && entry.aliases_current
+                    && !entry.gpu_modified
+                    && !entry.rescaled
+            })
+    }
+
+    fn publish_astc_content(&mut self, id: ImageId, key: ContentKey) {
+        self.images[id].astc_content.push(key);
+        self.astc_content.sources.entry(key).or_default().push(id);
+    }
+}
+
+struct CapturedRegion {
+    plane: ImagePlane,
+    rect: vk::Rect2D,
+    push: [u32; 9],
+    source: Range<usize>,
+}
+
+impl CapturedRegion {
+    fn encoded_bytes(&self) -> u64 {
+        u64::from(self.rect.extent.width.div_ceil(4))
+            * u64::from(self.rect.extent.height.div_ceil(4))
+            * u64::from(self.plane.bytes_per_block)
+    }
+
+    fn image_copy(&self) -> vk::ImageCopy {
+        let offset = vk::Offset3D {
+            x: self.rect.offset.x,
+            y: self.rect.offset.y,
+            z: self.plane.depth_slice as i32,
+        };
+        vk::ImageCopy::default()
+            .src_subresource(self.plane.layers())
+            .dst_subresource(self.plane.layers())
+            .src_offset(offset)
+            .dst_offset(offset)
+            .extent(vk::Extent3D {
+                width: self.rect.extent.width,
+                height: self.rect.extent.height,
+                depth: 1,
+            })
+    }
+}
+
+impl Capture {
+    fn key(&self, description: NativeImageDescription) -> ContentKey {
+        // The copy uses the same subresources and rectangles in both images.
+        // Include the decode profile, encoder format, and crop in the key.
+        let mut hash = XxHash3_128::new();
+        let header = [
+            description.format.as_raw() as u32,
+            description.image_type.as_raw() as u32,
+            description.extent.width,
+            description.extent.height,
+            description.extent.depth,
+            description.array_layers,
+            description.mip_levels,
+            self.regions.len() as u32,
+        ];
+        hash.write(header.map(u32::to_le_bytes).as_flattened());
+        for region in &self.regions {
+            let metadata = [
+                region.plane.mip_level,
+                region.plane.array_layer,
+                region.plane.depth_slice,
+                region.rect.offset.x as u32,
+                region.rect.offset.y as u32,
+                region.source.len() as u32,
+            ];
+            hash.write(metadata.map(u32::to_le_bytes).as_flattened());
+            hash.write(region.push.map(u32::to_le_bytes).as_flattened());
+        }
+        hash.write(&self.packed);
+        ContentKey(hash.finish_128())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -93,54 +205,145 @@ impl Residency<'_> {
     }
 
     pub(super) fn refresh_transcoded_astc(&mut self, id: ImageId) -> Result<(), VulkanError> {
+        self.texture_cache.forget_astc_content(id);
+        let mut capture = std::mem::take(&mut self.runtime.astc.scratch);
+        let result = self.refresh_astc_batches(id, &mut capture);
+        self.runtime.astc.scratch = capture;
+        result
+    }
+
+    fn refresh_astc_batches(
+        &mut self,
+        id: ImageId,
+        capture: &mut Capture,
+    ) -> Result<(), VulkanError> {
         let started = Instant::now();
+        let description = self.texture_cache.get(id).description;
         let regions = self.astc_regions(id);
-        let region_count = regions.len();
-        let mut input_bytes = 0;
-        let mut output_bytes = 0;
-        let mut total_bytes = 0;
-        let mut batches = 0;
+        let mut encoded_bytes = 0;
+        let mut encoded_regions = 0;
+        let mut encoded_batches = 0;
+        let mut reused_regions = 0;
+        let mut reused_bytes = 0;
         let mut wait = Duration::ZERO;
-        for (index, region) in regions.into_iter().enumerate() {
-            let (source, encoded) = self.transcode_astc_region(id, region)?;
-            input_bytes += source;
-            output_bytes += encoded;
-            total_bytes += encoded;
-            if output_bytes >= BATCH_OUTPUT_BYTES || index + 1 == region_count {
+        let mut batch_bytes = 0;
+        capture.packed.clear();
+        capture.regions.clear();
+        for (index, region) in regions.iter().copied().enumerate() {
+            let captured = self.capture_astc_region(id, region, capture)?;
+            batch_bytes += captured.encoded_bytes();
+            capture.regions.push(captured);
+            if batch_bytes < BATCH_OUTPUT_BYTES && index + 1 < regions.len() {
+                continue;
+            }
+
+            let key = capture.key(description);
+            if let Some(source) = self.texture_cache.astc_content_source(id, key) {
+                self.copy_astc_batch(source, id, capture)?;
+                reused_regions += capture.regions.len();
+                reused_bytes += batch_bytes;
+                self.runtime.statistics.astc_reused_batches += 1;
+            } else {
+                for region in &capture.regions {
+                    self.encode_astc_blocks(
+                        id,
+                        region.plane,
+                        region.rect,
+                        region.push,
+                        &capture.packed[region.source.clone()],
+                    )?;
+                }
                 // Copies and later uses are ordered on the native graphics queue.
                 // https://github.com/zortos293/Lichii/blob/d17f0eee/src/video_core/renderer_vulkan/vk_compute_pass.cpp#L819-L827
                 let work = self.flush()?;
+                let input_bytes = capture.packed.len() as u64;
                 let elapsed = self.runtime.astc.uploads.submitted(
                     &mut self.runtime.device,
                     work,
-                    input_bytes + output_bytes,
+                    input_bytes + batch_bytes,
                     IN_FLIGHT_BYTES,
                 )?;
                 nixe_gpu::trace::event(
                     "nvn_astc_upload_batch",
-                    output_bytes,
+                    batch_bytes,
                     elapsed.as_nanos() as u64,
                     input_bytes,
                 );
                 wait += elapsed;
-                batches += 1;
-                input_bytes = 0;
-                output_bytes = 0;
+                encoded_bytes += batch_bytes;
+                encoded_regions += capture.regions.len();
+                encoded_batches += 1;
             }
+            self.texture_cache.publish_astc_content(id, key);
+            capture.packed.clear();
+            capture.regions.clear();
+            batch_bytes = 0;
         }
         let entry = &mut self.texture_cache.images[id];
         entry.synchronized = true;
-        log::debug!(
-            "ASTC conversion submitted: image={} mips={} format={:?} bytes={} regions={} batches={} elapsed_ms={:.2} budget_wait_ms={:.2}",
-            id.value(),
-            entry.description.mip_levels,
-            entry.description.format,
-            total_bytes,
-            region_count,
-            batches,
-            started.elapsed().as_secs_f64() * 1000.0,
-            wait.as_secs_f64() * 1000.0,
-        );
+        if reused_regions != 0 {
+            self.runtime.statistics.astc_reused_regions += reused_regions as u64;
+            self.runtime.statistics.astc_reused_bytes += reused_bytes;
+            self.runtime.statistics.astc_reused_images += u64::from(encoded_regions == 0);
+            log::debug!(
+                "ASTC content reused: image={} format={:?} bytes={} regions={} fully_reused={}",
+                id.value(),
+                description.format,
+                reused_bytes,
+                reused_regions,
+                encoded_regions == 0,
+            );
+        }
+        if encoded_regions != 0 {
+            self.runtime.statistics.astc_converted_images += 1;
+            log::debug!(
+                "ASTC conversion submitted: image={} mips={} format={:?} bytes={} regions={} batches={} elapsed_ms={:.2} budget_wait_ms={:.2}",
+                id.value(),
+                description.mip_levels,
+                description.format,
+                encoded_bytes,
+                encoded_regions,
+                encoded_batches,
+                started.elapsed().as_secs_f64() * 1000.0,
+                wait.as_secs_f64() * 1000.0,
+            );
+        }
+        Ok(())
+    }
+
+    fn copy_astc_batch(
+        &mut self,
+        source: ImageId,
+        destination: ImageId,
+        capture: &Capture,
+    ) -> Result<(), VulkanError> {
+        let planes = || capture.regions.iter().map(|region| region.plane);
+        let (source, source_range) = self.image_planes_transfer(source, planes())?;
+        let (destination, destination_range) = self.image_planes_transfer(destination, planes())?;
+        let copies: smallvec::SmallVec<[_; 32]> = capture
+            .regions
+            .iter()
+            .map(CapturedRegion::image_copy)
+            .collect();
+        let device = &mut self.runtime.device;
+        self.runtime.barriers.emit(device)?;
+        device.end_rendering()?;
+        // Each guest image retains independent Vulkan storage. A later write or
+        // remap can therefore refresh one image while earlier copies remain valid.
+        unsafe {
+            device.dispatch.copy_image(
+                source,
+                source_range,
+                destination,
+                destination_range,
+                &copies,
+            );
+        }
+        self.runtime.statistics.gpu_copied_bytes += capture
+            .regions
+            .iter()
+            .map(CapturedRegion::encoded_bytes)
+            .sum::<u64>();
         Ok(())
     }
 
@@ -172,11 +375,12 @@ impl Residency<'_> {
         regions
     }
 
-    fn transcode_astc_region(
-        &mut self,
+    fn capture_astc_region(
+        &self,
         id: ImageId,
         region: Region,
-    ) -> Result<(u64, u64), VulkanError> {
+        capture: &mut Capture,
+    ) -> Result<CapturedRegion, VulkanError> {
         let entry = self.texture_cache.get(id);
         let decoded = entry.decoded.as_ref().unwrap();
         let source = decoded.planes[region.plane];
@@ -204,22 +408,19 @@ impl Residency<'_> {
         let pitch = image.native_row_pitch as usize;
         let row_bytes = source_rect.width as usize * source.bytes_per_block as usize;
         let rows = source_rect.height as usize;
-        let mut scratch = std::mem::take(&mut self.runtime.astc.scratch);
-        let result = (|| {
-            scratch.strided.resize((rows - 1) * pitch + row_bytes, 0);
-            self.runtime.memory.read_resources(&pins, |reader| {
-                geometry.capture_resource(reader, start, &mut scratch.strided)
-            })?;
-            scratch.packed.resize(row_bytes * rows, 0);
-            for (target, original) in scratch
-                .packed
-                .chunks_exact_mut(row_bytes)
-                .zip(scratch.strided.chunks(pitch))
-            {
-                target.copy_from_slice(&original[..row_bytes]);
-            }
-            let bc1 = plane.bytes_per_block == 8;
-            let push = [
+        capture.strided.resize((rows - 1) * pitch + row_bytes, 0);
+        self.runtime.memory.read_resources(&pins, |reader| {
+            geometry.capture_resource(reader, start, &mut capture.strided)
+        })?;
+        let begin = capture.packed.len();
+        capture.packed.reserve(row_bytes * rows);
+        for original in capture.strided.chunks(pitch) {
+            capture.packed.extend_from_slice(&original[..row_bytes]);
+        }
+        Ok(CapturedRegion {
+            plane,
+            rect: region.rect,
+            push: [
                 region.rect.extent.width,
                 region.rect.extent.height,
                 source_rect.width,
@@ -228,13 +429,10 @@ impl Residency<'_> {
                 crop_x,
                 crop_y,
                 u32::from(srgb),
-                u32::from(bc1),
-            ];
-            let output = self.encode_astc_blocks(id, plane, region.rect, push, &scratch.packed)?;
-            Ok((scratch.packed.len() as u64, output))
-        })();
-        self.runtime.astc.scratch = scratch;
-        result
+                u32::from(plane.bytes_per_block == 8),
+            ],
+            source: begin..capture.packed.len(),
+        })
     }
 
     fn encode_astc_blocks(

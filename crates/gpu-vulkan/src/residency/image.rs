@@ -231,6 +231,7 @@ impl Residency<'_> {
         let id = self.texture_cache.images.insert(ImageEntry {
             sparse_uploads,
             synchronized: false,
+            astc_content: Vec::new(),
             aliases_current: true,
             aliases: Vec::new(),
             cpu_tracked: false,

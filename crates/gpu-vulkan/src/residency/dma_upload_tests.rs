@@ -1098,3 +1098,129 @@ fn inline_upload_preserves_gpu_texels_and_supersedes_an_earlier_fence() -> Resul
     validation.check()?;
     Ok(())
 }
+
+#[test]
+fn astc_content_reuse_preserves_independent_images() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    if device.profile().core.texture_compression_astc_ldr != 0
+        || device.profile().core.texture_compression_bc == 0
+    {
+        return Ok(());
+    }
+    let validation = device.validation_monitor();
+    let pool =
+        Arc::new(nixe_gpu::compilation::CompilePool::with_name(1, "astc-content-test").unwrap());
+    let compiler = Arc::new(crate::cache::PipelineCompiler::new(
+        &device,
+        pool,
+        &crate::cache::CacheConfiguration::default(),
+    )?);
+    let machine = Machine::new(1 << 20)?;
+    let account = machine.account(3 * 4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let layout = ImageMemoryLayout::PitchLinear {
+        row_pitch: 16,
+        layer_stride: 4096,
+    };
+    let color = |rgba: [u16; 4]| {
+        let mut block = [0xff; 16];
+        block[0] = 0xfc;
+        block[1] = 0xfd;
+        block[8..].copy_from_slice(rgba.map(u16::to_le_bytes).as_flattened());
+        block
+    };
+    let red = color([0xffff, 0, 0, 0x8080]);
+    let green = color([0, 0xffff, 0, 0x8080]);
+    let addresses = [0x10000, 0x20000, 0x30000];
+    let mut mappings = Vec::new();
+    for address in addresses {
+        let allocation = account.allocate(4096)?;
+        mappings.push((
+            memory.map(
+                address,
+                Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+                true,
+            )?,
+            allocation,
+        ));
+        memory.write_contiguous(address, WriteSource::Bytes(&red))?;
+    }
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        16 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    r.enable_astc_transcode(compiler);
+    let prepare = |r: &mut Residency<'_>, address, format| -> Result<ImageId, VulkanError> {
+        let id = r.insert_guest_image(&info(address, format, 8, 8, layout), &SPACE)?;
+        r.prepare_image(id, false, false)?;
+        Ok(id)
+    };
+    let read_blocks = |r: &mut Residency<'_>, id| -> Result<Vec<u8>, VulkanError> {
+        let plane = r.texture_cache.get(id).planes[0];
+        let (image, range) = r.transfer_image(id, commands::plane_range(plane))?;
+        let (copy, readback) = r
+            .runtime
+            .device
+            .submission
+            .reserve_readback_aligned(64, 16)?;
+        r.runtime.barriers.emit(&mut r.runtime.device)?;
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(copy.offset)
+            .image_subresource(plane.layers())
+            .image_extent(plane.extent);
+        unsafe {
+            r.runtime
+                .device
+                .dispatch
+                .copy_image_to_buffer(image, range, copy.buffer, &[region]);
+        }
+        let work = r.flush()?;
+        assert!(
+            r.runtime
+                .device
+                .wait_for_work(work, std::time::Duration::from_secs(5))?
+        );
+        Ok(readback.completed()?.as_ref().to_vec())
+    };
+
+    let linear = ImageFormat::Astc8x8Unorm;
+    let first = prepare(&mut r, addresses[0], linear)?;
+    let second = prepare(&mut r, addresses[1], linear)?;
+    assert_eq!(r.statistics().astc_converted_images, 1);
+    assert_eq!(r.statistics().astc_reused_images, 1);
+    assert_ne!(
+        r.texture_cache.get(first).native.handle,
+        r.texture_cache.get(second).native.handle
+    );
+    let original = read_blocks(&mut r, first)?;
+    assert_eq!(read_blocks(&mut r, second)?, original);
+
+    memory.write_contiguous(addresses[0], WriteSource::Bytes(&green))?;
+    r.texture_cache
+        .write_memory(addresses[0], green.len() as u64);
+    r.prepare_image(first, false, false)?;
+    assert_ne!(read_blocks(&mut r, first)?, original);
+    assert_eq!(read_blocks(&mut r, second)?, original);
+    assert_eq!(r.statistics().astc_converted_images, 2);
+
+    let third = prepare(&mut r, addresses[2], linear)?;
+    assert_eq!(r.statistics().astc_reused_images, 2);
+    assert_eq!(read_blocks(&mut r, third)?, original);
+    r.retire_entry(Resource::Image(second))?;
+    r.retire_entry(Resource::Image(third))?;
+
+    let srgb = prepare(&mut r, addresses[1], ImageFormat::Astc8x8Srgb)?;
+    let replacement = prepare(&mut r, addresses[2], linear)?;
+    assert_eq!(r.statistics().astc_reused_images, 2);
+    assert_eq!(r.statistics().astc_converted_images, 4);
+    assert_eq!(read_blocks(&mut r, replacement)?, original);
+    r.retire_entry(Resource::Image(srgb))?;
+    drop(r);
+    drop(cache);
+    validation.check()
+}
