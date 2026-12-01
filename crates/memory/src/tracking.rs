@@ -1,6 +1,7 @@
 //! Physical device coverage and ordered CPU/device RAM access.
 use crate::device_memory::CpuBinding;
 use crate::{AddressSpace, AllocationRange, ArenaOffset, Extent, Machine, MemoryError, PAGE_SIZE};
+use std::borrow::Cow;
 use std::sync::{
     Arc, RwLock, Weak,
     atomic::{AtomicU64, Ordering},
@@ -51,7 +52,7 @@ impl<'a> WriteSource<'a> {
 /// as a Rust slice; other guest accesses can use mixed widths concurrently.
 pub struct ResourceReader<'a> {
     machine: &'a Machine,
-    retained: Vec<Extent>,
+    retained: Cow<'a, [Extent]>,
     #[cfg(any(test, feature = "performance-counters"))]
     captured: std::cell::Cell<u64>,
 }
@@ -171,7 +172,7 @@ impl ResourceReader<'_> {
         }
         Ok(ResourceReader {
             machine,
-            retained,
+            retained: Cow::Owned(retained),
             #[cfg(any(test, feature = "performance-counters"))]
             captured: std::cell::Cell::new(0),
         })
@@ -182,6 +183,48 @@ impl ResourceReader<'_> {
     pub fn regions(&self) -> &[Extent] {
         &self.retained
     }
+
+    /// Capture disjoint native output regions while the caller retains both
+    /// readers' physical inputs. Each reader accumulates its own copy count.
+    pub fn capture_parallel(
+        &self,
+        first: impl FnOnce(&Self) -> Result<(), MemoryError>,
+        second: impl FnOnce(&ResourceReader<'_>) -> Result<(), MemoryError> + Send,
+    ) -> Result<(), MemoryError> {
+        let mut second = Some(second);
+        let result = std::thread::scope(|scope| {
+            let reader = ResourceReader {
+                machine: self.machine,
+                retained: Cow::Borrowed(self.regions()),
+                #[cfg(any(test, feature = "performance-counters"))]
+                captured: std::cell::Cell::new(0),
+            };
+            let task = &mut second;
+            let Ok(worker) = std::thread::Builder::new()
+                .name("nixe-gpu-copy".into())
+                .spawn_scoped(scope, move || {
+                    let result = task.take().expect("pending graphics capture")(&reader);
+                    (result, reader)
+                })
+            else {
+                return Err(first);
+            };
+            let result = first(self);
+            let (other, _reader) = worker.join().expect("graphics capture worker panicked");
+            #[cfg(any(test, feature = "performance-counters"))]
+            self.captured
+                .set(self.captured.get() + _reader.captured.get());
+            Ok(result.and(other))
+        });
+        match result {
+            Ok(result) => result,
+            Err(first) => {
+                first(self)?;
+                second.expect("pending graphics capture")(self)
+            }
+        }
+    }
+
     fn validate(&self, extent: Extent) -> Result<(), MemoryError> {
         let index = self
             .retained
@@ -816,7 +859,7 @@ impl Machine {
         inputs: &[AllocationRange],
         publish: impl FnOnce(&ResourceWriter<'_>) -> Result<T, MemoryError>,
     ) -> Result<T, MemoryError> {
-        let retained = ResourceReader::new(self, inputs)?.retained;
+        let retained = ResourceReader::new(self, inputs)?.retained.into_owned();
         publish(&ResourceWriter {
             machine: self,
             retained,

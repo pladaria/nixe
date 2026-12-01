@@ -1106,6 +1106,37 @@ impl Footprint {
         }
         // Sparse mappings and separately admitted aspects retain exact-byte
         // reads. No enclosing GOB is captured, so padding need not be admitted.
+        let WriteDomain::Image(mut top) = self.domain else {
+            return self.capture_fragmented(self.domain, reader, native_start, destination);
+        };
+        let bytes =
+            u64::from(top.rect.width) * u64::from(top.rect.height) * u64::from(top.aspect_bytes);
+        if bytes < 1 << 20 || top.rect.height < 8 {
+            return self.capture_fragmented(self.domain, reader, native_start, destination);
+        }
+        // Large fragmented planes spend enough time resolving source spans to
+        // amortize a scoped worker. Each side owns a disjoint range of native rows.
+        let mut bottom = top;
+        top.rect.height /= 2;
+        bottom.rect.y += top.rect.height;
+        bottom.rect.height -= top.rect.height;
+        let split = bottom.native_base
+            + u64::from(bottom.rect.y) * bottom.native_row_pitch
+            + u64::from(bottom.rect.x) * u64::from(bottom.native_element_bytes);
+        let (upper, lower) = destination.split_at_mut((split - native_start) as usize);
+        reader.capture_parallel(
+            |reader| self.capture_fragmented(WriteDomain::Image(top), reader, native_start, upper),
+            |reader| self.capture_fragmented(WriteDomain::Image(bottom), reader, split, lower),
+        )
+    }
+
+    fn capture_fragmented(
+        &self,
+        domain: WriteDomain,
+        reader: &nixe_memory::ResourceReader<'_>,
+        native_start: u64,
+        destination: &mut [u8],
+    ) -> Result<(), MemoryError> {
         let mut region: Option<(std::ops::Range<u64>, nixe_memory::ResourceRead<'_>)> = None;
         let read = |mut logical: u64, mut destination: &mut [u8]| {
             while !destination.is_empty() {
@@ -1157,7 +1188,7 @@ impl Footprint {
             }
             Ok(())
         };
-        self.domain.capture(read, native_start, destination)
+        domain.capture(read, native_start, destination)
     }
     /// The index supplies the candidate mapping span. This routine proves only
     /// the actual covered intersection, never the resource's bounding interval.
@@ -1623,6 +1654,68 @@ mod tests {
                 assert_eq!(captured, wanted, "capture bh={bh} bd={bd} z={z}");
             }
         }
+    }
+
+    #[test]
+    fn parallel_capture_preserves_cropped_rows_and_aspect_padding() {
+        use nixe_memory::{Machine, PAGE_SIZE};
+
+        let image = ImageFootprint {
+            depth_slice: 0,
+            base: 0,
+            columns: 1024,
+            rows: 1024,
+            packed_bytes: 4,
+            aspect_offset: 1,
+            aspect_bytes: 3,
+            storage: ImageStorage::BlockLinearAmpere {
+                block_height_log2: 2,
+                block_depth_log2: 0,
+            },
+            native_base: 128,
+            native_element_bytes: 4,
+            native_row_pitch: 4128,
+            rect: ByteRect {
+                x: 5,
+                y: 3,
+                width: 997,
+                height: 999,
+            },
+        };
+        let bytes = image
+            .storage_bytes()
+            .unwrap()
+            .next_multiple_of(2 * PAGE_SIZE);
+        let machine = Machine::new(bytes).unwrap();
+        let allocation = machine.account(bytes).unwrap().allocate(bytes).unwrap();
+        let source = AllocationRange::new(allocation.pin(), 0, bytes).unwrap();
+        let data: Vec<_> = (0..bytes).map(|byte| (byte % 251) as u8).collect();
+        machine
+            .write_resolved(std::slice::from_ref(&source), &data)
+            .unwrap();
+        let mapping = PhysicalMapping::new(&[
+            source.slice(bytes / 2, bytes / 2).unwrap(),
+            source.slice(0, bytes / 2).unwrap(),
+        ])
+        .unwrap();
+        let domain = WriteDomain::Image(image);
+        let footprint = Footprint::new(mapping, domain).unwrap();
+        assert!(
+            footprint
+                .contiguous_region(footprint.mapping.spans())
+                .is_none()
+        );
+        let native_bytes =
+            (image.native_base + u64::from(image.rows) * image.native_row_pitch) as usize;
+        let mut serial = vec![0xcd; native_bytes];
+        let mut parallel = serial.clone();
+        machine
+            .read_resources(&[source], |reader| {
+                footprint.capture_fragmented(domain, reader, 0, &mut serial)?;
+                footprint.capture_resource(reader, 0, &mut parallel)
+            })
+            .unwrap();
+        assert_eq!(parallel, serial);
     }
 
     #[test]
