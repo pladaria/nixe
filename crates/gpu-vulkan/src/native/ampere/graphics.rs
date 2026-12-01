@@ -82,7 +82,7 @@ impl NativeExecution<'_> {
         state: &mut model::GraphicsState,
         memory: &mut impl RenderMemory,
     ) -> Result<(), VulkanError> {
-        self.flush_work()?;
+        self.flush_ampere_work()?;
         let mut cache = std::mem::take(&mut self.state.ampere);
         let retained = self.residency.runtime.constructing.len();
         let result = self.draw_ampere_inner(&mut cache, primitive, registers, state, memory);

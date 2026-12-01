@@ -23,7 +23,7 @@ impl NativeExecution<'_> {
         registers: &Registers,
         memory: &mut impl RenderMemory,
     ) -> Result<(), VulkanError> {
-        self.flush_work()?;
+        self.flush_ampere_work()?;
         self.residency.device_mut().realize_deferred_clear()?;
         let mut cache = std::mem::take(&mut self.state.ampere);
         let retained = self.residency.runtime.constructing.len();

@@ -105,7 +105,7 @@ impl model::Rasterizer for NativeGpuExecution {
     ) -> model::Result<()> {
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                native.flush_work()?;
+                native.flush_ampere_work()?;
                 if native.state.ampere.semaphore.is_none() {
                     native.state.ampere.semaphore =
                         Some(crate::residency::semaphore_pipeline(native.compiler)?);
@@ -136,7 +136,7 @@ impl model::Rasterizer for NativeGpuExecution {
     fn reset_samples_passed(&mut self, source: model::Source) -> model::Result<()> {
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                native.flush_work()?;
+                native.flush_ampere_work()?;
                 native.residency.device_mut().reset_samples_passed()
             })
             .map_err(|e| e.to_string().into())
@@ -150,7 +150,7 @@ impl model::Rasterizer for NativeGpuExecution {
     ) -> model::Result<()> {
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                native.flush_work()?;
+                native.flush_ampere_work()?;
                 native
                     .residency
                     .report_samples_passed(target, short, timestamp)
@@ -160,7 +160,7 @@ impl model::Rasterizer for NativeGpuExecution {
     fn fragment_barrier(&mut self, source: model::Source, before_depth: bool) -> model::Result<()> {
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                native.flush_work()?;
+                native.flush_ampere_work()?;
                 native.residency.order_fragments(before_depth)
             })
             .map_err(|e| e.to_string().into())
@@ -261,7 +261,7 @@ impl NativeExecution<'_> {
         } else {
             self.ensure_blit_pipeline(images::format(destination.description.format()))?;
         }
-        self.flush_work()?;
+        self.flush_ampere_work()?;
         self.residency.runtime.device.realize_deferred_clear()?;
         let retained = self.residency.runtime.constructing.len();
         let result = (|| {
@@ -432,7 +432,7 @@ impl NativeExecution<'_> {
         if stencil_mask == 0 {
             aspects &= !vk::ImageAspectFlags::STENCIL;
         }
-        self.flush_work()?;
+        self.flush_ampere_work()?;
         let retained = self.residency.runtime.constructing.len();
         let result = (|| {
             loop {

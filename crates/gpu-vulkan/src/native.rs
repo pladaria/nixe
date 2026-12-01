@@ -367,6 +367,29 @@ impl NativeExecution<'_> {
         Ok(())
     }
 
+    fn flush_ampere_work(&mut self) -> Result<(), VulkanError> {
+        // Dispatch complete recording batches while the Ampere owner prepares
+        // their successors. Bound GPU submission batches separately and prefer
+        // ending a batch between render passes.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/submission_policy.h
+        const RECORD_OPERATIONS: u32 = 32;
+        const SUBMIT_OPERATIONS: u32 = 128;
+        self.state.draw_counter += 1;
+        let count = self.state.draw_counter;
+        let device = self.residency.device();
+        let pass_boundary = count >= SUBMIT_OPERATIONS / 2
+            && device.submission.recording.is_some_and(|index| {
+                device.submission.slots[index].active_render_pass.is_none()
+            });
+        if (count >= SUBMIT_OPERATIONS || pass_boundary) && self.residency.has_recorded_work() {
+            self.residency.flush()?;
+            self.state.draw_counter = 0;
+        } else if count.is_multiple_of(RECORD_OPERATIONS) {
+            self.residency.device_mut().dispatch.dispatch_work()?;
+        }
+        Ok(())
+    }
+
     fn record<T>(
         &mut self,
         frontend: FrontendSubmissionId,
