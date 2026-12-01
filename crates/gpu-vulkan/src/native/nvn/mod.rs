@@ -269,6 +269,10 @@ impl NativeGpuExecution {
             } else {
                 n.submit_nvn_prefix_at_pass_end()?;
             }
+            let device = n.residency.device_mut();
+            if device.submission.nvn_recording_due() {
+                device.dispatch.dispatch_work().map_err(runtime)?;
+            }
             if can_resume {
                 // The native queue already orders the signal before the consumer.
                 // Let that queue resume before recording the producer's suffix.

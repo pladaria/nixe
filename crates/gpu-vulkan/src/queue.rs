@@ -767,6 +767,13 @@ impl QueueState {
         self.account_nvn_operations();
         false
     }
+    pub(crate) fn nvn_recording_due(&self) -> bool {
+        // Keep the recorder working on complete operations while the owner
+        // prepares the rest of the same submission.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/submission_policy.h#L33-L44
+        const OPERATIONS_PER_HANDOFF: u32 = 32;
+        self.nvn_operations != 0 && self.nvn_operations.is_multiple_of(OPERATIONS_PER_HANDOFF)
+    }
     fn account_nvn_operations(&mut self) {
         self.nvn_frame_operations = self
             .nvn_frame_operations
