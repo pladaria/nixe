@@ -271,6 +271,7 @@ pub(crate) struct QueueState {
     nvn_frame_operations: u32,
     nvn_previous_frame_operations: u32,
     nvn_submitted_early: bool,
+    next_nvn_idle_probe: Option<Instant>,
     last_flush: Option<Instant>,
     pub(crate) flush_pending: bool,
     pub completed: u64,
@@ -334,6 +335,7 @@ impl QueueState {
             nvn_frame_operations: 0,
             nvn_previous_frame_operations: 0,
             nvn_submitted_early: false,
+            next_nvn_idle_probe: None,
             last_flush: None,
             flush_pending: false,
             completed: 0,
@@ -709,16 +711,9 @@ impl QueueState {
         self.flush_pending |= self.has_recorded_work(dispatch);
     }
     /// Only seal between complete guest operations, after a natural pass end.
-    pub(crate) fn nvn_can_submit_early(&self, dispatch: &crate::dispatch::Dispatch) -> bool {
-        // A new native batch has to rebind state. Amortize that over a substantial prefix.
-        const MIN_PREFIX: u32 = 773;
-        !self.nvn_submitted_early
-            && self.nvn_pass_end >= MIN_PREFIX
+    pub(crate) fn nvn_at_pass_boundary(&self, dispatch: &crate::dispatch::Dispatch) -> bool {
+        self.nvn_pass_end != 0
             && self.nvn_operations <= self.nvn_pass_end + 1
-            // Save the extra submission for the end of the estimated frame.
-            && self.nvn_previous_frame_operations != 0
-            && self.nvn_frame_operations.saturating_add(self.nvn_operations)
-                >= self.nvn_previous_frame_operations.saturating_sub(MIN_PREFIX)
             && self.deferred_clear.is_none()
             && self.in_flight.len() + 1 < self.slots.len()
             && self
@@ -726,8 +721,38 @@ impl QueueState {
                 .is_some_and(|index| self.slots[index].active_render_pass.is_none())
             && self.has_recorded_work(dispatch)
     }
+    pub(crate) fn nvn_near_frame_end(&self) -> bool {
+        // A new native batch has to rebind state. Amortize that over a substantial prefix.
+        const MIN_PREFIX: u32 = 773;
+        !self.nvn_submitted_early
+            && self.nvn_pass_end >= MIN_PREFIX
+            && self.nvn_previous_frame_operations != 0
+            && self
+                .nvn_frame_operations
+                .saturating_add(self.nvn_operations)
+                >= self
+                    .nvn_previous_frame_operations
+                    .saturating_sub(MIN_PREFIX)
+    }
     pub(crate) fn mark_nvn_early_submit(&mut self) {
         self.nvn_submitted_early = true;
+    }
+    pub(crate) fn nvn_previous_batch_done(&mut self) -> Result<bool, VulkanError> {
+        // Probe only once the worker has submitted the entire recorded prefix.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_scheduler.cpp#L252-L274
+        const PROBE_INTERVAL: Duration = Duration::from_micros(100);
+        if self.scheduled == 0 || self.progress.submitted() < self.scheduled {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        if self.last_flush.is_some_and(|at| now - at < PROBE_INTERVAL)
+            || self.next_nvn_idle_probe.is_some_and(|next| now < next)
+        {
+            return Ok(false);
+        }
+        self.next_nvn_idle_probe = Some(now + PROBE_INTERVAL);
+        let _probe = nixe_gpu::trace::span("nvn_idle_probe", self.scheduled, 0, 0);
+        self.timeline.is_done(&self.progress, self.scheduled)
     }
     /// Bound long command streams in guest operations. Pipeline and descriptor
     /// binds emitted for one draw belong to that same operation.

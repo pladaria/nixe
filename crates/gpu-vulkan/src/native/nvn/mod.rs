@@ -290,15 +290,27 @@ impl NativeGpuExecution {
 impl NativeExecution<'_> {
     fn submit_nvn_prefix_at_pass_end(&mut self) -> Result<(), BackendRuntimeError> {
         let device = self.residency.device_mut();
-        if device.submission.nvn_can_submit_early(&device.dispatch)
-            && !self.state.fences.has_publication_for(device.current_work())
+        if !device.submission.nvn_at_pass_boundary(&device.dispatch)
+            || self.state.fences.has_publication_for(device.current_work())
         {
-            device.submission.mark_nvn_early_submit();
-            let work = device.current_work();
-            self.residency.stage_nvn_readbacks(true).map_err(runtime)?;
-            nixe_gpu::trace::event("nvn_early_submit", work.tick(), 0, 0);
-            self.flush()?;
+            return Ok(());
         }
+        let reason = if device.submission.nvn_near_frame_end() {
+            device.submission.mark_nvn_early_submit();
+            "nvn_early_submit"
+        } else if device
+            .submission
+            .nvn_previous_batch_done()
+            .map_err(runtime)?
+        {
+            "nvn_idle_submit"
+        } else {
+            return Ok(());
+        };
+        let work = device.current_work();
+        self.residency.stage_nvn_readbacks(true).map_err(runtime)?;
+        nixe_gpu::trace::event(reason, work.tick(), 0, 0);
+        self.flush()?;
         Ok(())
     }
 
