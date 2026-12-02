@@ -983,6 +983,9 @@ impl GpuExecution for NativeGpuExecution {
         self.fence_caches(None).map_err(runtime)?;
         self.execution().flush_deferred()?;
         self.state.fences.wait_pending().map_err(runtime)?;
+        self.state
+            .ampere
+            .save_pipeline_usage(self.residency.device().profile());
         self.execution().teardown()
     }
 }

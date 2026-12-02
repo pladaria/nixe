@@ -17,6 +17,8 @@ pub(in crate::native) struct Cache {
     pub(super) semaphore: Option<NativePipeline>,
     programs: HashMap<(u64, Stage), Arc<shader::Program>>,
     pipelines: HashMap<Key, Vec<Rc<Pipeline>>>,
+    deferred_pipelines: HashMap<Key, Vec<crate::cache::archive::FileEnvironment>>,
+    recent_pipelines: disk::RecentPipelines,
     channels: HashMap<u64, Selection>,
     next_parameters: u64,
     pub(super) constant_writes: Vec<(u64, u64)>,
@@ -65,6 +67,7 @@ struct Pipeline {
     resources: PipelineResources,
     observations: Vec<(u8, Observations)>,
     vertex_attributes: u32,
+    used: std::cell::Cell<bool>,
     textures: std::cell::RefCell<super::sampled::SampledTextures>,
 }
 impl Cache {
@@ -398,6 +401,12 @@ impl NativeExecution<'_> {
                     point_size: selection.runtime.point_size.to_bits(),
                     scale: [resolution.up_scale, resolution.down_shift],
                 };
+                cache.restore_deferred(
+                    &key,
+                    self.compiler,
+                    self.residency.device().profile(),
+                    resolution,
+                );
                 let mut pipeline = None;
                 if let Some(candidates) = cache.pipelines.get(&key) {
                     for candidate in candidates {
@@ -948,6 +957,7 @@ impl NativeExecution<'_> {
                 pipeline.pipeline.identity(),
                 indexed,
             ));
+            pipeline.used.set(true);
             self.state.statistics.draws += 1;
             return Ok(());
         }
@@ -1051,6 +1061,7 @@ impl Pipeline {
             resources,
             observations,
             vertex_attributes,
+            used: std::cell::Cell::new(false),
             textures: std::cell::RefCell::new(textures),
         })
     }

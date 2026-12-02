@@ -51,6 +51,12 @@ pub(crate) struct FileEnvironment {
     restored: Arc<AtomicUsize>,
 }
 impl FileEnvironment {
+    /// A deferred recipe must not retain the entire startup stage-dedup map.
+    /// Its own restore can still share stages within that one recipe.
+    pub fn deferred(mut self) -> Self {
+        self.stages = Arc::default();
+        self
+    }
     pub fn key(&self) -> &[u8] {
         &self.bytes[..self.key_len]
     }
