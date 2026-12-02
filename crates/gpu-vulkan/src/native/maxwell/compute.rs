@@ -172,6 +172,7 @@ impl crate::native::pipeline_cache::ComputePipeline {
                 &self.resources,
                 images,
                 groups,
+                None,
                 push.as_bytes(),
             )?;
             execution.state.statistics.dispatches += 1;

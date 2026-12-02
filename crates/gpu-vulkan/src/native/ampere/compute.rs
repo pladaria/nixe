@@ -246,9 +246,10 @@ impl NativeExecution<'_> {
                             constants,
                             5,
                             storage,
-                            storage
-                                .write_extent
-                                .resolve(launch.block, Some(launch.grid)),
+                            storage.write_extent.resolve(
+                                launch.block,
+                                launch.indirect_grid.is_none().then_some(launch.grid),
+                            ),
                         )?;
                     }
                     self.ampere_stage_texels(memory, constants, resources, 5, linked)?;
@@ -269,13 +270,22 @@ impl NativeExecution<'_> {
                     .bindings
                     .resource_constants(&pipeline.resources, &self.residency);
                 let images = &textures.bindings.images;
-                self.residency.dispatch_guest(
+                let indirect = launch
+                    .indirect_grid
+                    .as_ref()
+                    .map(|snapshot| self.indirect.grid(&self.residency, snapshot))
+                    .transpose()?;
+                let work = self.residency.dispatch_guest(
                     &pipeline.native,
                     &pipeline.resources,
                     images,
                     launch.grid,
+                    indirect,
                     push.as_bytes(),
                 )?;
+                if let Some(snapshot) = &launch.indirect_grid {
+                    self.indirect.mark_grid_recorded(snapshot, work);
+                }
                 self.state.statistics.dispatches += 1;
                 return Ok(());
             }

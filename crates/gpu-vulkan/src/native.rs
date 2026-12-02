@@ -66,6 +66,9 @@ pub struct NativeGpuExecution {
     state: NativeState,
     compiler: Arc<PipelineCompiler>,
     residency: VulkanResidency,
+    // Residency drains the native queue before these device-local snapshots
+    // are destroyed, including failure paths which bypass explicit teardown.
+    indirect: crate::residency::IndirectPool,
 }
 
 // One operation borrows the canonical channel/pipeline state and resource
@@ -74,6 +77,7 @@ struct NativeExecution<'a> {
     state: &'a mut NativeState,
     compiler: &'a Arc<PipelineCompiler>,
     residency: crate::residency::Residency<'a>,
+    indirect: &'a mut crate::residency::IndirectPool,
 }
 struct NativeState {
     // Drop/join before residency destroys the timeline semaphore, including
@@ -107,6 +111,7 @@ impl NativeGpuExecution {
             state: &mut self.state,
             compiler: &self.compiler,
             residency: self.residency.access(),
+            indirect: &mut self.indirect,
         }
     }
     pub fn attach_presentation(
@@ -188,6 +193,7 @@ impl NativeGpuExecution {
             },
             compiler: pipelines,
             residency,
+            indirect: Default::default(),
         })
     }
     pub(crate) fn shader_cache(&self) -> nixe_gpu::shader_memory::ShaderCache {

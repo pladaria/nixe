@@ -60,6 +60,13 @@ pub trait PreparationHost {
     fn read(&mut self, address: u64, bytes: usize) -> Result<Vec<u8>>;
     fn read_into(&mut self, address: u64, destination: &mut [u8]) -> Result<()>;
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<()>;
+    fn write_deferred(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        words: &[(usize, crate::IndirectWord)],
+    ) -> Result<()>;
+    fn read_indirect(&mut self, snapshot: &crate::IndirectSnapshot) -> Result<[u32; 3]>;
     fn constants(&mut self, registers: &Registers, offset: u32, bytes: &[u8]) -> Result<()>;
     fn flush_constants(&mut self) -> Result<()>;
     fn report(&mut self, address: u64, bytes: Vec<u8>) -> Result<()>;
@@ -90,6 +97,7 @@ pub trait PreparationHost {
 #[derive(Default)]
 struct Upload {
     bytes: Vec<u8>,
+    deferred: Vec<(usize, crate::IndirectWord)>,
     expected: usize,
     address: u64,
     row_bytes: u32,
@@ -100,6 +108,7 @@ struct Upload {
 struct Engine {
     regs: Registers,
     upload: Upload,
+    grid_words: [Option<crate::IndirectWord>; 3],
     graphics: Option<Box<GraphicsState>>,
     root_table: usize,
     root_offset: usize,
@@ -118,6 +127,7 @@ impl Engine {
         Self {
             regs,
             upload: Upload::default(),
+            grid_words: [None, None, None],
             graphics: (class == Class::ThreeD).then(|| Box::new(GraphicsState::default())),
             root_table: 0,
             root_offset: 0,
@@ -203,7 +213,11 @@ impl Preparation {
     }
     pub fn reconcile(&mut self, source: Source, host: &mut impl PreparationHost) -> Result<()> {
         let class = Class::from_id(source.class)?;
-        if self.engines[class.index()].regs.get(source.method) == source.argument {
+        let tagged = class == Class::Compute
+            && (0x350..=0x358).contains(&source.method)
+            && self.engines[class.index()].grid_words[((source.method - 0x350) / 4) as usize]
+                .is_some();
+        if !tagged && self.engines[class.index()].regs.get(source.method) == source.argument {
             if class == Class::ThreeD {
                 self.track(source.method, source.argument);
             }
@@ -238,6 +252,14 @@ impl Preparation {
         self.engines[Class::ThreeD.index()].flush(host)?;
         let shadow = (class == Class::ThreeD).then_some(&*self.shadow);
         let engine = &mut self.engines[class.index()];
+        if class == Class::Compute {
+            for &write in writes {
+                let method = write as u32;
+                if (0x350..=0x358).contains(&method) {
+                    engine.grid_words[((method - 0x350) / 4) as usize] = None;
+                }
+            }
+        }
         engine.regs.store_state(writes, shadow);
         if let Some(graphics) = engine.graphics.as_mut() {
             graphics.dirty(dirty);
@@ -288,6 +310,44 @@ impl Preparation {
     pub fn execute(
         &mut self,
         source: Source,
+        scheduler: &mut compute::Scheduler,
+        host: &mut impl PreparationHost,
+    ) -> Result<()> {
+        self.execute_value(source, None, scheduler, host)
+    }
+    pub fn deferred_method(
+        &mut self,
+        source: Source,
+        word: crate::IndirectWord,
+        scheduler: &mut compute::Scheduler,
+        host: &mut impl PreparationHost,
+    ) -> Result<()> {
+        if source.class != Class::Compute as u32 {
+            return Err("deferred word outside compute engine".into());
+        }
+        if (0x350..=0x358).contains(&source.method) {
+            self.flush(host)?;
+            let engine = &mut self.engines[Class::Compute.index()];
+            engine.regs.set(source.method, 0);
+            engine.grid_words[((source.method - 0x350) / 4) as usize] = Some(word);
+            return Ok(());
+        }
+        if source.method != 0x1b4 {
+            return Err("unsupported deferred compute method".into());
+        }
+        self.execute_value(source, Some(word), scheduler, host)
+    }
+    pub fn resolve_deferred_register(&mut self, source: Source) {
+        let engine = &mut self.engines[Class::Compute.index()];
+        engine.regs.set(source.method, source.argument);
+        if (0x350..=0x358).contains(&source.method) {
+            engine.grid_words[((source.method - 0x350) / 4) as usize] = None;
+        }
+    }
+    fn execute_value(
+        &mut self,
+        source: Source,
+        deferred: Option<crate::IndirectWord>,
         scheduler: &mut compute::Scheduler,
         host: &mut impl PreparationHost,
     ) -> Result<()> {
@@ -377,13 +437,39 @@ impl Preparation {
                         .address(0x318, 0x31c)
                         .checked_mul(256)
                         .ok_or("inline QMD address overflow")?;
-                    let bytes: Vec<u8> = (0x320..=0x41c)
-                        .step_by(4)
-                        .flat_map(|m| regs.get(m).to_le_bytes())
+                    let words: [u32; 64] = std::array::from_fn(|i| regs.get(0x320 + i as u32 * 4));
+                    let bytes = words.map(u32::to_le_bytes);
+                    let tagged: Vec<_> = engine
+                        .grid_words
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, word)| {
+                            word.as_ref().map(|word| ((12 + i) * 4, word.clone()))
+                        })
                         .collect();
-                    host.write(address, &bytes)?;
+                    let indirect = engine.grid_words[0]
+                        .as_ref()
+                        .filter(|first| {
+                            engine.grid_words.iter().enumerate().all(|(index, word)| {
+                                word.as_ref().is_some_and(|word| {
+                                    word.snapshot.id == first.snapshot.id
+                                        && word.index as usize == index
+                                })
+                            })
+                        })
+                        .map(|word| word.snapshot.clone());
+                    if tagged.is_empty() {
+                        host.write(address, bytes.as_flattened())?;
+                    } else {
+                        host.write_deferred(address, bytes.as_flattened(), &tagged)?;
+                    }
                     if regs.get(0x29c) & (1 << 24) != 0 || regs.get(0x330) & (1 << 12) == 0 {
-                        scheduler.signal(address, 3, regs, host)?;
+                        let inline = indirect
+                            .map(|snapshot| {
+                                compute::Launch::from_words(address, words, Some(snapshot))
+                            })
+                            .transpose()?;
+                        scheduler.signal_inline(address, 3, regs, host, inline)?;
                     }
                     return Ok(());
                 }
@@ -628,6 +714,7 @@ impl Preparation {
                 }
                 engine.upload = Upload {
                     bytes: Vec::with_capacity(expected as usize),
+                    deferred: Vec::new(),
                     expected: expected as usize,
                     address: regs.address(0x188, 0x18c),
                     row_bytes,
@@ -643,9 +730,21 @@ impl Preparation {
                     return Err("inline data without LAUNCH_DMA".into());
                 }
                 let remaining = upload.expected - upload.bytes.len();
-                upload
-                    .bytes
-                    .extend_from_slice(&value.to_le_bytes()[..remaining.min(4)]);
+                if let Some(word) = deferred {
+                    if remaining < 4 {
+                        let values = host.read_indirect(&word.snapshot)?;
+                        upload.bytes.extend_from_slice(
+                            &values[word.index as usize].to_le_bytes()[..remaining],
+                        );
+                    } else {
+                        upload.deferred.push((upload.bytes.len(), word));
+                        upload.bytes.extend_from_slice(&[0; 4]);
+                    }
+                } else {
+                    upload
+                        .bytes
+                        .extend_from_slice(&value.to_le_bytes()[..remaining.min(4)]);
+                }
                 if upload.bytes.len() == upload.expected {
                     if upload.rows == 1 || upload.pitch == upload.row_bytes {
                         if host.stopped() {
@@ -653,8 +752,17 @@ impl Preparation {
                         }
                         // Transfer ownership of contiguous data directly to
                         // coherent publication, without copying it row by row.
-                        host.write(upload.address, &upload.bytes)?;
+                        if upload.deferred.is_empty() {
+                            host.write(upload.address, &upload.bytes)?;
+                        } else {
+                            host.write_deferred(upload.address, &upload.bytes, &upload.deferred)?;
+                        }
                     } else {
+                        for (offset, word) in upload.deferred.drain(..) {
+                            let values = host.read_indirect(&word.snapshot)?;
+                            upload.bytes[offset..offset + 4]
+                                .copy_from_slice(&values[word.index as usize].to_le_bytes());
+                        }
                         for row in 0..upload.rows {
                             if host.stopped() {
                                 return Err("inline upload cancelled".into());
@@ -684,6 +792,7 @@ impl Preparation {
                     }
                     upload.expected = 0;
                     upload.bytes.clear();
+                    upload.deferred.clear();
                 }
                 Ok(())
             }

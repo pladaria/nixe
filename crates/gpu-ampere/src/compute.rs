@@ -10,6 +10,7 @@ pub struct Launch {
     pub words: [u32; 64],
     pub program: u64,
     pub grid: [u32; 3],
+    pub indirect_grid: Option<std::sync::Arc<crate::IndirectSnapshot>>,
     pub block: [u32; 3],
     pub shared_bytes: u32,
     pub constants: [Option<(u64, u32)>; 8],
@@ -21,6 +22,13 @@ impl Launch {
         for (dst, b) in w.iter_mut().zip(bytes.chunks_exact(4)) {
             *dst = u32::from_le_bytes(b.try_into().unwrap());
         }
+        Self::from_words(address, w, None)
+    }
+    pub(crate) fn from_words(
+        address: u64,
+        w: [u32; 64],
+        indirect_grid: Option<std::sync::Arc<crate::IndirectSnapshot>>,
+    ) -> Result<Self> {
         if w[18] & 255 != 0x30 || w[4] & 0x100 != 0 {
             return Err(format!(
                 "unsupported QMD version/queue at {address:#x}: version={:#x} control={:#x}",
@@ -42,7 +50,12 @@ impl Launch {
         Ok(Self {
             address,
             program: (u64::from(w[49] & 0x1ffff) << 32) | u64::from(w[48]),
-            grid: [w[12], w[13] & 0xffff, w[14] & 0xffff],
+            grid: if indirect_grid.is_some() {
+                [1; 3]
+            } else {
+                [w[12], w[13] & 0xffff, w[14] & 0xffff]
+            },
+            indirect_grid,
             block: [w[18] >> 16, w[19] & 0xffff, w[19] >> 16],
             shared_bytes: w[17] & 0x3ffff,
             constants,
@@ -85,6 +98,16 @@ impl Scheduler {
         regs: &Registers,
         host: &mut impl PreparationHost,
     ) -> Result<()> {
+        self.signal_inline(address, argument, regs, host, None)
+    }
+    pub(crate) fn signal_inline(
+        &mut self,
+        address: u64,
+        argument: u32,
+        regs: &Registers,
+        host: &mut impl PreparationHost,
+        mut inline: Option<Launch>,
+    ) -> Result<()> {
         if argument & !0x00ff_ffff != 0 || argument & 0x3ff0 != 0 {
             return Err("unsupported PCAS selector/reserved bits".into());
         }
@@ -106,6 +129,7 @@ impl Scheduler {
                     return Err("QMD dependency table exhausted".into());
                 }
             }
+            let mut fresh = None;
             let state = self.states.entry(address).or_default();
             match action {
                 0 => continue,
@@ -118,13 +142,17 @@ impl Scheduler {
                 }
                 2 | 3 => {
                     if action == 3 || !state.loaded {
-                        let qmd = Launch::read(address, host)?;
+                        let qmd = match inline.take().filter(|qmd| qmd.address == address) {
+                            Some(qmd) => qmd,
+                            None => Launch::read(address, host)?,
+                        };
                         state.dependencies = i64::from((qmd.words[4] >> 14) & 0xffff)
                             .checked_add(state.deferred)
                             .ok_or("QMD dependency overflow")?;
                         state.deferred = 0;
                         state.loaded = true;
                         state.completed = false;
+                        fresh = Some(qmd);
                     }
                     state.scheduled = true;
                 }
@@ -149,9 +177,12 @@ impl Scheduler {
             if state.dependencies < 0 {
                 return Err("QMD dependency underflow".into());
             }
-            // Release words are mutable while the QMD waits on dependencies.
-            // Read them coherently at execution, just as the descriptor itself.
-            let qmd = Launch::read(address, host)?;
+            // If this signal loaded and launched the QMD, use its retained
+            // descriptor. A later dependency must read the current guest data.
+            let qmd = match fresh {
+                Some(qmd) => qmd,
+                None => Launch::read(address, host)?,
+            };
             if qmd.grid.iter().all(|&n| n != 0) {
                 if qmd.block.contains(&0) {
                     return Err("QMD has an empty thread block".into());

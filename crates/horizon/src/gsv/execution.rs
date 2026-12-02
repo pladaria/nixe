@@ -177,6 +177,13 @@ enum Ingress {
 enum Control {
     InstallChannel(u64, ampere::BackState),
     InstallMacro(ampere::MacroProgram),
+    CaptureIndirect(Source, Arc<ampere::IndirectSnapshot>, Arc<GpuCapture>),
+    ReadIndirect(
+        Arc<ampere::IndirectSnapshot>,
+        mpsc::SyncSender<Result<[u32; 3]>>,
+    ),
+    DeferredMethod(Source, ampere::IndirectWord),
+    ResolveDeferredRegister(Source),
     Failure(Box<str>),
     Begin(Arc<Submission>, std::time::Instant),
     End,
@@ -239,7 +246,7 @@ impl Executor {
                 let result = command_receive
                     .recv()
                     .map_err(|_| "GPU initialization failed".into())
-                    .and_then(|commands| {
+                    .and_then(|(commands, indirect_grid)| {
                         frontend::run(
                             receive,
                             send,
@@ -248,6 +255,7 @@ impl Executor {
                             &front_waiters,
                             commands,
                             mme_jit,
+                            indirect_grid,
                         )
                     });
                 if let Err(e) = result
@@ -268,7 +276,7 @@ impl Executor {
                 let result = (|| {
                     let mut renderer = initialize().map_err(|e| e.to_string().into_boxed_str())?;
                     command_send
-                        .send(renderer.command_memory())
+                        .send((renderer.command_memory(), renderer.supports_indirect_grid()))
                         .map_err(|_| "GPU command owner stopped")?;
                     let _ = back_uuid.set(renderer.device_uuid());
                     back_endpoint.bind(&mut renderer)?;
@@ -465,8 +473,20 @@ struct Front<'a> {
     dependencies: &'a mut dependencies::Dependencies,
     pending_write: Option<(u64, u64, u64)>,
     commands: &'a dyn nixe_gpu::command_memory::CommandMemory,
+    indirect_grid: bool,
 }
 impl Front<'_> {
+    fn indirect_source(&self, source: Source) -> Result<bool> {
+        if !self.indirect_grid {
+            return Ok(false);
+        }
+        let address = source.pushbuffer + u64::from(source.offset) * 4;
+        let memory = GpuMemory::new(self.memory.space);
+        Ok(memory
+            .mapped_read_span(address, 12)?
+            .and_then(|span| span.at(address, 12))
+            .is_some_and(|(device, _)| memory.memory.may_be_gpu_written(device, 12)))
+    }
     fn finish_writes(&mut self) {
         if let Some((address, bytes, position)) = self.pending_write.take() {
             self.dependencies
@@ -573,6 +593,53 @@ impl FrontendHost for Front<'_> {
     }
     fn stopped(&self) -> bool {
         self.memory.stop.load(Ordering::Acquire)
+    }
+    fn snapshot_indirect(
+        &mut self,
+        source: Source,
+        snapshot: Arc<ampere::IndirectSnapshot>,
+    ) -> Result<bool> {
+        if !self.indirect_source(source)? {
+            return Ok(false);
+        }
+        let address = source.pushbuffer + u64::from(source.offset) * 4;
+        let capture = Arc::new(
+            GpuMemory::new(self.memory.space)
+                .capture_mapped(address, 12)
+                .map_err(|e| e.to_string().into_boxed_str())?,
+        );
+        self.finish_draws()?;
+        self.writer
+            .send(Control::CaptureIndirect(source, snapshot, capture))?;
+        Ok(true)
+    }
+    fn read_indirect(&mut self, snapshot: Arc<ampere::IndirectSnapshot>) -> Result<[u32; 3]> {
+        self.finish_draws()?;
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.writer.send(Control::ReadIndirect(snapshot, reply))?;
+        self.writer.wait_until(self.writer.position())?;
+        receive
+            .recv()
+            .map_err(|_| Box::<str>::from("indirect snapshot reader stopped"))?
+    }
+    fn deferred_method(
+        &mut self,
+        source: Source,
+        word: ampere::IndirectWord,
+        writes: ampere::MemoryWrites,
+    ) -> Result<()> {
+        self.finish_draws()?;
+        self.writer.send(Control::DeferredMethod(source, word))?;
+        if !matches!(writes, ampere::MemoryWrites::None) {
+            let position = self.writer.position();
+            self.dependencies.any(position);
+            self.dependencies.writer = position;
+        }
+        Ok(())
+    }
+    fn resolve_deferred_register(&mut self, source: Source) -> Result<()> {
+        self.finish_draws()?;
+        self.writer.send(Control::ResolveDeferredRegister(source))
     }
 }
 struct Back<'a, E> {
@@ -709,6 +776,46 @@ impl<E: ampere::Rasterizer> PreparationHost for Back<'_, E> {
             .written(&capture.ranges, 0, bytes, |source| {
                 read_owned(self.renderer, &source.ranges, 4)
             })
+    }
+    fn read_indirect(&mut self, snapshot: &ampere::IndirectSnapshot) -> Result<[u32; 3]> {
+        self.renderer.read_indirect(snapshot)
+    }
+    fn write_deferred(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        words: &[(usize, ampere::IndirectWord)],
+    ) -> Result<()> {
+        let mut offset = 0;
+        for (at, word) in words {
+            if *at < offset || *at + 4 > bytes.len() {
+                return Err("invalid deferred write ranges".into());
+            }
+            self.write(address + offset as u64, &bytes[offset..*at])?;
+            let capture = GpuMemory::new(self.memory.space)
+                .capture(address + *at as u64, 4)
+                .map_err(|e| e.to_string().into_boxed_str())?;
+            self.renderer
+                .write_indirect_word(self.source, word, &capture.ranges)?;
+            if self.memory.waiters.active() {
+                let ranges = capture
+                    .ranges
+                    .capture(0, 4)
+                    .map_err(|e| e.to_string().into_boxed_str())?;
+                let mapping = nixe_memory::PhysicalMapping::new(&ranges)
+                    .map_err(|e| e.to_string().into_boxed_str())?;
+                let footprint = nixe_gpu::physical::Footprint::new(
+                    mapping,
+                    nixe_gpu::physical::WriteDomain::Buffer { start: 0, bytes: 4 },
+                )
+                .map_err(|e| e.to_string().into_boxed_str())?;
+                self.memory.waiters.written_gpu(&footprint, |capture| {
+                    read_owned(self.renderer, &capture.ranges, 4)
+                })?;
+            }
+            offset = *at + 4;
+        }
+        self.write(address + offset as u64, &bytes[offset..])
     }
     fn report(&mut self, address: u64, bytes: Vec<u8>) -> Result<()> {
         let capture = GpuMemory::new(self.memory.space)
@@ -850,6 +957,49 @@ fn preparation<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
                         .get_mut(&job.channel)
                         .unwrap()
                         .install_macro(program);
+                }
+                nixe_gpu::ordered::Read::Control(Control::CaptureIndirect(
+                    at,
+                    snapshot,
+                    capture,
+                )) => {
+                    renderer.capture_indirect(at, &snapshot, &capture.ranges)?;
+                }
+                nixe_gpu::ordered::Read::Control(Control::ReadIndirect(snapshot, reply)) => {
+                    let result = renderer.read_indirect(&snapshot);
+                    let _ = reply.send(result.clone());
+                    result?;
+                }
+                nixe_gpu::ordered::Read::Control(Control::DeferredMethod(at, word)) => {
+                    let job = current
+                        .as_ref()
+                        .ok_or("deferred method outside submission")?;
+                    let channel = channels
+                        .get_mut(&job.channel)
+                        .ok_or("uninstalled deferred channel")?;
+                    let scheduler = schedulers.entry(job.space_id).or_default();
+                    channel.deferred_method(
+                        at,
+                        word,
+                        scheduler,
+                        &mut Back {
+                            renderer,
+                            source: at,
+                            memory: Memory {
+                                machine: &machine,
+                                space: &job.space,
+                                stop,
+                                waiters,
+                            },
+                            clock: &clock,
+                        },
+                    )?;
+                }
+                nixe_gpu::ordered::Read::Control(Control::ResolveDeferredRegister(at)) => {
+                    channels
+                        .get_mut(&at.channel)
+                        .ok_or("uninstalled deferred channel")?
+                        .resolve_deferred_register(at);
                 }
                 nixe_gpu::ordered::Read::Control(Control::Begin(job, started)) => {
                     source.channel = job.channel;

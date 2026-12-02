@@ -426,24 +426,26 @@ impl Residency<'_> {
         resources: &PipelineResources,
         images: &[ShaderImage],
         groups: [u32; 3],
+        indirect: Option<(vk::Buffer, u64)>,
         push: &[u8],
     ) -> Result<WorkTicket, VulkanError> {
-        if groups
-            .iter()
-            .zip(
-                self.runtime
-                    .device
-                    .profile()
-                    .limits
-                    .max_compute_work_group_count,
-            )
-            .any(|(&n, max)| n > max)
+        if indirect.is_none()
+            && groups
+                .iter()
+                .zip(
+                    self.runtime
+                        .device
+                        .profile()
+                        .limits
+                        .max_compute_work_group_count,
+                )
+                .any(|(&n, max)| n > max)
         {
             return Err(VulkanError::InvalidResource(
                 "dispatch exceeds maxComputeWorkGroupCount",
             ));
         }
-        if groups.contains(&0) {
+        if indirect.is_none() && groups.contains(&0) {
             return Ok(self.runtime.device.current_work());
         }
         self.begin_guest_descriptors(pipeline)?;
@@ -456,10 +458,18 @@ impl Residency<'_> {
             .device
             .configure_pipeline(pipeline, push, None, &[], descriptors.update)?;
         unsafe {
-            self.runtime
-                .device
-                .dispatch
-                .cmd_dispatch(groups[0], groups[1], groups[2]);
+            if let Some((buffer, offset)) = indirect {
+                self.runtime
+                    .device
+                    .dispatch
+                    .cmd_dispatch_indirect(buffer, offset);
+                self.runtime.statistics.indirect_dispatches += 1;
+            } else {
+                self.runtime
+                    .device
+                    .dispatch
+                    .cmd_dispatch(groups[0], groups[1], groups[2]);
+            }
         }
         let work = self.runtime.device.current_work();
         self.buffer_cache.collect_command_copies = true;

@@ -30,12 +30,14 @@ mod dma_upload_tests;
 pub(crate) mod execution;
 mod format;
 mod image;
+mod indirect_pool;
 pub(crate) mod presentation;
 mod raster_transfer;
 mod recording;
 mod retirement;
 mod sample_readback;
 mod semaphore;
+pub(crate) use indirect_pool::IndirectPool;
 pub(crate) use semaphore::semaphore_pipeline;
 mod scaling;
 mod sparse_image;
@@ -230,6 +232,10 @@ pub struct ResidencyStatistics {
     pub uniform_uploads: u64,
     pub uniform_read_bytes: u64,
     pub gpu_copied_bytes: u64,
+    pub indirect_snapshots: u64,
+    pub indirect_dispatches: u64,
+    pub indirect_word_copies: u64,
+    pub indirect_readbacks: u64,
     pub host_semaphore_reductions: u64,
     pub native_semaphore_reductions: u64,
     pub dma_buffer_copies: u64,

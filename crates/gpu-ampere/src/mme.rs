@@ -8,6 +8,7 @@ use std::sync::Arc;
 #[cfg(feature = "performance-counters")]
 mod diagnostics;
 mod effects;
+pub(crate) mod tagged;
 pub(crate) use effects::Effects;
 #[cfg(target_arch = "x86_64")]
 mod jit;
@@ -308,6 +309,38 @@ impl Mme {
         host: &mut impl Host,
     ) -> Result<()> {
         self.context.execute_start(start, fifo, dram, host)
+    }
+    pub(crate) fn tagged_plan(
+        &self,
+        start: u32,
+        parameters: &[tagged::Word],
+        read_register: impl FnMut(u32) -> Option<tagged::Word>,
+        read_data: impl FnMut(usize) -> Option<tagged::Word>,
+        allow_emit: impl FnMut(u32, tagged::Word) -> bool,
+    ) -> Option<tagged::Plan> {
+        tagged::evaluate(
+            &self.context.code,
+            start,
+            parameters,
+            read_register,
+            read_data,
+            allow_emit,
+        )
+    }
+    pub(crate) fn may_use_data_ram(&mut self, slot: usize) -> Result<bool> {
+        let start = self
+            .entries
+            .get(slot)
+            .and_then(|entry| entry.start())
+            .ok_or("unbound MME macro")?;
+        if start as usize >= self.proofs.len() || self.proofs[start as usize].is_none() {
+            self.classify(slot, start);
+        }
+        Ok(self.proofs[start as usize]
+            .as_ref()
+            .unwrap()
+            .effects
+            .data_ram)
     }
     pub(crate) fn back_program(&mut self, start: u32) -> (&Effects, Option<MacroProgram>) {
         let proof = self.proofs[start as usize]

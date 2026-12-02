@@ -33,6 +33,62 @@ impl model::Rasterizer for NativeGpuExecution {
     fn command_memory(&self) -> Arc<dyn nixe_gpu::command_memory::CommandMemory> {
         self.residency.caches.clone()
     }
+    fn supports_indirect_grid(&self) -> bool {
+        let limits = self
+            .residency
+            .device()
+            .profile()
+            .limits
+            .max_compute_work_group_count;
+        limits[0] >= 0x7fff_ffff && limits[1] >= 0xffff && limits[2] >= 0xffff
+    }
+    fn capture_indirect(
+        &mut self,
+        source: model::Source,
+        snapshot: &Arc<model::IndirectSnapshot>,
+        capture: &nixe_memory::CapturedMemory,
+    ) -> model::Result<()> {
+        nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        self.execution()
+            .record(FrontendSubmissionId::new(source.submission), |native| {
+                let ranges = capture.capture(0, 12)?;
+                native.indirect.capture(
+                    &mut native.residency,
+                    snapshot,
+                    nixe_memory::PhysicalMapping::new(&ranges)?,
+                )?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string().into())
+    }
+    fn read_indirect(&mut self, snapshot: &model::IndirectSnapshot) -> model::Result<[u32; 3]> {
+        let mut native = self.execution();
+        native
+            .indirect
+            .read(&mut native.residency, snapshot)
+            .map_err(|e| e.to_string().into())
+    }
+    fn write_indirect_word(
+        &mut self,
+        source: model::Source,
+        word: &model::IndirectWord,
+        capture: &nixe_memory::CapturedMemory,
+    ) -> model::Result<()> {
+        nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        self.execution()
+            .record(FrontendSubmissionId::new(source.submission), |native| {
+                let ranges = capture.capture(0, 4)?;
+                native.indirect.copy_word(
+                    &mut native.residency,
+                    word,
+                    nixe_memory::PhysicalMapping::new(&ranges)?,
+                )?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string().into())
+    }
     fn service_host_requests(&mut self) -> model::Result<()> {
         self.service_video_settings()
             .map(|_| ())

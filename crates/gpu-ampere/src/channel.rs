@@ -1,4 +1,5 @@
 //! Channel-owned packet continuation, object bindings, shadow registers and MME.
+mod indirect;
 mod ownership;
 use crate::{
     Class, Registers, Result, Source,
@@ -17,6 +18,22 @@ pub trait FrontendHost {
     fn barrier(&mut self) -> Result<()>;
     fn read(&mut self, address: u64, bytes: usize) -> Result<Vec<u8>>;
     fn stopped(&self) -> bool;
+    fn snapshot_indirect(
+        &mut self,
+        source: Source,
+        snapshot: std::sync::Arc<crate::IndirectSnapshot>,
+    ) -> Result<bool>;
+    fn read_indirect(
+        &mut self,
+        snapshot: std::sync::Arc<crate::IndirectSnapshot>,
+    ) -> Result<[u32; 3]>;
+    fn deferred_method(
+        &mut self,
+        source: Source,
+        word: crate::IndirectWord,
+        writes: crate::MemoryWrites,
+    ) -> Result<()>;
+    fn resolve_deferred_register(&mut self, source: Source) -> Result<()>;
 }
 struct Engine {
     regs: Registers,
@@ -46,6 +63,7 @@ pub struct Channel {
     mme_jit: bool,
     compute_mme: Option<Mme>,
     dram: Box<[u32]>,
+    indirect: indirect::State,
     semaphore: [u32; 3],
     acquire: Option<SemaphoreAcquire>,
 }
@@ -88,6 +106,7 @@ impl Channel {
             mme_jit,
             compute_mme: None,
             dram: vec![0; mme::DRAM_WORDS].into_boxed_slice(),
+            indirect: Default::default(),
             semaphore: [0; 3],
             acquire: None,
         };
@@ -169,6 +188,13 @@ impl Channel {
         if !class.mme() || first >= 0x4000 {
             return Err("macro call on unsupported class or slot".into());
         }
+        if last && class == Class::ThreeD && !self.indirect.data.is_empty() {
+            let first = self.engines[class.index()].macro_call.unwrap_or(first);
+            let slot = ((first - 0x3800) / 8) as usize;
+            if self.graphics_mme.may_use_data_ram(slot)? {
+                self.materialize_indirect(source, host)?;
+            }
+        }
         let engine = &mut self.engines[class.index()];
         if engine.macro_call.is_none() {
             if first & 4 != 0 {
@@ -182,6 +208,12 @@ impl Channel {
         }
         let mut fifo = engine.parameters.invocation(bytes);
         let slot = ((engine.macro_call.take().unwrap() - 0x3800) / 8) as usize;
+        if class == Class::Compute && self.indirect.active() {
+            let parameters = fifo.remaining().to_vec();
+            fifo.clear();
+            drop(fifo);
+            return self.run_indirect_macro(source, slot, &parameters, host);
+        }
         // @SPECULATIVE: compute initially shares graphics code/bindings and
         // data RAM, until it uploads its own code. This matches native SDK
         // streams and Lichii's NativeMacroContext, not a public HW contract.
@@ -221,6 +253,7 @@ impl Channel {
             shadow,
             ownership: ownership.as_mut(),
             upload_writes,
+            indirect: None,
             source,
             host,
         };
@@ -279,6 +312,9 @@ impl Channel {
             return self.macro_parameters(source, m, last, &value.to_le_bytes(), host);
         }
         let class = self.bindings[source.subchannel as usize].ok_or("method has no bound class")?;
+        if class == Class::Compute && m == 0x124 && self.indirect.active() {
+            self.materialize_indirect(source, host)?;
+        }
         let engine = &mut self.engines[class.index()];
         if engine.macro_call.is_some() {
             return Err("ordinary method interrupts an unfinished macro".into());
@@ -325,6 +361,7 @@ impl Channel {
             shadow: &mut engine.shadow,
             ownership: engine.ownership.as_mut(),
             upload_writes: &mut engine.upload_writes,
+            indirect: (class == Class::Compute).then_some(&mut self.indirect.registers),
             source,
             host,
         };
@@ -340,6 +377,7 @@ struct MacroHost<'a, H> {
     ownership: Option<&'a mut ownership::Ownership>,
     source: Source,
     upload_writes: &'a mut crate::MemoryWrites,
+    indirect: Option<&'a mut std::collections::BTreeMap<u32, mme::tagged::DeferredWord>>,
     host: &'a mut H,
 }
 impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
@@ -372,10 +410,13 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
         let info = self.regs.method(m).ok_or_else(|| {
             format!("unknown method {m:#x}, emitted argument={value:#x}").into_boxed_str()
         })?;
-        let mut force = false;
+        let mut force = self
+            .indirect
+            .as_mut()
+            .is_some_and(|tags| tags.remove(&m).is_some());
         let mut shadow_changed = false;
         if let Some(ownership) = self.ownership.as_mut() {
-            force = ownership.take_over(m, self.regs.get(0x124), self.shadow, self.host)?;
+            force |= ownership.take_over(m, self.regs.get(0x124), self.shadow, self.host)?;
         }
         if class.mme() && m == 0x124 {
             if value > 3 {

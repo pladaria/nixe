@@ -22,6 +22,24 @@ pub use writes::MemoryWrites;
 
 pub type Result<T> = std::result::Result<T, Box<str>>;
 
+#[derive(Debug)]
+pub struct IndirectSnapshot {
+    pub id: u64,
+}
+impl IndirectSnapshot {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        std::sync::Arc::new(Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        })
+    }
+}
+#[derive(Clone, Debug)]
+pub struct IndirectWord {
+    pub snapshot: std::sync::Arc<IndirectSnapshot>,
+    pub index: u8,
+}
+
 /// The source is carried through macro expansion and the ordered-method ring.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Source {
@@ -47,6 +65,20 @@ impl Source {
 /// Canonical memory, cache ownership and queue/fence execution stay shared.
 pub trait Rasterizer: nixe_gpu::GpuExecution {
     fn command_memory(&self) -> std::sync::Arc<dyn nixe_gpu::command_memory::CommandMemory>;
+    fn supports_indirect_grid(&self) -> bool;
+    fn capture_indirect(
+        &mut self,
+        source: Source,
+        snapshot: &std::sync::Arc<IndirectSnapshot>,
+        capture: &nixe_memory::CapturedMemory,
+    ) -> Result<()>;
+    fn read_indirect(&mut self, snapshot: &IndirectSnapshot) -> Result<[u32; 3]>;
+    fn write_indirect_word(
+        &mut self,
+        source: Source,
+        word: &IndirectWord,
+        capture: &nixe_memory::CapturedMemory,
+    ) -> Result<()>;
     fn service_host_requests(&mut self) -> Result<()>;
     fn write_constants(
         &mut self,

@@ -42,7 +42,7 @@ pub fn decode_entries(bytes: &[u8]) -> Result<Vec<GpfifoEntry>> {
         .collect()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Packet {
     method: u32,
     subchannel: u8,

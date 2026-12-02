@@ -34,6 +34,7 @@ pub(crate) struct Effects {
     /// Byte-method addresses, sorted and unique.
     pub writes: Vec<u32>,
     pub eligible: bool,
+    pub data_ram: bool,
     write_set: Box<[u32; 0xe00 / 32]>,
 }
 impl Effects {
@@ -369,6 +370,7 @@ pub(super) fn analyze(code: &Code, start: u32) -> Effects {
     Effects {
         writes: writes.into_iter().collect(),
         eligible,
+        data_ram,
         write_set,
     }
 }

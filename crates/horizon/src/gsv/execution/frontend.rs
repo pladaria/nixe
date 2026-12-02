@@ -45,6 +45,7 @@ pub(super) fn run(
     waiters: &semaphore::Waiters,
     commands: Arc<dyn nixe_gpu::command_memory::CommandMemory>,
     mme_jit: bool,
+    indirect_grid: bool,
 ) -> Result<()> {
     let mut writer = ampere::ordered::Writer::new(output);
     let mut channels = BTreeMap::<u64, ampere::Channel>::new();
@@ -165,6 +166,7 @@ pub(super) fn run(
                         dependencies: &mut dependencies,
                         pending_write: None,
                         commands: &*commands,
+                        indirect_grid,
                     };
                     while work.entry < job.entries.len() {
                         let entry = &job.entries[work.entry];
@@ -187,6 +189,14 @@ pub(super) fn run(
                             offset: work.offset as u32,
                             ..Source::default()
                         };
+                        if entry.words as usize - work.offset == 3
+                            && !work.fetch.started()
+                            && host.indirect_source(source)?
+                            && channel.take_indirect_parameters(source, &mut host)?
+                        {
+                            work.offset += 3;
+                            continue;
+                        }
                         let Some(data) = host
                             .read_commands(
                                 &mut work.fetch,
