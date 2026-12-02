@@ -97,6 +97,33 @@ fn profile() -> Profile {
     }
 }
 #[test]
+fn fp_saturate_selects_positive_zero_for_nan() {
+    let mut ir = Ir::new().unwrap();
+    let block = ir.new_block().unwrap();
+    let sat = append(&mut ir, block, O::FPSaturate32, &[V::f32(f32::NAN)]);
+    let program = Program::new(Stage::Compute);
+    let profile = profile();
+    let runtime = RuntimeInfo::default();
+    let mut ctx = EmitContext::new(&profile, &runtime, &program, &mut Bindings::default()).unwrap();
+    emit(&mut ctx, &mut ir, block);
+    let words = ctx.assemble().unwrap();
+    let ops = instructions(&words);
+    let glsl_result = |id| {
+        ops.iter()
+            .find(|(op, args)| *op == Op::ExtInst && args[1] == id)
+            .unwrap()
+            .1
+    };
+    let upper = glsl_result(definition(&ir, sat));
+    assert_eq!(upper[3], spirv::GlslStd450Op::NMin as u32);
+    assert_eq!(constant(&ops, upper[5]), 1.0_f32.to_bits());
+    let lower = glsl_result(upper[4]);
+    assert_eq!(lower[3], spirv::GlslStd450Op::NMax as u32);
+    assert!(f32::from_bits(constant(&ops, lower[4])).is_nan());
+    assert_eq!(constant(&ops, lower[5]), 0.0_f32.to_bits());
+}
+
+#[test]
 fn add_defines_and_consumes_all_four_auxiliary_flags() {
     let mut ir = Ir::new().unwrap();
     let block = ir.new_block().unwrap();

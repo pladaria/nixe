@@ -74,19 +74,18 @@ impl EmitContext<'_> {
         let result = if matches!(opcode, O::FPRecip32 | O::FPRecip64) {
             let one = self.builder.constant(ty, one_bits)?;
             self.op(Op::FDiv, ty, &[one, value])?
+        } else if matches!(opcode, O::FPSaturate16 | O::FPSaturate32 | O::FPSaturate64) {
+            // Guest .SAT flushes NaN to +0. NMax selects zero for a NaN input.
+            // https://docs.nvidia.com/cuda/parallel-thread-execution/#floating-point-instructions-add
+            let zero = self
+                .builder
+                .constant(ty, if width == 64 { &[0, 0] } else { &[0] })?;
+            let one = self.builder.constant(ty, one_bits)?;
+            let lower = self.ext(G::NMax, ty, &[value, zero])?;
+            self.ext(G::NMin, ty, &[lower, one])?
         } else {
-            let (min, max) = if matches!(opcode, O::FPClamp16 | O::FPClamp32 | O::FPClamp64) {
-                (
-                    self.def(ir, ir.inst(id)?.arg(1)?)?,
-                    self.def(ir, ir.inst(id)?.arg(2)?)?,
-                )
-            } else {
-                (
-                    self.builder
-                        .constant(ty, if width == 64 { &[0, 0] } else { &[0] })?,
-                    self.builder.constant(ty, one_bits)?,
-                )
-            };
+            let min = self.def(ir, ir.inst(id)?.arg(1)?)?;
+            let max = self.def(ir, ir.inst(id)?.arg(2)?)?;
             if self.profile.has_broken_spirv_clamp {
                 let lower = self.ext(G::FMax, ty, &[value, min])?;
                 self.ext(G::FMin, ty, &[lower, max])?
