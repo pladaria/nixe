@@ -48,10 +48,15 @@ impl VulkanResidency {
                 .invalidate_cpu_ranges(ranges.iter().copied(), RamWrite::Constant);
         }
         let mut cache = self.caches.buffer_cache.lock().unwrap();
-        for &(address, bytes) in &ranges {
-            cache.claim_cpu_write(address, bytes);
-        }
         for (address, bytes) in ranges {
+            // No page here has a GPU producer history. In particular, a
+            // pending native download or registered command-copy version
+            // cannot overlap this span. Preserve the streamed-input journal,
+            // but don't search retired publications or GPU-write ranges.
+            // ConstantDataReachesBuffers likewise excludes ordinary RAM.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L1933
+            debug_assert!(!cache.gpu_modified_ranges.intersects(address, bytes));
+            cache.note_uniform_write(address, bytes);
             if cache.memory_tracker.ever_synchronized(address, bytes) {
                 cache.memory_tracker.cpu_write(address, bytes);
             }

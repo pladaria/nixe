@@ -118,19 +118,20 @@ impl NativeGpuExecution {
             let address = device
                 .checked_add(u64::from(offset))
                 .ok_or_else(|| compilation("constant address overflow"))?;
-            if device_memory.may_be_gpu_written(address, bytes.len() as u64) {
+            let physical = physical + u64::from(offset);
+            // The binding retains a complete contiguous range for the current
+            // RenderMemory mapping. The ordered native rasterizer is its sole
+            // GPU producer. Previously written pages take coherent fallback.
+            if unsafe {
+                device_memory
+                    .try_write_unwritten_physical(nixe_memory::ArenaOffset::new(physical), bytes)?
+            } {
+                self.state.statistics.ampere_direct_constant_writes += 1;
+            } else {
                 self.residency
                     .access()
                     .write_constant_span(address, bytes)?;
                 self.state.statistics.ampere_coherent_constant_writes += 1;
-            } else {
-                // Translation and the contiguous RAM destination are retained
-                // by RenderMemory. A never-GPU-written span has no native
-                // producer to retire. The merged consuming boundary applies
-                // its cache notifications, as WriteConstantBufferData does.
-                // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/memory_manager.cpp#L668-L694
-                device_memory.write_contiguous(address, nixe_memory::WriteSource::Bytes(bytes))?;
-                self.state.statistics.ampere_direct_constant_writes += 1;
             }
             let pending = &mut self.state.ampere.constant_writes;
             let size = bytes.len() as u64;
@@ -144,7 +145,7 @@ impl NativeGpuExecution {
             } else {
                 pending.push((address, size));
             }
-            return Ok(Some(physical + u64::from(offset)));
+            return Ok(Some(physical));
         } else {
             self.residency
                 .write_constant_regions(&self.state.ampere.constant_writes)?;
