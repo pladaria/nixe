@@ -332,7 +332,7 @@ impl Visitor<'_> {
                 Ok(())
             }
             0x305 | 0xb05 | 0xd05 => self.f2i(),
-            0x230 => self.hadd2_float(),
+            0x230 | 0x630 => self.hadd2_float(),
             0x23e | 0xa3e => self.pack_floats(),
             0x234 | 0x434 | 0x634 => self.hsetp(),
             0x207 | 0x807 | 0xa07 | 0x208 | 0x808 | 0xa08 | 0x287 | 0x887 => self.select(),

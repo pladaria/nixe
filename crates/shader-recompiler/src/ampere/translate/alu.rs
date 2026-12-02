@@ -242,15 +242,17 @@ impl Visitor<'_> {
     }
     pub(super) fn hadd2_float(&mut self) -> Result<()> {
         let i = self.instruction;
-        if i.bits(24, 8) != 255
-            || i.bits(64, 32) != 0x4100
-            || i.bits(60, 2) < 2
-            || i.bits(40, 20) != 0
-        {
+        if i.bits(24, 8) != 255 || i.bits(64, 32) != 0x4100 || i.bits(60, 2) < 2 {
             return Err(unsupported("Native half addition mode"));
         }
-        // HADD2.F32 with -RZ converts the selected half without a packed result.
-        let packed = self.reg(i.bits(32, 8))?;
+        // HADD2.F32 with -RZ widens the selected half of a register or cbuf word.
+        // Confirmed with nvdisasm -b SM87. See the Ampere instruction set:
+        // https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html#nvidia-ampere-gpu-and-ada-instruction-set
+        let packed = match i.opcode() {
+            0x230 if i.bits(40, 20) == 0 => self.reg(i.bits(32, 8))?,
+            0x630 => self.constant()?,
+            _ => return Err(unsupported("Native half addition operand")),
+        };
         let pair = self.emit.unpack_half2x16(packed)?;
         let value = self
             .emit

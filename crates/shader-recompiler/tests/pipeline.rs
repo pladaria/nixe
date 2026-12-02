@@ -418,17 +418,11 @@ fn dual_vertex_and_graphics_linkage_use_one_owned_vertex_artifact() {
     assert!(!output[0].words.is_empty());
 }
 
-#[test]
-fn ampere_vrs_palette_store_reaches_the_last_raster_stage() {
+fn ampere_vertex(words: &[u128]) -> SnapshotEnvironment {
     use nixe_shader_recompiler::environment::ShaderIsa;
-    let pt = 7u128 << 12;
-    let words = [
-        pt | 0x802 | 3u128 << 32 | 15u128 << 72, // MOV R0, 3
-        pt | 0x322 | 255u128 << 24 | 0x5cu128 << 40 | 255u128 << 64, // AST a[0x5c], R0
-        pt | 7u128 << 87 | 0x94d,                // EXIT
-    ];
     let instructions = words
-        .into_iter()
+        .iter()
+        .copied()
         .enumerate()
         .flat_map(|(i, word)| {
             let pc = 0x80 + i as u32 * 16;
@@ -438,7 +432,7 @@ fn ampere_vrs_palette_store_reaches_the_last_raster_stage() {
             ]
         })
         .collect();
-    let mut env = SnapshotEnvironment::new(
+    SnapshotEnvironment::new(
         EnvironmentMetadata {
             isa: ShaderIsa::Ampere,
             stage: Stage::VertexB,
@@ -449,7 +443,68 @@ fn ampere_vrs_palette_store_reaches_the_last_raster_stage() {
             viewport_transform_state: Some(1),
             ..Default::default()
         },
-    );
+    )
+}
+
+#[test]
+fn ampere_hadd2_float_reads_the_selected_constant_buffer_half() {
+    // HADD2.F32 R9, -RZ, c[0x7][0xf0].H0_H0
+    let low = 0x000fe200_00004100_21c03c00_ff097630u128;
+    let store = 0x322 | 7u128 << 12 | 255u128 << 24 | 9u128 << 32 | 0x70u128 << 40 | 255u128 << 64;
+    let exit = 0x94d | 7u128 << 12 | 7u128 << 87;
+    for lane in [0u32, 1] {
+        let mut env = ampere_vertex(&[low | u128::from(lane) << 60, store, exit]);
+        let mut compiler = Compiler::new().unwrap();
+        let settings = CompilerSettings::default();
+        let id = compiler
+            .translate(&mut env, &HostTranslateInfo::default(), &settings)
+            .unwrap();
+        compiler
+            .inspect_program(id, |ir, program| {
+                let mut read = false;
+                let mut select_half = false;
+                for &block in &program.blocks {
+                    for &inst in ir.block(block)?.instructions() {
+                        let inst = ir.inst(inst)?;
+                        match inst.opcode() {
+                            O::GetCbufU32 => {
+                                assert_eq!((inst.arg(0)?, inst.arg(1)?), (V::U32(7), V::U32(0xf0)));
+                                read = true;
+                            }
+                            O::CompositeExtractF32x2 => {
+                                assert_eq!(inst.arg(1)?, V::U32(lane));
+                                select_half = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                assert!(read && select_half);
+                Ok(())
+            })
+            .unwrap();
+        let artifact = compiler
+            .emit(
+                id,
+                &profile(),
+                &RuntimeInfo::default(),
+                &settings,
+                &mut Bindings::default(),
+            )
+            .unwrap();
+        validate(&artifact, "ampere-hadd2-cbuf");
+    }
+}
+
+#[test]
+fn ampere_vrs_palette_store_reaches_the_last_raster_stage() {
+    let pt = 7u128 << 12;
+    let words = [
+        pt | 0x802 | 3u128 << 32 | 15u128 << 72, // MOV R0, 3
+        pt | 0x322 | 255u128 << 24 | 0x5cu128 << 40 | 255u128 << 64, // AST a[0x5c], R0
+        pt | 7u128 << 87 | 0x94d,                // EXIT
+    ];
+    let mut env = ampere_vertex(&words);
     let settings = CompilerSettings::default();
     let profile = Profile {
         support_multi_viewport: true,
