@@ -265,6 +265,8 @@ pub struct ResidencyStatistics {
     pub image_allocations: u64,
     pub gpu_only_image_allocations: u64,
     pub sparse_color_allocations: u64,
+    pub sparse_native_remap_retirements: u64,
+    pub sparse_native_remap_retired_bytes: u64,
     pub sparse_color_guest_bytes: u64,
     pub sparse_color_bound_bytes: u64,
     pub image_layout_plans: u64,
@@ -465,6 +467,8 @@ impl VulkanResidency {
         let buffer = self.caches.buffer_cache.lock().unwrap();
         let texture = self.caches.texture_cache.lock().unwrap();
         let mut statistics = self.runtime.statistics;
+        statistics.sparse_native_remap_retirements = texture.sparse_native_remap_retirements;
+        statistics.sparse_native_remap_retired_bytes = texture.sparse_native_remap_retired_bytes;
         statistics.native_readback_bytes +=
             buffer.native_readback_bytes + texture.native_readback_bytes;
         statistics.canonical_readback_bytes += buffer.canonical_readback_bytes
@@ -571,6 +575,10 @@ impl Residency<'_> {
     }
     pub fn statistics(&self) -> ResidencyStatistics {
         let mut statistics = self.runtime.statistics;
+        statistics.sparse_native_remap_retirements =
+            self.texture_cache.sparse_native_remap_retirements;
+        statistics.sparse_native_remap_retired_bytes =
+            self.texture_cache.sparse_native_remap_retired_bytes;
         statistics.native_readback_bytes +=
             self.buffer_cache.native_readback_bytes + self.texture_cache.native_readback_bytes;
         statistics.canonical_readback_bytes += self.buffer_cache.canonical_readback_bytes

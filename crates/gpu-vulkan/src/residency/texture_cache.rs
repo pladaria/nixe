@@ -427,12 +427,16 @@ impl TextureCache {
             cached.remapped = true;
             if cached.info.sparse
                 && (cached.address_space == crate::native::NVN_IMAGE_SPACE_ID
-                    || (entry.sparse_uploads.is_some()
-                        && cached.info.description.format().block_extent() == [1, 1]))
+                    || entry.sparse_uploads.is_some())
                 && !entry.gpu_modified
             {
-                // This sparse snapshot has no writes to publish. Only
-                // submitted GPU reads can still need its backing.
+                // Clean sparse snapshots cannot satisfy new selections or
+                // the current content cache after remapping. Submitted accesses
+                // retain the backing until completion.
+                if cached.address_space != crate::native::NVN_IMAGE_SPACE_ID {
+                    self.sparse_native_remap_retirements += 1;
+                    self.sparse_native_remap_retired_bytes += entry.native.allocation_bytes();
+                }
                 discard.push(id);
                 continue;
             }

@@ -474,6 +474,9 @@ impl AllocatedBuffer {
     }
 }
 impl AllocatedImage {
+    pub(crate) fn allocation_bytes(&self) -> u64 {
+        self.allocation.as_ref().map_or(0, Allocation::size)
+    }
     pub fn is_dedicated(&self) -> bool {
         self.allocation
             .as_ref()

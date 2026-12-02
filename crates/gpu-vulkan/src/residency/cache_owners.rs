@@ -430,6 +430,8 @@ pub(crate) struct TextureCache {
     pub(super) page_filter: Arc<nixe_gpu::page_filter::PageFilter>,
     pub(super) uniform_sync: Arc<std::sync::atomic::AtomicU64>,
     pub(super) frame_tick: u64,
+    pub(super) sparse_native_remap_retirements: u64,
+    pub(super) sparse_native_remap_retired_bytes: u64,
     // Native samplers live with the texture cache, through queue shutdown,
     // including replaced TSC selections and exceptional native teardown.
     // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache_base.h
@@ -485,6 +487,8 @@ impl TextureCache {
             samplers,
             page_filter,
             frame_tick: 0,
+            sparse_native_remap_retirements: 0,
+            sparse_native_remap_retired_bytes: 0,
             bindings: Default::default(),
             framebuffers: Default::default(),
             slot_framebuffers: Default::default(),

@@ -1452,3 +1452,75 @@ fn astc_content_reuse_preserves_independent_images() -> Result<(), VulkanError> 
     drop(cache);
     validation.check()
 }
+
+#[test]
+fn remapped_native_compressed_snapshots_retire_with_pending_reads() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    if device.profile().core.sparse_residency_image2_d == 0
+        || device.profile().core.texture_compression_bc == 0
+        || !device.profile().sparse_image_zero
+    {
+        return Ok(());
+    }
+    let validation = device.validation_monitor();
+    let machine = Machine::new(1 << 20)?;
+    let memory = DeviceMemory::new(machine.clone(), 40);
+    let page = nixe_memory::PAGE_SIZE;
+    let base = 0x10000;
+    let size = 64 << 20;
+    let allocation = machine.account(2 * page)?.allocate(2 * page)?;
+    let map = |offset| -> Result<_, MemoryError> {
+        memory.map(
+            base + offset,
+            Arc::from([AllocationRange::new(allocation.pin(), offset, page)?]),
+            true,
+        )
+    };
+    let _first = map(0)?;
+    let layout = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
+        block_width_log2: 0,
+        block_height_log2: 0,
+        block_depth_log2: 0,
+        layer_stride: size,
+    });
+    let mut image = info(base, ImageFormat::Bc7RgbaUnorm, 8192, 8192, layout);
+    image.sparse = true;
+    image.size = size;
+    image.layer_stride = size;
+    image.maybe_unaligned_layer_stride = size;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        96 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let (old, retained) = {
+        let mut r = cache.access();
+        let id = r.insert_guest_image(&image, &SPACE)?;
+        assert!(r.texture_cache.get(id).sparse_uploads.is_some());
+        r.prepare_image(id, false, false)?;
+        let retained = Arc::clone(&r.texture_cache.get(id).native);
+        (id, retained)
+    };
+    let _second = map(page)?;
+    {
+        let mut r = cache.access();
+        r.texture_cache
+            .modify_gpu_memory(SPACE.0, base + page, page);
+        assert!(!r.texture_cache.binding_current(old));
+        assert_eq!(r.find_image(&image, &SPACE)?, None);
+        let replacement = r.insert_guest_image(&image, &SPACE)?;
+        assert_eq!(r.find_image(&image, &SPACE)?, Some((replacement, [0, 0])));
+        assert_ne!(
+            r.texture_cache.get(replacement).native.handle,
+            retained.handle
+        );
+        r.prepare_image(replacement, false, false)?;
+        r.flush()?;
+    }
+    drop(retained);
+    drop(cache);
+    validation.check()
+}
