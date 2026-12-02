@@ -234,7 +234,9 @@ impl Executor {
         let route: Arc<dyn nixe_memory::DeviceAccessEndpoint> = endpoint.clone();
         machine.set_device_endpoint(&route);
         let back_endpoint = endpoint.clone();
-        let waiters = Arc::new(semaphore::Waiters::default());
+        let waiters = Arc::new(semaphore::Waiters::new(
+            machine.arena().capacity().next_power_of_two().ilog2(),
+        ));
         let front_waiters = waiters.clone();
         let front_stop = stop.clone();
         let front_machine = machine.clone();
@@ -655,19 +657,20 @@ impl<E: ampere::Rasterizer> PreparationHost for Back<'_, E> {
         offset: u32,
         bytes: &[u8],
     ) -> Result<()> {
-        self.renderer.write_constants(
-            self.source,
-            registers,
-            offset,
-            bytes,
-            &mut GpuMemory::new(self.memory.space),
-        )?;
-        if self.memory.waiters.active() {
+        let mut memory = GpuMemory::new(self.memory.space);
+        self.renderer
+            .write_constants(self.source, registers, offset, bytes, &mut memory)?;
+        let address = registers
+            .address(0x2384, 0x2388)
+            .checked_add(u64::from(offset))
+            .ok_or("constant-buffer address overflow")?;
+        let notify = self
+            .memory
+            .waiters
+            .constant_overlap(&memory, address, bytes.len() as u64);
+        drop(memory);
+        if notify {
             self.renderer.flush_constants()?;
-            let address = registers
-                .address(0x2384, 0x2388)
-                .checked_add(u64::from(offset))
-                .ok_or("constant-buffer address overflow")?;
             let capture = GpuMemory::new(self.memory.space)
                 .capture(address, bytes.len() as u64)
                 .map_err(|e| e.to_string().into_boxed_str())?;

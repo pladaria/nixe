@@ -24,12 +24,49 @@ impl Wait {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Waiters {
     active: AtomicBool,
     slots: Mutex<BTreeMap<u64, Arc<Wait>>>,
+    pages: nixe_gpu::page_filter::PageFilter,
+    constant_checks: std::sync::atomic::AtomicU64,
+    constant_hits: std::sync::atomic::AtomicU64,
+}
+impl Drop for Waiters {
+    fn drop(&mut self) {
+        log::info!(
+            "Ampere constant waiter checks: checks={} possible_hits={}",
+            self.constant_checks.load(Ordering::Relaxed),
+            self.constant_hits.load(Ordering::Relaxed)
+        );
+    }
 }
 impl Waiters {
+    pub fn new(physical_bits: u32) -> Self {
+        Self {
+            active: Default::default(),
+            slots: Default::default(),
+            pages: nixe_gpu::page_filter::PageFilter::new(physical_bits),
+            constant_checks: Default::default(),
+            constant_hits: Default::default(),
+        }
+    }
+    /// A store elsewhere in physical RAM cannot satisfy a channel acquire.
+    /// Keep the exact latching path for possibly overlapping or unknown mappings.
+    pub fn constant_overlap(&self, memory: &GpuMemory<'_>, address: u64, bytes: u64) -> bool {
+        if !self.active() {
+            return false;
+        }
+        self.constant_checks.fetch_add(1, Ordering::Relaxed);
+        let mut hit = false;
+        let mapped = memory.for_each_physical(address, bytes, |start, len| {
+            hit |= self.pages.any(start, len);
+        });
+        hit |= !mapped;
+        if hit {
+            self.constant_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    }
     pub fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
@@ -57,6 +94,9 @@ impl Waiters {
             latched: AtomicBool::new(false),
             thread: thread::current(),
         });
+        // Publish the conservative membership before making this wait visible.
+        // A concurrent registration still performs its initial coherent read.
+        self.pages.mark(physical, 4);
         self.slots
             .lock()
             .unwrap()
@@ -162,5 +202,40 @@ impl Waiters {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nixe_memory::{AddressSpaceId, DeviceHeapMemory, PAGE_SIZE, device_memory::DeviceMemory};
+
+    #[test]
+    fn constant_writes_filter_physical_pages_and_keep_unknown_mappings() {
+        let machine = Machine::new(4 << 20).unwrap();
+        let account = machine.account(1 << 20).unwrap();
+        let device = DeviceMemory::new(machine, 32);
+        let mut space = GpuAddressSpace::new(
+            DeviceHeapMemory::new(device.clone()),
+            AddressSpaceId::new(1),
+        );
+        let base = crate::gsv::gpu::VA_START;
+        space.create_region(base, 4 * PAGE_SIZE, account).unwrap();
+        space.commit_native_pages(base, 2 * PAGE_SIZE).unwrap();
+        let address = space
+            .image_device_address(base + PAGE_SIZE)
+            .unwrap()
+            .unwrap();
+        let physical = device.physical_address(address).unwrap().get();
+        let space = RwLock::new(space);
+        let memory = GpuMemory::new(&space);
+        let waits = Waiters::new(22);
+        waits.pages.mark(physical, 4);
+        assert!(!waits.constant_overlap(&memory, base + PAGE_SIZE, 4));
+        waits.active.store(true, Ordering::Release);
+        assert!(!waits.constant_overlap(&memory, base, 4));
+        assert!(waits.constant_overlap(&memory, base + PAGE_SIZE, 4));
+        assert!(waits.constant_overlap(&memory, base + PAGE_SIZE - 2, 4));
+        assert!(waits.constant_overlap(&memory, base + 2 * PAGE_SIZE, 4));
     }
 }
