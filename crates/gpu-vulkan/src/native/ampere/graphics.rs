@@ -2,6 +2,7 @@
 mod disk;
 mod inputs;
 pub(super) mod mesh;
+mod shaders;
 pub(super) mod shading_rate;
 use super::super::pipeline_resources::{PipelineResources, hardware_resource_stage};
 use super::*;
@@ -21,6 +22,7 @@ pub(in crate::native) struct Cache {
     pipelines: HashMap<Key, Vec<Rc<Pipeline>>>,
     deferred_pipelines: HashMap<Key, Vec<crate::cache::archive::FileEnvironment>>,
     recent_pipelines: disk::RecentPipelines,
+    shaders: shaders::Variants,
     channels: HashMap<u64, Selection>,
     next_parameters: u64,
     pub(super) constant_writes: Vec<(u64, u64)>,
@@ -97,6 +99,62 @@ impl NativeExecution<'_> {
         self.residency.runtime.constructing.truncate(retained);
         self.state.ampere = cache;
         result
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn translate_graphics(
+        &mut self,
+        cache: &mut Cache,
+        key: &Key,
+        programs: &[(Arc<shader::Program>, u64, u8)],
+        state: &model::GraphicsState,
+        r: &Registers,
+        memory: &mut impl RenderMemory,
+        linked: bool,
+        resolution: nixe_shader_recompiler::profile::ResolutionScaling,
+    ) -> Result<shaders::Artifacts, VulkanError> {
+        if cache.compiler.is_none() {
+            cache.compiler = Some(compiler::Compiler::new().map_err(compilation)?);
+        }
+        let pools = cache.compiler.as_mut().unwrap();
+        pools.reset().map_err(compilation)?;
+        let mut configuration = self.residency.device().profile().shader_compiler.clone();
+        configuration.settings.resolution_info = resolution;
+        let mut ids = Vec::with_capacity(programs.len());
+        let shader_job = self.compiler.compiling_shaders(programs.len());
+        let mut snapshots = Vec::new();
+        for (program, base, group) in programs {
+            let mut reader = shader::EnvironmentReader::graphics(
+                program,
+                *base,
+                &state.constants[*group as usize],
+                r,
+                linked,
+                memory,
+                &mut self.residency,
+                key.gp_passthrough_mask,
+            );
+            let mut recorded = RecordingEnvironment::new(&mut reader);
+            let translated =
+                pools.translate(&mut recorded, &configuration.host, &configuration.settings);
+            let snapshot = recorded.into_snapshot();
+            snapshots.push(snapshot);
+            ids.push(translated.map_err(compilation)?);
+        }
+        let shader = crate::cache::compile_guest(
+            pools,
+            &ids,
+            &configuration,
+            Some(&key.shader_key().runtime()),
+        )
+        .map_err(compilation)?;
+        drop(shader_job);
+        Ok((
+            shader,
+            Arc::new(nixe_gpu::shader_compilation::ShaderInputs {
+                stages: snapshots.into_boxed_slice(),
+                serializable: !programs.iter().any(|(p, _, _)| p.mesh.is_some()),
+            }),
+        ))
     }
     fn draw_ampere_inner(
         &mut self,
@@ -533,70 +591,63 @@ impl NativeExecution<'_> {
                         "Ampere pipeline miss: candidates={} key={key:?}",
                         cache.pipelines.get(&key).map_or(0, Vec::len)
                     );
-                    if cache.compiler.is_none() {
-                        cache.compiler = Some(compiler::Compiler::new().map_err(compilation)?);
-                    }
-                    let pools = cache.compiler.as_mut().unwrap();
-                    pools.reset().map_err(compilation)?;
-                    let mut configuration =
-                        self.residency.device().profile().shader_compiler.clone();
-                    configuration.settings.resolution_info = resolution;
-                    let mut ids = Vec::with_capacity(programs.len());
-                    let shader_job = self.compiler.compiling_shaders(programs.len());
-                    let mut observations = Vec::with_capacity(programs.len());
-                    let mut snapshots = Vec::new();
-                    for (program, base, group) in &programs {
-                        let mut metadata = program.metadata.clone();
-                        if metadata.stage == Stage::Geometry {
-                            metadata.gp_passthrough_mask = key.gp_passthrough_mask;
+                    let linked = textures::graphics_linked(r)?;
+                    let mut shader_key = key.shader_key();
+                    shader_key.mesh.extend(
+                        programs
+                            .iter()
+                            .filter_map(|(p, _, _)| p.mesh.as_deref().cloned()),
+                    );
+                    let reused = cache.shaders.find(&shader_key, |inputs| {
+                        if inputs.stages.len() != programs.len() {
+                            return false;
                         }
-                        let mut reader = shader::EnvironmentReader {
-                            metadata,
-                            mesh: program.mesh.as_deref(),
-                            code: std::borrow::Cow::Borrowed(&program.instructions),
-                            base: *base,
-                            constants: &state.constants[*group as usize],
-                            registers: r,
-                            linked: textures::graphics_linked(r)?,
-                            memory,
-                            residency: &mut self.residency,
-                        };
-                        let mut recorded = RecordingEnvironment::new(&mut reader);
-                        let translated = pools.translate(
-                            &mut recorded,
-                            &configuration.host,
-                            &configuration.settings,
-                        );
-                        let snapshot = recorded.into_snapshot();
-                        let mut dependencies = if cache.archive.is_some() && !mesh_enabled {
-                            let dependencies = shader::dependencies(&snapshot);
-                            snapshots.push(snapshot);
+                        inputs.stages.iter().zip(&programs).all(
+                            |(snapshot, (program, base, group))| {
+                                let mut reader = shader::EnvironmentReader::graphics(
+                                    program,
+                                    *base,
+                                    &state.constants[*group as usize],
+                                    r,
+                                    linked,
+                                    memory,
+                                    &mut self.residency,
+                                    key.gp_passthrough_mask,
+                                );
+                                shaders::matches(snapshot, &mut reader)
+                            },
+                        )
+                    });
+                    let (shader, inputs) = if let Some(reused) = reused {
+                        reused
+                    } else {
+                        let artifacts = self.translate_graphics(
+                            cache, &key, &programs, state, r, memory, linked, resolution,
+                        )?;
+                        cache.shaders.remember(shader_key, &artifacts);
+                        artifacts
+                    };
+                    let observations = inputs
+                        .stages
+                        .iter()
+                        .zip(&programs)
+                        .map(|(snapshot, (program, _, _))| {
+                            let mut dependencies = shader::dependencies(snapshot);
                             dependencies
-                        } else {
-                            snapshot.into_observations()
-                        };
-                        ids.push(translated.map_err(compilation)?);
-                        dependencies.instructions.clear();
-                        dependencies
-                            .cbuf_words
-                            .retain(|word, _| !program.flow_constants.contains_key(word));
-                        observations.push((
-                            hardware_resource_stage(
-                                nixe_gpu::shader_compilation::neutral_stage(program.metadata.stage),
-                                task,
-                            ) as u8,
-                            dependencies,
-                        ));
-                    }
-                    let shader = crate::cache::compile_guest(
-                        pools,
-                        &ids,
-                        &configuration,
-                        Some(&key.runtime()),
-                    )
-                    .map_err(compilation)?;
-                    drop(shader_job);
-                    let pipeline = std::rc::Rc::new(Pipeline::build(
+                                .cbuf_words
+                                .retain(|word, _| !program.flow_constants.contains_key(word));
+                            (
+                                hardware_resource_stage(
+                                    nixe_gpu::shader_compilation::neutral_stage(
+                                        program.metadata.stage,
+                                    ),
+                                    task,
+                                ) as u8,
+                                dependencies,
+                            )
+                        })
+                        .collect();
+                    let pipeline = Rc::new(Pipeline::build(
                         self.compiler,
                         &key,
                         shader.clone(),
@@ -608,14 +659,8 @@ impl NativeExecution<'_> {
                     {
                         archive.serialize(
                             key.encode(self.residency.device().profile()),
-                            Arc::new(nixe_gpu::shader_compilation::ShaderInputs {
-                                stages: snapshots.into_boxed_slice(),
-                                serializable: true,
-                            }),
-                            [
-                                configuration.settings.resolution_info.up_scale,
-                                configuration.settings.resolution_info.down_shift,
-                            ],
+                            inputs,
+                            key.scale,
                             shader,
                             true,
                         );
@@ -1094,36 +1139,6 @@ impl NativeExecution<'_> {
     }
 }
 
-impl Key {
-    fn runtime(&self) -> GraphicsRuntimeState {
-        GraphicsRuntimeState {
-            primitive_shading_rate_palette: self.graphics.shading_rate_image
-                && self.graphics.viewport_count == shading_rate::TABLE_COUNT as u32,
-            fragment_shading_rate_image: self.graphics.shading_rate_image,
-            instance_offset: true,
-            vertex_input_types: self.types,
-            input_topology: self.topology,
-            point_size: f32::from_bits(self.point_size),
-            alpha_test_func: self.alpha_test.0,
-            alpha_test_reference: f32::from_bits(self.alpha_test.1),
-            ndc_minus_one_to_one: self.ndc,
-            use_integer_fragment_outputs: true,
-            color_output_types: std::array::from_fn(|slot| {
-                match self
-                    .graphics
-                    .colors
-                    .get(slot)
-                    .map(|(format, _)| super::super::images::color_kind(*format))
-                {
-                    Some(1) => AttributeType::UnsignedInt,
-                    Some(2) => AttributeType::SignedInt,
-                    _ => AttributeType::Float,
-                }
-            }),
-            ..Default::default()
-        }
-    }
-}
 impl Pipeline {
     fn build(
         compiler: &crate::cache::PipelineCompiler,

@@ -231,7 +231,7 @@ fn restore_record(
         ));
     }
     let runtime = match &key {
-        DiskKey::Graphics(k) => Some(k.runtime()),
+        DiskKey::Graphics(k) => Some(k.shader_key().runtime()),
         DiskKey::Compute(_) => None,
     };
     let shader = record
@@ -361,6 +361,7 @@ impl Cache {
                 return;
             }
             if let DiskKey::Graphics(ref graphics) = key {
+                self.shaders.archived(graphics.shader_key(), &record);
                 if !self.recent_pipelines.preload(record.key(), graphics_queued) {
                     self.deferred_pipelines
                         .entry((**graphics).clone())

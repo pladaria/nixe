@@ -154,6 +154,35 @@ pub(super) struct EnvironmentReader<'a, 'b, M> {
     pub memory: &'a mut M,
     pub residency: &'a mut Residency<'b>,
 }
+impl<'a, 'b, M> EnvironmentReader<'a, 'b, M> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn graphics(
+        program: &'a Program,
+        base: u64,
+        constants: &'a [Option<(u64, u32)>],
+        registers: &'a Registers,
+        linked: bool,
+        memory: &'a mut M,
+        residency: &'a mut Residency<'b>,
+        mask: [u32; 8],
+    ) -> Self {
+        let mut metadata = program.metadata.clone();
+        if metadata.stage == Stage::Geometry {
+            metadata.gp_passthrough_mask = mask;
+        }
+        Self {
+            metadata,
+            mesh: program.mesh.as_deref(),
+            code: Cow::Borrowed(&program.instructions),
+            base,
+            registers,
+            linked,
+            constants,
+            memory,
+            residency,
+        }
+    }
+}
 fn error(detail: impl std::fmt::Display) -> shader::CompileError {
     shader::CompileError::new(
         shader::diagnostics::FailureCategory::Unsupported,

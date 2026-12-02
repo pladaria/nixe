@@ -43,8 +43,9 @@ impl<F: FnMut()> WarmupUi<F> {
     }
 }
 const MAGIC: &[u8; 8] = b"NXVKENV1";
+#[derive(Clone)]
 pub(crate) struct FileEnvironment {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     key_len: usize,
     linked: super::linked::LinkedEntry,
     stages: Arc<super::linked::LoadedStages>,
@@ -60,8 +61,14 @@ impl FileEnvironment {
     pub fn key(&self) -> &[u8] {
         &self.bytes[..self.key_len]
     }
+    pub(crate) fn input_bytes(&self) -> &[u8] {
+        &self.bytes[self.key_len..]
+    }
+    pub(crate) fn linked_shader(&self) -> Option<Arc<super::ShaderArtifact>> {
+        self.linked.load(&self.stages)
+    }
     pub fn inputs(&self) -> Result<ShaderInputs, super::CompileError> {
-        shader_encoding::decode_inputs(&self.bytes[self.key_len..])
+        shader_encoding::decode_inputs(self.input_bytes())
             .ok_or_else(|| super::CompileError::Failed("invalid shader environment".into()))
     }
     pub fn shader(
@@ -71,7 +78,7 @@ impl FileEnvironment {
         runtime: Option<&nixe_shader_recompiler::passes::GraphicsRuntimeState>,
         decoded: Option<ShaderInputs>,
     ) -> Result<Arc<super::ShaderArtifact>, super::CompileError> {
-        if let Some(shader) = self.linked.load(&self.stages) {
+        if let Some(shader) = self.linked_shader() {
             self.restored.fetch_add(1, Ordering::Relaxed);
             return Ok(shader);
         }
@@ -178,7 +185,7 @@ impl EnvironmentArchive {
                     linked: self
                         .store
                         .entry(&bytes[..key_len], &bytes[key_len..], scale),
-                    bytes,
+                    bytes: Arc::new(bytes),
                 });
             }
             Ok(())

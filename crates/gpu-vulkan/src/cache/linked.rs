@@ -124,6 +124,7 @@ type StageCell = std::sync::OnceLock<Option<Arc<CompiledStage>>>;
 /// One load session may queue many pipelines sharing the same immutable stage.
 #[derive(Default)]
 pub(super) struct LoadedStages(std::sync::Mutex<std::collections::HashMap<Hash, Arc<StageCell>>>);
+#[derive(Clone)]
 pub(crate) struct LinkedEntry {
     root: Arc<PathBuf>,
     id: Hash,
