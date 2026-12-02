@@ -2,6 +2,56 @@ use super::*;
 use crate::test_device as support;
 
 #[test]
+fn timeline_timeout_retires_only_the_completed_prefix() {
+    let Some(mut device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return;
+    };
+    let validation = device.validation_monitor();
+    let owner = Arc::clone(&device.owner);
+    let gate = progress::Timeline::new(Arc::clone(&owner)).unwrap();
+    let data = [1, 2, 3, 4];
+    let readback = device.enqueue_buffer_readback(&data).unwrap();
+    let mut submit = |value| {
+        let wait = vk::SemaphoreSubmitInfo::default()
+            .semaphore(gate.handle)
+            .value(value)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        unsafe {
+            device
+                .submission
+                .flush(device.queue, &mut device.dispatch, &[wait], &[])
+        }
+        .unwrap()
+    };
+    let first = submit(1);
+    let second = submit(2);
+    device.dispatch.wait_worker().unwrap();
+    let signal = |value| {
+        let info = vk::SemaphoreSignalInfo::default()
+            .semaphore(gate.handle)
+            .value(value);
+        unsafe { owner.device.signal_semaphore(&info) }.unwrap();
+    };
+    signal(1);
+    let handles = [device.submission.timeline.handle];
+    let ticks = [first.tick()];
+    let wait = vk::SemaphoreWaitInfo::default()
+        .semaphores(&handles)
+        .values(&ticks);
+    unsafe { device.owner.device.wait_semaphores(&wait, u64::MAX) }.unwrap();
+    let result = device.wait_for_work(second, Duration::from_millis(75));
+    let retired = device.completed_tick();
+    let available = readback.completed();
+    signal(2);
+    assert!(device.wait_for_work(second, Duration::MAX).unwrap());
+    assert!(!result.unwrap());
+    assert_eq!(retired, first.tick());
+    assert_eq!(available.unwrap().as_ref(), data);
+    drop(device);
+    validation.check().unwrap();
+}
+
+#[test]
 fn nvn_idle_probe_requires_the_previous_timeline_signal() {
     let Some(mut device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return;

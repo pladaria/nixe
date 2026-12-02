@@ -884,6 +884,7 @@ impl QueueState {
         self.allocate_context(dispatch)?;
         Ok(self.ticket(tick))
     }
+    #[track_caller]
     fn wait_for_completion(
         &mut self,
         ticket: WorkTicket,
@@ -931,18 +932,46 @@ impl QueueState {
         // https://docs.vulkan.org/refpages/latest/refpages/source/vkWaitSemaphores.html
         #[cfg(feature = "performance-counters")]
         let waited_at = std::time::Instant::now();
+        const WAIT_SLICE: Duration = Duration::from_millis(50);
+        let mut stalled_since = None;
+        let mut reported = false;
         let result = loop {
             self.progress.check(ticket.tick)?;
             let remaining = deadline.map_or(Duration::MAX, |d| {
                 d.saturating_duration_since(Instant::now())
             });
-            let slice = remaining.min(Duration::from_millis(50));
+            let slice = remaining.min(WAIT_SLICE);
             let result = unsafe {
                 self.owner
                     .device
                     .wait_semaphores(&info, slice.as_nanos() as u64)
             };
-            if result != Err(vk::Result::TIMEOUT) || remaining <= slice {
+            if result != Err(vk::Result::TIMEOUT) || slice < WAIT_SLICE {
+                break result;
+            }
+            // Earlier submissions can finish while this particular ticket is pending.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp#L156-L182
+            let previous = self.completed;
+            let completed = self.refresh_completed()?;
+            if completed >= ticket.tick {
+                break Ok(());
+            }
+            if completed > previous {
+                stalled_since = None;
+            } else if !reported {
+                let elapsed = stalled_since.get_or_insert_with(Instant::now).elapsed();
+                if elapsed >= Duration::from_secs(2) {
+                    log::warn!(
+                        "Vulkan timeline has not advanced for {elapsed:?}: completed={completed} target={} submitted={} scheduled={} waiter={}",
+                        ticket.tick,
+                        self.progress.submitted(),
+                        self.scheduled,
+                        std::panic::Location::caller()
+                    );
+                    reported = true;
+                }
+            }
+            if remaining <= slice {
                 break result;
             }
         };
@@ -1104,6 +1133,7 @@ impl VulkanDevice {
     }
     /// Wait only for sealed work. Call flush explicitly before waiting on a
     /// recording ticket; the timeout covers acknowledgement and GPU completion.
+    #[track_caller]
     pub fn wait_for_work(
         &mut self,
         ticket: WorkTicket,
