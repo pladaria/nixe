@@ -30,6 +30,8 @@ pub(super) struct Waiters {
     pages: nixe_gpu::page_filter::PageFilter,
     constant_checks: std::sync::atomic::AtomicU64,
     constant_hits: std::sync::atomic::AtomicU64,
+    inline_checks: std::sync::atomic::AtomicU64,
+    inline_hits: std::sync::atomic::AtomicU64,
 }
 impl Drop for Waiters {
     fn drop(&mut self) {
@@ -37,6 +39,11 @@ impl Drop for Waiters {
             "Ampere constant waiter checks: checks={} possible_hits={}",
             self.constant_checks.load(Ordering::Relaxed),
             self.constant_hits.load(Ordering::Relaxed)
+        );
+        log::info!(
+            "Ampere inline waiter checks: checks={} possible_hits={}",
+            self.inline_checks.load(Ordering::Relaxed),
+            self.inline_hits.load(Ordering::Relaxed)
         );
     }
 }
@@ -48,6 +55,8 @@ impl Waiters {
             pages: nixe_gpu::page_filter::PageFilter::new(physical_bits),
             constant_checks: Default::default(),
             constant_hits: Default::default(),
+            inline_checks: Default::default(),
+            inline_hits: Default::default(),
         }
     }
     /// A store elsewhere in physical RAM cannot satisfy a channel acquire.
@@ -59,10 +68,44 @@ impl Waiters {
         bytes: u64,
         physical: Option<u64>,
     ) -> bool {
+        self.write_overlap(
+            memory,
+            address,
+            bytes,
+            physical,
+            &self.constant_checks,
+            &self.constant_hits,
+        )
+    }
+    pub fn inline_overlap(
+        &self,
+        memory: &GpuMemory<'_>,
+        address: u64,
+        bytes: u64,
+        physical: Option<u64>,
+    ) -> bool {
+        self.write_overlap(
+            memory,
+            address,
+            bytes,
+            physical,
+            &self.inline_checks,
+            &self.inline_hits,
+        )
+    }
+    fn write_overlap(
+        &self,
+        memory: &GpuMemory<'_>,
+        address: u64,
+        bytes: u64,
+        physical: Option<u64>,
+        checks: &std::sync::atomic::AtomicU64,
+        hits: &std::sync::atomic::AtomicU64,
+    ) -> bool {
         if !self.active() {
             return false;
         }
-        self.constant_checks.fetch_add(1, Ordering::Relaxed);
+        checks.fetch_add(1, Ordering::Relaxed);
         let hit = if let Some(physical) = physical {
             // Reuse the contiguous physical destination already proved by the
             // bound constant store, instead of walking its virtual map again.
@@ -75,7 +118,7 @@ impl Waiters {
             hit || !mapped
         };
         if hit {
-            self.constant_hits.fetch_add(1, Ordering::Relaxed);
+            hits.fetch_add(1, Ordering::Relaxed);
         }
         hit
     }

@@ -568,3 +568,56 @@ fn constant_buffer_only_invalidation_tracks_physical_aliases() -> Result<(), Vul
     drop(cache);
     validation.check()
 }
+
+#[test]
+fn direct_owner_stores_preserve_aliased_gpu_producer_order() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let page = nixe_memory::PAGE_SIZE;
+    let allocation = machine.account(page)?.allocate(page)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let base = 0x10000;
+    let alias = 0x30000;
+    let backing = AllocationRange::new(allocation.pin(), 0, page)?;
+    let _input = memory.map(base, Arc::from([backing.clone()]), true)?;
+    let _alias = memory.map(alias, Arc::from([backing]), true)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let reader = memory.reader();
+    let mut r = cache.access();
+    let read = |r: &mut Residency<'_>, at| -> Result<[u32; 2], VulkanError> {
+        r.flush_read_span(at, 8)?;
+        let mut bytes = [0; 8];
+        reader.read_block_unsafe(at, &mut bytes)?;
+        Ok(std::array::from_fn(|index| {
+            u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
+        }))
+    };
+
+    r.write_direct_memory(base, &42u32.to_le_bytes())?;
+    assert_eq!(read(&mut r, alias)?, [42, 0]);
+    let buffer = r.device_buffer(
+        alias,
+        page,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+        false,
+    )?;
+    r.fill_buffer(buffer.buffer, buffer.offset, 8, 17)?;
+    assert!(r.prepare_buffer_read(alias, 8)?.is_some());
+    // The contiguous owner store must retire the older publication and
+    // preserve the neighboring GPU-authored word through the physical alias.
+    r.write_direct_memory(base, &29u32.to_le_bytes())?;
+    assert_eq!(read(&mut r, alias)?, [29, 17]);
+    assert_eq!(read(&mut r, base)?, [29, 17]);
+    drop(r);
+    drop(cache);
+    validation.check()
+}

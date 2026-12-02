@@ -17,7 +17,8 @@ pub struct Launch {
 }
 impl Launch {
     pub fn read(address: u64, host: &mut impl PreparationHost) -> Result<Self> {
-        let bytes = host.read(address, 256)?;
+        let mut bytes = [0; 256];
+        host.read_into(address, &mut bytes)?;
         let mut w = [0; 64];
         for (dst, b) in w.iter_mut().zip(bytes.chunks_exact(4)) {
             *dst = u32::from_le_bytes(b.try_into().unwrap());

@@ -91,10 +91,16 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
     fn flush_constants(&mut self) -> Result<()>;
     fn read_memory_into(
         &mut self,
-        capture: &nixe_memory::CapturedMemory,
+        memory: &mut impl RenderMemory,
+        address: u64,
         destination: &mut [u8],
     ) -> Result<()>;
-    fn write_memory(&mut self, capture: &nixe_memory::CapturedMemory, bytes: &[u8]) -> Result<()>;
+    fn write_memory(
+        &mut self,
+        memory: &mut impl RenderMemory,
+        address: u64,
+        bytes: &[u8],
+    ) -> Result<Option<u64>>;
     /// Return false when the exact layout requires coherent CPU copying.
     fn copy_memory(
         &mut self,

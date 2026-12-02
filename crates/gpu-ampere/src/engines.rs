@@ -57,7 +57,6 @@ pub struct Draw {
 }
 pub trait PreparationHost {
     fn copy(&mut self, operation: &nixe_gpu::native::MemoryCopy) -> Result<()>;
-    fn read(&mut self, address: u64, bytes: usize) -> Result<Vec<u8>>;
     fn read_into(&mut self, address: u64, destination: &mut [u8]) -> Result<()>;
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<()>;
     fn write_deferred(
@@ -486,11 +485,15 @@ impl Preparation {
                         host.write_deferred(address, bytes.as_flattened(), &tagged)?;
                     }
                     if regs.get(0x29c) & (1 << 24) != 0 || regs.get(0x330) & (1 << 12) == 0 {
-                        let inline = indirect
-                            .map(|snapshot| {
-                                compute::Launch::from_words(address, words, Some(snapshot))
-                            })
-                            .transpose()?;
+                        // Inline launches already own the descriptor words.
+                        // A later dependency still reloads current guest RAM.
+                        // Incomplete deferred operands require the ordinary
+                        // coherent descriptor read.
+                        let inline = if tagged.is_empty() || indirect.is_some() {
+                            Some(compute::Launch::from_words(address, words, indirect)?)
+                        } else {
+                            None
+                        };
                         scheduler.signal_inline(address, 3, regs, host, inline)?;
                     }
                     return Ok(());

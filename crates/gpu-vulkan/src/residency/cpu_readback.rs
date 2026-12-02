@@ -300,6 +300,24 @@ impl Residency<'_> {
         });
         result
     }
+    /// A contiguous destination is kept mapped by the consuming address
+    /// space. Reuse the ordered RAM-store path without allocating physical pins.
+    pub(crate) fn write_direct_memory(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+    ) -> Result<(), VulkanError> {
+        self.runtime.device.realize_deferred_clear()?;
+        self.write_constant_span(address, bytes)?;
+        let mut ranges = RangeSet::from_range(address, bytes.len() as u64);
+        self.runtime
+            .device_memory
+            .apply_device_aliases(address, bytes.len() as u64, |at, size| {
+                ranges.insert(at, size);
+            });
+        self.write_cpu_ranges(ranges.iter())
+    }
+
     /// Synchronous owner writes borrow the upload and its physical leases.
     pub(crate) fn write_captured_memory(
         &mut self,

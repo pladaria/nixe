@@ -111,7 +111,8 @@ impl model::Rasterizer for NativeGpuExecution {
     }
     fn read_memory_into(
         &mut self,
-        capture: &nixe_memory::CapturedMemory,
+        memory: &mut impl RenderMemory,
+        address: u64,
         destination: &mut [u8],
     ) -> model::Result<()> {
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
@@ -120,21 +121,37 @@ impl model::Rasterizer for NativeGpuExecution {
         residency
             .invalidate_device_mappings()
             .map_err(|e| e.to_string().into_boxed_str())?;
-        residency
-            .read_captured_memory(capture, destination)
+        shader::read_into(&mut residency, memory, address, destination)
             .map_err(|e| e.to_string().into_boxed_str())
     }
     fn write_memory(
         &mut self,
-        capture: &nixe_memory::CapturedMemory,
+        memory: &mut impl RenderMemory,
+        address: u64,
         bytes: &[u8],
-    ) -> model::Result<()> {
+    ) -> model::Result<Option<u64>> {
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
             .map_err(|e| e.to_string().into_boxed_str())?;
-        self.residency
-            .access()
-            .write_captured_memory(capture, bytes)
-            .map_err(|e| e.to_string().into())
+        let mut residency = self.residency.access();
+        let span = memory
+            .read_span(address, bytes.len() as u64)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        if let Some((device, _)) = span.and_then(|span| span.at(address, bytes.len() as u64)) {
+            let physical = residency
+                .device_memory()
+                .physical_address(device)
+                .map(|p| p.get());
+            residency
+                .write_direct_memory(device, bytes)
+                .map_err(|e| e.to_string().into_boxed_str())?;
+            Ok(physical)
+        } else {
+            let capture = memory.capture_memory(address, bytes.len() as u64)?;
+            residency
+                .write_captured_memory(&capture, bytes)
+                .map_err(|e| e.to_string().into_boxed_str())?;
+            Ok(None)
+        }
     }
     fn copy_memory(
         &mut self,

@@ -749,32 +749,32 @@ impl<E: ampere::Rasterizer> PreparationHost for Back<'_, E> {
             .ok_or("unsupported byte-copy fallback")?;
         self.copy_memory(&copy)
     }
-    fn read(&mut self, address: u64, bytes: usize) -> Result<Vec<u8>> {
-        if bytes == 0 {
-            return Ok(Vec::new());
-        }
-        let capture = GpuMemory::new(self.memory.space)
-            .capture(address, bytes as u64)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        read_owned(self.renderer, &capture.ranges, bytes)
-    }
     fn read_into(&mut self, address: u64, destination: &mut [u8]) -> Result<()> {
         if destination.is_empty() {
             return Ok(());
         }
-        let capture = GpuMemory::new(self.memory.space)
-            .capture(address, destination.len() as u64)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        self.renderer.read_memory_into(&capture.ranges, destination)
+        self.renderer
+            .read_memory_into(&mut GpuMemory::new(self.memory.space), address, destination)
     }
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let capture = GpuMemory::new(self.memory.space)
+        let mut memory = GpuMemory::new(self.memory.space);
+        let physical = self.renderer.write_memory(&mut memory, address, bytes)?;
+        if !self
+            .memory
+            .waiters
+            .inline_overlap(&memory, address, bytes.len() as u64, physical)
+        {
+            return Ok(());
+        }
+        let capture = memory
             .capture(address, bytes.len() as u64)
             .map_err(|e| e.to_string().into_boxed_str())?;
-        self.renderer.write_memory(&capture.ranges, bytes)?;
+        // Any partial waiter read owns the capture and may need to resolve
+        // additional backing. Release the address-space view first.
+        drop(memory);
         self.memory
             .waiters
             .written(&capture.ranges, 0, bytes, |source| {
