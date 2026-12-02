@@ -425,8 +425,10 @@ impl TextureCache {
             let entry = &mut self.images[id];
             let cached = entry.cached.as_mut().expect("registered GPU image");
             cached.remapped = true;
-            if cached.address_space == crate::native::NVN_IMAGE_SPACE_ID
-                && cached.info.sparse
+            if cached.info.sparse
+                && (cached.address_space == crate::native::NVN_IMAGE_SPACE_ID
+                    || (entry.sparse_uploads.is_some()
+                        && cached.info.description.format().block_extent() == [1, 1]))
                 && !entry.gpu_modified
             {
                 // This sparse snapshot has no writes to publish. Only
@@ -616,7 +618,17 @@ impl Residency<'_> {
         } else {
             nixe_memory::PhysicalMapping::sparse(self.runtime.memory.identity(), info.size, &parts)?
         };
-        let (geometry, planes) = crate::native::image_planes::planes(info, mapping)?;
+        let mut info = info.clone();
+        // Native terrain masks can reserve hundreds of MiB of virtual
+        // image storage while mapping only a small part of it.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_texture_cache.cpp#L333-L342
+        if space.image_space_id() != crate::native::NVN_IMAGE_SPACE_ID
+            && super::sparse_image::sparse_color_candidate(&info)
+        {
+            let mapped: u64 = mapping.spans().iter().map(|span| span.bytes).sum();
+            info.sparse |= mapped < info.size;
+        }
+        let (geometry, planes) = crate::native::image_planes::planes(&info, mapping)?;
         let description = crate::native::images::description(info.description);
         let cpu_address = if let Some(cpu) = first_cpu {
             cpu

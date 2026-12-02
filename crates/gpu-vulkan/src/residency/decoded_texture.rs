@@ -140,7 +140,7 @@ impl Residency<'_> {
         Ok(true)
     }
 
-    fn sampled_format_properties(
+    pub(super) fn sampled_format_properties(
         &self,
         description: NativeImageDescription,
     ) -> Result<vk::ImageFormatProperties, vk::Result> {

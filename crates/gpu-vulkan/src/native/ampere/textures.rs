@@ -152,8 +152,10 @@ impl NativeExecution<'_> {
                     memory.mapping_generation(),
                     self.residency.device_memory().generation(),
                 );
+                let address = info.address;
+                let size = info.size;
                 memory
-                    .prepare_image(info.address, info.size)
+                    .prepare_image(address, size)
                     .map_err(|e| compilation(format!("native sampled image {info:?}: {e}")))?;
                 if mapping
                     != (
@@ -161,6 +163,11 @@ impl NativeExecution<'_> {
                         self.residency.device_memory().generation(),
                     )
                 {
+                    self.residency.texture_cache.modify_gpu_memory(
+                        memory.image_space_id(),
+                        address,
+                        size,
+                    );
                     self.residency
                         .texture_cache
                         .bindings

@@ -432,9 +432,17 @@ impl NativeExecution<'_> {
                 dirty &= dirty - 1;
                 let view =
                     if let Some(info) = model::targets::target(r, slot).map_err(compilation)? {
+                        let mapping = memory.mapping_generation();
                         memory.prepare_image(info.address, info.size).map_err(|e| {
                             compilation(format!("native attachment slot={slot} {info:?}: {e}"))
                         })?;
+                        if mapping != memory.mapping_generation() {
+                            self.residency.texture_cache.modify_gpu_memory(
+                                memory.image_space_id(),
+                                info.address,
+                                info.size,
+                            );
+                        }
                         Some(self.image_target_view(&info, memory)?)
                     } else {
                         None

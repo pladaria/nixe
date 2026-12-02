@@ -1224,6 +1224,110 @@ fn sparse_eviction_publishes_only_written_resident_tiles() -> Result<(), VulkanE
 }
 
 #[test]
+fn native_color_masks_use_only_mapped_tiles() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    if device.profile().core.sparse_residency_image2_d == 0 || !device.profile().sparse_image_zero {
+        return Ok(());
+    }
+    let validation = device.validation_monitor();
+    let machine = Machine::new(1 << 20)?;
+    let memory = DeviceMemory::new(machine.clone(), 40);
+    let page = nixe_memory::PAGE_SIZE;
+    let size = 64 << 20;
+    let base = 0x10000;
+    let account = machine.account(2 * page)?;
+    let allocation = account.allocate(2 * page)?;
+    let map = |offset, value| -> Result<_, MemoryError> {
+        let mapping = memory.map(
+            base + offset,
+            Arc::from([AllocationRange::new(allocation.pin(), offset, page)?]),
+            true,
+        )?;
+        memory.write_contiguous(
+            base + offset,
+            WriteSource::Bytes(&vec![value; page as usize]),
+        )?;
+        Ok(mapping)
+    };
+    let _first = map(0, 0x51)?;
+    let layout = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
+        row_alignment_log2: 0,
+        block_height_log2: 0,
+        block_depth_log2: 0,
+        layer_stride: size,
+    });
+    let mut image = info(base, ImageFormat::R8Unorm, 8192, 8192, layout);
+    image.size = size;
+    image.layer_stride = size;
+    image.maybe_unaligned_layer_stride = size;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        96 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let id = r.insert_guest_image(&image, &SPACE)?;
+    if !r.supports_sparse_color(r.texture_cache.get(id).description) {
+        return Ok(());
+    }
+    assert!(r.texture_cache.get(id).sparse_uploads.is_some());
+    assert_eq!(r.statistics().sparse_color_allocations, 1);
+    assert_eq!(r.statistics().sparse_color_guest_bytes, size);
+    assert!(r.statistics().sparse_color_bound_bytes < size / 4);
+    let read_row = |r: &mut Residency<'_>, id| -> Result<Vec<u8>, VulkanError> {
+        r.prepare_image(id, false, false)?;
+        let plane = r.texture_cache.get(id).planes[0];
+        let (image, range) = r.transfer_image(id, commands::plane_range(plane))?;
+        let (copy, ticket) = r
+            .runtime
+            .device
+            .submission
+            .reserve_readback_aligned(8192, 4)?;
+        r.runtime.barriers.emit(&mut r.runtime.device)?;
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(copy.offset)
+            .image_subresource(plane.layers())
+            .image_extent(vk::Extent3D {
+                width: 8192,
+                height: 1,
+                depth: 1,
+            });
+        unsafe {
+            r.runtime
+                .device
+                .dispatch
+                .copy_image_to_buffer(image, range, copy.buffer, &[region]);
+        }
+        let work = r.flush()?;
+        assert!(
+            r.runtime
+                .device
+                .wait_for_work(work, std::time::Duration::from_secs(5))?
+        );
+        Ok(ticket.completed()?.as_ref().to_vec())
+    };
+    let first = read_row(&mut r, id)?;
+    let tile_width = (page / 8) as usize;
+    assert_eq!(&first[..tile_width], vec![0x51; tile_width]);
+    assert!(first[tile_width..].iter().all(|&value| value == 0));
+    r.texture_cache
+        .modify_gpu_memory(SPACE.0, base + page, page);
+    assert!(r.texture_cache.images.get(id).is_none());
+    let _second = map(page, 0x72)?;
+    let next = r.insert_guest_image(&image, &SPACE)?;
+    let bytes = read_row(&mut r, next)?;
+    assert_eq!(&bytes[..tile_width], vec![0x51; tile_width]);
+    assert_eq!(&bytes[tile_width..tile_width * 2], vec![0x72; tile_width]);
+    assert!(bytes[tile_width * 2..].iter().all(|&value| value == 0));
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
 fn astc_content_reuse_preserves_independent_images() -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());

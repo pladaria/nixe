@@ -59,6 +59,16 @@ pub(super) fn block_rect(plane: ImagePlane, rect: vk::Rect2D) -> ByteRect {
     }
 }
 
+pub(super) fn sparse_color_candidate(info: &nixe_gpu::native::ImageInfo) -> bool {
+    info.size >= 32 << 20
+        && info.description.dimension() == nixe_gpu::ImageDimension::Two
+        && info.description.array_layers() == 1
+        && info.description.samples() == nixe_gpu::SampleCount::One
+        && !info.description.format().is_depth_stencil()
+        && info.description.format().block_extent() == [1, 1]
+        && matches!(info.layout,nixe_gpu::ImageMemoryLayout::BlockLinearAmpere(block) if block.block_depth_log2==0)
+}
+
 pub(super) fn uses_sparse_image(
     description: NativeImageDescription,
     info: Option<&nixe_gpu::native::ImageInfo>,
@@ -68,9 +78,9 @@ pub(super) fn uses_sparse_image(
         && description.samples == vk::SampleCountFlags::TYPE_1
         && info.is_some_and(|info| {
             info.sparse
-                && info.size >= 64 << 20
                 && !info.storage
-                && info.description.format().block_extent() != [1, 1]
+                && ((info.description.format().block_extent() != [1, 1] && info.size >= 64 << 20)
+                    || sparse_color_candidate(info))
                 && geometry.first().is_some_and(|plane| {
                     let mapping = plane.mapping();
                     mapping.spans().iter().map(|span| span.bytes).sum::<u64>() < mapping.bytes()
@@ -105,8 +115,50 @@ fn tile_is_mapped(
 }
 
 impl Residency<'_> {
+    pub(super) fn supports_sparse_color(&self, mut description: NativeImageDescription) -> bool {
+        let device = &self.runtime.device;
+        let profile = device.profile();
+        if profile.core.sparse_residency_image2_d == 0 || !profile.sparse_image_zero {
+            return false;
+        }
+        let owner = &device.owner;
+        let physical = &owner.instance.instance;
+        let families =
+            unsafe { physical.get_physical_device_queue_family_properties(owner.physical) };
+        if !families[device.queues().graphics_compute_family as usize]
+            .queue_flags
+            .contains(vk::QueueFlags::SPARSE_BINDING)
+        {
+            return false;
+        }
+        description.flags |=
+            vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY;
+        let Ok(properties) = self.sampled_format_properties(description) else {
+            return false;
+        };
+        if description.extent.width > properties.max_extent.width
+            || description.extent.height > properties.max_extent.height
+            || description.mip_levels > properties.max_mip_levels
+            || description.array_layers > properties.max_array_layers
+            || !properties.sample_counts.contains(description.samples)
+        {
+            return false;
+        }
+        unsafe {
+            physical.get_physical_device_sparse_image_format_properties(
+                owner.physical,
+                description.format,
+                description.image_type,
+                description.samples,
+                description.usage,
+                vk::ImageTiling::OPTIMAL,
+            )
+        }
+        .iter()
+        .any(|layout| layout.aspect_mask == vk::ImageAspectFlags::COLOR)
+    }
     pub(super) fn allocate_sparse_image(
-        &self,
+        &mut self,
         description: NativeImageDescription,
         geometry: &[Arc<Footprint>],
         source_planes: &[ImagePlane],
@@ -348,6 +400,21 @@ impl Residency<'_> {
                 });
             unsafe { owner.device.destroy_fence(fence, None) };
             result?;
+        }
+        if format::copy_block(description.format, vk::ImageAspectFlags::COLOR)
+            .is_some_and(|(block, _)| block.width == 1 && block.height == 1)
+        {
+            self.runtime.statistics.sparse_color_allocations += 1;
+            self.runtime.statistics.sparse_color_bound_bytes += total;
+            self.runtime.statistics.sparse_color_guest_bytes += geometry[0].mapping().bytes();
+            log::debug!(
+                "Sparse color allocation {:?} {}x{}: {} MiB backing for {} MiB guest range",
+                description.format,
+                description.extent.width,
+                description.extent.height,
+                total >> 20,
+                geometry[0].mapping().bytes() >> 20
+            );
         }
         log::debug!(
             "sparse image {:?}: {} resident rectangles, {} MiB of backing",

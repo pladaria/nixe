@@ -134,6 +134,10 @@ impl Residency<'_> {
         let reactive_download = guest_source
             .as_ref()
             .is_some_and(|source| source.address_space == crate::native::NVN_IMAGE_SPACE_ID);
+        let native_color_sparse = guest_source.as_ref().is_some_and(|source| {
+            source.address_space != crate::native::NVN_IMAGE_SPACE_ID
+                && source.info.description.format().block_extent() == [1, 1]
+        });
         let cached = if let Some(source) = guest_source {
             for (address, bytes) in source.maps {
                 maps.insert(address, bytes);
@@ -198,7 +202,10 @@ impl Residency<'_> {
             description,
             cached.as_ref().map(|cached| &cached.info),
             &geometry,
-        ) {
+        ) && cached.as_ref().is_some_and(|cached| {
+            cached.info.description.format().block_extent() != [1, 1]
+                || (native_color_sparse && self.supports_sparse_color(description))
+        }) {
             description.flags |=
                 vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY;
             let source = decoded
