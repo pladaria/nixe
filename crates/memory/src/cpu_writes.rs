@@ -183,6 +183,20 @@ impl Machine {
         let owner = self.cpu_writes();
         #[cfg(feature = "performance-counters")]
         count_write(WriteCounter::Gathers, 1);
+        // A collector whose current block is empty has no queued blocks.
+        // Skip the journal locks and allocation on the common clean path.
+        // Drop the cores guard before entering the applying -> cores lock order.
+        if owner
+            .cores
+            .read()
+            .unwrap()
+            .iter()
+            .all(|core| core.current.load(Ordering::Acquire) == EMPTY)
+        {
+            #[cfg(feature = "performance-counters")]
+            count_write(WriteCounter::EmptyGathers, 1);
+            return Ok(());
+        }
         let batch = {
             let mut applying = owner.applying.lock().unwrap();
             let mut ranges = Vec::new();
@@ -330,6 +344,12 @@ impl CpuWriteCollector {
         }
     }
     fn gather(&self, invalidate: &mut impl FnMut(u64, u64)) {
+        // Producers move to another nonempty block before appending the
+        // previous one. Only the single consumer empties current and back
+        // together under the journal lock.
+        if self.current.load(Ordering::Acquire) == EMPTY {
+            return;
+        }
         let mut front = {
             let mut journal = self.journal.lock().unwrap();
             let current = self.current.swap(EMPTY, Ordering::AcqRel);
