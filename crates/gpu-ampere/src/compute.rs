@@ -191,6 +191,16 @@ impl Scheduler {
                     )?;
                     continue;
                 }
+                // NVN2 completion words can have concurrent producers. A max
+                // release must not move a counter backwards.
+                // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/kepler_compute.cpp
+                if flags & (1 << 19) != 0 && flags >> 30 != 0 {
+                    if flags >> 30 != 1 || flags & (1 << 29) != 0 {
+                        return Err("unsupported QMD maximum release format".into());
+                    }
+                    host.reduce_report(destination, payload as u32, 2, false)?;
+                    continue;
+                }
                 let bytes = match flags >> 30 {
                     0 => {
                         let mut b = payload.to_le_bytes().to_vec();

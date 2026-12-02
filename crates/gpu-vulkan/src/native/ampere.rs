@@ -103,8 +103,18 @@ impl model::Rasterizer for NativeGpuExecution {
         operation: u32,
         signed: bool,
     ) -> model::Result<()> {
-        self.execution()
+        nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        let action = self
+            .execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
+                let mapping = nixe_memory::PhysicalMapping::new(target)?;
+                if let Some(action) = native
+                    .residency
+                    .try_reduce_query(target, &mapping, payload, operation, signed)?
+                {
+                    return Ok(Some(action));
+                }
                 native.flush_ampere_work()?;
                 if native.state.ampere.semaphore.is_none() {
                     native.state.ampere.semaphore =
@@ -112,13 +122,18 @@ impl model::Rasterizer for NativeGpuExecution {
                 }
                 native.residency.reduce_semaphore(
                     native.state.ampere.semaphore.as_ref().unwrap(),
-                    nixe_memory::PhysicalMapping::new(target)?,
+                    mapping,
                     payload,
                     operation,
                     signed,
-                )
+                )?;
+                Ok(None)
             })
-            .map_err(|e| e.to_string().into())
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        if let Some(action) = action {
+            self.state.fences.sync_operation(action);
+        }
+        Ok(())
     }
     fn dispatch(
         &mut self,

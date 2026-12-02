@@ -135,6 +135,30 @@ impl QueryCache {
                     && !query.invalidated.load(Ordering::Relaxed)
             })
     }
+    /// Read the logical value of a word without publishing an unfinished
+    /// report to guest RAM. Overlapping partial reports require the normal
+    /// device path.
+    pub(super) fn pending_word(&self, address: u64) -> Result<Option<u32>, ()> {
+        let mut word = None;
+        for (&at, query) in self.cached.range(address.saturating_sub(15)..address + 4) {
+            if at + query.bytes.len() as u64 <= address || query.invalidated.load(Ordering::Relaxed)
+            {
+                continue;
+            }
+            if at > address
+                || address + 4 > at + query.value().len() as u64
+                || word.is_some()
+                || query.gpu_rewritten.load(Ordering::Relaxed)
+            {
+                return Err(());
+            }
+            let offset = (address - at) as usize;
+            word = Some(u32::from_le_bytes(
+                query.value()[offset..offset + 4].try_into().unwrap(),
+            ));
+        }
+        Ok(word)
+    }
     pub(super) fn flush_region(&mut self, address: u64, bytes: u64) -> Result<(), VulkanError> {
         #[cfg(feature = "performance-counters")]
         let _trace = nixe_gpu::trace::span("read_query", address, bytes, 0);

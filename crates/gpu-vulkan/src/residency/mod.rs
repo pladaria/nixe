@@ -230,6 +230,8 @@ pub struct ResidencyStatistics {
     pub uniform_uploads: u64,
     pub uniform_read_bytes: u64,
     pub gpu_copied_bytes: u64,
+    pub host_semaphore_reductions: u64,
+    pub native_semaphore_reductions: u64,
     pub dma_buffer_copies: u64,
     pub dma_image_uploads: u64,
     pub dma_image_copies: u64,

@@ -10,6 +10,62 @@ mod support {
 }
 
 #[test]
+fn semaphore_reductions_chain_pending_reports_and_defer_cpu_publication() -> Result<(), VulkanError>
+{
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let alias = 0x30000;
+    let backing = AllocationRange::new(allocation.pin(), 0, 4096)?;
+    let _primary = memory.map(address, Arc::from([backing.clone()]), true)?;
+    let _alias = memory.map(alias, Arc::from([backing]), true)?;
+    let target = [AllocationRange::new(allocation.pin(), 0, 4)?];
+    let mapping = PhysicalMapping::new(&target)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let reader = memory.reader();
+    let ram = || -> Result<u32, VulkanError> {
+        let mut bytes = [0; 4];
+        reader.read_block_unsafe(address, &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    };
+    let mut r = cache.access();
+    let first = r.try_reduce_query(&target, &mapping, 8, 0, false)?.unwrap();
+    r.order_device()?;
+    let second = r.try_reduce_query(&target, &mapping, 5, 0, false)?.unwrap();
+    assert_eq!(ram()?, 0);
+    drop(r);
+    first(Ok(())).unwrap();
+    assert_eq!(ram()?, 8);
+    second(Ok(())).unwrap();
+    assert_eq!(ram()?, 13);
+
+    let mut r = cache.access();
+    r.order_device()?;
+    let buffer = r.device_buffer(alias, 4, vk::BufferUsageFlags::TRANSFER_DST, false, false)?;
+    r.fill_buffer(buffer.buffer, buffer.offset, 4, 19)?;
+    assert!(
+        r.try_reduce_query(&target, &mapping, 1, 0, false)?
+            .is_none()
+    );
+    r.read_buffer_memory(alias, 4)?;
+    assert_eq!(ram()?, 19);
+    drop(r);
+    drop(cache);
+    validation.check()?;
+    Ok(())
+}
+
+#[test]
 fn known_timestamp_readbacks_keep_producer_order_and_handle_overwrites() -> Result<(), VulkanError>
 {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
