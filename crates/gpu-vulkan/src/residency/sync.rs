@@ -216,29 +216,33 @@ impl Residency<'_> {
         }
         Ok(())
     }
-    /// WFI sets and waits for the rasterizer's event outside render passes.
-    /// Pixel output is excluded, while fragment storage writes remain ordered.
-    /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L955-L975
+    /// Order subsequent work after the guest WFI's shader and transfer stages.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4912
     pub(crate) fn order_device(&mut self) -> Result<(), VulkanError> {
         self.sync_query_values()?;
         self.runtime.barriers.emit(&mut self.runtime.device)?;
-        let mut stages = vk::PipelineStageFlags::DRAW_INDIRECT
-            | vk::PipelineStageFlags::VERTEX_INPUT
-            | vk::PipelineStageFlags::VERTEX_SHADER
-            | vk::PipelineStageFlags::TESSELLATION_CONTROL_SHADER
-            | vk::PipelineStageFlags::TESSELLATION_EVALUATION_SHADER
-            | vk::PipelineStageFlags::GEOMETRY_SHADER
-            | vk::PipelineStageFlags::FRAGMENT_SHADER
-            | vk::PipelineStageFlags::COMPUTE_SHADER
-            | vk::PipelineStageFlags::TRANSFER;
+        use vk::PipelineStageFlags2 as Stage;
+        let mut stages = Stage::DRAW_INDIRECT
+            | Stage::VERTEX_INPUT
+            | Stage::VERTEX_SHADER
+            | Stage::TESSELLATION_CONTROL_SHADER
+            | Stage::TESSELLATION_EVALUATION_SHADER
+            | Stage::GEOMETRY_SHADER
+            | Stage::FRAGMENT_SHADER
+            | Stage::COMPUTE_SHADER
+            | Stage::TRANSFER;
         if self.runtime.device.profile().transform_feedback {
-            stages |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
+            stages |= Stage::TRANSFORM_FEEDBACK_EXT;
         }
+        let barrier = vk::MemoryBarrier2::default()
+            .src_stage_mask(stages)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(Stage::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
         unsafe {
-            self.runtime
-                .device
-                .dispatch
-                .wait_for_idle(self.runtime.device.submission.wait_for_idle_event, stages);
+            self.runtime.device.dispatch.barrier(
+                &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier)),
+            );
         }
         Ok(())
     }

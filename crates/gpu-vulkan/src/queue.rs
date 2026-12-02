@@ -255,7 +255,6 @@ pub(crate) struct QueueState {
     pub recording_wait_ns: u64,
     owner: Arc<DeviceOwner>,
     pub timeline: Arc<progress::Timeline>,
-    pub(crate) wait_for_idle_event: vk::Event,
     instance: BackendInstanceId,
     family: u32,
     pub(crate) staging: staging::StagingPool,
@@ -315,7 +314,6 @@ impl QueueState {
             staging,
             owner,
             timeline: Arc::clone(&timeline),
-            wait_for_idle_event: vk::Event::null(),
             instance: BackendInstanceId::new(instance),
             family,
             slots: Vec::new(),
@@ -342,19 +340,6 @@ impl QueueState {
             stopped: false,
             lost: false,
         };
-        // One device event is reused in queue order, as RasterizerVulkan's WFI
-        // event. Queue shutdown drains both recording and GPU use before drop.
-        // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L231
-        state.wait_for_idle_event = unsafe {
-            state
-                .owner
-                .device
-                .create_event(&vk::EventCreateInfo::default(), None)
-        }
-        .map_err(|e| VulkanError::vk("vkCreateEvent(wait for idle)", e))?;
-        state
-            .owner
-            .name(state.wait_for_idle_event, "nixe wait for idle")?;
         state
             .owner
             .name(timeline.handle, "nixe submission timeline")?;
@@ -1061,11 +1046,6 @@ impl Drop for QueueState {
                 result.err()
             );
             std::process::abort();
-        }
-        unsafe {
-            self.owner
-                .device
-                .destroy_event(self.wait_for_idle_event, None);
         }
     }
 }

@@ -199,31 +199,6 @@ impl Dispatch {
             Ok(())
         });
     }
-    /// The event is owned by the queue and remains live through GPU completion.
-    /// Set and wait stay together in the native stream, with no memory scopes.
-    /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L955-L975
-    pub(crate) unsafe fn wait_for_idle(
-        &mut self,
-        event: vk::Event,
-        stages: vk::PipelineStageFlags,
-    ) {
-        self.recorder.record(move |context| {
-            unsafe {
-                context.device.cmd_set_event(context.command, event, stages);
-                context.device.cmd_wait_events(
-                    context.command,
-                    &[event],
-                    stages,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    &[],
-                    &[],
-                    &[],
-                );
-            }
-            Ok(())
-        });
-    }
-
     pub(crate) unsafe fn end_render_pass(
         &mut self,
         images: &[(vk::Image, vk::ImageSubresourceRange)],
