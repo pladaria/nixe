@@ -26,6 +26,7 @@ impl Bank {
 }
 
 pub use metadata::DirtyFlags;
+pub(crate) use metadata::Method;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -107,6 +108,10 @@ impl Registers {
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn mme_bank(&self) -> (*const u32, *const u32) {
         (self.words.0.as_ptr().cast(), self.metadata.valid.as_ptr())
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn mme_ordinary(&self) -> *const u32 {
+        self.metadata.ordinary.as_ptr()
     }
     #[inline]
     pub(crate) fn method(&self, method: u32) -> Option<metadata::Method> {

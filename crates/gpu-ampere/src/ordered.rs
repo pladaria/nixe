@@ -35,6 +35,8 @@ pub struct Writer<T> {
     state_source: Source,
     state: [u64; MAX_STATE_WRITES + 1],
     state_count: usize,
+    constant_blocks: u64,
+    constant_words: u64,
     #[cfg(feature = "performance-counters")]
     statistics: Statistics,
 }
@@ -55,12 +57,22 @@ impl<T> Writer<T> {
             state_source: Source::default(),
             state: [0; MAX_STATE_WRITES + 1],
             state_count: 0,
+            constant_blocks: 0,
+            constant_words: 0,
             #[cfg(feature = "performance-counters")]
             statistics: Statistics::default(),
         }
     }
     pub fn state(&mut self, source: Source, dirty: DirtyFlags) -> Result<()> {
-        if self.state_count == MAX_STATE_WRITES
+        self.state_words(
+            source,
+            dirty,
+            &[u64::from(source.method) | (u64::from(source.argument) << 32)],
+        )
+    }
+    pub fn state_words(&mut self, source: Source, dirty: DirtyFlags, words: &[u64]) -> Result<()> {
+        assert!(!words.is_empty() && words.len() <= MAX_STATE_WRITES);
+        if self.state_count + words.len() > MAX_STATE_WRITES
             || (self.state_count != 0
                 && (source.channel != self.state_source.channel
                     || source.submission != self.state_source.submission
@@ -71,11 +83,15 @@ impl<T> Writer<T> {
         {
             self.flush_state()?;
         }
-        self.state_source = source;
-        self.state[self.state_count + 1] =
-            u64::from(source.method) | (u64::from(source.argument) << 32);
+        let last = *words.last().unwrap();
+        self.state_source = Source {
+            method: last as u32,
+            argument: (last >> 32) as u32,
+            ..source
+        };
+        self.state[self.state_count + 1..self.state_count + 1 + words.len()].copy_from_slice(words);
         self.state[0] |= dirty.0 << STATE_DIRTY_SHIFT;
-        self.state_count += 1;
+        self.state_count += words.len();
         Ok(())
     }
     pub fn flush_state(&mut self) -> Result<()> {
@@ -148,6 +164,32 @@ impl<T> Writer<T> {
         }
         Ok(())
     }
+    /// The frontend has resolved values and the implicit offset progression.
+    /// Emit an ordered constant block without a separate ring reservation for
+    /// every word. The existing consumer gathers consecutive constant methods.
+    pub fn constant_words(&mut self, source: Source, words: &[u64]) -> Result<()> {
+        self.flush_state()?;
+        self.select(source)?;
+        assert!(words.len() <= 32 && !words.is_empty());
+        let mut encoded = [0u64; 32];
+        for (target, &word) in encoded.iter_mut().zip(words) {
+            debug_assert!(matches!(word as u32, 0x2390..=0x23cc));
+            *target = METHOD
+                | (u64::from(source.subchannel) << 3)
+                | (u64::from(word as u32) << 8)
+                | (word & 0xffffffff00000000);
+        }
+        self.ring
+            .write(&encoded[..words.len()], &[])
+            .map_err(|_| "preparation owner stopped")?;
+        self.constant_blocks += 1;
+        self.constant_words += words.len() as u64;
+        #[cfg(feature = "performance-counters")]
+        {
+            self.statistics.scalar_effects += words.len() as u64;
+        }
+        Ok(())
+    }
     pub fn reconcile(&mut self, source: Source) -> Result<()> {
         self.flush_state()?;
         self.select(source)?;
@@ -208,6 +250,11 @@ impl<T> Writer<T> {
     }
     pub fn finish(&mut self) -> Result<()> {
         self.flush()?;
+        log::info!(
+            "Ampere MME constant blocks: {} words in {} blocks",
+            self.constant_words,
+            self.constant_blocks
+        );
         #[cfg(feature = "performance-counters")]
         log::info!(
             "Ampere ordered admission: {:?}; ring_wait={:?} ring_peak_words={} ring_publications={} ring_batches={}",
@@ -332,4 +379,66 @@ pub fn consume<T>(
         words.advance(consumed);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod constant_block_tests {
+    use super::*;
+    #[test]
+    fn bulk_constant_methods_preserve_order_and_sources() -> Result<()> {
+        let (sender, mut receiver) = ordered::channel::<()>(4096);
+        let mut writer = Writer::new(sender);
+        let source = Source {
+            channel: 1,
+            submission: 17,
+            entry: 3,
+            pushbuffer: 0x8000,
+            offset: 33,
+            class: crate::Class::ThreeD as u32,
+            subchannel: 2,
+            method: 0x238c,
+            argument: 4,
+        };
+        writer.state(source, DirtyFlags::default())?;
+        let words = [
+            (0x11223344u64 << 32) | 0x2390,
+            (0x55667788u64 << 32) | 0x2394,
+        ];
+        writer.constant_words(source, &words)?;
+        writer.method(Source {
+            method: 0x110,
+            argument: 0,
+            ..source
+        })?;
+        writer.flush()?;
+        let mut observed = Vec::new();
+        let mut read_source = Source::default();
+        while let Some(read) = receiver.try_recv() {
+            if let ordered::Read::Words(mut records) = read {
+                consume(&mut records, &mut read_source, |op| {
+                    match op {
+                        Operation::State(source, _, words) => {
+                            assert_eq!(source.offset, 33);
+                            observed.extend_from_slice(words);
+                        }
+                        Operation::Constants(source, words) => {
+                            assert_eq!(source.subchannel, 2);
+                            assert_eq!(source.pushbuffer, 0x8000);
+                            for word in words {
+                                assert_eq!(word.offset, 33);
+                                observed
+                                    .push(u64::from(word.method) | (u64::from(word.value) << 32));
+                            }
+                        }
+                        Operation::Method(source) => observed
+                            .push(u64::from(source.method) | (u64::from(source.argument) << 32)),
+                        _ => panic!("unexpected ordered record"),
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        assert_eq!(observed, [(4u64 << 32) | 0x238c, words[0], words[1], 0x110]);
+        Ok(())
+    }
 }

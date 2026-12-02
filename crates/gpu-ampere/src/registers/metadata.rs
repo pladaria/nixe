@@ -33,6 +33,8 @@ pub(super) struct Table {
     methods: [Method; WORDS],
     #[cfg(target_arch = "x86_64")]
     pub valid: [u32; WORDS / 32],
+    #[cfg(target_arch = "x86_64")]
+    pub ordinary: [u32; WORDS / 32],
 }
 impl Table {
     const fn new(class: Class) -> Self {
@@ -40,6 +42,8 @@ impl Table {
             methods: [Method(0); WORDS],
             #[cfg(target_arch = "x86_64")]
             valid: [0; WORDS / 32],
+            #[cfg(target_arch = "x86_64")]
+            ordinary: [0; WORDS / 32],
         };
         let mut index = 0;
         while index < WORDS {
@@ -55,6 +59,11 @@ impl Table {
                 #[cfg(target_arch = "x86_64")]
                 {
                     table.valid[index / 32] |= 1 << (index % 32);
+                    if (ordinary && !matches!(method, 0x114..=0x124))
+                        || (matches!(class, Class::ThreeD) && matches!(method, 0x2390..=0x23cc))
+                    {
+                        table.ordinary[index / 32] |= 1 << (index % 32);
+                    }
                 }
             }
             index += 1;

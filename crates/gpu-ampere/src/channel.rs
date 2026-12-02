@@ -13,6 +13,40 @@ pub trait FrontendHost {
     fn wait_until(&mut self, position: u64) -> Result<()>;
     fn reconcile(&mut self, source: Source) -> Result<()>;
     fn state(&mut self, source: Source, dirty: crate::DirtyFlags) -> Result<()>;
+    fn state_words(
+        &mut self,
+        source: Source,
+        dirty: crate::DirtyFlags,
+        words: &[u64],
+    ) -> Result<()> {
+        for &word in words {
+            self.state(
+                Source {
+                    method: word as u32,
+                    argument: (word >> 32) as u32,
+                    ..source
+                },
+                dirty,
+            )?;
+        }
+        Ok(())
+    }
+    fn constant_words(&mut self, source: Source, words: &[u64], address: u64) -> Result<()> {
+        for (i, &word) in words.iter().enumerate() {
+            self.method(
+                Source {
+                    method: word as u32,
+                    argument: (word >> 32) as u32,
+                    ..source
+                },
+                crate::MemoryWrites::Range {
+                    address: address.wrapping_add(i as u64 * 4),
+                    bytes: 4,
+                },
+            )?;
+        }
+        Ok(())
+    }
     fn method(&mut self, source: Source, writes: crate::MemoryWrites) -> Result<()>;
     /// Drain prior methods, including their memory effects, before coherent reads.
     fn barrier(&mut self) -> Result<()>;
@@ -380,32 +414,12 @@ struct MacroHost<'a, H> {
     indirect: Option<&'a mut std::collections::BTreeMap<u32, mme::tagged::DeferredWord>>,
     host: &'a mut H,
 }
-impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
-    const TRACK_OWNERSHIP: bool = true;
-    #[cfg(target_arch = "x86_64")]
-    fn bank(&self) -> (*const u32, *const u32, *const u64) {
-        let (bank, valid) = self.regs.mme_bank();
-        (
-            bank,
-            valid,
-            self.ownership
-                .as_ref()
-                .map_or(ownership::UNOWNED.as_ptr(), |o| o.pointer()),
-        )
-    }
-    fn state(&mut self, method: u32) -> Result<u32> {
-        if self.regs.method(method).is_none() {
-            return Err(format!("MME STATE reads unknown method {method:#x}").into());
-        }
-        if let Some(ownership) = self.ownership.as_mut() {
-            ownership.read(method, self.regs, self.host)?;
-        }
-        Ok(self.regs.get(method))
-    }
-    fn stopped(&self) -> bool {
-        self.host.stopped()
-    }
-    fn emit(&mut self, m: u32, mut value: u32) -> Result<mme::Emission> {
+impl<H: FrontendHost> MacroHost<'_, H> {
+    fn admit(
+        &mut self,
+        m: u32,
+        mut value: u32,
+    ) -> Result<(u32, crate::registers::Method, bool, bool)> {
         let class = self.regs.class;
         let info = self.regs.method(m).ok_or_else(|| {
             format!("unknown method {m:#x}, emitted argument={value:#x}").into_boxed_str()
@@ -438,6 +452,127 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
         if class.mme() && matches!(m, 0x114..=0x120) {
             return Err("MME self-modifying code upload unsupported".into());
         }
+        Ok((value, info, force, changed))
+    }
+}
+impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
+    const TRACK_OWNERSHIP: bool = true;
+    #[cfg(target_arch = "x86_64")]
+    fn bank(&self) -> (*const u32, *const u32, *const u64) {
+        let (bank, valid) = self.regs.mme_bank();
+        (
+            bank,
+            valid,
+            self.ownership
+                .as_ref()
+                .map_or(ownership::UNOWNED.as_ptr(), |o| o.pointer()),
+        )
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn ordinary_bank(&self) -> *const u32 {
+        self.regs.mme_ordinary()
+    }
+    fn state(&mut self, method: u32) -> Result<u32> {
+        if self.regs.method(method).is_none() {
+            return Err(format!("MME STATE reads unknown method {method:#x}").into());
+        }
+        if let Some(ownership) = self.ownership.as_mut() {
+            ownership.read(method, self.regs, self.host)?;
+        }
+        Ok(self.regs.get(method))
+    }
+    fn stopped(&self) -> bool {
+        self.host.stopped()
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn emit_batch(&mut self, words: &[u64]) -> Result<()> {
+        let mut state = [0u64; 32];
+        let mut count = 0;
+        let mut dirty = crate::DirtyFlags::default();
+        let source = self.source;
+        // A shadow ownership read may wait for a preceding backend macro.
+        // Publish any earlier ordinary writes in their original order first.
+        let flush = |host: &mut H,
+                     state: &[u64],
+                     count: &mut usize,
+                     dirty: &mut crate::DirtyFlags|
+         -> Result<()> {
+            if *count != 0 {
+                host.state_words(source, *dirty, &state[..*count])?;
+                *count = 0;
+                *dirty = crate::DirtyFlags::default();
+            }
+            Ok(())
+        };
+        let mut cursor = 0;
+        while cursor < words.len() {
+            if self.regs.class == Class::ThreeD
+                && matches!(words[cursor] as u16 as u32, 0x2390..=0x23cc)
+            {
+                flush(self.host, &state, &mut count, &mut dirty)?;
+                let first = cursor;
+                let address = self
+                    .regs
+                    .address(0x2384, 0x2388)
+                    .wrapping_add(u64::from(self.regs.get(0x238c)));
+                while cursor < words.len() && matches!(words[cursor] as u16 as u32, 0x2390..=0x23cc)
+                {
+                    let word = words[cursor];
+                    let m = word as u16 as u32;
+                    let pc = (word as u32) >> 16;
+                    let (value, info, _, _) = self
+                        .admit(m, (word >> 32) as u32)
+                        .map_err(|error| format!("MME constant output pc={pc:#x}: {error}"))?;
+                    debug_assert!(!info.ordinary());
+                    let offset = self.regs.get(0x238c);
+                    self.regs.set(
+                        0x238c,
+                        offset
+                            .checked_add(4)
+                            .ok_or("constant-buffer offset overflow")?,
+                    );
+                    state[cursor - first] = u64::from(m) | (u64::from(value) << 32);
+                    cursor += 1;
+                }
+                self.host
+                    .constant_words(source, &state[..cursor - first], address)?;
+                continue;
+            }
+            let word = words[cursor];
+            cursor += 1;
+            let m = word as u16 as u32;
+            let pc = (word as u32) >> 16;
+            if self
+                .ownership
+                .as_ref()
+                .is_some_and(|owner| owner.shadow_dependency(m, self.regs.get(0x124)))
+            {
+                flush(self.host, &state, &mut count, &mut dirty)?;
+            }
+            let (value, info, force, changed) = self
+                .admit(m, (word >> 32) as u32)
+                .map_err(|error| format!("MME ordinary output pc={pc:#x}: {error}"))?;
+            if !info.ordinary() {
+                return Err("nonordinary output in admission block".into());
+            }
+            if force {
+                flush(self.host, &state, &mut count, &mut dirty)?;
+                self.host.reconcile(Source {
+                    method: m,
+                    argument: value,
+                    ..source
+                })?;
+            } else if changed {
+                state[count] = u64::from(m) | (u64::from(value) << 32);
+                count += 1;
+                dirty.0 |= info.dirty().0;
+            }
+        }
+        flush(self.host, &state, &mut count, &mut dirty)
+    }
+    fn emit(&mut self, m: u32, value: u32) -> Result<mme::Emission> {
+        let class = self.regs.class;
+        let (value, info, force, changed) = self.admit(m, value)?;
         if info.ordinary() {
             return if force {
                 self.host.reconcile(Source {

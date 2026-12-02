@@ -69,6 +69,10 @@ impl Ownership {
         }
         Ok(())
     }
+    #[cfg(target_arch = "x86_64")]
+    pub fn shadow_dependency(&self, method: u32, mode: u32) -> bool {
+        mode == 3 && self.shadows[method as usize / 4] != 0
+    }
     pub fn take_over(
         &mut self,
         method: u32,

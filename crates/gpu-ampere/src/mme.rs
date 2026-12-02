@@ -90,6 +90,29 @@ pub(crate) trait Host {
     /// state and other effects retain the invocation's stable backing pointers.
     fn emit(&mut self, method: u32, value: u32) -> Result<Emission>;
     fn dma(&mut self, method: u32, dram: &mut [u32], fifo: &mut Fifo<'_>) -> Result<()>;
+    /// Native emission arenas contain only statically admitted ordinary
+    /// methods. Replay all effects in source order before a register read,
+    /// DMA, effectful method or invocation completion.
+    #[cfg(target_arch = "x86_64")]
+    fn emit_batch(&mut self, words: &[u64]) -> Result<()> {
+        for &word in words {
+            let pc = (word as u32) >> 16;
+            let method = word as u16 as u32;
+            if self
+                .emit(method, (word >> 32) as u32)
+                .map_err(|error| format!("MME ordinary output pc={pc:#x}: {error}"))?
+                != Emission::Complete
+            {
+                return Err("ordinary MME batch contains a DMA effect".into());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn ordinary_bank(&self) -> *const u32 {
+        static NONE: [u32; 0xe00 / 32] = [0; 0xe00 / 32];
+        NONE.as_ptr()
+    }
     fn stopped(&self) -> bool;
     /// Stable shared cell storage for the entire invocation. Methods may update
     /// cells, but cannot replace these retained banks or ownership arrays.

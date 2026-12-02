@@ -508,6 +508,22 @@ impl Front<'_> {
         Ok(())
     }
 }
+impl Front<'_> {
+    fn note_write_range(&mut self, address: u64, bytes: u64, position: u64) {
+        if let Some((start, size, old_position)) = self.pending_write.as_mut()
+            && address >= *start
+            && address <= start.saturating_add(*size)
+            && let Some(end) = address.checked_add(bytes)
+            && end.saturating_sub(*start) <= 0x4000
+        {
+            *size = (*size).max(end - *start);
+            *old_position = position;
+        } else {
+            self.finish_writes();
+            self.pending_write = Some((address, bytes, position));
+        }
+    }
+}
 impl FrontendHost for Front<'_> {
     fn install_macro(&mut self, _source: Source, program: ampere::MacroProgram) -> Result<()> {
         self.finish_draws()?;
@@ -530,6 +546,19 @@ impl FrontendHost for Front<'_> {
     }
     fn state(&mut self, source: Source, dirty: ampere::DirtyFlags) -> Result<()> {
         self.writer.state(source, dirty)
+    }
+    fn state_words(
+        &mut self,
+        source: Source,
+        dirty: ampere::DirtyFlags,
+        words: &[u64],
+    ) -> Result<()> {
+        self.writer.state_words(source, dirty, words)
+    }
+    fn constant_words(&mut self, source: Source, words: &[u64], address: u64) -> Result<()> {
+        self.writer.constant_words(source, words)?;
+        self.note_write_range(address, words.len() as u64 * 4, self.writer.position());
+        Ok(())
     }
     fn method(&mut self, source: Source, writes: ampere::MemoryWrites) -> Result<()> {
         self.writer.method(source)?;
@@ -559,18 +588,7 @@ impl FrontendHost for Front<'_> {
                 self.dependencies.pending_draw = true;
             }
             ampere::MemoryWrites::Range { address, bytes } => {
-                if let Some((start, size, old_position)) = self.pending_write.as_mut()
-                    && address >= *start
-                    && address <= start.saturating_add(*size)
-                    && let Some(end) = address.checked_add(bytes)
-                    && end.saturating_sub(*start) <= 0x4000
-                {
-                    *size = (*size).max(end - *start);
-                    *old_position = position;
-                } else {
-                    self.finish_writes();
-                    self.pending_write = Some((address, bytes, position));
-                }
+                self.note_write_range(address, bytes, position);
             }
         }
         Ok(())

@@ -55,6 +55,17 @@ impl<H: Host> Host for Meter<'_, H> {
         self.host.stopped()
     }
     #[cfg(target_arch = "x86_64")]
+    fn emit_batch(&mut self, words: &[u64]) -> Result<()> {
+        let start = Instant::now();
+        let result = self.host.emit_batch(words);
+        self.callbacks += start.elapsed();
+        result
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn ordinary_bank(&self) -> *const u32 {
+        self.host.ordinary_bank()
+    }
+    #[cfg(target_arch = "x86_64")]
     fn bank(&self) -> (*const u32, *const u32, *const u64) {
         self.host.bank()
     }

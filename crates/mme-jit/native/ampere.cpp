@@ -80,6 +80,52 @@ struct Compiler {
     faults.push_back({label, pc, error});
     return label;
   }
+  // Flush the compact output arena only at observable host dependencies.
+  void flush_outputs() {
+    auto empty = a.new_label();
+    a.cmp(word(offsetof(State, queued_count)), 0);
+    a.je(empty);
+    a.mov(arg0, rbx);
+    a.mov(word(offsetof(State, error_pc)), pc);
+    a.call(pointer(offsetof(State, flush_batch)));
+    a.test(eax, eax);
+    a.jz(fault(10));
+    a.bind(empty);
+  }
+  void emit_output() {
+    // EAX carries the already evaluated output value. The method field is
+    // in byte units, while the admission bitmap indexes register words.
+    auto effect = a.new_label(), done = a.new_label();
+    a.mov(edx, word(offsetof(State, method)));
+    a.cmp(edx, 0xe00 * 4);
+    a.jae(effect);
+    a.mov(ecx, edx);
+    a.shr(ecx, 2);
+    a.mov(r8, pointer(offsetof(State, ordinary_bank)));
+    a.bt(dword_ptr(r8), ecx);
+    a.jnc(effect);
+    a.mov(ecx, word(offsetof(State, queued_count)));
+    a.or_(edx, pc << 16); // retain the actual emitted instruction for faults
+    a.mov(dword_ptr(rbx, rcx, 3, offsetof(State, queued)), edx);
+    a.mov(dword_ptr(rbx, rcx, 3, offsetof(State, queued)+4), eax);
+    a.inc(ecx);
+    a.mov(word(offsetof(State, queued_count)), ecx);
+    a.cmp(ecx, 32);
+    a.jne(done);
+    flush_outputs();
+    a.jmp(done);
+    a.bind(effect);
+    a.mov(word(offsetof(State, saved_output)), eax);
+    flush_outputs();
+    a.mov(arg2.r32(), word(offsetof(State, saved_output)));
+    a.mov(arg1.r32(), word(offsetof(State, method)));
+    a.mov(arg0, rbx);
+    a.mov(word(offsetof(State, error_pc)), pc);
+    a.call(pointer(offsetof(State, emit)));
+    a.test(eax, eax);
+    a.jz(fault(10));
+    a.bind(done);
+  }
   static bool flow(u32 op) { return op >= 23 && op <= 29; }
   static std::optional<u32> constant(const Inst &d, u32 r, u32 lane) {
     switch (r) {
@@ -416,13 +462,7 @@ struct Compiler {
       }
       if (d.output[i][1]) {
         output(eax, d, d.output[i][1]);
-        a.mov(arg2.r32(), eax);
-        a.mov(arg1.r32(), word(offsetof(State, method)));
-        a.mov(arg0, rbx);
-        a.mov(word(offsetof(State, error_pc)), pc);
-        a.call(pointer(offsetof(State, emit)));
-        a.test(eax, eax);
-        a.jz(fault(10));
+        emit_output();
         a.mov(eax, word(offsetof(State, increment)));
         a.add(word(offsetof(State, method)), eax);
       }
@@ -668,6 +708,11 @@ struct Compiler {
     case 22: {
       a.lea(eax, ptr(rcx, rdx));
       a.and_(eax, 0xffff);
+      // STATE must see every earlier ordinary output, including register
+      // ownership transfers and shadow-mode replay.
+      a.mov(word(offsetof(State, saved_output)), eax);
+      flush_outputs();
+      a.mov(eax, word(offsetof(State, saved_output)));
       a.cmp(eax, 0xe00);
       a.jae(fault(13));
       a.mov(rcx, pointer(offsetof(State, valid_bank)));

@@ -41,13 +41,22 @@ struct Invocation {
     owned: *const u64,
     resolve: unsafe extern "C" fn(*mut Invocation, u32) -> u32,
     state_value: u32,
+    flush_batch: unsafe extern "C" fn(*mut Invocation) -> u32,
+    ordinary_bank: *const u32,
+    queued: std::mem::MaybeUninit<[u64; 32]>,
+    queued_count: u32,
+    saved_output: u32,
+    queued_total: u64,
+    batch_calls: u64,
 }
 const _: () = {
     assert!(size_of::<Instruction>() == 22);
     assert!(std::mem::offset_of!(Invocation, params) == 136);
     assert!(std::mem::offset_of!(Invocation, start) == 216);
     assert!(std::mem::offset_of!(Invocation, owned) == 232);
-    assert!(size_of::<Invocation>() == 256);
+    assert!(std::mem::offset_of!(Invocation, flush_batch) == 256);
+    assert!(std::mem::offset_of!(Invocation, queued) == 272);
+    assert!(size_of::<Invocation>() == 552);
 };
 #[repr(C)]
 struct CompileError {
@@ -129,6 +138,8 @@ impl Cache {
             self.program = Some(Program {
                 function: function.expect("successful native MME compilation"),
                 runtime: runtime.clone(),
+                batch_records: std::cell::Cell::new(0),
+                batch_calls: std::cell::Cell::new(0),
             });
             log::debug!(
                 "Ampere MME JIT compiled instruction RAM: {} instructions; {code_bytes} native bytes",
@@ -145,9 +156,16 @@ impl Cache {
 struct Program {
     function: NativeProgram,
     runtime: Rc<nixe_mme_jit::Runtime>,
+    batch_records: std::cell::Cell<u64>,
+    batch_calls: std::cell::Cell<u64>,
 }
 impl Drop for Program {
     fn drop(&mut self) {
+        log::info!(
+            "Ampere MME emission arena: {} output words in {} batches",
+            self.batch_records.get(),
+            self.batch_calls.get()
+        );
         // SAFETY: immutable code is no longer executing; its allocator is retained.
         unsafe { self.runtime.release(self.function as *const c_void) };
     }
@@ -200,6 +218,29 @@ unsafe extern "C" fn emit<H: super::Host>(state: *mut Invocation, method: u32, v
     })
 }
 
+unsafe extern "C" fn flush_batch<H: super::Host>(state: *mut Invocation) -> u32 {
+    // The generated code initializes exactly queued_count entries before
+    // publishing the count. The next native output cannot run during replay.
+    let state = unsafe { &mut *state };
+    let count = usize::try_from(state.queued_count).unwrap();
+    if count > 32 {
+        return 0;
+    }
+    if count == 0 {
+        return 1;
+    }
+    let words = unsafe { std::slice::from_raw_parts(state.queued.as_ptr().cast::<u64>(), count) };
+    state.queued_count = 0;
+    state.queued_total += count as u64;
+    state.batch_calls += 1;
+    let host = unsafe { &mut *state.host.cast::<Host<'_, '_, H>>() };
+    host.callback(|host| {
+        if host.engine.stopped() {
+            return Err("MME execution cancelled".into());
+        }
+        host.engine.emit_batch(words)
+    })
+}
 unsafe extern "C" fn resolve<H: super::Host>(state: *mut Invocation, index: u32) -> u32 {
     // SAFETY: native execution is suspended and this callback is paired with H.
     let state = unsafe { &mut *state };
@@ -230,6 +271,7 @@ impl Program {
         engine: &mut H,
     ) -> Result<()> {
         let (bank, valid_bank, owned) = engine.bank();
+        let ordinary_bank = engine.ordinary_bank();
         let mut host = Host {
             engine,
             fifo,
@@ -272,10 +314,30 @@ impl Program {
             owned,
             resolve: resolve::<H>,
             state_value: 0,
+            flush_batch: flush_batch::<H>,
+            ordinary_bank,
+            queued: std::mem::MaybeUninit::uninit(),
+            queued_count: 0,
+            saved_output: 0,
+            queued_total: 0,
+            batch_calls: 0,
         };
         // SAFETY: the generated ABI is checked above. Slices and bank remain
         // alive and exclusively owned throughout execution and callbacks.
-        let error = unsafe { (self.function)(&mut state) };
+        let mut error = unsafe { (self.function)(&mut state) };
+        // Even an instruction fault follows the effects emitted before it.
+        // A callback failure has already ended replay and must not be retried.
+        if state.queued_count != 0
+            && host.error.is_none()
+            && host.panic.is_none()
+            && unsafe { flush_batch::<H>(&mut state) } == 0
+        {
+            error = 10;
+        }
+        self.batch_records
+            .set(self.batch_records.get() + state.queued_total);
+        self.batch_calls
+            .set(self.batch_calls.get() + state.batch_calls);
         host.fifo.set_consumed(state.consumed);
         if let Some(panic) = host.panic {
             resume_unwind(panic);
@@ -312,5 +374,128 @@ impl Program {
             host.fifo.len()
         )
         .into())
+    }
+}
+
+#[cfg(test)]
+mod arena_tests {
+    use super::*;
+    struct TestHost {
+        bank: [std::cell::Cell<u32>; 0xe00],
+        ordinary: [u32; 0xe00 / 32],
+        valid: [u32; 0xe00 / 32],
+        seen: Vec<(u32, u32)>,
+        batches: Vec<usize>,
+    }
+    impl TestHost {
+        fn new() -> Self {
+            let mut host = Self {
+                bank: [const { std::cell::Cell::new(0) }; 0xe00],
+                ordinary: [0; 0xe00 / 32],
+                valid: [u32::MAX; 0xe00 / 32],
+                seen: Vec::new(),
+                batches: Vec::new(),
+            };
+            for index in 0x600 / 4..0x700 / 4 {
+                host.ordinary[index / 32] |= 1 << (index % 32);
+            }
+            host
+        }
+    }
+    impl super::super::Host for TestHost {
+        fn state(&mut self, method: u32) -> Result<u32> {
+            Ok(self.bank[method as usize / 4].get())
+        }
+        fn emit(&mut self, method: u32, value: u32) -> Result<Emission> {
+            self.bank[method as usize / 4].set(value);
+            self.seen.push((method, value));
+            Ok(Emission::Complete)
+        }
+        fn emit_batch(&mut self, words: &[u64]) -> Result<()> {
+            self.batches.push(words.len());
+            for &word in words {
+                self.emit(word as u16 as u32, (word >> 32) as u32)?;
+            }
+            Ok(())
+        }
+        fn dma(&mut self, _: u32, _: &mut [u32], _: &mut Fifo<'_>) -> Result<()> {
+            Err("unexpected DMA".into())
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+        fn bank(&self) -> (*const u32, *const u32, *const u64) {
+            static OWNED: [u64; 0xe00] = [0; 0xe00];
+            (
+                self.bank.as_ptr().cast(),
+                self.valid.as_ptr(),
+                OWNED.as_ptr(),
+            )
+        }
+        fn ordinary_bank(&self) -> *const u32 {
+            self.ordinary.as_ptr()
+        }
+    }
+    fn ordinary(method: Option<u16>, value: u16) -> Instruction {
+        let mut d = Instruction {
+            output: [[if method.is_some() { 5 } else { 0 }, 6], [0, 0]],
+            ..Default::default()
+        };
+        d.alu[0].imm = method.unwrap_or(0);
+        d.alu[1].imm = value;
+        d
+    }
+    fn execute(instructions: &[Instruction], host: &mut TestHost) -> Result<()> {
+        Cache::default().execute(
+            instructions,
+            &vec![7; instructions.len()],
+            0,
+            &mut Parameters::default().invocation(&[]),
+            &mut [],
+            host,
+        )
+    }
+    #[test]
+    fn state_and_effects_consume_earlier_batched_outputs() -> Result<()> {
+        let first = ordinary(Some((0x600 / 4) | 0x1000), 0x1234);
+        let second = ordinary(None, 0x5678);
+        let mut third = Instruction {
+            end: true,
+            output: [[6, 1], [0, 0]],
+            ..Default::default()
+        };
+        third.alu[0] = Alu {
+            op: 22,
+            dst: 1,
+            x: 25,
+            y: 24,
+            imm: 0x600 / 4,
+        };
+        third.alu[1].imm = 0x100 / 4;
+        let mut host = TestHost::new();
+        execute(&[first, second, third, Instruction::default()], &mut host)?;
+        assert_eq!(host.batches, [2]);
+        assert_eq!(
+            host.seen,
+            [(0x600, 0x1234), (0x604, 0x5678), (0x100, 0x1234)]
+        );
+        Ok(())
+    }
+    #[test]
+    fn capacity_and_invocation_end_flush_without_reordering() -> Result<()> {
+        let mut code = vec![ordinary(Some((0x600 / 4) | 0x1000), 0)];
+        for i in 1..39 {
+            code.push(ordinary(None, i));
+        }
+        code.last_mut().unwrap().end = true;
+        code.push(Instruction::default());
+        let mut host = TestHost::new();
+        execute(&code, &mut host)?;
+        assert_eq!(host.batches, [32, 7]);
+        assert_eq!(
+            host.seen,
+            (0..39).map(|i| (0x600 + i * 4, i)).collect::<Vec<_>>()
+        );
+        Ok(())
     }
 }

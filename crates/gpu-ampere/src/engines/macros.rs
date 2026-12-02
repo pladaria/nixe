@@ -97,6 +97,54 @@ impl<H: PreparationHost> mme::Host for Host<'_, H> {
         let (bank, valid) = self.preparation.engines[0].regs.mme_bank();
         (bank, valid, LOCAL.as_ptr())
     }
+    #[cfg(target_arch = "x86_64")]
+    fn ordinary_bank(&self) -> *const u32 {
+        self.preparation.engines[0].regs.mme_ordinary()
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn emit_batch(&mut self, words: &[u64]) -> Result<()> {
+        // The preparation owner consumes the entire ordinary block. There
+        // are no effectful methods or STATE reads between these words.
+        let shadow = &self.preparation.shadow;
+        let engine = &mut self.preparation.engines[0];
+        let mut dirty = DirtyFlags::default();
+        let mut flushed = false;
+        for &word in words {
+            let method = word as u16 as u32;
+            let value = (word >> 32) as u32;
+            let pc = (word as u32) >> 16;
+            if !self.proof.contains(method) {
+                return Err(format!(
+                    "backend MME proof violated at pc={pc:#x}, method={method:#x}"
+                )
+                .into());
+            }
+            let info = engine
+                .regs
+                .method(method)
+                .filter(|info| info.ordinary())
+                .ok_or("backend MME batch contains nonordinary method")?;
+            let mode = engine.regs.get(0x124);
+            let value = if mode == 3 {
+                shadow.get(method as usize / 4)
+            } else {
+                value
+            };
+            if engine.regs.get(method) != value {
+                if !flushed {
+                    engine.flush(self.host)?;
+                    flushed = true;
+                }
+                engine.regs.set(method, value);
+                dirty.0 |= info.dirty().0;
+            }
+            if mode <= 1 {
+                shadow.set(method as usize / 4, value);
+            }
+        }
+        engine.graphics.as_mut().unwrap().dirty(dirty);
+        Ok(())
+    }
     fn emit(&mut self, method: u32, mut value: u32) -> Result<mme::Emission> {
         if !self.proof.contains(method) {
             return Err(format!("backend MME effect proof violated before write: method={method:#x} value={value:#x}").into());
