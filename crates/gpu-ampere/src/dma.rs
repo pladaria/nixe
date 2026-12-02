@@ -87,6 +87,7 @@ fn decode_surface(
             },
             slice,
             ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 0,
                 block_height_log2: ((block >> 4) & 15) as u8,
                 block_depth_log2: ((block >> 8) & 15) as u8,
             },

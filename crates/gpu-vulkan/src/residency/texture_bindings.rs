@@ -113,7 +113,7 @@ pub(crate) trait BoundDescriptor {
 pub(crate) struct ImageDescriptor {
     /// Array/non-array selections for ordinary and depth-comparison sampling.
     pub(crate) views: [Option<ImageViewId>; 4],
-    pub(crate) info: Option<nixe_gpu::native::ImageInfo>,
+    pub(crate) info: Option<nixe_gpu::nvidia::SampledImageInfo>,
 }
 impl BoundDescriptor for ImageDescriptor {
     #[cfg(feature = "performance-counters")]
@@ -141,6 +141,7 @@ pub(crate) struct TextureBindings {
     channels: HashMap<u64, Option<Box<TextureChannel>>>,
     current_channel: Option<u64>,
     pub(crate) has_deleted_images: bool,
+    pub(crate) image_invalidation_serial: u64,
 }
 #[derive(Default)]
 pub(crate) struct TextureChannel {
@@ -211,6 +212,7 @@ impl TextureBindings {
     }
     pub(super) fn invalidate_image_views(&mut self, removed: &[ImageViewId]) {
         self.has_deleted_images = true;
+        self.image_invalidation_serial += 1;
         let invalidate = |bank: &mut TextureChannel| {
             for table in &mut bank.image_descriptors {
                 // Deletion can invalidate many channels repeatedly in one draw.

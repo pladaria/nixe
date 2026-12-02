@@ -17,27 +17,26 @@ fn same_storage(a: ImageFootprint, b: ImageFootprint) -> bool {
             ImageStorage::BlockLinear {
                 block_height_log2: ah,
                 block_depth_log2: ad,
+                ..
             },
             ImageStorage::BlockLinear {
                 block_height_log2: bh,
                 block_depth_log2: bd,
+                ..
             },
         )
         | (
             ImageStorage::BlockLinearAmpere {
                 block_height_log2: ah,
                 block_depth_log2: ad,
+                ..
             },
             ImageStorage::BlockLinearAmpere {
                 block_height_log2: bh,
                 block_depth_log2: bd,
+                ..
             },
-        ) => {
-            ah == bh
-                && ad == bd
-                && (u64::from(a.columns) * u64::from(a.packed_bytes)).div_ceil(64)
-                    == (u64::from(b.columns) * u64::from(b.packed_bytes)).div_ceil(64)
-        }
+        ) => ah == bh && ad == bd && a.gobs_per_row() == b.gobs_per_row(),
         _ => false,
     }
 }

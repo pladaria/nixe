@@ -47,7 +47,7 @@ impl Surface {
         .map_err(|e| e.to_string())?;
         let layout = if self.kind == 1 {
             ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-                block_width_log2: 0,
+                row_alignment_log2: 0,
                 block_height_log2: self.block_height as u8,
                 block_depth_log2: 0,
                 layer_stride: self.length() as u64,

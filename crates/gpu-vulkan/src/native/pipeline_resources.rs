@@ -3,7 +3,7 @@
 //! https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 use crate::VulkanError;
 use crate::cache::{LayoutKey, ShaderArtifact, binding_origins};
-use nixe_gpu::nvidia::TextureDimension;
+use nixe_gpu::{ShaderStage, nvidia::TextureDimension};
 
 pub(crate) struct UniformSlot {
     pub(crate) slot: usize,
@@ -81,11 +81,16 @@ impl PipelineResources {
         let mut images: [Vec<ImageSlot>; 6] = std::array::from_fn(|_| Vec::new());
         let mut texels: [Vec<TexelSlot>; 6] = std::array::from_fn(|_| Vec::new());
         let mut computed_handle_count = 0;
+        let task = shader
+            .stages
+            .iter()
+            .any(|stage| stage.stage == ShaderStage::Task);
+        let select_stage = |stage| hardware_resource_stage(stage, task);
         let mut scale_bases = [[0usize; 2]; 6];
         let mut scale_counts = [0usize; 2];
         for stage in &shader.stages {
             if let Some(metadata) = &stage.guest {
-                scale_bases[stage.stage as usize] = scale_counts;
+                scale_bases[select_stage(stage.stage)] = scale_counts;
                 scale_counts[0] += metadata.info.texture_descriptors.len();
                 scale_counts[1] += metadata.info.image_descriptors.len();
             }
@@ -106,10 +111,7 @@ impl PipelineResources {
             }
         }
         for (descriptor, origin) in binding_origins(shader, layout)?.iter().enumerate() {
-            let stage = origin.stage as usize;
-            if stage >= 6 {
-                return Err(fail("guest resource has no hardware shader stage"));
-            }
+            let stage = select_stage(origin.stage);
             let metadata = shader
                 .stages
                 .iter()
@@ -363,7 +365,7 @@ impl PipelineResources {
                 let info = shader
                     .stages
                     .iter()
-                    .find(|s| s.stage as usize == stage)
+                    .find(|s| select_stage(s.stage) == stage)
                     .and_then(|s| s.guest.as_ref());
                 StageResources {
                     uniforms: std::mem::take(&mut uniforms[stage]).into_boxed_slice(),
@@ -374,5 +376,16 @@ impl PipelineResources {
                 }
             }),
         })
+    }
+}
+
+/// Native mesh programs use the vertex bank and, when there is a task
+/// program, the tessellation evaluation bank for the mesh stage.
+pub(in crate::native) fn hardware_resource_stage(stage: ShaderStage, task: bool) -> usize {
+    match stage {
+        ShaderStage::Task => 0,
+        ShaderStage::Mesh if task => 2,
+        ShaderStage::Mesh => 0,
+        _ => stage as usize,
     }
 }

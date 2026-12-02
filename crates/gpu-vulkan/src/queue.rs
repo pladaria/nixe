@@ -180,6 +180,8 @@ pub(crate) struct Slot {
     pub active_render_pass: Option<crate::residency::execution::RenderPassState>,
     pub graphics_state: crate::native::maxwell::dynamic_state::CommandState,
     pub feedback_aspects: Option<vk::ImageAspectFlags>,
+    pub shading_rate_view: Option<vk::ImageView>,
+    pub shading_rate_palettes: u64,
     pub bound_compute_binding: Option<DescriptorBinding>,
 }
 impl Slot {
@@ -211,6 +213,8 @@ impl Slot {
             active_render_pass: None,
             graphics_state: Default::default(),
             feedback_aspects: None,
+            shading_rate_view: None,
+            shading_rate_palettes: 0,
             bound_compute_binding: None,
         };
         Ok(slot)
@@ -591,6 +595,8 @@ impl QueueState {
         slot.push_bytes.clear();
         slot.graphics_state = Default::default();
         slot.feedback_aspects = None;
+        slot.shading_rate_view = None;
+        slot.shading_rate_palettes = 0;
         slot.bound_compute_binding = None;
         slot.bound_graphics_binding = None;
         slot.bound_compute_offsets.clear();

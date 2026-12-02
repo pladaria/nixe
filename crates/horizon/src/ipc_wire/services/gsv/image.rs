@@ -1,11 +1,17 @@
 //! Native image and memory handles retain canonical backing across aliases.
 use super::*;
+
+pub(super) fn mapping_error(error: nixe_memory::MemoryError) -> IpcWireError {
+    IpcWireError::GraphicsService(error.to_string().into())
+}
+
 pub(super) fn dispatch(
     session: &crate::GsvSession,
     request: TipcRequest<'_>,
     hipc: &HipcRequest<'_>,
 ) -> Result<Vec<u8>, IpcWireError> {
     match request.command_id {
+        426..=428 => import_chat_image(session, request, hipc),
         114 => {
             // @SPECULATIVE: SDK requests bind (id, process address, size,
             // flags, offset). Flags 0/2 use the same coherent process backing;
@@ -310,4 +316,107 @@ pub(super) fn dispatch(
         }
         _ => unreachable!("routed native image command"),
     }
+}
+
+fn import_chat_image(
+    session: &crate::GsvSession,
+    request: TipcRequest<'_>,
+    hipc: &HipcRequest<'_>,
+) -> Result<Vec<u8>, IpcWireError> {
+    // SDK 21.4.0, ae5fd966b21c: MapNativeImage (+0x461ef0),
+    // UnmapNativeImage (+0x462220), QueryNativeImage (+0x461cd0).
+    // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/core/hle/service/nx2_gsv.h
+    let data = request.data;
+    let expected = match request.command_id {
+        426 => 16,
+        427 => 24,
+        428 => 4,
+        _ => unreachable!(),
+    };
+    if data.len() != expected || has_ipc_descriptors(hipc) {
+        return Err(IpcWireError::Malformed(
+            "invalid native image import request",
+        ));
+    }
+    let id = request_u32(data, 0).unwrap();
+    let mut state = session.state.lock().unwrap();
+    let target = if request.command_id == 426 {
+        // The SDK lowers its access enum to permission masks 3 and 1.
+        if request_u32(data, 4) != Some(1) || !matches!(data[12], 1 | 3) {
+            return Err(IpcWireError::GraphicsService(
+                format!("unsupported native image map access: {data:02x?}").into(),
+            ));
+        }
+        let space_id = request_u32(data, 8).unwrap();
+        let space = state
+            .gpu
+            .as_ref()
+            .and_then(|gpu| gpu.spaces.get(&space_id))
+            .cloned()
+            .ok_or(IpcWireError::Malformed(
+                "unknown native image address space",
+            ))?;
+        Some((space_id, space))
+    } else {
+        None
+    };
+    let (&first, pool) = state
+        .chat
+        .as_mut()
+        .filter(|chat| chat.initialized)
+        .and_then(|chat| chat.image_pools.range_mut(..=id).next_back())
+        .filter(|&(&first, ref pool)| id - first < pool.count)
+        .ok_or_else(|| {
+            IpcWireError::GraphicsService(format!("unknown native image {id}").into())
+        })?;
+    if request.command_id == 427 {
+        let space_id = request_u32(data, 4).unwrap();
+        let address = request_u64(data, 8).unwrap();
+        let last = request_u64(data, 16).unwrap();
+        let key = (id, space_id, address);
+        let space = pool
+            .mappings
+            .get(&key)
+            .filter(|_| address.checked_add(pool.bytes - 1) == Some(last))
+            .ok_or(IpcWireError::Malformed("unknown native image mapping"))?;
+        space
+            .write()
+            .unwrap()
+            .unmap(address, pool.bytes)
+            .map_err(mapping_error)?;
+        pool.mappings.remove(&key);
+        return Ok(encode_tipc_response(0, &[], &[], &[])?);
+    }
+    let offset = pool.bytes * u64::from(id - first);
+    let (address, end) = if let Some((space_id, space)) = target {
+        let address = space
+            .write()
+            .unwrap()
+            .map_native_image(pool.backing.clone(), offset, pool.bytes)
+            .map_err(mapping_error)?;
+        pool.mappings.insert((id, space_id, address), space);
+        log::debug!("GSV mapped GameChat image {id} in GPU space {space_id} at {address:#x}");
+        (address, address + pool.bytes - 1)
+    } else {
+        (0, offset)
+    };
+    let mut words = [0u32; 37];
+    words[0] = address as u32;
+    words[1] = (address >> 32) as u32;
+    words[2] = end as u32;
+    words[3] = (end >> 32) as u32;
+    let descriptor = &mut words[4..36];
+    descriptor[0] = 1;
+    descriptor[1] = 1;
+    descriptor[2] = (pool.width - 1) | ((pool.height - 1) << 16);
+    descriptor[5] = pool.pitch / 64;
+    descriptor[8] = 1;
+    descriptor[9] = 1;
+    descriptor[11] = pool.bytes as u32;
+    Ok(encode_tipc_response(
+        0,
+        bytemuck::cast_slice(&words),
+        &[],
+        &[],
+    )?)
 }

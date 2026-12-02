@@ -97,7 +97,9 @@ impl GraphicsState {
             self.cull.as_raw(),
             self.front_face.as_raw() as u32,
             self.depth_clamp as u32,
-            u32::from(self.raster_discard) | (u32::from(self.conservative_raster) << 1),
+            u32::from(self.raster_discard)
+                | (u32::from(self.conservative_raster) << 1)
+                | (u32::from(self.shading_rate_image) << 2),
             self.depth_bias as u32,
             self.depth_test as u32,
             self.depth_write as u32,
@@ -183,12 +185,13 @@ impl GraphicsState {
             depth_clamp: r.boolean()?,
             raster_discard: {
                 raster_flags = r.u32()?;
-                if raster_flags & !3 != 0 {
+                if raster_flags & !7 != 0 {
                     return None;
                 }
                 raster_flags & 1 != 0
             },
             conservative_raster: raster_flags & 2 != 0,
+            shading_rate_image: raster_flags & 4 != 0,
             depth_bias: r.boolean()?,
             depth_test: r.boolean()?,
             depth_write: r.boolean()?,

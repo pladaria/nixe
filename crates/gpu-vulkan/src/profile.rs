@@ -58,6 +58,7 @@ pub struct DeviceProfile {
     pub draw_indirect_count: bool,
     pub shader_draw_parameters: bool,
     pub mesh: Option<MeshSupport>,
+    pub shading_rate_image: bool,
     pub index_uint8: bool,
     pub primitive_restart: [bool; 2], // list, patch list
     pub fill_rectangle: bool,
@@ -331,6 +332,7 @@ optional_features! {
     feedback_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static> => fixed!(ash::ext::attachment_feedback_loop_dynamic_state::NAME),
     conditional: vk::PhysicalDeviceConditionalRenderingFeaturesEXT<'static> => |_, e: &ExtensionSet| supported(e, ash::ext::conditional_rendering::NAME),
     mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static> => fixed!(ash::ext::mesh_shader::NAME),
+    shading_rate: vk::PhysicalDeviceShadingRateImageFeaturesNV<'static> => fixed!(ash::nv::shading_rate_image::NAME),
     index8: vk::PhysicalDeviceIndexTypeUint8FeaturesKHR<'static> => |_, e: &ExtensionSet| supported(e, ash::khr::index_type_uint8::NAME).or_else(|| supported(e, ash::ext::index_type_uint8::NAME)),
     list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static> => fixed!(ash::ext::primitive_topology_list_restart::NAME),
     custom_border: vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static> => fixed!(ash::ext::custom_border_color::NAME),
@@ -395,6 +397,7 @@ impl FeatureSet {
         self.mesh.multiview_mesh_shader = vk::FALSE;
         self.mesh.primitive_fragment_shading_rate_mesh_shader = vk::FALSE;
         self.mesh.mesh_shader_queries = vk::FALSE;
+        self.shading_rate.shading_rate_coarse_sample_order = vk::FALSE;
         self.core.robust_buffer_access = vk::FALSE;
         self.robustness2.robust_buffer_access2 = vk::FALSE;
         self.robustness2.robust_image_access2 = vk::FALSE;
@@ -472,6 +475,7 @@ impl FeatureSet {
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut subgroup_control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut mesh = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+        let mut shading_rate = vk::PhysicalDeviceShadingRateImagePropertiesNV::default();
         let mut descriptors = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
         let mut push = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
         let mut vertex_divisor = vk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT::default();
@@ -491,6 +495,9 @@ impl FeatureSet {
         }
         if self.chains.mesh {
             props = props.push_next(&mut mesh);
+        }
+        if self.chains.shading_rate {
+            props = props.push_next(&mut shading_rate);
         }
         if self.names.contains(&ash::ext::descriptor_buffer::NAME) {
             props = props.push_next(&mut descriptors);
@@ -557,6 +564,14 @@ impl FeatureSet {
                 }
             },
             core: self.core,
+            shading_rate_image: self.shading_rate.shading_rate_image != 0
+                && self.core.multi_viewport != 0
+                && self.v12.shader_output_viewport_index != 0
+                && self.v12.shader_output_layer != 0
+                && properties.limits.max_viewports >= 16
+                && shading_rate.shading_rate_texel_size.width == 16
+                && shading_rate.shading_rate_texel_size.height == 16
+                && shading_rate.shading_rate_palette_size >= 16,
             // Eden Device owns immutable native format capabilities. Query
             // once, including static pipelines and dynamic vertex inputs.
             // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/vulkan_common/vulkan_device.cpp

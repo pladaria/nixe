@@ -864,6 +864,14 @@ impl VulkanDevice {
         if bind_pipeline {
             *bound = identity;
             self.submission.statistics.pipeline_binds += 1;
+            if !compute
+                && slot.shading_rate_palettes != 0
+                && !pipeline
+                    .dynamic_states
+                    .contains(&vk::DynamicState::VIEWPORT_SHADING_RATE_PALETTE_NV)
+            {
+                slot.shading_rate_palettes = 0;
+            }
         }
         let (bound, bound_layout, bound_offsets) = if compute {
             (

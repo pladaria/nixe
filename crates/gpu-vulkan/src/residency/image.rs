@@ -115,6 +115,16 @@ impl Residency<'_> {
         {
             description.usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
         }
+        if self.runtime.device.profile().shading_rate_image
+            && description.format == vk::Format::R8_UINT
+            && description.image_type == vk::ImageType::TYPE_2D
+            && description.samples == vk::SampleCountFlags::TYPE_1
+            && guest_source
+                .as_ref()
+                .is_some_and(|source| source.address_space != crate::native::NVN_IMAGE_SPACE_ID)
+        {
+            description.usage |= vk::ImageUsageFlags::SHADING_RATE_IMAGE_NV;
+        }
         if let Some(decoded) = &decoded {
             let mut encoded = description;
             encoded.format = decoded.format;
@@ -343,6 +353,37 @@ impl Residency<'_> {
         })();
         self.unpin(Resource::Image(id));
         result
+    }
+    pub(crate) fn prepare_shading_rate_view(
+        &mut self,
+        view: ImageViewId,
+        previously_visible: Option<(vk::Image, u64)>,
+    ) -> Result<(vk::Image, u64), VulkanError> {
+        let id = self.texture_cache.views[view].image;
+        let refreshed = self.sampled_image_ready(view) != Some(true);
+        if refreshed {
+            self.prepare_image(id, false, false)?;
+        }
+        let image = self.shader_image(id)?;
+        let visible = (image, self.texture_cache.get(id).modification_tick);
+        let view = &self.texture_cache.views[view].native;
+        if refreshed || previously_visible != Some(visible) {
+            // GENERAL is valid for both the guest's producer and Vulkan's rate-image fetch.
+            self.runtime.barriers.queue_image(
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::SHADING_RATE_IMAGE_NV)
+                    .dst_access_mask(vk::AccessFlags2::SHADING_RATE_IMAGE_READ_NV)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(view.range),
+            );
+        }
+        Ok(visible)
     }
     pub(crate) fn is_full_image_clear(
         &self,
@@ -745,6 +786,16 @@ impl Residency<'_> {
             )
         {
             usage &= !vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+        }
+        if d.format != vk::Format::R8_UINT
+            || !matches!(
+                d.view_type,
+                vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY
+            )
+            || d.mip_count != 1
+            || d.swizzle != [vk::ComponentSwizzle::IDENTITY; 4]
+        {
+            usage &= !vk::ImageUsageFlags::SHADING_RATE_IMAGE_NV;
         }
         let mut view_usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
         let info = vk::ImageViewCreateInfo::default()

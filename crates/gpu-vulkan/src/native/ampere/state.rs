@@ -1,6 +1,7 @@
 //! C797 register consumption. Vulkan values belong to the shared recorder;
 //! generation-specific register interpretation stays here.
 //! https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc797.h
+use super::graphics::shading_rate::Mode as ShadingRate;
 use super::*;
 use crate::{
     GraphicsParameters,
@@ -8,7 +9,7 @@ use crate::{
 };
 use nixe_shader_recompiler::{
     passes::GraphicsRuntimeState,
-    types::{AttributeType, InputTopology},
+    types::{AttributeType, CompareFunction, InputTopology},
 };
 
 fn fail(r: &Registers, method: u32, why: &str) -> VulkanError {
@@ -83,7 +84,7 @@ fn blend_factor(raw: u32) -> Result<vk::BlendFactor, VulkanError> {
         }
     })
 }
-fn blending(r: &Registers, target: u32) -> Result<BlendState, VulkanError> {
+fn blending(r: &Registers, target: u32, format: vk::Format) -> Result<BlendState, VulkanError> {
     let mask_target = if boolean(r, 0xf90)? { 0 } else { target };
     let mask = r.get(0x1a00 + mask_target * 4);
     if mask & !0x1111 != 0 {
@@ -91,7 +92,10 @@ fn blending(r: &Registers, target: u32) -> Result<BlendState, VulkanError> {
     }
     let enabled_target = if boolean(r, 0x135c)? { 0 } else { target };
     let mut b = BlendState {
-        enabled: boolean(r, 0x1360 + enabled_target * 4)?,
+        // Integer attachments store the shader's integer result directly.
+        // The channel's blend enable is only effective on blendable formats.
+        enabled: super::super::images::color_kind(format) == 0
+            && boolean(r, 0x1360 + enabled_target * 4)?,
         write_mask: vk::ColorComponentFlags::from_raw(
             (mask & 1) | ((mask >> 3) & 2) | ((mask >> 6) & 4) | ((mask >> 9) & 8),
         ),
@@ -132,10 +136,11 @@ fn blending(r: &Registers, target: u32) -> Result<BlendState, VulkanError> {
 pub(super) fn prepare(
     r: &Registers,
     residency: &Residency<'_>,
+    shading_rate: ShadingRate,
 ) -> Result<(GraphicsParameters, GraphicsRuntimeState), VulkanError> {
     // Reject enabled effects before drawing until their complete contracts are
     // supported. Disabled state does not require interpreting dormant operands.
-    for method in [0x153c, 0x194c, 0x197c, 0x19c4, 0x1148, 0x12ec] {
+    for method in [0x153c, 0x194c, 0x197c, 0x19c4, 0x1148] {
         if r.get(method) != 0 {
             return Err(fail(r, method, "native raster effect is not implemented"));
         }
@@ -147,11 +152,17 @@ pub(super) fn prepare(
             "native multisample drawing is not implemented",
         ));
     }
-    let (topology, input_topology) = match r.get(0x1618) & 0xffff {
+    let mesh = super::graphics::mesh::enabled(r);
+    let primitive = if mesh {
+        super::graphics::mesh::topology(r)
+    } else {
+        r.get(0x1618) & 0xffff
+    };
+    let (topology, input_topology) = match primitive {
         0 => (vk::PrimitiveTopology::POINT_LIST, InputTopology::Points),
         1 => (vk::PrimitiveTopology::LINE_LIST, InputTopology::Lines),
         3 => (vk::PrimitiveTopology::LINE_STRIP, InputTopology::Lines),
-        4 => (
+        4 | 7 | 8 => (
             vk::PrimitiveTopology::TRIANGLE_LIST,
             InputTopology::Triangles,
         ),
@@ -163,9 +174,17 @@ pub(super) fn prepare(
             vk::PrimitiveTopology::TRIANGLE_FAN,
             InputTopology::Triangles,
         ),
-        _ => return Err(fail(r, 0x1618, "native primitive type is not implemented")),
+        _ => {
+            return Err(fail(
+                r,
+                if mesh { 0x1150 } else { 0x1618 },
+                "native primitive type is not implemented",
+            ));
+        }
     };
     let mut state = GraphicsState::color(vk::Format::UNDEFINED);
+    state.shading_rate_image = shading_rate != ShadingRate::Disabled;
+    state.viewport_count = shading_rate.viewport_count();
     state.topology = topology;
     state.raster_discard = !boolean(r, 0x37c)?;
     state.provoking = if boolean(r, 0x1684)? {
@@ -173,7 +192,7 @@ pub(super) fn prepare(
     } else {
         vk::ProvokingVertexModeEXT::FIRST_VERTEX
     };
-    state.primitive_restart = boolean(r, 0x1644)?;
+    state.primitive_restart = !mesh && boolean(r, 0x1644)?;
     state.depth_bias = boolean(
         r,
         match input_topology {
@@ -242,7 +261,7 @@ pub(super) fn prepare(
         let format = bank.views[slot].map_or(vk::Format::UNDEFINED, |id| {
             residency.texture_cache.views[id].description.format
         });
-        colors.push((format, blending(r, slot as u32)?));
+        colors.push((format, blending(r, slot as u32, format)?));
     }
     state.colors = colors.into();
     if let Some(id) = bank.views[8] {
@@ -264,6 +283,8 @@ pub(super) fn prepare(
         }
     }
     let mut runtime = GraphicsRuntimeState {
+        fragment_shading_rate_image: state.shading_rate_image,
+        primitive_shading_rate_palette: shading_rate == ShadingRate::PrimitivePalette,
         instance_offset: true,
         input_topology,
         ndc_minus_one_to_one: !boolean(r, 0xd7c)?,
@@ -282,7 +303,16 @@ pub(super) fn prepare(
         }),
         ..Default::default()
     };
-    vertex_input(r, residency, &mut state, &mut runtime)?;
+    if boolean(r, 0x12ec)? {
+        runtime.alpha_test_func =
+            CompareFunction::try_from(compare(r, 0x1314)?.as_raw() as u32).map_err(compilation)?;
+        if runtime.alpha_test_func != CompareFunction::Always {
+            runtime.alpha_test_reference = f32::from_bits(r.get(0x1310));
+        }
+    }
+    if !mesh {
+        vertex_input(r, residency, &mut state, &mut runtime)?;
+    }
     let extent = vk::Extent2D {
         width: bank.size[0],
         height: bank.size[1],
@@ -412,6 +442,13 @@ pub(super) fn update_dynamic(
             },
         };
     }
+    // The native renderer exposes the guest viewport zero. Give every
+    // palette the same transformation and scissor when the shader selects
+    // its palette through Vulkan ViewportIndex.
+    let viewport = params.viewports[0];
+    let scissor = params.scissors[0];
+    params.viewports[1..].fill(viewport);
+    params.scissors[1..].fill(scissor);
     residency.validate_dynamic_parameters(params)?;
     Ok(())
 }

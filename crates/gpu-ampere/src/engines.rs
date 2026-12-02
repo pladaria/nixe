@@ -10,6 +10,7 @@ pub struct GraphicsState {
     pub dynamic_dirty: bool,
     pub vertex_input_dirty: bool,
     pub shader_dirty: bool,
+    pub shading_rate_dirty: bool,
     pub vertex_dirty: u32,
     pub index_dirty: bool,
     pub uniform_dirty: [u32; 5],
@@ -28,6 +29,7 @@ impl Default for GraphicsState {
             dynamic_dirty: true,
             vertex_input_dirty: true,
             shader_dirty: true,
+            shading_rate_dirty: true,
             vertex_dirty: u32::MAX,
             index_dirty: true,
             uniform_dirty: [u32::MAX; 5],
@@ -46,6 +48,7 @@ impl GraphicsState {
         self.dynamic_dirty |= flags.0 & DirtyFlags::DYNAMIC != 0;
         self.vertex_input_dirty |= flags.0 & DirtyFlags::VERTEX_INPUT != 0;
         self.shader_dirty |= flags.0 & DirtyFlags::SHADER != 0;
+        self.shading_rate_dirty |= flags.0 & DirtyFlags::SHADING_RATE != 0;
     }
 }
 /// A completed native primitive, with a consecutive range of hardware instance IDs.
@@ -709,6 +712,16 @@ impl Preparation {
         }
         match m {
             0x100 | 0x1a2c => Ok(()),
+            0x27c if class == Class::ThreeD && value <= 1 => {
+                // INVALIDATE_RASTER_CACHE_NO_WFI asks for raster data visibility.
+                // The Vulkan dependency makes image writes visible without
+                // waiting for the host queue or discarding resident images.
+                // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc797.h#L484-L485
+                host.barrier()
+            }
+            // @SPECULATIVE: use full device visibility for the observed
+            // tiled-cache barrier operand until narrower scopes are known.
+            0xf7c if class == Class::ThreeD && value == 2 => host.barrier(),
             0x2e0 if class == Class::ThreeD => {
                 // @SIMPLIFICATION: DECOMPRESS_SURFACE materializes a render
                 // target's hardware color-compression metadata. Cached images

@@ -12,6 +12,7 @@ pub(super) struct Program {
     pub info: Arc<ShaderInfo>,
     pub unique_hash: u64,
     pub metadata: EnvironmentMetadata,
+    pub mesh: Option<Box<MeshShaderInfo>>,
     pub instructions: BTreeMap<ProgramOffset, u64>,
     pub flow_constants: BTreeMap<CbufWordKey, u32>,
 }
@@ -144,6 +145,7 @@ pub(super) fn read_into(
 
 pub(super) struct EnvironmentReader<'a, 'b, M> {
     pub metadata: EnvironmentMetadata,
+    pub mesh: Option<&'a MeshShaderInfo>,
     pub code: Cow<'a, BTreeMap<ProgramOffset, u64>>,
     pub base: u64,
     pub registers: &'a Registers,
@@ -159,6 +161,10 @@ fn error(detail: impl std::fmt::Display) -> shader::CompileError {
     )
 }
 impl<M: RenderMemory> Environment for EnvironmentReader<'_, '_, M> {
+    fn mesh_shader_info(&self) -> Option<&MeshShaderInfo> {
+        self.mesh
+    }
+
     fn is_cbuf_storage_pointer(&mut self, key: CbufWordKey) -> shader::Result<bool> {
         storage_pointer_type(self.residency, self.memory, self.constants, key).map_err(error)
     }
@@ -256,6 +262,7 @@ pub(super) fn capture(
     address: u64,
     stage: Stage,
     constants: &[Option<(u64, u32)>],
+    mesh: Option<&super::graphics::mesh::MeshState>,
 ) -> Result<Program, VulkanError> {
     let header = read::<128>(residency, memory, address)?;
     let sph = shader::header::ProgramHeader::try_from(&header[..80]).map_err(compilation)?;
@@ -264,12 +271,13 @@ pub(super) fn capture(
             "extended native shader-header fields are not implemented",
         ));
     }
-    if sph.version() != 4 || sph.shader_type() != stage as u32 + 1 {
+    if sph.version() != 4 || (!stage.uses_mesh_pipeline() && sph.shader_type() != stage as u32 + 1)
+    {
         return Err(compilation(
             "native shader header version/stage differs from its pipeline slot",
         ));
     }
-    let metadata = EnvironmentMetadata {
+    let mut metadata = EnvironmentMetadata {
         isa: ShaderIsa::Ampere,
         stage,
         local_memory_size: EnvironmentMetadata::graphics_local_memory_size(&sph)
@@ -278,6 +286,18 @@ pub(super) fn capture(
         is_proprietary_driver: true,
         ..Default::default()
     };
+    let mesh = mesh
+        .map(|state| {
+            let support = residency
+                .device()
+                .profile()
+                .mesh
+                .ok_or_else(|| compilation("native mesh draw requires VK_EXT_mesh_shader"))?;
+            let (group, info) = state.shader_info(stage, &metadata.sph, support)?;
+            metadata.workgroup_size = group;
+            Ok::<_, VulkanError>(Box::new(info))
+        })
+        .transpose()?;
     capture_program(
         residency,
         memory,
@@ -286,6 +306,7 @@ pub(super) fn capture(
         metadata,
         constants,
         textures::graphics_linked(registers)?,
+        mesh,
     )
 }
 #[allow(clippy::too_many_arguments)]
@@ -297,9 +318,11 @@ pub(super) fn capture_program(
     metadata: EnvironmentMetadata,
     constants: &[Option<(u64, u32)>],
     linked: bool,
+    mesh: Option<Box<MeshShaderInfo>>,
 ) -> Result<Program, VulkanError> {
     let mut env = EnvironmentReader {
         metadata,
+        mesh: mesh.as_deref(),
         code: Cow::Owned(BTreeMap::new()),
         base: address,
         constants,
@@ -334,6 +357,9 @@ pub(super) fn capture_program(
     let mut hash = rustc_hash::FxHasher::default();
     ShaderIsa::Ampere.hash(&mut hash);
     env.metadata.hash(&mut hash);
+    if let Some(mesh) = &mesh {
+        mesh.hash(&mut hash);
+    }
     env.code.hash(&mut hash);
     flow_constants.hash(&mut hash);
     let unique_hash = hash.finish();
@@ -363,6 +389,7 @@ pub(super) fn capture_program(
         unique_hash,
         metadata: env.metadata,
         instructions: env.code.into_owned(),
+        mesh,
         flow_constants,
     })
 }

@@ -2,7 +2,7 @@
 //! https://switchbrew.org/wiki/Switch_2%3A_GSV_services
 
 use super::*;
-use crate::gsv::{ChatContext, GsvInterface};
+use crate::gsv::{ChatContext, GsvInterface, image::ChatPool};
 
 pub(super) fn context(
     process: &mut Request,
@@ -44,17 +44,18 @@ pub(super) fn context(
             return Ok(encode_tipc_response(0, &[], &[handle], &[])?);
         }
         1203 => {
-            let chat = state
+            let mut chat = state
                 .chat
                 .take()
                 .ok_or(IpcWireError::Malformed("GameChat context missing"))?;
-            if let Some(nvn) = state
+            let nvn = state
                 .process
                 .as_ref()
-                .and_then(|process| process.nvn_session())
-            {
-                for (first, count) in chat.image_pools {
-                    nvn.unregister_native_images(first, count);
+                .and_then(|process| process.nvn_session());
+            for (&first, pool) in &mut chat.image_pools {
+                pool.unmap_all().map_err(image::mapping_error)?;
+                if let Some(nvn) = nvn {
+                    nvn.unregister_native_images(first, pool.count);
                 }
             }
         }
@@ -89,19 +90,20 @@ pub(super) fn images(
     let mut output = Vec::new();
     if request.command_id == 1212 {
         let first = request_u32(data, 0).unwrap();
-        let count = state
+        let mut pool = state
             .chat
             .as_mut()
             .unwrap()
             .image_pools
             .remove(&first)
             .ok_or(IpcWireError::Malformed("unknown GameChat image pool"))?;
+        pool.unmap_all().map_err(image::mapping_error)?;
         if let Some(nvn) = state
             .process
             .as_ref()
             .and_then(|process| process.nvn_session())
         {
-            nvn.unregister_native_images(first, count);
+            nvn.unregister_native_images(first, pool.count);
         }
     } else {
         // https://switchbrew.org/wiki/Switch_2%3A_GSV_services#UserSession
@@ -123,6 +125,11 @@ pub(super) fn images(
         let height = (extent >> 16) + 1;
         let pitch = (width * 4).next_multiple_of(64);
         let bytes = (u64::from(pitch) * u64::from(height)).next_multiple_of(nixe_memory::PAGE_SIZE);
+        if bytes > u64::from(u32::MAX) {
+            return Err(IpcWireError::Malformed(
+                "GameChat image exceeds descriptor size",
+            ));
+        }
         let total = bytes * u64::from(count);
         if request.command_id == 1291 {
             output.extend_from_slice(&total.to_le_bytes());
@@ -133,7 +140,7 @@ pub(super) fn images(
                 .native_images
                 .memories
                 .get(&memory)
-                .and_then(|memory| memory.backing.as_ref())
+                .and_then(|memory| memory.backing.clone())
                 .ok_or(IpcWireError::Malformed(
                     "GameChat image pool requires bound memory",
                 ))?;
@@ -150,36 +157,43 @@ pub(super) fn images(
                 .checked_add(count)
                 .ok_or(IpcWireError::HostResourceExhausted("native image IDs"))?;
             let first = last - (count - 1);
-            let nvn = state
+            if let Some(nvn) = state
                 .process
                 .as_ref()
                 .and_then(|process| process.nvn_session())
-                .ok_or_else(|| {
-                    IpcWireError::GraphicsService("GameChat image import requires NVN2 HLE".into())
-                })?;
-            let ranges = std::sync::Arc::new(backing.ranges.clone());
-            nvn.register_native_images(
-                first,
-                (0..count).map(|index| {
-                    let offset = bytes * u64::from(index);
-                    nixe_nvn::native_image::Image {
-                        address: nixe_memory::GuestVirtualAddress::new(backing.cpu.get() + offset),
-                        backing: ranges.clone(),
-                        offset,
-                        bytes,
-                        width,
-                        height,
-                        pitch,
-                    }
-                }),
-            );
+            {
+                let ranges = std::sync::Arc::new(backing.ranges.clone());
+                nvn.register_native_images(
+                    first,
+                    (0..count).map(|index| {
+                        let offset = bytes * u64::from(index);
+                        nixe_nvn::native_image::Image {
+                            address: nixe_memory::GuestVirtualAddress::new(
+                                backing.cpu.get() + offset,
+                            ),
+                            backing: ranges.clone(),
+                            offset,
+                            bytes,
+                            width,
+                            height,
+                            pitch,
+                        }
+                    }),
+                );
+            }
             state.native_images.next_image = last;
-            state
-                .chat
-                .as_mut()
-                .unwrap()
-                .image_pools
-                .insert(first, count);
+            state.chat.as_mut().unwrap().image_pools.insert(
+                first,
+                ChatPool {
+                    count,
+                    backing,
+                    width,
+                    height,
+                    pitch,
+                    bytes,
+                    mappings: Default::default(),
+                },
+            );
             output.extend_from_slice(&first.to_le_bytes());
         }
     }

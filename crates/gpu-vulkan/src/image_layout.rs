@@ -47,11 +47,13 @@ pub(crate) fn plane_layout(
             ImageStorage::Pitch { row_pitch },
         ),
         ImageMemoryLayout::BlockLinear(blocks) | ImageMemoryLayout::BlockLinearAmpere(blocks) => {
-            if blocks.block_width_log2 != 0
+            if blocks.row_alignment_log2 > 5
                 || blocks.block_depth_log2 > 5
                 || blocks.block_height_log2 > 5
             {
-                return Err(MemoryError::Invalid("unsupported GOB width/depth/height"));
+                return Err(MemoryError::Invalid(
+                    "unsupported GOB alignment/height/depth",
+                ));
             }
             (
                 u64::from(layer)
@@ -59,11 +61,13 @@ pub(crate) fn plane_layout(
                     .ok_or(MemoryError::Invalid("image layer offset overflows"))?,
                 if matches!(layout, ImageMemoryLayout::BlockLinearAmpere(_)) {
                     ImageStorage::BlockLinearAmpere {
+                        row_alignment_log2: blocks.row_alignment_log2,
                         block_height_log2: blocks.block_height_log2,
                         block_depth_log2: blocks.block_depth_log2,
                     }
                 } else {
                     ImageStorage::BlockLinear {
+                        row_alignment_log2: blocks.row_alignment_log2,
                         block_height_log2: blocks.block_height_log2,
                         block_depth_log2: blocks.block_depth_log2,
                     }
@@ -111,7 +115,7 @@ mod tests {
         let (allocation, source) = memory(size);
         let machine = allocation.machine().clone();
         let layout = ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-            block_width_log2: 0,
+            row_alignment_log2: 0,
             block_height_log2: 4,
             block_depth_log2: 0,
             layer_stride: size,

@@ -53,7 +53,7 @@ pub(in crate::ipc_wire) async fn dispatch_gsv(
         1211 | 1212 | 1291 => chat::images(session, request, hipc),
         901..=903 | 906 | 1001..=1003 => video::context(process, session, request, hipc),
         911 | 912 | 961 | 991 => video::images(session, request, hipc),
-        111 | 112 | 114 | 314 | 315 | 423 | 429 | 430 | 434 | 435 | 1510 => {
+        111 | 112 | 114 | 314 | 315 | 423 | 426..=430 | 434 | 435 | 1510 => {
             image::dispatch(session, request, hipc)
         }
         1 | 4 => {

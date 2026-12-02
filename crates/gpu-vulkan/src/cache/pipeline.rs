@@ -435,6 +435,11 @@ impl Compiler {
                     || !state.vertex_bindings.is_empty()
                     || self.dynamic.contains(&vk::DynamicState::VERTEX_INPUT_EXT)
             })
+            .chain(
+                state
+                    .shading_rate_image
+                    .then_some(vk::DynamicState::VIEWPORT_SHADING_RATE_PALETTE_NV),
+            )
             .collect()
     }
     fn normalize(&self, s: GraphicsState) -> GraphicsState {

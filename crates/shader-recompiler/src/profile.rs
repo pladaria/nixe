@@ -250,6 +250,10 @@ pub struct TransformFeedbackVarying {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeInfo {
+    pub primitive_shading_rate_palette: bool,
+    pub fragment_shading_rate_image: bool,
+    pub shading_rate_table_input: Option<u32>,
+    pub shading_rate_table_output: Option<u32>,
     pub instance_offset: bool,
     pub generic_input_types: [AttributeType; 32],
     pub previous_stage_stores: VaryingState,
@@ -276,6 +280,10 @@ pub struct RuntimeInfo {
 impl Default for RuntimeInfo {
     fn default() -> Self {
         Self {
+            primitive_shading_rate_palette: false,
+            fragment_shading_rate_image: false,
+            shading_rate_table_input: None,
+            shading_rate_table_output: None,
             instance_offset: false,
             generic_input_types: [AttributeType::Float; 32],
             previous_stage_stores: VaryingState::default(),

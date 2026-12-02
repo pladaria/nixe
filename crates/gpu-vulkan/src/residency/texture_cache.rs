@@ -60,7 +60,7 @@ impl CachedImage {
                 };
                 let size = info.description.mip_extent(level as u8).unwrap();
                 let gob_shift = block.block_height_log2 + 9;
-                let slice_size = ((u64::from(size.width.div_ceil(bw)) * bytes).div_ceil(64)
+                let slice_size = (block.gobs_per_row(u64::from(size.width.div_ceil(bw)) * bytes)
                     * u64::from(size.height.div_ceil(bh)).div_ceil(8 << block.block_height_log2))
                     << gob_shift;
                 let z_mask = (1u64 << block.block_depth_log2) - 1;
@@ -115,6 +115,7 @@ impl CachedImage {
                 ImageStorage::BlockLinear {
                     block_height_log2,
                     block_depth_log2,
+                    ..
                 },
             )
             | (
@@ -122,6 +123,7 @@ impl CachedImage {
                 ImageStorage::BlockLinearAmpere {
                     block_height_log2,
                     block_depth_log2,
+                    ..
                 },
             ) if block.block_height_log2 == block_height_log2
                 && block.block_depth_log2 == block_depth_log2 =>
@@ -138,8 +140,9 @@ impl CachedImage {
         let [block_width, block_height] = info.description.format().block_extent();
         // IsSubCopy's BPP-relaxed comparison uses GOB-aligned byte widths and
         // eight-row heights; DMA's image operand has one byte per element.
-        if (u64::from(size.width.div_ceil(block_width)) * u64::from(samples[0]) * bpp).div_ceil(64)
-            != u64::from(layout.columns).div_ceil(64)
+        if block
+            .gobs_per_row(u64::from(size.width.div_ceil(block_width)) * u64::from(samples[0]) * bpp)
+            != layout.gobs_per_row()
             || (u64::from(size.height.div_ceil(block_height)) * u64::from(samples[1])).div_ceil(8)
                 != u64::from(layout.rows).div_ceil(8)
         {
@@ -622,11 +625,35 @@ impl Residency<'_> {
         } else {
             nixe_memory::PhysicalMapping::sparse(self.runtime.memory.identity(), info.size, &parts)?
         };
+        let address_space = space.image_space_id();
         let mut info = info.clone();
+        // The native SDK can view a partially mapped GPU range through a
+        // descriptor without the sparse bit. Use the actual backing to avoid
+        // allocating or converting its unmapped ASTC tiles.
+        if address_space != crate::native::NVN_IMAGE_SPACE_ID
+            && matches!(info.layout, ImageMemoryLayout::BlockLinearAmpere(_))
+            && info.description.format().block_extent() != [1, 1]
+            && info.size >= 64 << 20
+        {
+            let mapped: u64 = mapping.spans().iter().map(|span| span.bytes).sum();
+            info.sparse |= mapped < info.size;
+            if info.size >= 512 << 20 {
+                log::debug!(
+                    "Ampere texture at {:#x}: {:?}, {} layers, {} mips, {} of {} MiB mapped, sparse={}",
+                    info.address,
+                    info.description.extent(),
+                    info.description.array_layers(),
+                    info.description.mip_levels(),
+                    mapped >> 20,
+                    info.size >> 20,
+                    info.sparse,
+                );
+            }
+        }
         // Native terrain masks can reserve hundreds of MiB of virtual
         // image storage while mapping only a small part of it.
         // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_texture_cache.cpp#L333-L342
-        if space.image_space_id() != crate::native::NVN_IMAGE_SPACE_ID
+        if address_space != crate::native::NVN_IMAGE_SPACE_ID
             && super::sparse_image::sparse_color_candidate(&info)
         {
             let mapped: u64 = mapping.spans().iter().map(|span| span.bytes).sum();
@@ -652,21 +679,18 @@ impl Residency<'_> {
                     "GPU-only image address overflows",
                 ))?
         };
+        let multisampled = info.description.samples() != nixe_gpu::SampleCount::One;
+        let uncompressed = info.description.format().block_extent() == [1, 1];
+        let sample_grid = info.sample_grid;
         let registration = Some(ImageRegistration {
             cpu_address,
-            info: info.clone(),
-            address_space: space.image_space_id(),
+            info,
+            address_space,
             maps: maps.iter().collect(),
         });
-        if info.description.samples() != nixe_gpu::SampleCount::One {
-            self.multisample_image_for(
-                geometry,
-                description,
-                planes,
-                info.sample_grid,
-                registration,
-            )
-        } else if info.description.format().block_extent() == [1, 1] {
+        if multisampled {
+            self.multisample_image_for(geometry, description, planes, sample_grid, registration)
+        } else if uncompressed {
             self.image_for(geometry, description, planes, registration)
         } else {
             self.sampled_image_for(geometry, description, planes, registration)

@@ -94,6 +94,7 @@ impl NativeExecution<'_> {
                     metadata,
                     constants,
                     linked,
+                    None,
                 )?;
                 cache
                     .compute
@@ -142,6 +143,7 @@ impl NativeExecution<'_> {
                 configuration.settings.resolution_info = self.residency.resolution();
                 let mut reader = shader::EnvironmentReader {
                     metadata: program.metadata.clone(),
+                    mesh: None,
                     code: std::borrow::Cow::Borrowed(&program.instructions),
                     base: launch.program,
                     registers,

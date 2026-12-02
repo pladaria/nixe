@@ -63,6 +63,11 @@ fn emit_passthrough(
             let value = e.get_attribute(attribute)?;
             e.set_attribute(Attribute::Layer, value, Value::U32(0))?;
         }
+        if mask.get(Attribute::ShadingRateTableIndex) {
+            let attribute = Attribute::ShadingRateTableIndex;
+            let value = e.get_attribute_at_vertex(attribute, Value::U32(vertex))?;
+            e.set_attribute(attribute, value, Value::U32(0))?;
+        }
         e.emit(O::EmitVertex, &[Value::U32(0)], 0)?;
     }
     e.emit(O::EndPrimitive, &[Value::U32(0)], 0)?;
@@ -201,6 +206,8 @@ pub fn configure_stage(
                     for index in 0..256 {
                         if !(Attribute::PositionX.index()..=Attribute::Generic31W.index())
                             .contains(&index)
+                            && !(m.isa == crate::environment::ShaderIsa::Ampere
+                                && index == Attribute::ShadingRateTableIndex.index())
                         {
                             p.info
                                 .passthrough

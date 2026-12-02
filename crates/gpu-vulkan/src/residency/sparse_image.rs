@@ -97,7 +97,7 @@ fn tile_is_mapped(
     // Each block row is made of consecutive GOB columns. Skip discontiguous
     // columns between the rows of a host tile, particularly for decoded ASTC.
     let packed = u64::from(image.packed_bytes);
-    let columns = (u64::from(image.columns) * packed).div_ceil(64);
+    let columns = image.gobs_per_row();
     let rows_per_block = 8_u64 << log_height;
     let bytes_per_column = 512_u64 << log_height;
     let x = u64::from(rect.x) * packed / 64;
@@ -214,10 +214,12 @@ impl Residency<'_> {
             let (ImageStorage::BlockLinear {
                 block_height_log2,
                 block_depth_log2: 0,
+                ..
             }
             | ImageStorage::BlockLinearAmpere {
                 block_height_log2,
                 block_depth_log2: 0,
+                ..
             }) = image.storage
             else {
                 return Err(VulkanError::InvalidResource(
@@ -527,6 +529,7 @@ mod tests {
             aspect_offset: 0,
             aspect_bytes: 16,
             storage: ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 0,
                 block_height_log2: 0,
                 block_depth_log2: 0,
             },

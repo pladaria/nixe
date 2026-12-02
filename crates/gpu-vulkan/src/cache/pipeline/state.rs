@@ -88,6 +88,7 @@ pub struct GraphicsState {
     pub logic_enabled: bool,
     pub logic_op: vk::LogicOp,
     pub viewport_count: u32,
+    pub shading_rate_image: bool,
     pub provoking: vk::ProvokingVertexModeEXT,
     pub line_mode: vk::LineRasterizationModeEXT,
 }
@@ -123,6 +124,7 @@ impl GraphicsState {
             logic_enabled: false,
             logic_op: vk::LogicOp::COPY,
             viewport_count: 1,
+            shading_rate_image: false,
             provoking: vk::ProvokingVertexModeEXT::FIRST_VERTEX,
             line_mode: vk::LineRasterizationModeEXT::DEFAULT,
         }

@@ -475,12 +475,6 @@ impl Visitor<'_> {
                 let reg = Reg(i.bits(if store { 32 } else { 16 }, 8) as u8);
                 let vertex = self.reg(i.bits(if store { 64 } else { 32 }, 8))?;
                 for component in 0..count {
-                    if store && address + component * 4 == 0x5c {
-                        // @SIMPLIFICATION Rasterize at 1x1. The guest VPRS table
-                        // index changes shading frequency, and 1x1 preserves coverage.
-                        // https://github.com/scarletnx/ScarletNX/blob/6930e50f7902c879886860c9aa7bda49857ec23b/src/nx/gpu/shader/sm86_translate.c#L1038-L1043
-                        continue;
-                    }
                     let attribute = Attribute::from_index((address / 4 + component) as u16)
                         .ok_or_else(|| unsupported("Unknown native attribute"))?;
                     let reg = reg.offset(component as i32)?;

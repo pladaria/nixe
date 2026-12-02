@@ -43,22 +43,31 @@ pub struct GraphicsParameters {
 }
 impl GraphicsParameters {
     pub fn new(state: GraphicsState, extent: vk::Extent2D) -> Self {
+        let count = state.viewport_count as usize;
         Self {
             vertex_input: crate::native::VertexInput::host(&state),
             blending: crate::native::Blending::host(&state),
             state,
-            viewports: Box::new([vk::Viewport {
-                x: 0.,
-                y: 0.,
-                width: extent.width as f32,
-                height: extent.height as f32,
-                min_depth: 0.,
-                max_depth: 1.,
-            }]),
-            scissors: Box::new([vk::Rect2D {
-                offset: Default::default(),
-                extent,
-            }]),
+            viewports: vec![
+                vk::Viewport {
+                    x: 0.,
+                    y: 0.,
+                    width: extent.width as f32,
+                    height: extent.height as f32,
+                    min_depth: 0.,
+                    max_depth: 1.,
+                };
+                count
+            ]
+            .into_boxed_slice(),
+            scissors: vec![
+                vk::Rect2D {
+                    offset: Default::default(),
+                    extent,
+                };
+                count
+            ]
+            .into_boxed_slice(),
             line_width: 1.,
             depth_bias: [0.; 3],
             blend_constants: [0.; 4],

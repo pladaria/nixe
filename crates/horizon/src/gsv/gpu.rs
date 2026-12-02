@@ -76,12 +76,14 @@ impl std::fmt::Debug for NativeRegion {
 #[derive(Clone)]
 pub(crate) enum Backing {
     Cpu(Arc<GpuMemoryLease>),
+    Image(Arc<super::image::Backing>),
     Native(nixe_memory::Allocation),
 }
 impl std::fmt::Debug for Backing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cpu(source) => f.debug_tuple("Cpu").field(source).finish(),
+            Self::Image(source) => f.debug_tuple("Image").field(&source.cpu).finish(),
             Self::Native(source) => f.debug_tuple("Native").field(&source.identity()).finish(),
         }
     }
@@ -94,6 +96,7 @@ impl Backing {
     ) -> Result<Vec<nixe_memory::AllocationRange>, MemoryError> {
         match self {
             Self::Cpu(source) => source.ranges().capture(offset, bytes),
+            Self::Image(source) => source.ranges.capture(offset, bytes),
             Self::Native(source) => Ok(vec![nixe_memory::AllocationRange::new(
                 source.pin_range(offset, bytes)?,
                 offset,
@@ -179,6 +182,39 @@ impl GpuAddressSpace {
             kind,
         )
     }
+
+    pub(crate) fn map_native_image(
+        &mut self,
+        source: Arc<super::image::Backing>,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<u64, MemoryError> {
+        // GSV chooses a VA for this imported pool. Start below the syncpoint
+        // page and stay clear of both mappings and reserved native regions.
+        let mut end = VA_END - PAGE_SIZE;
+        loop {
+            let address = end
+                .checked_sub(bytes)
+                .filter(|&address| address >= VA_START)
+                .ok_or(MemoryError::Invalid("no GPU range for native image"))?;
+            let mapping = self
+                .mappings
+                .range(..end)
+                .next_back()
+                .and_then(|(&start, mapping)| (mapping.end > address).then_some(start));
+            let region = self
+                .regions
+                .range(..end)
+                .next_back()
+                .and_then(|(&start, region)| (region.end > address).then_some(start));
+            if let Some(overlap) = mapping.into_iter().chain(region).min() {
+                end = overlap;
+            } else {
+                self.map_backing(address, bytes, None, Backing::Image(source), offset, 0)?;
+                return Ok(address);
+            }
+        }
+    }
     fn map_backing(
         &mut self,
         address: u64,
@@ -212,6 +248,10 @@ impl GpuAddressSpace {
             Backing::Cpu(source) => Some((
                 self.process,
                 nixe_memory::GuestVirtualAddress::new(source.cpu_address().get() + offset),
+            )),
+            Backing::Image(source) => Some((
+                self.process,
+                nixe_memory::GuestVirtualAddress::new(source.cpu.get() + offset),
             )),
             Backing::Native(_) => None,
         };
@@ -851,6 +891,51 @@ mod tests {
     use super::*;
     use nixe_gpu::native::ImageAddressSpace;
     use nixe_gpu_ampere::RenderMemory;
+
+    #[test]
+    fn native_image_maps_the_requested_backing_and_avoids_reserved_gpu_ranges() {
+        let machine = nixe_memory::Machine::new(4 << 20).unwrap();
+        let account = machine.account(1 << 20).unwrap();
+        let backing = account.allocate(2 * PAGE_SIZE).unwrap();
+        let ranges = CapturedMemory::new(vec![
+            nixe_memory::AllocationRange::new(
+                backing.pin_range(0, 2 * PAGE_SIZE).unwrap(),
+                0,
+                2 * PAGE_SIZE,
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        let backing = Arc::new(super::super::image::Backing {
+            cpu: nixe_memory::GuestVirtualAddress::new(0x1000),
+            ranges,
+            gpu: None,
+        });
+        let device = DeviceMemory::new(machine, 32);
+        let mut space = GpuAddressSpace::new(DeviceHeapMemory::new(device), AddressSpaceId::new(1));
+        let reserved = VA_END - 2 * PAGE_SIZE;
+        space
+            .create_region(reserved, PAGE_SIZE, account.clone())
+            .unwrap();
+        let address = space
+            .map_native_image(backing.clone(), PAGE_SIZE, PAGE_SIZE)
+            .unwrap();
+        assert_eq!(address, reserved - PAGE_SIZE);
+        assert_eq!(
+            space.map_native_image(backing, 0, PAGE_SIZE).unwrap(),
+            address - PAGE_SIZE
+        );
+        assert_eq!(space.mappings[&address].offset, PAGE_SIZE);
+        assert!(space.image_device_address(address).unwrap().is_some());
+        space.unmap(address, PAGE_SIZE).unwrap();
+        assert_eq!(space.image_device_address(address).unwrap(), None);
+        assert!(
+            space
+                .image_device_address(address - PAGE_SIZE)
+                .unwrap()
+                .is_some()
+        );
+    }
 
     #[test]
     fn constant_word_crossing_a_remapped_page_reads_both_live_halves() {

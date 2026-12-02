@@ -42,6 +42,28 @@ pub(crate) struct Pool {
     pub backing: Arc<Backing>,
 }
 
+/// A local GameChat pool has process backing even when no camera is connected.
+/// Each imported view retains its GPU address space until the SDK unmaps it.
+#[derive(Debug)]
+pub(crate) struct ChatPool {
+    pub count: u32,
+    pub backing: Arc<Backing>,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bytes: u64,
+    pub mappings: BTreeMap<(u32, u32, u64), Arc<RwLock<super::gpu::GpuAddressSpace>>>,
+}
+
+impl ChatPool {
+    pub fn unmap_all(&mut self) -> Result<(), nixe_memory::MemoryError> {
+        for ((_, _, address), space) in std::mem::take(&mut self.mappings) {
+            space.write().unwrap().unmap(address, self.bytes)?;
+        }
+        Ok(())
+    }
+}
+
 /// @SPECULATIVE: the preference words and alignment policy follow the SDK
 /// observations recorded in the reference; the complete ABI is not published.
 /// https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/core/hle/service/nx2_image_layout.h
@@ -139,7 +161,7 @@ impl Pool {
                     row_pitch: p[5] * 64,
                     layout: nixe_gpu::ImageMemoryLayout::BlockLinearAmpere(
                         nixe_gpu::BlockLinearLayout {
-                            block_width_log2: 0,
+                            row_alignment_log2: 0,
                             block_height_log2: (p[4] - 3) as u8,
                             block_depth_log2: 0,
                             layer_stride: size,

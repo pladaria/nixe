@@ -10,7 +10,7 @@ use crate::*;
 use format::decode_sampled_texture_format;
 pub use format::sampled_aspect;
 pub use sampler::decode_sampler;
-pub use texture::{sampled_image_info, texture_address};
+pub use texture::{SampledImageInfo, sampled_image_info, texture_address};
 /// Shader-visible dimensionality required from a sampled image.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum TextureDimension {

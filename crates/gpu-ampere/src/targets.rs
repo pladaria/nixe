@@ -166,7 +166,7 @@ pub fn target(r: &Registers, slot: usize) -> Result<Option<ImageInfo>> {
         }
     } else {
         ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-            block_width_log2: 0,
+            row_alignment_log2: 0,
             block_height_log2: bh,
             block_depth_log2: bd,
             layer_stride: stride,

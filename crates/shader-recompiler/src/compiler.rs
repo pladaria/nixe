@@ -333,13 +333,65 @@ impl Compiler {
             }
         }
         let mut runtimes = Vec::with_capacity(programs.len());
+        let last_raster_stage = programs.iter().rposition(|p| {
+            matches!(
+                p.stage,
+                Stage::VertexB | Stage::TessellationEval | Stage::Geometry | Stage::Mesh
+            )
+        });
+        let geometry_rate_link = if state.primitive_shading_rate_palette {
+            last_raster_stage
+                .filter(|&i| {
+                    programs[i].stage == Stage::Geometry
+                        && i != 0
+                        && programs[i]
+                            .info
+                            .loads
+                            .get(crate::ir::Attribute::ShadingRateTableIndex)
+                        && programs[i - 1]
+                            .info
+                            .stores
+                            .get(crate::ir::Attribute::ShadingRateTableIndex)
+                })
+                .map(|i| {
+                    // Carry a producer's palette selector through a lowered
+                    // geometry pass using a free integer varying.
+                    let slot = (0..32)
+                        .rev()
+                        .find(|&slot| {
+                            !programs[i].info.loads.generic(slot)
+                                && !programs[i - 1].info.stores.generic(slot)
+                        })
+                        .ok_or_else(|| {
+                            CompileError::new(
+                                FailureCategory::Unsupported,
+                                "No varying slot for the Ampere shading rate table index",
+                            )
+                        })?;
+                    Ok::<_, CompileError>((i, slot as u32))
+                })
+                .transpose()?
+        } else {
+            None
+        };
         for i in 0..programs.len() {
-            let runtime = passes::make_runtime_info(
+            let mut runtime = passes::make_runtime_info(
                 &programs[i],
                 i.checked_sub(1).map(|j| &programs[j]),
                 has_guest_geometry,
                 state,
             );
+            runtime.primitive_shading_rate_palette =
+                state.primitive_shading_rate_palette && last_raster_stage == Some(i);
+            runtime.fragment_shading_rate_image =
+                state.fragment_shading_rate_image && programs[i].stage == Stage::Fragment;
+            if let Some((consumer, location)) = geometry_rate_link {
+                if i == consumer {
+                    runtime.shading_rate_table_input = Some(location);
+                } else if i + 1 == consumer {
+                    runtime.shading_rate_table_output = Some(location);
+                }
+            }
             passes::convert_legacy_to_generic(&mut self.ir, &mut programs[i], &runtime)?;
             runtimes.push(runtime);
         }

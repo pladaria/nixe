@@ -8,7 +8,7 @@ const STATE: u64 = 3;
 const RECONCILE: u64 = 4;
 const MACRO: u64 = 7;
 const MAX_STATE_WRITES: usize = 128;
-// Tag: 3 bits; count: 8 bits; dirty domains: 46 bits. A single header
+// Tag: 3 bits; count: 8 bits; dirty domains: 47 bits. A single header
 // keeps even one-write blocks compact without a separate scalar path.
 const STATE_DIRTY_SHIFT: u32 = 11;
 const _: () = {

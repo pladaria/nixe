@@ -187,6 +187,9 @@ pub(crate) const fn describe(class: Class, m: u32) -> Option<(&'static str, bool
             // and executes cache invalidation followed by device ordering.
             // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/engines/maxwell_3d.h
             0xf74 => return Some(("INVALIDATE_TEXTURE_DATA_CACHE", false)),
+            // @SPECULATIVE: observed native tiled-cache ordering operation.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_3d.h#L2774
+            0xf7c => return Some(("TILED_CACHE_BARRIER", false)),
             0x240..=0x250 => "SET_ROOT_TABLE_VISIBILITY",
             0x380..=0x3f0 if (m - 0x380) % 32 <= 16 => "SET_STREAM_OUT_BUFFER",
             0x400..=0x4fc => "SET_POSITION_W_SCALED_OFFSET",
@@ -201,9 +204,16 @@ pub(crate) const fn describe(class: Class, m: u32) -> Option<(&'static str, bool
             0xe00..=0xef8 if (m - 0xe00) % 16 <= 8 => "SET_SCISSOR",
             0x1030..=0x106c => "SET_TIR_MODULATION_COEFFICIENT_TABLE",
             0x1120..=0x112c => "SET_DA_OUTPUT_ATTRIBUTE_SKIP_MASK",
+            // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc597.h#L1793-L1822
+            0x114c => "SET_MESH_CONTROL",
+            0x1150 => "SET_MESH_SHADER_A",
+            0x1154 => "SET_MESH_SHADER_B",
+            0x1158 => "SET_MESH_INIT_SHADER",
             0x1160..=0x11dc => "SET_VERTEX_ATTRIBUTE",
             0x11e0..=0x11ec => "SET_ANTI_ALIAS_SAMPLE_POSITIONS",
             0x1240..=0x125c => "SET_POST_VTG_SHADER_ATTRIBUTE_SKIP_MASK",
+            // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc797.h#L2486-L2519
+            0x12a8..=0x12c4 => "SET_SHADING_RATE_INDEX_SURFACE",
             0x1360..=0x137c => "SET_BLEND",
             0x1480..=0x14fc => "SET_ITERATED_BLEND_CONSTANT",
             0x1670..=0x168c => "SET_LINE_SMOOTH_EDGE_TABLE",
@@ -216,7 +226,9 @@ pub(crate) const fn describe(class: Class, m: u32) -> Option<(&'static str, bool
             0x1e00..=0x1ef8 if (m - 0x1e00) % 32 <= 24 => "SET_BLEND_PER_TARGET",
             0x2000..=0x2160 if (m - 0x2000) % 64 <= 32 => "SET_PIPELINE_SHADER",
             0x2390..=0x23cc => return Some(("LOAD_CONSTANT_BUFFER", false)),
-            0x2800..=0x2bfc => "SET_STREAM_OUT_LAYOUT_SELECT",
+            // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc797.h#L4541-L4759
+            0x2a00..=0x2afc => "SET_VARIABLE_PIXEL_RATE_SHADING",
+            0x2800..=0x29fc | 0x2b00..=0x2bfc => "SET_STREAM_OUT_LAYOUT_SELECT",
             0x2410..=0x2490 if (m - 0x2410).is_multiple_of(32) => {
                 return Some(("BIND_GROUP_CONSTANT_BUFFER", false));
             }
@@ -225,15 +237,8 @@ pub(crate) const fn describe(class: Class, m: u32) -> Option<(&'static str, bool
             // Preserve their values; graphics consumption must interpret them
             // before native drawing can be supported (not silently discard).
             // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/engines/maxwell_3d.h
-            0x230
-            | 0x2cc
-            | 0xf80
-            | 0xf60..=0xf70
-            | 0x1108
-            | 0x1148
-            | 0x114c
-            | 0x12a8..=0x12bc
-            | 0x15b4 => "GA10F_INITIAL_STATE",
+            0x2cc => "SET_VARIABLE_PIXEL_RATE_SHADING_TABLE_SELECT",
+            0x230 | 0xf80 | 0xf60..=0xf70 | 0x1108 | 0x1148 | 0x15b4 => "GA10F_INITIAL_STATE",
             0x2610..=0x2700 if m.is_multiple_of(16) => "GA10F_INITIAL_STATE",
             0x3400..=0x37fc => "SET_MME_SHADOW_SCRATCH",
             _ => return None,
@@ -256,7 +261,7 @@ pub(crate) const fn describe(class: Class, m: u32) -> Option<(&'static str, bool
 pub(crate) const fn fixed_graphics_method(method: u32) -> bool {
     matches!(method,
         0x37c | 0xd7c | 0xdac | 0xdb0 | 0xdc0..=0xdc8 | 0xf90 | 0xfbc..=0xfc8
-        | 0x1148 | 0x12cc | 0x12e4 | 0x12e8 | 0x12ec | 0x130c
+        | 0x1148 | 0x12cc | 0x12e4 | 0x12e8 | 0x12ec | 0x130c..=0x1314
         | 0x133c..=0x1390 | 0x13ac | 0x1518 | 0x1538 | 0x153c | 0x1594..=0x15a4
         | 0x15d0 | 0x1644 | 0x1684 | 0x1918..=0x1920 | 0x193c | 0x194c
         | 0x197c | 0x19bc | 0x19c4 | 0x1a00..=0x1a1c | 0x1e00..=0x1ef8)

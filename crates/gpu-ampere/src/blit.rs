@@ -61,6 +61,7 @@ fn copy_surface(
     let storage = match info.layout {
         ImageMemoryLayout::PitchLinear { row_pitch, .. } => ImageStorage::Pitch { row_pitch },
         ImageMemoryLayout::BlockLinearAmpere(block) => ImageStorage::BlockLinearAmpere {
+            row_alignment_log2: block.row_alignment_log2,
             block_height_log2: block.block_height_log2,
             block_depth_log2: block.block_depth_log2,
         },
@@ -252,7 +253,7 @@ fn surface(r: &Registers, base: u32) -> Result<ImageInfo> {
                 .ok_or("2D surface storage overflow")?;
             (
                 ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-                    block_width_log2: 0,
+                    row_alignment_log2: 0,
                     block_height_log2: height_log2,
                     block_depth_log2: depth_log2,
                     layer_stride: size,

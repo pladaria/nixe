@@ -88,6 +88,11 @@ impl ProgramHeader {
     pub fn vtg_output_system_b(&self) -> SystemValuesB {
         SystemValuesB(self.byte(53))
     }
+    /// Ampere a[0x5c] in the output system value mask.
+    /// https://docs.mesa3d.org/drivers/nvk/isbe_layout.html
+    pub fn vtg_output_shading_rate_table(&self) -> bool {
+        self.byte(52) & 0x80 != 0
+    }
     pub fn vtg_input_system_c(&self) -> SystemValuesC {
         SystemValuesC(u16::from_le_bytes([self.byte(42), self.byte(43)]))
     }

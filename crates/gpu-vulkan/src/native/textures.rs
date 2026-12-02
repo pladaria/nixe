@@ -181,7 +181,10 @@ impl NativeExecution<'_> {
         {
             return self.prepare_shader_texture_view(view);
         }
-        let mut info = self
+        let nixe_gpu::nvidia::SampledImageInfo {
+            image: mut info,
+            view_mips,
+        } = self
             .residency
             .texture_cache
             .bindings
@@ -199,10 +202,23 @@ impl NativeExecution<'_> {
             info.description = self.depth_comparison_description(info.description)?;
         }
         let (image, base) = self.find_or_insert_image(&info, space)?;
+        let mut description = info.description;
+        if view_mips != (0..description.mip_levels()) {
+            description = nixe_gpu::ImageDescription::new(
+                description.dimension(),
+                description.mip_extent(view_mips.start).unwrap(),
+                description.format(),
+                description.kind(),
+                view_mips.end - view_mips.start,
+                description.array_layers(),
+                description.samples(),
+            )
+            .map_err(failed)?;
+        }
         // A packed TIC selects depth or stencil through a format-specific
         // component. Vulkan exposes the selected aspect in R.
         let format = info.description.format();
-        let aspect = nixe_gpu::nvidia::sampled_aspect(format, info.swizzle)
+        let aspect = nixe_gpu::nvidia::sampled_aspect(format, info.swizzle, info.packing)
             .map_err(VulkanError::InvalidResource)?;
         let mut components = info.swizzle;
         if matches!(
@@ -218,10 +234,10 @@ impl NativeExecution<'_> {
         }
         let view = self.sampled_view(
             image,
-            info.description,
+            description,
             components,
             aspect,
-            base,
+            [base[0] + u32::from(view_mips.start), base[1]],
             view_kind & 1 != 0,
         )?;
         self.residency

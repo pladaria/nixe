@@ -117,7 +117,7 @@ resolution_scale = 1.0
 mme_jit = true
 # Execute intercepted NVN calls in Rust. An unsupported invocation stops the game.
 # Defaults to false and works independently of diagnostics.count_nvn_calls.
-nvn_hle = true
+nvn_hle = false
 # Per-title shader environments and Vulkan driver caches, relative to this file.
 cache_directory = "./storage/cache/gpu"
 

@@ -1845,7 +1845,7 @@ fn presentable_image_request(
         }
     } else {
         ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-            block_width_log2: 0,
+            row_alignment_log2: 0,
             block_height_log2: u8::try_from(plane.block_height_log2)
                 .expect("validated block height fits u8"),
             block_depth_log2: 0,

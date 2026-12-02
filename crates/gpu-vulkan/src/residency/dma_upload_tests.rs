@@ -158,7 +158,7 @@ fn nvn_remap_patches_a_dense_image_without_replacing_its_view() -> Result<(), Vu
     let _first = map(0, 0x51)?;
     let _third = map(2, 0xa2)?;
     let layout = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-        block_width_log2: 0,
+        row_alignment_log2: 0,
         block_height_log2: 0,
         block_depth_log2: 0,
         layer_stride: 16 << 20,
@@ -254,7 +254,7 @@ fn encoded_copy_patches_a_partial_gpu_owned_bc6h_image() -> Result<(), VulkanErr
     let machine = Machine::new(16 << 20)?;
     let memory = DeviceMemory::new(machine.clone(), 32);
     let layout = ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-        block_width_log2: 0,
+        row_alignment_log2: 0,
         block_height_log2: 0,
         block_depth_log2: 0,
         layer_stride: 4096,
@@ -460,7 +460,7 @@ fn nvn_fence_stages_repeated_reads_without_publishing_stale_texels() -> Result<(
     )?;
     let mut r = cache.access();
     let block_layout = BlockLinearLayout {
-        block_width_log2: 0,
+        row_alignment_log2: 0,
         block_height_log2: 0,
         block_depth_log2: 0,
         layer_stride: 4096,
@@ -565,7 +565,7 @@ fn registering_an_array_preserves_live_layer_aliases() -> Result<(), VulkanError
     )?;
     let mut r = cache.access();
     let layout = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-        block_width_log2: 0,
+        row_alignment_log2: 0,
         block_height_log2: 0,
         block_depth_log2: 0,
         layer_stride: 4096,
@@ -633,7 +633,7 @@ fn storage_write_restores_the_guest_grid_for_aliased_targets() -> Result<(), Vul
     let mut r = cache.access();
     r.change_resolution(crate::ResolutionScaling::new(2, 0))?;
     let layout = ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-        block_width_log2: 0,
+        row_alignment_log2: 0,
         block_height_log2: 0,
         block_depth_log2: 0,
         layer_stride: bytes,
@@ -815,7 +815,7 @@ fn check_alias(format: ImageFormat) -> Result<(), VulkanError> {
     )?;
     let mut r = cache.access();
     let tiled = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-        block_width_log2: 0,
+        row_alignment_log2: 0,
         block_height_log2: 0,
         block_depth_log2: 0,
         layer_stride: 4096,
@@ -877,6 +877,7 @@ fn check_alias(format: ImageFormat) -> Result<(), VulkanError> {
     };
     let dst_layout = ImageFootprint {
         storage: ImageStorage::BlockLinearAmpere {
+            row_alignment_log2: 0,
             block_height_log2: 0,
             block_depth_log2: 0,
         },
@@ -1145,7 +1146,7 @@ fn sparse_eviction_publishes_only_written_resident_tiles() -> Result<(), VulkanE
     }
     let layout = |layer_stride| {
         ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-            block_width_log2: 0,
+            row_alignment_log2: 0,
             block_height_log2: 0,
             block_depth_log2: 0,
             layer_stride,
@@ -1480,7 +1481,7 @@ fn remapped_native_compressed_snapshots_retire_with_pending_reads() -> Result<()
     };
     let _first = map(0)?;
     let layout = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-        block_width_log2: 0,
+        row_alignment_log2: 0,
         block_height_log2: 0,
         block_depth_log2: 0,
         layer_stride: size,

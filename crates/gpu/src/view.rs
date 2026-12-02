@@ -123,10 +123,19 @@ impl Swizzle {
 /// numbers or host API tiling constants.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct BlockLinearLayout {
-    pub block_width_log2: u8,
+    /// Log2 of the number of GOBs in the alignment of each row.
+    pub row_alignment_log2: u8,
     pub block_height_log2: u8,
     pub block_depth_log2: u8,
     pub layer_stride: u64,
+}
+
+impl BlockLinearLayout {
+    pub fn gobs_per_row(self, row_bytes: u64) -> u64 {
+        row_bytes
+            .div_ceil(64)
+            .next_multiple_of(1 << self.row_alignment_log2)
+    }
 }
 
 /// Storage kind selected by an image memory layout.
@@ -362,7 +371,7 @@ fn validate_layout(
             }
         }
         ImageMemoryLayout::BlockLinear(blocks) | ImageMemoryLayout::BlockLinearAmpere(blocks) => {
-            if blocks.block_width_log2 > 7
+            if blocks.row_alignment_log2 > 7
                 || blocks.block_height_log2 > 7
                 || blocks.block_depth_log2 > 7
                 || blocks.layer_stride < minimum_compact_layer_size
@@ -544,7 +553,7 @@ mod tests {
                 layer_count: 1,
             },
             ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-                block_width_log2: 0,
+                row_alignment_log2: 0,
                 block_height_log2: 4,
                 block_depth_log2: 0,
                 layer_stride: 0x1000,
@@ -746,7 +755,7 @@ mod tests {
                 vec![(
                     range,
                     ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-                        block_width_log2: 0,
+                        row_alignment_log2: 0,
                         block_height_log2: 0,
                         block_depth_log2: 0,
                         layer_stride: 0x2000

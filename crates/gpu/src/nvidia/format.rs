@@ -1,4 +1,7 @@
-use crate::{ComponentSwizzle, ImageFormat, Swizzle, native::GuestImageAspect};
+use crate::{
+    ComponentSwizzle, ImageFormat, Swizzle,
+    native::{GuestImageAspect, ImagePacking},
+};
 /// Decodes verified Maxwell TIC format/component/swizzle tuples into their
 /// neutral storage and sampling semantics. Numeric component and swizzle values are
 /// defined by deko3d's pinned public Maxwell tables:
@@ -83,7 +86,8 @@ pub(super) fn decode_sampled_texture_format(
         (0x15, [2, 2, 2, 2], _, false) => Some(ImageFormat::Rgb565Unorm),
         // Z24S8 uses unsigned stencil R and normalized depth G. Selecting G
         // for RGB samples the depth aspect, with alpha forced to one.
-        (0x29, [4, 2, 2, 2] | [4, 2, 4, 4], _, false) => {
+        (0x29 | 0x0e, [4, 2, 2, 2] | [4, 2, 4, 4], _, false)
+        | (0x2b | 0x0d, [2, 4, 2, 2] | [2, 4, 4, 4], _, false) => {
             Some(ImageFormat::Depth24UnormStencil8Uint)
         }
         // https://github.com/eden-emulator/mirror/blob/master/src/video_core/texture_cache/format_lookup_table.cpp
@@ -155,6 +159,7 @@ pub(super) fn decode_sampled_texture_format(
 pub fn sampled_aspect(
     format: ImageFormat,
     swizzle: Swizzle,
+    packing: ImagePacking,
 ) -> Result<GuestImageAspect, &'static str> {
     use ComponentSwizzle as C;
     match format {
@@ -164,7 +169,7 @@ pub fn sampled_aspect(
             if (red && green) || swizzle.0.iter().any(|c| matches!(c, C::Blue | C::Alpha)) {
                 return Err("mixed or padding depth/stencil channels require separate image views");
             }
-            let depth = if format == ImageFormat::Depth24UnormStencil8Uint {
+            let depth = if packing == ImagePacking::Depth24High {
                 !red
             } else {
                 red

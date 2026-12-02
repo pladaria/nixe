@@ -271,10 +271,12 @@ impl Frames {
         let storage = match source.layout {
             ImageMemoryLayout::PitchLinear { row_pitch, .. } => ImageStorage::Pitch { row_pitch },
             ImageMemoryLayout::BlockLinearAmpere(block) => ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: block.row_alignment_log2,
                 block_height_log2: block.block_height_log2,
                 block_depth_log2: block.block_depth_log2,
             },
             ImageMemoryLayout::BlockLinear(block) => ImageStorage::BlockLinear {
+                row_alignment_log2: block.row_alignment_log2,
                 block_height_log2: block.block_height_log2,
                 block_depth_log2: block.block_depth_log2,
             },

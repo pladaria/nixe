@@ -81,6 +81,7 @@ impl RecentPipelines {
 // Disjoint from the Maxwell key tags; revise when the native pipeline contract changes.
 const GRAPHICS: u32 = 0x0100_000a;
 const COMPUTE: u32 = 0x0100_000b;
+const GRAPHICS_SHADING_RATE: u32 = 0x0100_000c;
 fn header(tag: u32, profile: &DeviceProfile) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
@@ -99,7 +100,12 @@ pub(in crate::native::ampere) fn compute_key(hash: u64, profile: &DeviceProfile)
 }
 impl Key {
     pub(super) fn encode(&self, profile: &DeviceProfile) -> Vec<u8> {
-        let mut bytes = header(GRAPHICS, profile);
+        let tag = if self.graphics.shading_rate_image {
+            GRAPHICS_SHADING_RATE
+        } else {
+            GRAPHICS
+        };
+        let mut bytes = header(tag, profile);
         for hash in self.shaders {
             wide(&mut bytes, hash);
         }
@@ -117,6 +123,10 @@ impl Key {
             self.point_size,
         ] {
             word(&mut bytes, value);
+        }
+        if self.alpha_test != (CompareFunction::Always, 0) {
+            word(&mut bytes, self.alpha_test.0 as u32);
+            word(&mut bytes, self.alpha_test.1);
         }
         bytes
     }
@@ -140,6 +150,14 @@ impl Key {
             1 => true,
             _ => return None,
         };
+        let viewport = r.u32()?;
+        let point_size = r.u32()?;
+        // Existing records used alpha testing disabled and have no suffix.
+        let alpha_test = if r.0.is_empty() {
+            (CompareFunction::Always, 0)
+        } else {
+            (CompareFunction::try_from(r.u32()?).ok()?, r.u32()?)
+        };
         Some(Self {
             shaders,
             gp_passthrough_mask,
@@ -147,8 +165,9 @@ impl Key {
             types,
             topology,
             ndc,
-            viewport: r.u32()?,
-            point_size: r.u32()?,
+            viewport,
+            point_size,
+            alpha_test,
             scale,
         })
     }
@@ -165,7 +184,15 @@ impl DiskKey {
             return None;
         }
         let result = match tag {
-            GRAPHICS => Self::Graphics(Box::new(Key::decode(&mut r, scale)?)),
+            GRAPHICS | GRAPHICS_SHADING_RATE => {
+                let key = Key::decode(&mut r, scale)?;
+                if key.graphics.shading_rate_image != (tag == GRAPHICS_SHADING_RATE)
+                    || (key.graphics.shading_rate_image && !profile.shading_rate_image)
+                {
+                    return None;
+                }
+                Self::Graphics(Box::new(key))
+            }
             COMPUTE => Self::Compute(r.u64()?),
             _ => return None,
         };

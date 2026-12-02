@@ -1,7 +1,9 @@
 //! Native graphics pipelines retain stage programs and physical cache slots.
 mod disk;
 mod inputs;
-use super::super::pipeline_resources::PipelineResources;
+pub(super) mod mesh;
+pub(super) mod shading_rate;
+use super::super::pipeline_resources::{PipelineResources, hardware_resource_stage};
 use super::*;
 use crate::native::draw_reuse::{DrawMiss, DrawScope};
 pub(super) use disk::compute_key;
@@ -15,7 +17,7 @@ pub(in crate::native) struct Cache {
     pub(super) compiler: Option<compiler::Compiler>,
     pub(super) compute: super::compute::Cache,
     pub(super) semaphore: Option<NativePipeline>,
-    programs: HashMap<(u64, Stage), Arc<shader::Program>>,
+    programs: HashMap<(u64, Stage, Option<u64>), Arc<shader::Program>>,
     pipelines: HashMap<Key, Vec<Rc<Pipeline>>>,
     deferred_pipelines: HashMap<Key, Vec<crate::cache::archive::FileEnvironment>>,
     recent_pipelines: disk::RecentPipelines,
@@ -25,6 +27,7 @@ pub(in crate::native) struct Cache {
     pub(super) constants: HashMap<u64, super::constants::Binding>,
     last_draw: Option<(DrawScope, usize, bool)>,
     pub(super) archive: Option<crate::cache::archive::EnvironmentArchive>,
+    shading_rate: shading_rate::Cache,
 }
 struct Selection {
     parameters: crate::GraphicsParameters,
@@ -40,6 +43,7 @@ struct Current {
     pipeline: Rc<Pipeline>,
     programs: smallvec::SmallVec<[(Arc<shader::Program>, u64, u8); 6]>,
     groups: [Option<u8>; 5],
+    mesh_header: Option<Arc<nixe_gpu::shader_memory::ShaderInfo>>,
     mapping: [u64; 3],
     inputs: std::cell::RefCell<inputs::Inputs>,
 }
@@ -60,6 +64,7 @@ struct Key {
     ndc: bool,
     viewport: u32,
     point_size: u32,
+    alpha_test: (CompareFunction, u32),
     scale: [u32; 2],
 }
 struct Pipeline {
@@ -107,8 +112,28 @@ impl NativeExecution<'_> {
                 "native shader requires supported SPH version 4",
             ));
         }
-        let draw = match source.method {
-            0x17e0 => {
+        let mesh_enabled = mesh::enabled(r);
+        let task = mesh_enabled && mesh::has_task(r);
+        let draw = match (mesh_enabled, source.method) {
+            (true, 0x17e0 | 0xd78) => {
+                let support =
+                    self.residency.device().profile().mesh.ok_or_else(|| {
+                        compilation("native mesh draw requires VK_EXT_mesh_shader")
+                    })?;
+                if primitive.instances != 1
+                    || primitive.first_instance != 0
+                    || task && !support.task
+                    || source.argument > support.groups[usize::from(task)]
+                {
+                    return Err(compilation(
+                        "native mesh dispatch parameters exceed host limits",
+                    ));
+                }
+                Draw::Mesh {
+                    groups: source.argument,
+                }
+            }
+            (false, 0x17e0) => {
                 if r.get(0x1434) != r.get(0x1118) {
                     return Err(compilation(
                         "distinct native vertex fetch/ID bases are not implemented",
@@ -122,7 +147,7 @@ impl NativeExecution<'_> {
                     first_instance: r.get(0x1438).wrapping_add(primitive.first_instance),
                 }
             }
-            0xd78 if r.get(0x1118) == 0 => Draw::Direct {
+            (false, 0xd78) if r.get(0x1118) == 0 => Draw::Direct {
                 vertices: source.argument,
                 instances: primitive.instances,
                 first_vertex: r.get(0xd74),
@@ -139,6 +164,28 @@ impl NativeExecution<'_> {
         // MME side effects have already executed before reaching this boundary.
         if draw.is_empty() {
             return Ok(());
+        }
+        let resolution = self.residency.resolution();
+        let rate_mode =
+            if self.residency.device().profile().shading_rate_image && !resolution.active {
+                cache
+                    .shading_rate
+                    .select(source.channel, r, &mut state.shading_rate_dirty)?
+            } else {
+                // @SIMPLIFICATION Scaling and hosts without matching VRS texels
+                // use full-rate shading for the native guest attachment.
+                shading_rate::Mode::Disabled
+            };
+        let rate_enabled = rate_mode != shading_rate::Mode::Disabled;
+        let topology = if mesh_enabled {
+            0
+        } else {
+            r.get(0x1618) & 0xffff
+        };
+        if matches!(topology, 7 | 8) && matches!(draw, Draw::Indexed { .. }) && r.get(0x1644) != 0 {
+            return Err(compilation(
+                "native quad assembly with primitive restart is unsupported",
+            ));
         }
         self.ampere_image_pools(
             memory.image_space_id(),
@@ -200,12 +247,14 @@ impl NativeExecution<'_> {
                 self.residency.is_rescaling() as u32,
             ];
             if state.preparation_dirty
-                || cache
-                    .channels
-                    .get(&source.channel)
-                    .is_none_or(|s| !Arc::ptr_eq(&s.framebuffer, &targets) || s.scale != scale)
+                || cache.channels.get(&source.channel).is_none_or(|s| {
+                    !Arc::ptr_eq(&s.framebuffer, &targets)
+                        || s.scale != scale
+                        || s.parameters.state.shading_rate_image != rate_enabled
+                        || s.parameters.state.viewport_count != rate_mode.viewport_count()
+                })
             {
-                let (parameters, runtime) = state::prepare(r, &self.residency)?;
+                let (parameters, runtime) = state::prepare(r, &self.residency, rate_mode)?;
                 cache.next_parameters = cache
                     .next_parameters
                     .checked_add(1)
@@ -241,12 +290,14 @@ impl NativeExecution<'_> {
                 if state.vertex_input_dirty {
                     selection.geometry = None;
                     let types = selection.runtime.vertex_input_types;
-                    state::update_vertex_input(
-                        r,
-                        &self.residency,
-                        &mut selection.parameters,
-                        &mut selection.runtime,
-                    )?;
+                    if !mesh_enabled {
+                        state::update_vertex_input(
+                            r,
+                            &self.residency,
+                            &mut selection.parameters,
+                            &mut selection.runtime,
+                        )?;
+                    }
                     let fixed = self
                         .compiler
                         .normalize_graphics(selection.parameters.state.clone());
@@ -281,6 +332,10 @@ impl NativeExecution<'_> {
                     .programs
                     .iter()
                     .all(|(program, _, _)| program.info.is_valid())
+                    && current
+                        .mesh_header
+                        .as_ref()
+                        .is_none_or(|header| header.is_valid())
                     && current.inputs.borrow_mut().matches(
                         &mut self.residency,
                         memory,
@@ -305,6 +360,9 @@ impl NativeExecution<'_> {
             let (pipeline, groups) = if let Some(kept) = kept {
                 kept
             } else {
+                let mesh_state = mesh_enabled
+                    .then(|| mesh::MeshState::read(&mut self.residency, memory, r))
+                    .transpose()?;
                 let mut hashes = [0; 6];
                 let mut programs =
                     smallvec::SmallVec::<[(Arc<shader::Program>, u64, u8); 6]>::new();
@@ -313,19 +371,22 @@ impl NativeExecution<'_> {
                     if selector & 1 == 0 {
                         continue;
                     }
-                    let stage = match selector >> 4 {
-                        1 => Stage::VertexB,
-                        4 => Stage::Geometry,
-                        5 => Stage::Fragment,
+                    if selector & !0xf1 != 0 || (selector >> 4) != slot {
+                        return Err(compilation("invalid native pipeline stage selector"));
+                    }
+                    let stage = match (mesh_enabled, slot) {
+                        (true, 1) if task => Stage::Task,
+                        (true, 1 | 3) => Stage::Mesh,
+                        (true, 4) => continue,
+                        (false, 1) => Stage::VertexB,
+                        (false, 4) => Stage::Geometry,
+                        (_, 5) => Stage::Fragment,
                         _ => {
                             return Err(compilation(format!(
                                 "native shader stage selector {selector:#x} is not implemented"
                             )));
                         }
                     };
-                    if selector & !0xf1 != 0 || (selector >> 4) != slot {
-                        return Err(compilation("invalid native pipeline stage selector"));
-                    }
                     // SET_BIND_GROUP_CONSTANT_BUFFER indexes the five shader stages:
                     // vertex, tessellation control/evaluation, geometry, and fragment.
                     // PIPELINE_BINDING is a separate legacy binding selector.
@@ -339,7 +400,8 @@ impl NativeExecution<'_> {
                     let physical = memory
                         .image_device_address(address)?
                         .ok_or_else(|| compilation("unmapped native shader address"))?;
-                    let key = (physical, stage);
+                    let stage_mesh = mesh_state.as_ref().filter(|_| stage.uses_mesh_pipeline());
+                    let key = (physical, stage, stage_mesh.map(|state| state.hash));
                     let valid = if let Some(program) = cache.programs.get(&key) {
                         program.info.is_valid()
                             && shader::constants_match(
@@ -368,6 +430,7 @@ impl NativeExecution<'_> {
                             address,
                             stage,
                             &state.constants[group as usize],
+                            stage_mesh,
                         )?;
                         cache.programs.insert(key, Arc::new(program));
                     }
@@ -375,18 +438,27 @@ impl NativeExecution<'_> {
                     hashes[slot as usize] = program.unique_hash;
                     programs.push((program, address, group as u8));
                 }
+                let required_stage = if mesh_enabled {
+                    Stage::Mesh
+                } else {
+                    Stage::VertexB
+                };
                 if !programs
                     .iter()
-                    .any(|(p, _, _)| p.metadata.stage == Stage::VertexB)
+                    .any(|(p, _, _)| p.metadata.stage == required_stage)
                 {
-                    return Err(compilation("native draw has no vertex program"));
+                    return Err(compilation(format!(
+                        "native draw has no {required_stage:?} program"
+                    )));
                 }
                 let groups: [Option<u8>; 5] = std::array::from_fn(|stage| {
                     programs
                         .iter()
                         .find(|(p, _, _)| {
-                            nixe_gpu::shader_compilation::neutral_stage(p.metadata.stage) as usize
-                                == stage
+                            hardware_resource_stage(
+                                nixe_gpu::shader_compilation::neutral_stage(p.metadata.stage),
+                                task,
+                            ) == stage
                         })
                         .map(|(_, _, g)| *g)
                 });
@@ -399,6 +471,10 @@ impl NativeExecution<'_> {
                     ndc: selection.runtime.ndc_minus_one_to_one,
                     viewport: r.get(0x192c),
                     point_size: selection.runtime.point_size.to_bits(),
+                    alpha_test: (
+                        selection.runtime.alpha_test_func,
+                        selection.runtime.alpha_test_reference.to_bits(),
+                    ),
                     scale: [resolution.up_scale, resolution.down_shift],
                 };
                 cache.restore_deferred(
@@ -476,6 +552,7 @@ impl NativeExecution<'_> {
                         }
                         let mut reader = shader::EnvironmentReader {
                             metadata,
+                            mesh: program.mesh.as_deref(),
                             code: std::borrow::Cow::Borrowed(&program.instructions),
                             base: *base,
                             constants: &state.constants[*group as usize],
@@ -491,7 +568,7 @@ impl NativeExecution<'_> {
                             &configuration.settings,
                         );
                         let snapshot = recorded.into_snapshot();
-                        let mut dependencies = if cache.archive.is_some() {
+                        let mut dependencies = if cache.archive.is_some() && !mesh_enabled {
                             let dependencies = shader::dependencies(&snapshot);
                             snapshots.push(snapshot);
                             dependencies
@@ -504,8 +581,10 @@ impl NativeExecution<'_> {
                             .cbuf_words
                             .retain(|word, _| !program.flow_constants.contains_key(word));
                         observations.push((
-                            nixe_gpu::shader_compilation::neutral_stage(program.metadata.stage)
-                                as u8,
+                            hardware_resource_stage(
+                                nixe_gpu::shader_compilation::neutral_stage(program.metadata.stage),
+                                task,
+                            ) as u8,
                             dependencies,
                         ));
                     }
@@ -524,7 +603,9 @@ impl NativeExecution<'_> {
                         observations,
                         None,
                     )?);
-                    if let Some(archive) = &mut cache.archive {
+                    if let Some(archive) = &mut cache.archive
+                        && !mesh_enabled
+                    {
                         archive.serialize(
                             key.encode(self.residency.device().profile()),
                             Arc::new(nixe_gpu::shader_compilation::ShaderInputs {
@@ -564,6 +645,7 @@ impl NativeExecution<'_> {
                     )),
                     programs,
                     groups,
+                    mesh_header: mesh_state.and_then(|state| state.header),
                     mapping: memory_identity(&self.residency, memory),
                 });
                 (pipeline, groups)
@@ -826,11 +908,12 @@ impl NativeExecution<'_> {
                 delta = false;
                 continue 'draw;
             }
+            let (draw, index) = self.residency.assemble_quads(topology, draw, None)?;
             self.residency.bind_host_geometry_buffers(
                 Some(crate::queue::GeometryOwner::Channel(source.channel)),
                 enabled,
                 draw,
-                None,
+                index.as_ref(),
                 |slot| r.get(0x1c00 + slot * 16) & 0xfff,
             )?;
             self.residency.begin_guest_descriptors(&pipeline.pipeline)?;
@@ -909,6 +992,16 @@ impl NativeExecution<'_> {
                 }
             }
 
+            let rate_view = if rate_enabled {
+                let view = cache.shading_rate.prepare(self, memory)?;
+                if self.residency.texture_cache.bindings.has_deleted_images {
+                    delta = false;
+                    continue 'draw;
+                }
+                view
+            } else {
+                None
+            };
             self.residency.record_draw_inner(
                 &pipeline.pipeline,
                 &targets,
@@ -932,7 +1025,11 @@ impl NativeExecution<'_> {
                         &pipeline.pipeline,
                         &selection.parameters,
                         selection.revision,
-                    )
+                    )?;
+                    if rate_enabled {
+                        cache.shading_rate.bind(residency, rate_view)?;
+                    }
+                    Ok(())
                 },
             )?;
             if !draw.is_empty() {
@@ -1000,10 +1097,15 @@ impl NativeExecution<'_> {
 impl Key {
     fn runtime(&self) -> GraphicsRuntimeState {
         GraphicsRuntimeState {
+            primitive_shading_rate_palette: self.graphics.shading_rate_image
+                && self.graphics.viewport_count == shading_rate::TABLE_COUNT as u32,
+            fragment_shading_rate_image: self.graphics.shading_rate_image,
             instance_offset: true,
             vertex_input_types: self.types,
             input_topology: self.topology,
             point_size: f32::from_bits(self.point_size),
+            alpha_test_func: self.alpha_test.0,
+            alpha_test_reference: f32::from_bits(self.alpha_test.1),
             ndc_minus_one_to_one: self.ndc,
             use_integer_fragment_outputs: true,
             color_output_types: std::array::from_fn(|slot| {
@@ -1030,9 +1132,17 @@ impl Pipeline {
         observations: Vec<(u8, Observations)>,
         worker: Option<usize>,
     ) -> Result<Self, VulkanError> {
-        let vertex_attributes = shader
-            .vertex_input_mask()
-            .ok_or_else(|| compilation("native pipeline has no vertex shader"))?;
+        let mesh = shader
+            .stages
+            .iter()
+            .any(|stage| stage.stage == nixe_gpu::ShaderStage::Mesh);
+        let vertex_attributes = if mesh {
+            0
+        } else {
+            shader
+                .vertex_input_mask()
+                .ok_or_else(|| compilation("native pipeline has no vertex shader"))?
+        };
         let mut graphics = key.graphics.clone();
         graphics.retain_vertex_inputs(vertex_attributes);
         let recipe = PipelineRecipe::Graphics {

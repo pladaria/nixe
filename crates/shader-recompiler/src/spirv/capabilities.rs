@@ -232,12 +232,18 @@ impl EmitContext<'_> {
         if profile.support_float_controls {
             self.float_controls(p, main)?;
         }
+        let palette_output = self.runtime.primitive_shading_rate_palette
+            && (info.stores.get(A::ShadingRateTableIndex)
+                || p.mesh
+                    .as_ref()
+                    .is_some_and(|mesh| mesh.primitive_header.vtg_output_shading_rate_table()));
         for (enabled, cap) in [
             (info.uses_sampled_1d, C::Sampled1D),
             (info.uses_image_1d, C::Image1D),
             (info.uses_sparse_residency, C::SparseResidency),
             (
-                info.stores.get(A::ViewportIndex) && profile.support_multi_viewport,
+                (info.stores.get(A::ViewportIndex) || palette_output)
+                    && profile.support_multi_viewport,
                 C::MultiViewport,
             ),
             (
@@ -274,7 +280,7 @@ impl EmitContext<'_> {
             self.builder.extension("SPV_NV_viewport_array2")?;
             self.builder.capability(C::ShaderViewportMaskNV)?;
         }
-        if (info.stores.get(A::Layer) || info.stores.get(A::ViewportIndex))
+        if (info.stores.get(A::Layer) || info.stores.get(A::ViewportIndex) || palette_output)
             && profile.support_viewport_index_layer_non_geometry
             && self.stage != Stage::Geometry
         {

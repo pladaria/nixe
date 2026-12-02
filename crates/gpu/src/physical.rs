@@ -212,10 +212,12 @@ pub enum ImageStorage {
         row_pitch: u64,
     },
     BlockLinear {
+        row_alignment_log2: u8,
         block_height_log2: u8,
         block_depth_log2: u8,
     },
     BlockLinearAmpere {
+        row_alignment_log2: u8,
         block_height_log2: u8,
         block_depth_log2: u8,
     },
@@ -306,10 +308,12 @@ impl WriteDomain {
                     && let ImageStorage::BlockLinear {
                         block_height_log2,
                         block_depth_log2,
+                        ..
                     }
                     | ImageStorage::BlockLinearAmpere {
                         block_height_log2,
                         block_depth_log2,
+                        ..
                     } = image.storage
                 {
                     // Resolve a GOB's base once, then copy its four fixed-width
@@ -358,10 +362,12 @@ impl WriteDomain {
                         ImageStorage::BlockLinear {
                             block_height_log2,
                             block_depth_log2,
+                            ..
                         }
                         | ImageStorage::BlockLinearAmpere {
                             block_height_log2,
                             block_depth_log2,
+                            ..
                         } => {
                             row + (x >> 6) * (512u64 << (block_height_log2 + block_depth_log2))
                                 + ((x & 32) << 3)
@@ -430,6 +436,21 @@ impl ImageFootprint {
         }
         Some((packed, lanes))
     }
+    pub fn gobs_per_row(self) -> u64 {
+        let row_alignment_log2 = match self.storage {
+            ImageStorage::BlockLinear {
+                row_alignment_log2, ..
+            }
+            | ImageStorage::BlockLinearAmpere {
+                row_alignment_log2, ..
+            } => row_alignment_log2,
+            ImageStorage::Pitch { .. } => unreachable!("pitched images do not contain GOBs"),
+        };
+        (u64::from(self.columns) * u64::from(self.packed_bytes))
+            .div_ceil(64)
+            .next_multiple_of(1 << row_alignment_log2)
+    }
+
     fn offset(self, x: u64, y: u64) -> u64 {
         match self.storage {
             ImageStorage::Pitch { row_pitch } => {
@@ -438,26 +459,24 @@ impl ImageFootprint {
             ImageStorage::BlockLinear {
                 block_height_log2,
                 block_depth_log2,
+                ..
             }
             | ImageStorage::BlockLinearAmpere {
                 block_height_log2,
                 block_depth_log2,
+                ..
             } => {
                 // GOB X/block-row strides include all Z slices even for a
                 // 2D plane; only the selected slice owns physical bytes.
                 // https://github.com/eden-emulator/mirror/blob/master/src/video_core/textures/decoders.cpp
                 let height = 8u64 << block_height_log2;
-                let row_bytes = u64::from(self.columns) * u64::from(self.packed_bytes);
+                let pitch = self.gobs_per_row() * (512 << (block_height_log2 + block_depth_log2));
                 let slice = u64::from(self.depth_slice);
-                let slice_bytes = u64::from(self.rows).div_ceil(height)
-                    * row_bytes.div_ceil(64)
-                    * (512u64 << (block_height_log2 + block_depth_log2));
+                let slice_bytes = u64::from(self.rows).div_ceil(height) * pitch;
                 self.storage.gob_offset(
                     (slice >> block_depth_log2) * slice_bytes
                         + (slice % (1u64 << block_depth_log2)) * (512u64 << block_height_log2)
-                        + (y / height)
-                            * row_bytes.div_ceil(64)
-                            * (512 << (block_height_log2 + block_depth_log2))
+                        + (y / height) * pitch
                         + (x / 64) * (512 << (block_height_log2 + block_depth_log2))
                         + (y % height / 8) * 512
                         + (x % 64 / 32) * 256
@@ -479,13 +498,14 @@ impl ImageFootprint {
                 ImageStorage::BlockLinear {
                     block_height_log2,
                     block_depth_log2,
+                    ..
                 }
                 | ImageStorage::BlockLinearAmpere {
                     block_height_log2,
                     block_depth_log2,
+                    ..
                 } => {
-                    (u64::from(self.columns) * u64::from(self.packed_bytes)).div_ceil(64)
-                        == (u64::from(other.columns) * u64::from(other.packed_bytes)).div_ceil(64)
+                    self.gobs_per_row() == other.gobs_per_row()
                         && (self.depth_slice < (1 << block_depth_log2)
                             || self.rows.div_ceil(8 << block_height_log2)
                                 == other.rows.div_ceil(8 << block_height_log2))
@@ -524,16 +544,18 @@ impl ImageFootprint {
                 .checked_mul((u64::from(self.depth_slice) + 1) * u64::from(self.rows) - 1)
                 .and_then(|size| size.checked_add(row_bytes)),
             ImageStorage::BlockLinear {
+                row_alignment_log2,
                 block_height_log2,
                 block_depth_log2,
             }
             | ImageStorage::BlockLinearAmpere {
+                row_alignment_log2,
                 block_height_log2,
                 block_depth_log2,
-            } if block_height_log2 <= 5 && block_depth_log2 <= 5 => {
+            } if row_alignment_log2 <= 5 && block_height_log2 <= 5 && block_depth_log2 <= 5 => {
                 let height = 8u64 << block_height_log2;
-                let padded = row_bytes
-                    .div_ceil(64)
+                let padded = self
+                    .gobs_per_row()
                     .checked_mul(512 << (block_height_log2 + block_depth_log2))
                     .and_then(|row| row.checked_mul(u64::from(self.rows).div_ceil(height)))
                     .and_then(|slice| {
@@ -584,14 +606,15 @@ impl ImageFootprint {
             ImageStorage::BlockLinear {
                 block_height_log2,
                 block_depth_log2,
+                ..
             }
             | ImageStorage::BlockLinearAmpere {
                 block_height_log2,
                 block_depth_log2,
+                ..
             } => {
-                let row_bytes = u64::from(self.columns) * u64::from(self.packed_bytes);
                 let block_bytes = 512u64 << (block_height_log2 + block_depth_log2);
-                let pitch = row_bytes.div_ceil(64) * block_bytes;
+                let pitch = self.gobs_per_row() * block_bytes;
                 let slice_bytes = u64::from(self.rows).div_ceil(8u64 << block_height_log2) * pitch;
                 let slice_group = offset / slice_bytes;
                 let in_slice_group = offset % slice_bytes;
@@ -1452,6 +1475,7 @@ mod tests {
                     aspect_offset,
                     aspect_bytes,
                     storage: ImageStorage::BlockLinear {
+                        row_alignment_log2: 0,
                         block_height_log2: 1,
                         block_depth_log2: 0,
                     },
@@ -1594,6 +1618,7 @@ mod tests {
                         aspect_offset: 1,
                         aspect_bytes: 3,
                         storage: ImageStorage::BlockLinear {
+                            row_alignment_log2: 0,
                             block_height_log2: bh,
                             block_depth_log2: bd,
                         },
@@ -1662,6 +1687,42 @@ mod tests {
     }
 
     #[test]
+    fn aligned_gob_rows_round_trip_across_padding() {
+        let image = ImageFootprint {
+            depth_slice: 0,
+            base: 0,
+            columns: 36,
+            rows: 16,
+            packed_bytes: 4,
+            aspect_offset: 0,
+            aspect_bytes: 4,
+            storage: ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 1,
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+            native_base: 0,
+            native_element_bytes: 4,
+            native_row_pitch: 144,
+            rect: ByteRect {
+                x: 0,
+                y: 0,
+                width: 36,
+                height: 16,
+            },
+        };
+        assert_eq!(image.offset(0, 8), 2048);
+        assert_eq!(image.coordinates(2048), (0, 8, 16));
+        assert!(image.coordinates(1536).0 >= 144);
+        for y in 0..16 {
+            for x in 0..144 {
+                let (decoded_x, decoded_y, _) = image.coordinates(image.offset(x, y));
+                assert_eq!((decoded_x, decoded_y), (x, y));
+            }
+        }
+    }
+
+    #[test]
     fn parallel_capture_preserves_cropped_rows_and_aspect_padding() {
         use nixe_memory::{Machine, PAGE_SIZE};
 
@@ -1674,6 +1735,7 @@ mod tests {
             aspect_offset: 1,
             aspect_bytes: 3,
             storage: ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 0,
                 block_height_log2: 2,
                 block_depth_log2: 0,
             },
@@ -1955,14 +2017,17 @@ mod submapping_tests {
         for storage in [
             ImageStorage::Pitch { row_pitch: 1024 },
             ImageStorage::BlockLinear {
+                row_alignment_log2: 0,
                 block_height_log2: 1,
                 block_depth_log2: 0,
             },
             ImageStorage::BlockLinear {
+                row_alignment_log2: 0,
                 block_height_log2: 0,
                 block_depth_log2: 3,
             },
             ImageStorage::BlockLinear {
+                row_alignment_log2: 0,
                 block_height_log2: 1,
                 block_depth_log2: 2,
             },

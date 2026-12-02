@@ -423,6 +423,10 @@ macro_rules! record_texture {
 }
 
 impl<E: Environment> Environment for RecordingEnvironment<'_, E> {
+    fn mesh_shader_info(&self) -> Option<&MeshShaderInfo> {
+        self.source.mesh_shader_info()
+    }
+
     fn is_cbuf_storage_pointer(&mut self, key: CbufWordKey) -> Result<bool> {
         if let Some(&value) = self.snapshot.observations.storage_pointer_types.get(&key) {
             return Ok(value);

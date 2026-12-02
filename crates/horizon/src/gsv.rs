@@ -49,7 +49,7 @@ pub(crate) struct GsvState {
 pub(crate) struct ChatContext {
     pub initialized: bool,
     pub event: nixe_runtime::EventObject,
-    pub image_pools: std::collections::BTreeMap<u32, u32>,
+    pub image_pools: std::collections::BTreeMap<u32, image::ChatPool>,
     pub metadata_pools: std::collections::BTreeMap<u64, u32>,
 }
 

@@ -31,7 +31,7 @@ fn mip_layout(t: Texture, l: &nixe_nvn::Layout, m: nixe_nvn::Mip) -> ImageMemory
         }
     } else {
         let layout = BlockLinearLayout {
-            block_width_log2: 0,
+            row_alignment_log2: 0,
             block_depth_log2: m.block_depth,
             block_height_log2: m.block_height,
             layer_stride: l.layer_stride,

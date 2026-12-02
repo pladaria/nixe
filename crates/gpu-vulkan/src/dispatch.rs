@@ -26,6 +26,7 @@ struct Functions {
     vertex_input: Option<vk::PFN_vkCmdSetVertexInputEXT>,
     vertex_buffers2: Option<vk::PFN_vkCmdBindVertexBuffers2>,
     mesh_tasks: Option<vk::PFN_vkCmdDrawMeshTasksEXT>,
+    shading_rate: Option<ShadingRateDispatch>,
     blending: Option<BlendingDispatch>,
     push_descriptor: Option<vk::PFN_vkCmdPushDescriptorSetWithTemplateKHR>,
 }
@@ -35,6 +36,11 @@ struct BlendingDispatch {
     enable: vk::PFN_vkCmdSetColorBlendEnableEXT,
     equation: vk::PFN_vkCmdSetColorBlendEquationEXT,
     mask: vk::PFN_vkCmdSetColorWriteMaskEXT,
+}
+#[derive(Clone, Copy)]
+struct ShadingRateDispatch {
+    bind_image: vk::PFN_vkCmdBindShadingRateImageNV,
+    set_palette: vk::PFN_vkCmdSetViewportShadingRatePaletteNV,
 }
 
 pub(crate) struct Dispatch {
@@ -169,6 +175,13 @@ impl Dispatch {
                         .fp()
                         .cmd_draw_mesh_tasks_ext
                 }),
+                shading_rate: profile.shading_rate_image.then(|| {
+                    let extension = ash::nv::shading_rate_image::Device::new(instance, device);
+                    ShadingRateDispatch {
+                        bind_image: extension.fp().cmd_bind_shading_rate_image_nv,
+                        set_palette: extension.fp().cmd_set_viewport_shading_rate_palette_nv,
+                    }
+                }),
                 vertex_buffers2: dynamic.then(|| match path {
                     ApiPath::Core13 => device.fp_v1_3().cmd_bind_vertex_buffers2,
                     ApiPath::Khr12 => {
@@ -211,6 +224,33 @@ impl Dispatch {
     }
     pub(crate) fn record_serial(&self) -> u64 {
         self.recorder.record_serial
+    }
+    pub(crate) fn bind_shading_rate(&mut self, view: Option<vk::ImageView>, packed: &[u64]) {
+        unsafe {
+            self.recorder.record_array(packed, move |ctx, packed| {
+                let rate = ctx.functions.shading_rate.as_ref().unwrap();
+                if let Some(view) = view {
+                    (rate.bind_image)(ctx.command, view, vk::ImageLayout::GENERAL);
+                }
+                if !packed.is_empty() {
+                    let mut entries =
+                        [[vk::ShadingRatePaletteEntryNV::TYPE_1_INVOCATION_PER_PIXEL; 16]; 16];
+                    for (&bits, entries) in packed.iter().zip(&mut entries) {
+                        for (i, entry) in entries.iter_mut().enumerate() {
+                            *entry = vk::ShadingRatePaletteEntryNV::from_raw(
+                                ((bits >> (i * 4)) & 15) as i32,
+                            );
+                        }
+                    }
+                    let palettes: [_; 16] = std::array::from_fn(|i| {
+                        vk::ShadingRatePaletteNV::default()
+                            .shading_rate_palette_entries(&entries[i])
+                    });
+                    (rate.set_palette)(ctx.command, 0, packed.len() as u32, palettes.as_ptr());
+                }
+                Ok(())
+            });
+        }
     }
     pub fn dispatch_work(&mut self) -> Result<(), VulkanError> {
         self.recorder.flush_chunks()

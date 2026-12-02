@@ -417,3 +417,179 @@ fn dual_vertex_and_graphics_linkage_use_one_owned_vertex_artifact() {
     compiler.reset().unwrap();
     assert!(!output[0].words.is_empty());
 }
+
+#[test]
+fn ampere_vrs_palette_store_reaches_the_last_raster_stage() {
+    use nixe_shader_recompiler::environment::ShaderIsa;
+    let pt = 7u128 << 12;
+    let words = [
+        pt | 0x802 | 3u128 << 32 | 15u128 << 72, // MOV R0, 3
+        pt | 0x322 | 255u128 << 24 | 0x5cu128 << 40 | 255u128 << 64, // AST a[0x5c], R0
+        pt | 7u128 << 87 | 0x94d,                // EXIT
+    ];
+    let instructions = words
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, word)| {
+            let pc = 0x80 + i as u32 * 16;
+            [
+                (ProgramOffset(pc), word as u64),
+                (ProgramOffset(pc + 8), (word >> 64) as u64),
+            ]
+        })
+        .collect();
+    let mut env = SnapshotEnvironment::new(
+        EnvironmentMetadata {
+            isa: ShaderIsa::Ampere,
+            stage: Stage::VertexB,
+            ..Default::default()
+        },
+        Observations {
+            instructions,
+            viewport_transform_state: Some(1),
+            ..Default::default()
+        },
+    );
+    let settings = CompilerSettings::default();
+    let profile = Profile {
+        support_multi_viewport: true,
+        support_viewport_index_layer_non_geometry: true,
+        ..profile()
+    };
+    let mut compiler = Compiler::new().unwrap();
+    let id = compiler
+        .translate(&mut env, &HostTranslateInfo::default(), &settings)
+        .unwrap();
+    let state = GraphicsRuntimeState {
+        primitive_shading_rate_palette: true,
+        ..Default::default()
+    };
+    let stages = compiler
+        .emit_graphics(&[id], &profile, &state, &settings, &mut Bindings::default())
+        .unwrap();
+    validate(&stages[0], "ampere-vrs-vertex");
+    let ops = operations(&stages[0].words);
+    let viewport = ops
+        .iter()
+        .find_map(|&(op, args)| {
+            (op == Op::Decorate
+                && args[1..]
+                    == [
+                        spirv::Decoration::BuiltIn as u32,
+                        spirv::BuiltIn::ViewportIndex as u32,
+                    ])
+            .then(|| args[0])
+        })
+        .expect("primitive palette bound to ViewportIndex");
+    assert!(
+        ops.iter()
+            .any(|&(op, args)| op == Op::Store && args[0] == viewport)
+    );
+}
+
+#[test]
+fn ampere_vrs_fragment_size_is_read_and_packed_for_the_guest() {
+    use nixe_shader_recompiler::ir::{Attribute, Emitter};
+    let mut ir = Ir::new().unwrap();
+    let entry = ir.new_block().unwrap();
+    let mut p = Program::new(Stage::Fragment);
+    p.blocks.push(entry);
+    p.syntax = vec![N::Block(entry), N::Return];
+    p.info.loads.set(Attribute::FragmentShadingRate, true);
+    p.info.stores_frag_color[0] = true;
+    let mut emitter = Emitter::new(&mut ir, entry).unwrap();
+    let rate = emitter
+        .get_attribute_u32(Attribute::FragmentShadingRate)
+        .unwrap();
+    let bits = emitter.bit_cast(Type::F32, rate).unwrap();
+    emitter
+        .emit(O::SetFragColor, &[V::U32(0), V::U32(0), bits], 0)
+        .unwrap();
+    let runtime = RuntimeInfo {
+        fragment_shading_rate_image: true,
+        ..Default::default()
+    };
+    let shader = emit_spirv(
+        &mut ir,
+        p,
+        &profile(),
+        &runtime,
+        &CompilerSettings::default(),
+        &mut Bindings::default(),
+    )
+    .unwrap();
+    validate(&shader, "ampere-vrs-fragment");
+    let ops = operations(&shader.words);
+    assert!(ops.iter().any(|&(op, args)| {
+        op == Op::Decorate
+            && args[1..]
+                == [
+                    spirv::Decoration::BuiltIn as u32,
+                    spirv::BuiltIn::FragmentSizeNV as u32,
+                ]
+    }));
+    assert_eq!(
+        ops.iter()
+            .filter(|(op, _)| *op == Op::ShiftLeftLogical)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn ampere_mesh_vrs_table_is_a_per_primitive_viewport_output() {
+    use nixe_shader_recompiler::{environment::MeshShaderInfo, header::ProgramHeader};
+    let mut ir = Ir::new().unwrap();
+    let entry = ir.new_block().unwrap();
+    let mut p = Program::new(Stage::Mesh);
+    p.blocks.push(entry);
+    p.syntax = vec![N::Block(entry), N::Return];
+    p.execution.workgroup_size = [32, 1, 1];
+    let mut header = [0; 0x50];
+    header[53] = 0xf0;
+    let mut primitive = [0; 0x50];
+    primitive[52] = 0x80;
+    p.mesh = Some(Box::new(MeshShaderInfo {
+        max_vertices: 3,
+        max_primitives: 1,
+        primitive_vertices: 3,
+        vertex_header: ProgramHeader::from_bytes(&header),
+        primitive_header: ProgramHeader::from_bytes(&primitive),
+        ..Default::default()
+    }));
+    let profile = Profile {
+        support_multi_viewport: true,
+        support_viewport_index_layer_non_geometry: true,
+        ..profile()
+    };
+    let runtime = RuntimeInfo {
+        primitive_shading_rate_palette: true,
+        ..Default::default()
+    };
+    let shader = emit_spirv(
+        &mut ir,
+        p,
+        &profile,
+        &runtime,
+        &CompilerSettings::default(),
+        &mut Bindings::default(),
+    )
+    .unwrap();
+    let ops = operations(&shader.words);
+    let id = ops
+        .iter()
+        .find_map(|&(op, args)| {
+            (op == Op::Decorate
+                && args[1..]
+                    == [
+                        spirv::Decoration::BuiltIn as u32,
+                        spirv::BuiltIn::ViewportIndex as u32,
+                    ])
+            .then(|| args[0])
+        })
+        .expect("mesh shader viewport index");
+    assert!(
+        ops.iter().any(|&(op, args)| op == Op::Decorate
+            && args == [id, spirv::Decoration::PerPrimitiveEXT as u32])
+    );
+}

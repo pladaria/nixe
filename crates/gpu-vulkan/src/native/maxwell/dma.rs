@@ -32,6 +32,7 @@ pub(super) fn memory_copy(operation: &MaxwellMemoryCopyOperation) -> Option<Memo
                 x,
                 y,
                 ImageStorage::BlockLinear {
+                    row_alignment_log2: 0,
                     block_height_log2,
                     block_depth_log2: 0,
                 },

@@ -31,7 +31,9 @@ fn output_words(header: &ProgramHeader, primitive: bool) -> Result<u32> {
     let mut bits = 0;
     for i in 400..640 {
         if header.words()[i / 32] & (1 << (i % 32)) != 0 {
-            if !(if primitive { 432..560 } else { 427..560 }).contains(&i) {
+            if !(if primitive { 432..560 } else { 427..560 }).contains(&i)
+                && !(primitive && i == 423)
+            {
                 return Err(unsupported("Unsupported NVN2 mesh output-map component"));
             }
             bits += 1;
@@ -332,6 +334,21 @@ impl EmitContext<'_> {
         let base = self.op(Op::IAdd, u, &[chunk, lane])?;
         let point_size = !primitive && header.vtg_output_system_b().point_size();
         let mut component = 0;
+        if primitive && header.vtg_output_shading_rate_table() {
+            if self.runtime.primitive_shading_rate_palette {
+                let word = self.const_u32(base_words)?;
+                let address = self.op(Op::IAdd, u, &[base, word])?;
+                let value = self.mesh_load(self.mesh.attributes, address)?;
+                let mask = self.const_u32(15)?;
+                let value = self.op(Op::BitwiseAnd, u, &[value, mask])?;
+                let array =
+                    self.mesh_output_array(u, count, None, Some(BuiltIn::ViewportIndex), true)?;
+                let pointer = self.builder.type_pointer(S::Output, u)?;
+                let address = self.op(Op::AccessChain, pointer, &[array, index])?;
+                self.builder.instruction(Op::Store, &[address.0, value.0])?;
+            }
+            component += 1;
+        }
         if point_size {
             let value = self.mesh_component(base, base_words)?;
             let ty = self.types.f32[0];

@@ -293,6 +293,17 @@ pub(super) async fn dispatch(
             NOTICE.call_once(|| log::warn!("GSV DisplaySession command 351: speculative success with zeroed output; semantics undocumented"));
             output.resize(32 * 4, 0);
         }
+        (352, 20) | (353, 8) => {
+            let token = request_u64(data, 0).unwrap();
+            if !display.layers.contains_key(&token) {
+                return Err(IpcWireError::Malformed("unknown native display layer"));
+            }
+            // @SPECULATIVE: SDK 21.4.0 wires 352 to a layer ID and three
+            // floats, and 353 clears the same setting by layer ID. The pair
+            // matches the native window's adjustable HDR Bezier metadata.
+            // @SIMPLIFICATION: the default output is SDR and consumes SDR
+            // buffers. HDR metadata does not change those buffers or timing.
+        }
         _ => {
             log::debug!(
                 "unimplemented GSV DisplaySession command={} input={:02x?}",

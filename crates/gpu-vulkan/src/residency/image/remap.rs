@@ -16,6 +16,7 @@ fn remapped_rects(
     let ImageStorage::BlockLinearAmpere {
         block_height_log2,
         block_depth_log2: 0,
+        row_alignment_log2: 0,
     } = image.storage
     else {
         return None;

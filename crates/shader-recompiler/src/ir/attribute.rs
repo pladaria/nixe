@@ -15,6 +15,7 @@ impl TryFrom<u16> for Attribute {
 
 #[allow(non_upper_case_globals)]
 impl Attribute {
+    pub const ShadingRateTableIndex: Self = Self(23);
     pub const PrimitiveId: Self = Self(24);
     pub const Layer: Self = Self(25);
     pub const ViewportIndex: Self = Self(26);
@@ -227,6 +228,7 @@ impl Attribute {
     pub const BaseInstance: Self = Self(256);
     pub const BaseVertex: Self = Self(257);
     pub const DrawID: Self = Self(258);
+    pub const FragmentShadingRate: Self = Self(259);
 
     /// All 512 varying slots are representable, including reserved attributes.
     pub const fn from_index(index: u16) -> Option<Self> {

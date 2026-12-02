@@ -87,7 +87,7 @@ impl AttachmentInfo {
                 }
                 (
                     ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-                        block_width_log2: 0,
+                        row_alignment_log2: 0,
                         block_height_log2,
                         block_depth_log2,
                         layer_stride: stride,

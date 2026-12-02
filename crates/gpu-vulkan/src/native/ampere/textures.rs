@@ -134,8 +134,9 @@ impl NativeExecution<'_> {
         let kind =
             self.admit_shader_texture(compute, slot.dimension, tic, TextureTiling::Ampere)?;
         let view = if let Some(kind) = kind {
-            // Retain translated pages before the physical cache consumes the
-            // descriptor. Its geometry is decoded only when the bytes change.
+            // Sampling resolves the resident portions and reads zeros from
+            // holes. Committing a mip chain on read would turn sparse GPU
+            // reservations into large physical allocations.
             let selected = self
                 .residency
                 .texture_cache
@@ -146,17 +147,20 @@ impl NativeExecution<'_> {
                 .value
                 .as_ref()
                 .unwrap();
-            if selected.views[kind | (usize::from(slot.depth) << 1)].is_none() {
+            if slot.storage_format.is_some()
+                && selected.views[kind | (usize::from(slot.depth) << 1)].is_none()
+                && !selected.info.as_ref().unwrap().image.sparse
+            {
                 let info = selected.info.as_ref().unwrap();
                 let mapping = (
                     memory.mapping_generation(),
                     self.residency.device_memory().generation(),
                 );
-                let address = info.address;
-                let size = info.size;
+                let address = info.image.address;
+                let size = info.image.size;
                 memory
                     .prepare_image(address, size)
-                    .map_err(|e| compilation(format!("native sampled image {info:?}: {e}")))?;
+                    .map_err(|e| compilation(format!("native storage image {info:?}: {e}")))?;
                 if mapping
                     != (
                         memory.mapping_generation(),

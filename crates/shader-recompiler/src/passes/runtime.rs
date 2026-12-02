@@ -4,6 +4,8 @@ use crate::{RuntimeInfo, ir::Program, profile::TransformFeedbackVarying, types::
 /// and attribute types have already been converted from device register formats.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphicsRuntimeState {
+    pub primitive_shading_rate_palette: bool,
+    pub fragment_shading_rate_image: bool,
     pub instance_offset: bool,
     pub vertex_input_types: [AttributeType; 32],
     pub input_topology: InputTopology,
@@ -27,6 +29,8 @@ pub struct GraphicsRuntimeState {
 impl Default for GraphicsRuntimeState {
     fn default() -> Self {
         Self {
+            primitive_shading_rate_palette: false,
+            fragment_shading_rate_image: false,
             instance_offset: false,
             vertex_input_types: [AttributeType::Float; 32],
             input_topology: InputTopology::Points,

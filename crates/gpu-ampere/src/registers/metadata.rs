@@ -9,13 +9,14 @@ const ORDINARY: u64 = 1 << 62;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DirtyFlags(pub(crate) u64);
 impl DirtyFlags {
-    pub(crate) const BITS: u32 = 46;
+    pub(crate) const BITS: u32 = 47;
     pub(crate) const INDEX: u64 = 1 << 32;
     pub(crate) const TARGETS: u32 = 33;
     pub(crate) const PREPARATION: u64 = 1 << 42;
     pub(crate) const DYNAMIC: u64 = 1 << 43;
     pub(crate) const VERTEX_INPUT: u64 = 1 << 44;
     pub(crate) const SHADER: u64 = 1 << 45;
+    pub(crate) const SHADING_RATE: u64 = 1 << 46;
 }
 
 #[derive(Clone, Copy)]
@@ -97,10 +98,11 @@ pub(super) fn table(class: Class) -> &'static Table {
 
 const fn graphics_dirty(m: u32) -> u64 {
     let mut flags = 0;
-    if matches!(m, 0x2000..=0x217c | 0x1240..=0x125c | 0x16a4 | 0x192c) {
+    if matches!(m, 0x2000..=0x217c | 0x114c..=0x1158 | 0x1240..=0x125c | 0x16a4 | 0x192c) {
         flags |= DirtyFlags::SHADER | DirtyFlags::PREPARATION;
     }
     flags |= match m {
+        0x2cc | 0x12a8..=0x12c4 | 0x2a00..=0x2afc => DirtyFlags::SHADING_RATE,
         0xa00..=0xa1c
         | 0xe00..=0xe08
         | 0x131c..=0x1328

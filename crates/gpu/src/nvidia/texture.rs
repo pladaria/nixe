@@ -9,12 +9,18 @@ pub fn texture_address(words: [u32; 8]) -> u64 {
     u64::from(words[1]) | (u64::from(words[2] & 0xffff) << 32)
 }
 
+#[derive(Clone, Debug)]
+pub struct SampledImageInfo {
+    pub image: ImageInfo,
+    pub view_mips: std::ops::Range<u8>,
+}
+
 pub fn sampled_image_info(
     required_dimension: TextureDimension,
     descriptor_index: u32,
     bytes: [u8; 32],
     tiling: TextureTiling,
-) -> Result<ImageInfo, DescriptorError> {
+) -> Result<SampledImageInfo, DescriptorError> {
     // Maxwell 2 TIC field placement follows deko3d's pinned public
     // descriptor definition, itself cross-referenced to envytools:
     // https://github.com/devkitPro/deko3d/blob/350f2b00a3e76ecd4f00191f8c5d6544ffbcb9db/source/maxwell/texture_image_control_block.h
@@ -44,11 +50,15 @@ pub fn sampled_image_info(
     let block_width_log2 = (words[3] & 7) as u8;
     let block_height_log2 = ((words[3] >> 3) & 7) as u8;
     let block_depth_log2 = ((words[3] >> 6) & 7) as u8;
+    let tile_width_log2 = ((words[3] >> 10) & 7) as u8;
     let mip_max = ((words[3] >> 28) & 0xf) as u8;
     let view_mip_min = (words[7] & 0xf) as u8;
     let view_mip_max = ((words[7] >> 4) & 0xf) as u8;
     let msaa = ((words[7] >> 8) & 0xf) as u8;
-    // Sparse residency is represented by actual GPU map views, not a different texel layout.
+    // The Switch TIC uses bit 190 to identify partially mapped images. The
+    // map still determines which texels have physical backing.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/textures/texture.h#L233
+    let sparse = words[5] & (1 << 30) != 0;
     let normalized = words[5] & (1 << 31) != 0;
     let layer_base = match tiling {
         TextureTiling::Maxwell => {
@@ -125,8 +135,8 @@ pub fn sampled_image_info(
         || (!pitch_linear
             && (block_width_log2 != 0 || block_depth_log2 > 5 || block_height_log2 > 5))
         || (pitch_linear && mip_max != 0)
-        || view_mip_min != 0
-        || view_mip_max != mip_max
+        || view_mip_min > view_mip_max
+        || view_mip_max > mip_max
         || msaa != 0
         // Only non-array 2D TICs select rectangle-coordinate semantics with
         // this bit. Eden leaves 1D, array, cube and 3D view types unchanged.
@@ -139,9 +149,8 @@ pub fn sampled_image_info(
             value: words[2] ^ words[3] ^ words[4] ^ words[5] ^ words[7],
         });
     }
-    // Width spacing changes Tegra GOB row alignment; the packed mip
-    // layout below currently represents spacing zero only.
-    if !pitch_linear && (words[3] >> 10) & 7 != 0 {
+    // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc797tex.h#L221-L227
+    if !pitch_linear && tile_width_log2 > 5 {
         return Err(DescriptorError {
             descriptor: descriptor_index,
             field: "tile-width spacing",
@@ -229,7 +238,7 @@ pub fn sampled_image_info(
             description.extent(),
             format,
             mip_max + 1,
-            [block_height_log2, block_depth_log2],
+            [tile_width_log2, block_height_log2, block_depth_log2],
             descriptor_index,
             tiling,
         )?
@@ -253,7 +262,7 @@ pub fn sampled_image_info(
                 value: 0,
             })?
     };
-    Ok(ImageInfo {
+    let image = ImageInfo {
         address,
         description,
         swizzle: sample_swizzle,
@@ -262,12 +271,12 @@ pub fn sampled_image_info(
         layer_stride,
         maybe_unaligned_layer_stride: layer_size,
         size,
-        packing: if format == ImageFormat::Depth24UnormStencil8Uint {
+        packing: if matches!(image_format, 0x29 | 0x0e) {
             ImagePacking::Depth24High
         } else {
             ImagePacking::Native
         },
-        sparse: false,
+        sparse,
         storage: false,
         sample_grid: match description.samples() {
             SampleCount::One => [1, 1],
@@ -280,6 +289,10 @@ pub fn sampled_image_info(
                 });
             }
         },
+    };
+    Ok(SampledImageInfo {
+        image,
+        view_mips: view_mip_min..view_mip_max + 1,
     })
 }
 
@@ -290,7 +303,7 @@ fn sampled_mip_layouts(
     extent: ImageExtent,
     format: ImageFormat,
     levels: u8,
-    block: [u8; 2],
+    block: [u8; 3],
     descriptor_index: u32,
     tiling: TextureTiling,
 ) -> Result<SampledMipChain, DescriptorError> {
@@ -299,7 +312,7 @@ fn sampled_mip_layouts(
         height,
         depth,
     } = extent;
-    let [block_height_log2, block_depth_log2] = block;
+    let [tile_width_log2, block_height_log2, block_depth_log2] = block;
     let [bw, bh] = format.block_extent();
     let bytes = u64::from(format.plane_bytes_per_block(0).unwrap());
     let mut layouts = Vec::with_capacity(usize::from(levels));
@@ -321,7 +334,23 @@ fn sampled_mip_layouts(
             }
         }
         let padded_slices = align_up(u64::from(slices), 1u64 << gob_depth, descriptor_index)?;
-        let size = align_up(u64::from(columns) * bytes, 64, descriptor_index)?
+        // Mips that fit within a base tile in one dimension use the standard
+        // one-GOB row alignment. Otherwise rows align to the TIC's tile width.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/util.cpp#L194-L221
+        let row_bytes = u64::from(columns) * bytes;
+        let tile_width = 64_u64 << tile_width_log2;
+        let row_alignment_log2 = if row_bytes > tile_width
+            && u64::from(rows) > (8_u64 << block_height_log2)
+            && slices >= (1_u32 << block_depth_log2)
+            && !row_bytes
+                .div_ceil(64)
+                .is_multiple_of(1_u64 << tile_width_log2)
+        {
+            tile_width_log2
+        } else {
+            0
+        };
+        let size = align_up(row_bytes, 64_u64 << row_alignment_log2, descriptor_index)?
             .checked_mul(align_up(
                 u64::from(rows),
                 8_u64 << gob_height,
@@ -336,7 +365,7 @@ fn sampled_mip_layouts(
         layouts.push((
             offset,
             tiling.layout(BlockLinearLayout {
-                block_width_log2: 0,
+                row_alignment_log2,
                 block_height_log2: gob_height,
                 block_depth_log2: gob_depth,
                 layer_stride: size,
@@ -349,20 +378,20 @@ fn sampled_mip_layouts(
         })?;
     }
     // Match Tegra's layer alignment, including compressed block-height rounding.
-    let mut gob_height = block_height_log2;
-    let aligned_height = u64::from(height.div_ceil(bh)) * u64::from(bh);
-    while gob_height > 0 && aligned_height <= (8_u64 << (gob_height - 1)) {
-        gob_height -= 1;
+    let mut layer_shift = tile_width_log2 + block_height_log2 + block_depth_log2;
+    if tile_width_log2 == 0 {
+        let mut gob_height = block_height_log2;
+        let aligned_height = u64::from(height.div_ceil(bh)) * u64::from(bh);
+        while gob_height > 0 && aligned_height <= (8_u64 << (gob_height - 1)) {
+            gob_height -= 1;
+        }
+        let mut gob_depth = block_depth_log2;
+        while gob_depth > 0 && u64::from(depth) <= (1u64 << (gob_depth - 1)) {
+            gob_depth -= 1;
+        }
+        layer_shift = gob_height + gob_depth;
     }
-    let mut gob_depth = block_depth_log2;
-    while gob_depth > 0 && u64::from(depth) <= (1u64 << (gob_depth - 1)) {
-        gob_depth -= 1;
-    }
-    let stride = align_up(
-        offset,
-        512_u64 << (gob_height + gob_depth),
-        descriptor_index,
-    )?;
+    let stride = align_up(offset, 512_u64 << layer_shift, descriptor_index)?;
     Ok(SampledMipChain {
         layouts,
         layer_stride: stride,
@@ -375,6 +404,66 @@ struct SampledMipChain {
     layer_stride: u64,
     layer_size: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tic_view_can_select_a_single_mip_from_a_full_backing() {
+        let words = [
+            0x58d12483u32,
+            0x32b28000,
+            0x00600022,
+            0x60070020,
+            0xea80007f,
+            0x8000007f,
+            0x03000000,
+            0x00000022,
+        ];
+        let bytes = std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
+        let info = sampled_image_info(
+            TextureDimension::TwoArray,
+            32344,
+            bytes,
+            TextureTiling::Ampere,
+        )
+        .unwrap();
+        assert_eq!(info.image.description.mip_levels(), 7);
+        assert_eq!(info.image.mip_layouts.len(), 7);
+        assert_eq!(info.view_mips, 2..3);
+    }
+
+    #[test]
+    fn tile_width_padding_changes_large_mips_and_keeps_small_mips_packed() {
+        let extent = ImageExtent {
+            width: 36,
+            height: 16,
+            depth: 1,
+        };
+        let tiled = sampled_mip_layouts(
+            extent,
+            ImageFormat::Rgba8Unorm,
+            2,
+            [1, 0, 0],
+            0,
+            TextureTiling::Ampere,
+        )
+        .unwrap();
+        assert_eq!(tiled.layer_stride, 5120);
+        assert_eq!(tiled.layouts[1].0, 4096);
+        let ImageMemoryLayout::BlockLinearAmpere(base) = tiled.layouts[0].1 else {
+            panic!("expected Ampere GOB storage")
+        };
+        assert_eq!(base.gobs_per_row(36 * 4), 4);
+        let ImageMemoryLayout::BlockLinearAmpere(tail) = tiled.layouts[1].1 else {
+            panic!("expected Ampere GOB storage")
+        };
+        assert_eq!(tail.row_alignment_log2, 0);
+        assert_eq!(tail.layer_stride, 1024);
+    }
+}
+
 fn align_up(value: u64, alignment: u64, descriptor: u32) -> Result<u64, DescriptorError> {
     value
         .checked_add(alignment - 1)

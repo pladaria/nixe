@@ -168,18 +168,14 @@ pub(super) async fn dispatch(
             (GsvInterface::Worker, command @ (214 | 215), size)
                 if size == if command == 214 { 40 } else { 28 } =>
             {
-                // @SPECULATIVE: inclusive VA range, options and completion
-                // event follow the reference's native SDK observations. Only
-                // server-backed regions (flags 0xc) are accepted here; sparse
-                // tile mapping has its own ownership contract.
+                // SDK 21.4.0, ae5fd966b21c, CreateSparseRegion (+0x4612e0)
+                // stores page shift as one byte in a padded word at TLS+0x1c.
+                // This path uses 4 KiB regions. Padding can still contain
+                // bytes from a previous service call.
                 // https://switchbrew.org/wiki/Switch_2%3A_GSV_services#KUserWorkerSession
                 // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/core/hle/service/nx2_gsv.h
                 let create = command == 214;
-                if (create
-                    && (request_u32(data, 20) != Some(0xc)
-                        || data[24] != 1
-                        || data[28] != 1
-                        || data[32] != 1))
+                if (create && (data[20] != 12 || data[24] != 1 || data[28] != 1 || data[32] != 1))
                     || (!create && data[20] != 1)
                 {
                     return Err(IpcWireError::GraphicsService(

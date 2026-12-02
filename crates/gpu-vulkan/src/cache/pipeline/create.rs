@@ -138,9 +138,17 @@ impl Compiler {
         let tessellation = vk::PipelineTessellationStateCreateInfo::default()
             .patch_control_points(s.patch_points)
             .push_next(&mut domain);
-        let viewport = vk::PipelineViewportStateCreateInfo::default()
+        let mut shading_rate = vk::PipelineViewportShadingRateImageStateCreateInfoNV {
+            viewport_count: s.viewport_count,
+            ..Default::default()
+        }
+        .shading_rate_image_enable(true);
+        let mut viewport = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(s.viewport_count)
             .scissor_count(s.viewport_count);
+        if s.shading_rate_image {
+            viewport = viewport.push_next(&mut shading_rate);
+        }
         let mut provoking = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
             .provoking_vertex_mode(s.provoking);
         let mut lines = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
@@ -215,24 +223,18 @@ impl Compiler {
             .attachments(&attachments)
             .logic_op_enable(s.logic_enabled)
             .logic_op(s.logic_op);
-        let dynamic_states = self.dynamic_states(s);
-        let dynamic_states = if mesh {
-            dynamic_states
-                .into_vec()
-                .into_iter()
-                .filter(|&state| {
-                    !matches!(
-                        state,
-                        vk::DynamicState::PRIMITIVE_RESTART_ENABLE
-                            | vk::DynamicState::PRIMITIVE_TOPOLOGY
-                            | vk::DynamicState::VERTEX_INPUT_EXT
-                            | vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE
-                    )
-                })
-                .collect()
-        } else {
-            dynamic_states
-        };
+        let mut dynamic_states = self.dynamic_states(s).into_vec();
+        if mesh {
+            dynamic_states.retain(|&state| {
+                !matches!(
+                    state,
+                    vk::DynamicState::PRIMITIVE_RESTART_ENABLE
+                        | vk::DynamicState::PRIMITIVE_TOPOLOGY
+                        | vk::DynamicState::VERTEX_INPUT_EXT
+                        | vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE
+                )
+            });
+        }
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
         let mut pass_key = crate::render_pass::Key {
             samples: s.samples,
