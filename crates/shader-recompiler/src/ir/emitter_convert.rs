@@ -61,6 +61,19 @@ impl Emitter<'_> {
             (64, 64, false) => Opcode::ConvertF64U64,
             _ => return Err(Self::invalid("Invalid integer-to-float conversion widths")),
         };
+        let value = if opcode == Opcode::ConvertF32U32
+            && matches!(control.rounding, FpRounding::RZ | FpRounding::RM)
+        {
+            // Binary32 retains 24 significant bits. Clear the discarded bits
+            // before conversion so the host sees an exactly representable integer.
+            let at_least_23 = self.bitwise_or(value, Value::U32(1 << 23))?;
+            let highest = self.find_u_msb(at_least_23)?;
+            let discarded = self.i_sub(highest, Value::U32(23))?;
+            let mask = self.shift_left_logical(Value::U32(u32::MAX), discarded)?;
+            self.bitwise_and(value, mask)?
+        } else {
+            value
+        };
         self.emit(opcode, &[value], control.bits())
     }
     pub fn u_convert(&mut self, bits: u32, value: Value) -> Result<Value> {

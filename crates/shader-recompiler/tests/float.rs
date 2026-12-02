@@ -141,6 +141,11 @@ fn execute(op: Opcode, word: u64, inputs: &[(usize, u32)]) -> [u32; 256] {
             I::BitFieldUExtract => (x >> y) & (u32::MAX >> (32 - z)) as u64,
             I::IEqual => (x == y) as u64,
             I::IAdd32 => (x as u32).wrapping_add(y as u32) as u64,
+            I::ISub32 => (x as u32).wrapping_sub(y as u32) as u64,
+            I::BitwiseAnd32 => x & y,
+            I::BitwiseOr32 => x | y,
+            I::FindUMsb32 => 31u32.wrapping_sub((x as u32).leading_zeros()) as u64,
+            I::ShiftLeftLogical32 => ((x as u32) << y) as u64,
             I::BitwiseXor32 => x ^ y,
             I::ShiftRightArithmetic32 => ((x as u32 as i32) >> (y as u32)) as u32 as u64,
             I::IAbs32 => (x as u32 as i32).wrapping_abs() as u32 as u64,
@@ -265,6 +270,26 @@ fn comparisons_keep_nan_ordering_for_every_condition() {
             if op >= 8 { u32::MAX } else { 0 },
             "condition {op}"
         );
+    }
+}
+
+#[test]
+fn unsigned_word_to_binary32_rounds_down_at_precision_boundaries() {
+    for mode in [1, 3] {
+        let word = insert::<8, 4>(insert::<39, 2>(word(Opcode::I2F_reg), mode), 2 | 2 << 2);
+        for (input, expected) in [
+            (0, 0.0),
+            (1, 1.0),
+            (0x00ff_ffff, 16_777_215.0),
+            (0x0100_0003, 16_777_218.0),
+            (0x8000_00ff, 2_147_483_648.0),
+            (u32::MAX, 4_294_967_040.0),
+        ] {
+            assert_eq!(
+                f32::from_bits(execute(Opcode::I2F_reg, word, &[(4, input)])[0]),
+                expected
+            );
+        }
     }
 }
 
