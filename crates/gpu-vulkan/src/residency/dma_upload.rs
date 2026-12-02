@@ -70,7 +70,11 @@ impl Patch {
             bytes: 0,
         };
         for (plane, target) in entry.planes.iter().zip(&entry.contents.geometry) {
+            let WriteDomain::Image(domain) = target.domain() else {
+                unreachable!("image patch has a plane footprint")
+            };
             let block_bytes = plane.bytes_per_block as usize;
+            let aspect_bytes = domain.aspect_bytes as usize;
             let bw = plane.block_extent.width as usize;
             let bh = plane.block_extent.height as usize;
             let width = plane.extent.width as usize;
@@ -133,6 +137,11 @@ impl Patch {
                 {
                     let mut run = runs[i];
                     end += run.bytes;
+                    // X8_D24 carries three depth bytes per four-byte Vulkan element.
+                    // Step past its unused high byte only after the full depth value.
+                    if aspect_bytes < block_bytes && end % block_bytes == aspect_bytes {
+                        end += block_bytes - aspect_bytes;
+                    }
                     run.destination = offset + run.destination - start;
                     if let Some(last) = patch.copies.last_mut()
                         && last.source + last.bytes == run.source
@@ -396,6 +405,8 @@ impl Residency<'_> {
             self.switch_image_scale(id, false, false, false)?;
         }
         let mut patches = std::mem::take(&mut self.texture_cache.images[id].dma.pending);
+        let padded_depth =
+            self.texture_cache.get(id).description.format == vk::Format::D24_UNORM_S8_UINT;
         for (patch, source) in patches.drain(..) {
             let slice = self.runtime.device.submission.reserve_slice(
                 patch.bytes as u64,
@@ -409,6 +420,9 @@ impl Residency<'_> {
                     .submission
                     .staging
                     .write_with(&slice, |out| {
+                        if padded_depth {
+                            out.fill(0);
+                        }
                         for run in &patch.copies {
                             out[run.destination..run.destination + run.bytes]
                                 .copy_from_slice(&source[run.source..run.source + run.bytes]);

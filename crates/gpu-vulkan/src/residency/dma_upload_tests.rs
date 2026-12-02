@@ -784,13 +784,20 @@ fn nvn_buffer_upload_uses_independent_row_and_layer_strides() -> Result<(), Vulk
 
 #[test]
 fn dma_preserves_partial_color_alias_and_fence_order() -> Result<(), VulkanError> {
-    check_alias(ImageFormat::R32Uint)
+    check_alias(ImageFormat::R32Uint, ImagePacking::Native)
 }
 #[test]
 fn dma_preserves_partial_depth_alias_and_fence_order() -> Result<(), VulkanError> {
-    check_alias(ImageFormat::Depth32Float)
+    check_alias(ImageFormat::Depth32Float, ImagePacking::Native)
 }
-fn check_alias(format: ImageFormat) -> Result<(), VulkanError> {
+#[test]
+fn dma_preserves_both_aspects_of_packed_depth_stencil() -> Result<(), VulkanError> {
+    for packing in [ImagePacking::Native, ImagePacking::Depth24High] {
+        check_alias(ImageFormat::Depth24UnormStencil8Uint, packing)?;
+    }
+    Ok(())
+}
+fn check_alias(format: ImageFormat, packing: ImagePacking) -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());
     };
@@ -821,22 +828,24 @@ fn check_alias(format: ImageFormat) -> Result<(), VulkanError> {
         layer_stride: 4096,
     });
     let target = r.insert_guest_image(&info(dst, ImageFormat::R8Unorm, 64, 6, tiled), &SPACE)?;
-    let other = r.insert_guest_image(
-        &info(
-            alias,
-            format,
-            64,
-            8,
-            ImageMemoryLayout::PitchLinear {
-                row_pitch: 256,
-                layer_stride: 4096,
-            },
-        ),
-        &SPACE,
-    )?;
+    let mut alias_info = info(
+        alias,
+        format,
+        64,
+        8,
+        ImageMemoryLayout::PitchLinear {
+            row_pitch: 256,
+            layer_stride: 4096,
+        },
+    );
+    alias_info.packing = packing;
+    let other = r.insert_guest_image(&alias_info, &SPACE)?;
     let clear = |r: &mut Residency<'_>, byte: u8| {
         let bits = u32::from_le_bytes([byte; 4]);
-        if format.is_depth_stencil() {
+        if format == ImageFormat::Depth24UnormStencil8Uint {
+            r.clear_depth_stencil(other, 0, f32::from(byte) / 255.0, 0)?;
+            r.clear_depth_stencil(other, 1, 0.0, u32::from(byte))
+        } else if format.is_depth_stencil() {
             r.clear_depth_stencil(other, 0, f32::from_bits(bits), 0)
         } else {
             r.clear_color_image(
@@ -1022,6 +1031,30 @@ fn check_alias(format: ImageFormat) -> Result<(), VulkanError> {
         result, reference,
         "older image fence overwrote a later CPU store"
     );
+    if format == ImageFormat::Depth24UnormStencil8Uint {
+        // Byte 1 is depth in both guest packings. A single byte does not
+        // supply a complete depth value for a Vulkan buffer-to-image copy.
+        clear(&mut r, 0x30)?;
+        let mut cropped = dst_layout;
+        cropped.rect = ByteRect {
+            x: 1,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let one_byte = Footprint::new(
+            memory.read_mapping(alias, 512)?,
+            nixe_gpu::physical::WriteDomain::Image(cropped),
+        )?;
+        r.write_encoded_image(alias, one_byte, vec![0x75])?;
+        assert!(!r.texture_cache.get(other).dma.pending());
+        r.prepare_image(other, false, false)?;
+        r.download_image_memory(other)?;
+        memory.reader().read_block_unsafe(alias, &mut result)?;
+        let mut expected = [0x30; 2048];
+        expected[1] = 0x75;
+        assert_eq!(result, expected);
+    }
     assert!(r.texture_cache.get(target).initialized);
     drop(r);
     drop(cache);
