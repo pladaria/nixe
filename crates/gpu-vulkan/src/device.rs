@@ -1,3 +1,5 @@
+mod fault;
+
 use crate::{
     ApiPreference, DeviceProfile, SurfaceTarget, ValidationMode, ValidationMonitor, VulkanError,
     dispatch::Dispatch,
@@ -58,6 +60,7 @@ pub(crate) struct DeviceOwner {
     pub queue_mutex: Arc<Mutex<()>>,
     pub allocator: Mutex<Option<Allocator>>,
     pub debug: Option<ash::ext::debug_utils::Device>,
+    fault_query: Option<vk::PFN_vkGetDeviceFaultInfoEXT>,
     pub non_coherent_atom_size: u64,
     pub local_allocation_bytes: std::sync::atomic::AtomicU64,
     pub calibrated_timestamps: bool,
@@ -222,6 +225,11 @@ impl VulkanDevice {
         let debug = instance
             .debug_utils
             .then(|| ash::ext::debug_utils::Device::new(&instance.instance, &device));
+        let fault_query = (selected.features.fault.device_fault != vk::FALSE).then(|| {
+            ash::ext::device_fault::Device::new(&instance.instance, &device)
+                .fp()
+                .get_device_fault_info_ext
+        });
         let owner = Arc::new(DeviceOwner {
             instance,
             device,
@@ -231,6 +239,7 @@ impl VulkanDevice {
             attachment_feedback_loop: selected.profile.attachment_feedback_loop,
             render_passes: Mutex::new(Default::default()),
             debug,
+            fault_query,
             non_coherent_atom_size: selected.profile.limits.non_coherent_atom_size,
             local_allocation_bytes: std::sync::atomic::AtomicU64::new(0),
             calibrated_timestamps: selected

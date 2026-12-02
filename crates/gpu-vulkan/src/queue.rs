@@ -314,7 +314,7 @@ impl QueueState {
             frame_metrics: frame_metrics::Recorder::new(),
             calibration,
             recording_handle: dispatch.recording_handle(),
-            progress: Arc::new(progress::SubmissionProgress::default()),
+            progress: Arc::new(progress::SubmissionProgress::new(&owner)),
             staging,
             owner,
             timeline: Arc::clone(&timeline),
@@ -1042,7 +1042,11 @@ impl QueueState {
                     self.progress.observe_completed(submitted);
                     self.reclaim(submitted);
                 }
-                Err(vk::Result::ERROR_DEVICE_LOST) => self.lost = true,
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    self.lost = true;
+                    self.progress
+                        .report_device_loss("shutdown timeline wait", Some(submitted));
+                }
                 Err(error) => return Err(self.error("shutdown timeline wait", error)),
             }
         }

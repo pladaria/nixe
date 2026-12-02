@@ -315,6 +315,7 @@ macro_rules! fixed {
     };
 }
 optional_features! {
+    fault: vk::PhysicalDeviceFaultFeaturesEXT<'static> => fixed!(ash::ext::device_fault::NAME),
     texel_alignment: vk::PhysicalDeviceTexelBufferAlignmentFeaturesEXT<'static> => |version, e: &ExtensionSet| {
         if version < vk::API_VERSION_1_3 { supported(e, ash::ext::texel_buffer_alignment::NAME) } else { None }
     },
@@ -344,6 +345,8 @@ optional_features! {
 
 impl FeatureSet {
     pub fn finish_enabling(&mut self, ext: &ExtensionSet, version: u32) {
+        // Only request the textual fault report and address/vendor records.
+        self.fault.device_fault_vendor_binary = vk::FALSE;
         if version < vk::API_VERSION_1_3 {
             self.names.push(ash::khr::synchronization2::NAME);
         }

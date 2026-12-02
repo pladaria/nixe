@@ -2,7 +2,7 @@
 use crate::VulkanError;
 use ash::vk;
 use std::sync::{
-    Arc, Condvar, Mutex, OnceLock,
+    Arc, Condvar, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Instant;
@@ -146,6 +146,8 @@ struct Notification {
 
 #[derive(Default)]
 pub(crate) struct SubmissionProgress {
+    device: Weak<crate::device::DeviceOwner>,
+    loss_reported: AtomicBool,
     scheduled: AtomicU64,
     submitted: AtomicU64,
     completed: AtomicU64,
@@ -155,6 +157,29 @@ pub(crate) struct SubmissionProgress {
     changed: Condvar,
 }
 impl SubmissionProgress {
+    pub fn new(device: &Arc<crate::device::DeviceOwner>) -> Self {
+        Self {
+            device: Arc::downgrade(device),
+            ..Self::default()
+        }
+    }
+
+    #[cold]
+    pub fn report_device_loss(&self, operation: &str, tick: Option<u64>) {
+        if self.loss_reported.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let tick = tick.map_or_else(|| "n/a".to_owned(), |value| value.to_string());
+        log::error!(
+            "Vulkan device loss detected by {operation}: tick={tick} scheduled={} submitted={} last_observed_complete={}",
+            self.scheduled(),
+            self.submitted(),
+            self.completed()
+        );
+        if let Some(device) = self.device.upgrade() {
+            device.log_device_fault();
+        }
+    }
     pub fn scheduled(&self) -> u64 {
         self.scheduled.load(Ordering::Acquire)
     }
@@ -198,17 +223,26 @@ impl SubmissionProgress {
         self.changed.notify_all();
     }
     pub fn fail(&self, tick: u64, cause: NativeFailure) {
-        if self.failure.set(SubmissionFailure { tick, cause }).is_err() {
-            return;
-        }
-        let wake = {
-            let mut state = self.notification.lock().unwrap();
-            state.sequence = state.sequence.wrapping_add(1);
-            self.changed.notify_all();
-            state.wake.clone()
+        let loss_operation = match cause {
+            NativeFailure::Vulkan {
+                operation,
+                result: vk::Result::ERROR_DEVICE_LOST,
+            } => Some(operation),
+            _ => None,
         };
-        if let Some(wake) = wake {
-            wake();
+        if self.failure.set(SubmissionFailure { tick, cause }).is_ok() {
+            let wake = {
+                let mut state = self.notification.lock().unwrap();
+                state.sequence = state.sequence.wrapping_add(1);
+                self.changed.notify_all();
+                state.wake.clone()
+            };
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+        if let Some(operation) = loss_operation {
+            self.report_device_loss(operation, Some(tick));
         }
     }
     pub fn bind_wakeup(&self, wake: Arc<dyn Fn() + Send + Sync>) {
