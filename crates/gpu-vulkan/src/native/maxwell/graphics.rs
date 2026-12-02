@@ -59,6 +59,7 @@ impl crate::native::NativeExecution<'_> {
             .map_err(|error| VulkanError::Compilation(error.to_string().into()))?;
         let key = StorageBufferKey {
             descriptor: [target, space.read_u64(size_address).map_err(fail)?],
+            read_hint: None,
             address_space: space.id().get(),
             mapping_generation: space.mapping_generation().get(),
             written,

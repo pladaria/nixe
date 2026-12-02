@@ -83,6 +83,7 @@ pub(crate) struct TexelBuffer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StorageBufferKey {
     pub(crate) descriptor: [u64; 2],
+    pub(crate) read_hint: Option<u32>,
     pub(crate) address_space: u64,
     pub(crate) mapping_generation: u64,
     pub(crate) written: bool,

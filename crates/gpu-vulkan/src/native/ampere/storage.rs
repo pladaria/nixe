@@ -5,6 +5,23 @@ use crate::{
     residency::{StorageBuffer, StorageBufferKey},
 };
 
+const BARE_STORAGE_BYTES: u64 = 8 << 20;
+
+// @SPECULATIVE A direct compute parameter, or an aligned graphics NVN slot,
+// can carry a byte count after its pointer. Small values often encode other
+// shader parameters. Only a larger read that fits its mapping extends the range.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L4666-L4686
+fn can_hint_read_size(stage: usize, slot: &StorageSlot, bank_bytes: u32) -> bool {
+    if slot.written || u64::from(slot.offset) + 16 > u64::from(bank_bytes) {
+        return false;
+    }
+    let table = 0x110 + stage as u32 * 0x100;
+    stage == 5
+        || (slot.cbuf == 0
+            && (table..table + 0x100).contains(&slot.offset)
+            && slot.offset.is_multiple_of(16))
+}
+
 impl NativeExecution<'_> {
     pub(super) fn ampere_storage(
         &mut self,
@@ -31,17 +48,30 @@ impl NativeExecution<'_> {
         let descriptor = base
             .checked_add(u64::from(slot.offset))
             .ok_or_else(|| compilation("native global descriptor address overflow"))?;
-        let (target, declared_size) = if slot.has_declared_size {
+        let (target, declared_size, read_hint) = if slot.has_declared_size {
             let bytes = shader::read::<12>(&mut self.residency, memory, descriptor)?;
             (
                 u64::from_le_bytes(bytes[..8].try_into().unwrap()),
                 Some(u64::from(u32::from_le_bytes(
                     bytes[8..].try_into().unwrap(),
                 ))),
+                None,
+            )
+        } else if can_hint_read_size(stage, slot, size) {
+            let bytes = shader::read::<16>(&mut self.residency, memory, descriptor)?;
+            let word = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+            let hint = u32::try_from(word)
+                .ok()
+                .filter(|&n| u64::from(n) > BARE_STORAGE_BYTES);
+            (
+                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                None,
+                hint,
             )
         } else {
             (
                 u64::from_le_bytes(shader::read::<8>(&mut self.residency, memory, descriptor)?),
+                None,
                 None,
             )
         };
@@ -55,6 +85,7 @@ impl NativeExecution<'_> {
         }
         let mut key = StorageBufferKey {
             descriptor: [target, declared_size.unwrap_or(u64::MAX)],
+            read_hint,
             address_space: memory.image_space_id(),
             mapping_generation: memory.mapping_generation(),
             written: slot.written,
@@ -68,27 +99,28 @@ impl NativeExecution<'_> {
             .as_ref()
             .is_some_and(|binding| binding.key == key)
         {
-            // @SPECULATIVE: bare pointers have no declared bounds. The 8 MiB
-            // mapped reach below is an empirical binding policy, not a hardware
-            // limit; the next word may be an unrelated shader parameter.
-            // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/buffer_cache/buffer_cache.h#L4260-L4340
-            // Runtime NVN bounds are an explicit address/size contract. Keep
-            // their complete range rather than applying the bare-pointer cap.
+            let limits = &self.residency.device().profile().limits;
+            let alignment = limits.min_storage_buffer_offset_alignment;
             let size = match declared_size {
                 Some(size) => size,
-                None => memory
-                    .buffer_layout_size(target, 8 * 1024 * 1024)
-                    .map_err(|e| compilation(format!(
-                        "native storage stage={stage} slot={} cbuf={} offset={:#x} descriptor={descriptor:#x} target={target:#x}: {e}",
-                        slot.slot, slot.cbuf, slot.offset
-                    )))?,
+                None => {
+                    let hint = read_hint.map(u64::from);
+                    let limit = hint.unwrap_or(BARE_STORAGE_BYTES);
+                    let mapped = memory.buffer_layout_size(target, limit).map_err(|e| {
+                        compilation(format!(
+                            "native storage stage={stage} slot={} cbuf={} offset={:#x} descriptor={descriptor:#x} target={target:#x}: {e}",
+                            slot.slot, slot.cbuf, slot.offset
+                        ))
+                    })?;
+                    if hint == Some(mapped) {
+                        // Allow the existing page and Vulkan offset alignment below.
+                        let host_limit = u64::from(limits.max_storage_buffer_range).min(1 << 30);
+                        mapped.min(host_limit.saturating_sub(alignment.max(nixe_memory::PAGE_SIZE)))
+                    } else {
+                        mapped.min(BARE_STORAGE_BYTES)
+                    }
+                }
             };
-            let alignment = self
-                .residency
-                .device()
-                .profile()
-                .limits
-                .min_storage_buffer_offset_alignment;
             let aligned = target / alignment * alignment;
             let end = target
                 .checked_add(size)
@@ -288,6 +320,7 @@ impl NativeExecution<'_> {
             .storage_buffers[stage][slot.slot] = Some(StorageBuffer {
             key: StorageBufferKey {
                 descriptor: [target, size],
+                read_hint: None,
                 address_space: memory.image_space_id(),
                 mapping_generation: memory.mapping_generation(),
                 written: slot.written,
@@ -300,5 +333,36 @@ impl NativeExecution<'_> {
             )),
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_size_hint_requires_a_complete_eligible_descriptor() {
+        let mut slot = StorageSlot {
+            slot: 1,
+            cbuf: 0,
+            offset: 0x520,
+            written: false,
+            pointer_table: None,
+            has_declared_size: false,
+            write_extent: Default::default(),
+            descriptor: 12,
+        };
+        // The MKW fragment stage uses this bank zero slot for a 0x990000-byte range.
+        assert!(can_hint_read_size(4, &slot, 0x530));
+        assert!(!can_hint_read_size(4, &slot, 0x528));
+        assert!(!can_hint_read_size(0, &slot, 0x600));
+        slot.offset = 0x524;
+        assert!(!can_hint_read_size(4, &slot, 0x600));
+        slot.offset = 0x520;
+        slot.cbuf = 1;
+        assert!(!can_hint_read_size(4, &slot, 0x600));
+        assert!(can_hint_read_size(5, &slot, 0x600));
+        slot.written = true;
+        assert!(!can_hint_read_size(5, &slot, 0x600));
     }
 }
