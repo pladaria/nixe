@@ -228,6 +228,8 @@ pub struct ResidencyStatistics {
     pub cpu_uploaded_bytes: u64,
     pub cpu_streamed_bytes: u64,
     pub uniform_keeps: u64,
+    pub ampere_constant_full_invalidations: u64,
+    pub ampere_constant_buffer_invalidations: u64,
     pub uniform_reuses: u64,
     pub uniform_uploads: u64,
     pub uniform_read_bytes: u64,

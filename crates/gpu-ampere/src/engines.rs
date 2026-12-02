@@ -375,7 +375,29 @@ impl Preparation {
             engine.regs.set(0x11c, engine.regs.get(0x11c) + 1);
             return Ok(());
         }
-        host.flush_constants()?;
+        // These graphics methods only change register/primitive bookkeeping.
+        // A preceding pending draw still flushes through Engine::flush, and
+        // the next real memory consumer sees the merged constant writes.
+        // Reference: FlushCaching is deferred to a consuming draw or operation.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_3d.cpp
+        if class == Class::ThreeD
+            && !matches!(
+                m,
+                0x100
+                    | 0x1a2c
+                    | 0x1614
+                    | 0x1618
+                    | 0xd78
+                    | 0x17e0
+                    | 0x2410
+                    | 0x2430
+                    | 0x2450
+                    | 0x2470
+                    | 0x2490
+            )
+        {
+            host.flush_constants()?;
+        }
         let previous = engine.regs.get(m);
         if class == Class::ThreeD {
             let continuing = match m {

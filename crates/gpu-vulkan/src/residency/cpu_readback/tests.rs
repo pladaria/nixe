@@ -521,3 +521,50 @@ fn disjoint_publication_waits_for_the_owner_before_writing_any_plane() -> Result
     drop(cache);
     monitor.check()
 }
+
+#[test]
+fn constant_buffer_only_invalidation_tracks_physical_aliases() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let alias = 0x30000;
+    let backing = AllocationRange::new(allocation.pin(), 0, 4096)?;
+    let _primary = memory.map(address, Arc::from([backing.clone()]), true)?;
+    let _alias = memory.map(alias, Arc::from([backing]), true)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let buffer = {
+        let mut r = cache.access();
+        let buffer = r.device_buffer(
+            alias,
+            4096,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            false,
+            false,
+        )?;
+        r.ensure_buffer_range(buffer.buffer, buffer.offset, 4096)?;
+        assert!(!r.buffer_cache.memory_tracker.cpu_modified(alias, 4096));
+        buffer
+    };
+    memory.write_contiguous(address, nixe_memory::WriteSource::Bytes(&[1, 2, 3, 4]))?;
+    cache.write_constant_regions(&[(address, 4)])?;
+    {
+        let mut r = cache.access();
+        assert!(r.buffer_cache.memory_tracker.cpu_modified(alias, 4));
+        assert_eq!(r.runtime.statistics.ampere_constant_buffer_invalidations, 1);
+        assert_eq!(r.runtime.statistics.ampere_constant_full_invalidations, 0);
+        r.ensure_buffer_range(buffer.buffer, buffer.offset, 4096)?;
+        assert!(!r.buffer_cache.memory_tracker.cpu_modified(alias, 4));
+    }
+    drop(cache);
+    validation.check()
+}

@@ -101,7 +101,7 @@ impl model::Rasterizer for NativeGpuExecution {
         offset: u32,
         bytes: &[u8],
         memory: &mut impl RenderMemory,
-    ) -> model::Result<()> {
+    ) -> model::Result<Option<u64>> {
         self.write_ampere_constants(source, registers, offset, bytes, memory)
             .map_err(|e| e.to_string().into())
     }

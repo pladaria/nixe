@@ -52,16 +52,28 @@ impl Waiters {
     }
     /// A store elsewhere in physical RAM cannot satisfy a channel acquire.
     /// Keep the exact latching path for possibly overlapping or unknown mappings.
-    pub fn constant_overlap(&self, memory: &GpuMemory<'_>, address: u64, bytes: u64) -> bool {
+    pub fn constant_overlap(
+        &self,
+        memory: &GpuMemory<'_>,
+        address: u64,
+        bytes: u64,
+        physical: Option<u64>,
+    ) -> bool {
         if !self.active() {
             return false;
         }
         self.constant_checks.fetch_add(1, Ordering::Relaxed);
-        let mut hit = false;
-        let mapped = memory.for_each_physical(address, bytes, |start, len| {
-            hit |= self.pages.any(start, len);
-        });
-        hit |= !mapped;
+        let hit = if let Some(physical) = physical {
+            // Reuse the contiguous physical destination already proved by the
+            // bound constant store, instead of walking its virtual map again.
+            self.pages.any(physical, bytes)
+        } else {
+            let mut hit = false;
+            let mapped = memory.for_each_physical(address, bytes, |start, len| {
+                hit |= self.pages.any(start, len);
+            });
+            hit || !mapped
+        };
         if hit {
             self.constant_hits.fetch_add(1, Ordering::Relaxed);
         }
@@ -231,11 +243,12 @@ mod tests {
         let memory = GpuMemory::new(&space);
         let waits = Waiters::new(22);
         waits.pages.mark(physical, 4);
-        assert!(!waits.constant_overlap(&memory, base + PAGE_SIZE, 4));
+        assert!(!waits.constant_overlap(&memory, base + PAGE_SIZE, 4, None));
         waits.active.store(true, Ordering::Release);
-        assert!(!waits.constant_overlap(&memory, base, 4));
-        assert!(waits.constant_overlap(&memory, base + PAGE_SIZE, 4));
-        assert!(waits.constant_overlap(&memory, base + PAGE_SIZE - 2, 4));
-        assert!(waits.constant_overlap(&memory, base + 2 * PAGE_SIZE, 4));
+        assert!(!waits.constant_overlap(&memory, base, 4, None));
+        assert!(waits.constant_overlap(&memory, base + PAGE_SIZE, 4, None));
+        assert!(waits.constant_overlap(&memory, base + PAGE_SIZE, 4, Some(physical)));
+        assert!(waits.constant_overlap(&memory, base + PAGE_SIZE - 2, 4, None));
+        assert!(waits.constant_overlap(&memory, base + 2 * PAGE_SIZE, 4, None));
     }
 }

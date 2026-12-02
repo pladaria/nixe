@@ -87,7 +87,7 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
         offset: u32,
         bytes: &[u8],
         memory: &mut impl RenderMemory,
-    ) -> Result<()>;
+    ) -> Result<Option<u64>>;
     fn flush_constants(&mut self) -> Result<()>;
     fn read_memory_into(
         &mut self,

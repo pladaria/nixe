@@ -9,15 +9,15 @@ pub(super) struct Binding {
     identity: Option<[u64; 5]>,
     pools: Option<[u64; 7]>,
     pool_spans: nixe_memory::RangeSet,
-    device: Option<u64>,
+    location: Option<(u64, u64)>,
 }
 impl Binding {
     fn resolve(
         &mut self,
         r: &Registers,
-        residency: &Residency<'_>,
+        device_memory: &nixe_memory::device_memory::DeviceMemory,
         memory: &mut impl RenderMemory,
-    ) -> Result<Option<u64>, VulkanError> {
+    ) -> Result<Option<(u64, u64)>, VulkanError> {
         if r.get(0x1234) > 1 {
             self.identity = None;
             return Ok(None);
@@ -27,7 +27,7 @@ impl Binding {
         let pool_key = [
             memory.image_space_id(),
             memory.mapping_generation(),
-            residency.device_memory().generation(),
+            device_memory.generation(),
             r.address(0x1574, 0x1578),
             (u64::from(r.get(0x157c)) + 1) * 32,
             r.address(0x155c, 0x1560),
@@ -56,7 +56,7 @@ impl Binding {
                     while offset < count {
                         let at = device + offset;
                         let bytes = (count - offset).min(4096 - (at & 4095));
-                        if let Some(physical) = residency.device_memory().physical_address(at) {
+                        if let Some(physical) = device_memory.physical_address(at) {
                             self.pool_spans.insert(physical.get(), bytes);
                         }
                         offset += bytes;
@@ -68,7 +68,7 @@ impl Binding {
         }
         let identity = [address, size, pool_key[0], pool_key[1], pool_key[2]];
         if self.identity != Some(identity) {
-            self.device = None;
+            self.location = None;
             if address != 0
                 && size != 0
                 && address.checked_add(size).is_some_and(|end| {
@@ -82,16 +82,16 @@ impl Binding {
                     .read_span(address, size)
                     .map_err(compilation)?
                     .and_then(|span| span.at(address, size))
-                && let Some(physical) = residency.device_memory().physical_address(device)
+                && let Some(physical) = device_memory.physical_address(device)
                 && !self.pool_spans.intersects(physical.get(), size)
             {
-                self.device = Some(device);
+                self.location = Some((device, physical.get()));
             }
             // Lazy commitment can change both generations; resolve the exclusions
             // again on the next use rather than retaining an old mapping identity.
             self.identity = Some(identity);
         }
-        Ok(self.device)
+        Ok(self.location)
     }
 }
 
@@ -103,22 +103,35 @@ impl NativeGpuExecution {
         offset: u32,
         bytes: &[u8],
         memory: &mut impl RenderMemory,
-    ) -> Result<(), VulkanError> {
+    ) -> Result<Option<u64>, VulkanError> {
         if self.state.ampere.constant_writes.is_empty() {
             nixe_gpu::OwnerMemory::invalidate_gpu_cache(self).map_err(VulkanError::Memory)?;
         }
-        let mut residency = self.residency.access();
+        let device_memory = self.residency.device_memory();
         let binding = self
             .state
             .ampere
             .constants
             .entry(source.channel)
             .or_default();
-        if let Some(device) = binding.resolve(r, &residency, memory)? {
+        if let Some((device, physical)) = binding.resolve(r, device_memory, memory)? {
             let address = device
                 .checked_add(u64::from(offset))
                 .ok_or_else(|| compilation("constant address overflow"))?;
-            residency.write_constant_span(address, bytes)?;
+            if device_memory.may_be_gpu_written(address, bytes.len() as u64) {
+                self.residency
+                    .access()
+                    .write_constant_span(address, bytes)?;
+                self.state.statistics.ampere_coherent_constant_writes += 1;
+            } else {
+                // Translation and the contiguous RAM destination are retained
+                // by RenderMemory. A never-GPU-written span has no native
+                // producer to retire. The merged consuming boundary applies
+                // its cache notifications, as WriteConstantBufferData does.
+                // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/memory_manager.cpp#L668-L694
+                device_memory.write_contiguous(address, nixe_memory::WriteSource::Bytes(bytes))?;
+                self.state.statistics.ampere_direct_constant_writes += 1;
+            }
             let pending = &mut self.state.ampere.constant_writes;
             let size = bytes.len() as u64;
             if let Some((base, length)) = pending.last_mut()
@@ -131,8 +144,11 @@ impl NativeGpuExecution {
             } else {
                 pending.push((address, size));
             }
+            return Ok(Some(physical + u64::from(offset)));
         } else {
-            residency.write_constant_regions(&self.state.ampere.constant_writes)?;
+            self.residency
+                .write_constant_regions(&self.state.ampere.constant_writes)?;
+            let mut residency = self.residency.access();
             self.state.ampere.constant_writes.clear();
             // Descriptor pools and fragmented destinations retain exact coherent
             // writes. They cannot inherit the selected data-buffer contract.
@@ -145,14 +161,14 @@ impl NativeGpuExecution {
                 .map_err(compilation)?;
             residency.write_captured_memory(&capture, bytes)?;
         }
-        Ok(())
+        Ok(None)
     }
     pub(super) fn flush_ampere_constants(&mut self) -> Result<(), VulkanError> {
         if self.state.ampere.constant_writes.is_empty() {
             return Ok(());
         }
-        let mut residency = self.residency.access();
-        residency.write_constant_regions(&self.state.ampere.constant_writes)?;
+        self.residency
+            .write_constant_regions(&self.state.ampere.constant_writes)?;
         self.state.ampere.constant_writes.clear();
         Ok(())
     }

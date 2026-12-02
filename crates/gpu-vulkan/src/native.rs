@@ -59,6 +59,8 @@ pub struct NativeExecutionStatistics {
     pub submits: u64,
     pub dispatches: u64,
     pub dynamic_state_refreshes: u64,
+    pub ampere_direct_constant_writes: u64,
+    pub ampere_coherent_constant_writes: u64,
     pub reuse: draw_reuse::ReuseStatistics,
 }
 pub struct NativeGpuExecution {

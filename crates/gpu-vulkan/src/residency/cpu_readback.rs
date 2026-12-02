@@ -15,6 +15,53 @@ pub(super) struct CleanRead {
     generation: u64,
 }
 
+impl VulkanResidency {
+    pub(crate) fn write_constant_regions(
+        &mut self,
+        writes: &[(u64, u64)],
+    ) -> Result<(), VulkanError> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let mut ranges = smallvec::SmallVec::<[(u64, u64); 16]>::new();
+        for &(address, bytes) in writes {
+            ranges.push((address, bytes));
+            self.runtime
+                .device_memory
+                .apply_device_aliases(address, bytes, |at, size| ranges.push((at, size)));
+        }
+        // Most constant data is ordinary RAM consumed only by streamed
+        // uniforms. Texture/query pages and GPU-written pages require the
+        // complete ordered invalidation and preservation path.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4554-L4597
+        if ranges.iter().any(|&(address, bytes)| {
+            self.caches.texture_pages.any(address, bytes)
+                || self.caches.query_pages.any(address, bytes)
+                || self
+                    .runtime
+                    .device_memory
+                    .may_be_gpu_written(address, bytes)
+        }) {
+            self.runtime.statistics.ampere_constant_full_invalidations += 1;
+            return self
+                .access()
+                .invalidate_cpu_ranges(ranges.iter().copied(), RamWrite::Constant);
+        }
+        let mut cache = self.caches.buffer_cache.lock().unwrap();
+        for &(address, bytes) in &ranges {
+            cache.claim_cpu_write(address, bytes);
+        }
+        for (address, bytes) in ranges {
+            if cache.memory_tracker.ever_synchronized(address, bytes) {
+                cache.memory_tracker.cpu_write(address, bytes);
+            }
+            self.caches.shader_cache.invalidate_region(address, bytes);
+        }
+        self.runtime.statistics.ampere_constant_buffer_invalidations += 1;
+        Ok(())
+    }
+}
+
 impl Residency<'_> {
     pub(crate) fn write_constant_span(
         &mut self,
@@ -53,23 +100,6 @@ impl Residency<'_> {
         }
         memory.write_contiguous(address, nixe_memory::WriteSource::Bytes(bytes))?;
         Ok(())
-    }
-    pub(crate) fn write_constant_regions(
-        &mut self,
-        writes: &[(u64, u64)],
-    ) -> Result<(), VulkanError> {
-        let mut ranges = smallvec::SmallVec::<[(u64, u64); 16]>::new();
-        for &(address, bytes) in writes {
-            ranges.push((address, bytes));
-            self.runtime
-                .device_memory
-                .apply_device_aliases(address, bytes, |a, b| {
-                    ranges.push((a, b));
-                });
-        }
-        // Claim the complete batch, including physical aliases, before deciding
-        // whether a partially overwritten native page still needs an upload.
-        self.invalidate_cpu_ranges(ranges.iter().copied(), RamWrite::Constant)
     }
 
     fn has_read_producer(&self, address: u64, bytes: u64) -> bool {

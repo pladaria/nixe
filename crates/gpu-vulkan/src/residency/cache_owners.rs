@@ -5,6 +5,7 @@ use super::*;
 pub(crate) struct CacheOwners {
     pub(super) ordered_store_pages: nixe_gpu::page_filter::PageFilter,
     pub(super) query_pages: nixe_gpu::page_filter::PageFilter,
+    pub(super) texture_pages: Arc<nixe_gpu::page_filter::PageFilter>,
     pub(crate) nvn_report_work: std::sync::atomic::AtomicBool,
     uniform_sync: Arc<std::sync::atomic::AtomicU64>,
     pub(super) command_pages: Arc<command_pages::CommandPages>,
@@ -68,6 +69,9 @@ impl CacheOwners {
             Arc::clone(&uniform_sync),
             downloads,
         );
+        let texture_pages = Arc::new(nixe_gpu::page_filter::PageFilter::new(
+            device.address_bits(),
+        ));
         let pending_buffer_reads = Arc::clone(&buffer_cache.pending_read_count);
         let gpu_invalidations = Arc::clone(&buffer_cache.virtual_ranges.invalidations);
         Self {
@@ -95,7 +99,9 @@ impl CacheOwners {
                 progress,
                 samplers,
                 Arc::clone(&uniform_sync),
+                Arc::clone(&texture_pages),
             )),
+            texture_pages,
             uniform_sync,
             gpu_invalidations,
         }
@@ -421,7 +427,7 @@ impl Drop for BufferCache {
     }
 }
 pub(crate) struct TextureCache {
-    pub(super) page_filter: nixe_gpu::page_filter::PageFilter,
+    pub(super) page_filter: Arc<nixe_gpu::page_filter::PageFilter>,
     pub(super) uniform_sync: Arc<std::sync::atomic::AtomicU64>,
     pub(super) frame_tick: u64,
     // Native samplers live with the texture cache, through queue shutdown,
@@ -472,11 +478,12 @@ impl TextureCache {
         progress: Arc<crate::queue::progress::SubmissionProgress>,
         samplers: crate::cache::SamplerCache,
         uniform_sync: Arc<std::sync::atomic::AtomicU64>,
+        page_filter: Arc<nixe_gpu::page_filter::PageFilter>,
     ) -> Self {
         Self {
             uniform_sync,
             samplers,
-            page_filter: nixe_gpu::page_filter::PageFilter::new(device_memory.address_bits()),
+            page_filter,
             frame_tick: 0,
             bindings: Default::default(),
             framebuffers: Default::default(),

@@ -658,16 +658,17 @@ impl<E: ampere::Rasterizer> PreparationHost for Back<'_, E> {
         bytes: &[u8],
     ) -> Result<()> {
         let mut memory = GpuMemory::new(self.memory.space);
-        self.renderer
-            .write_constants(self.source, registers, offset, bytes, &mut memory)?;
+        let physical =
+            self.renderer
+                .write_constants(self.source, registers, offset, bytes, &mut memory)?;
         let address = registers
             .address(0x2384, 0x2388)
             .checked_add(u64::from(offset))
             .ok_or("constant-buffer address overflow")?;
-        let notify = self
-            .memory
-            .waiters
-            .constant_overlap(&memory, address, bytes.len() as u64);
+        let notify =
+            self.memory
+                .waiters
+                .constant_overlap(&memory, address, bytes.len() as u64, physical);
         drop(memory);
         if notify {
             self.renderer.flush_constants()?;
