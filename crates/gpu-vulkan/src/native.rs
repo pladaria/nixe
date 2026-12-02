@@ -378,9 +378,10 @@ impl NativeExecution<'_> {
         let count = self.state.draw_counter;
         let device = self.residency.device();
         let pass_boundary = count >= SUBMIT_OPERATIONS / 2
-            && device.submission.recording.is_some_and(|index| {
-                device.submission.slots[index].active_render_pass.is_none()
-            });
+            && device
+                .submission
+                .recording
+                .is_some_and(|index| device.submission.slots[index].active_render_pass.is_none());
         if (count >= SUBMIT_OPERATIONS || pass_boundary) && self.residency.has_recorded_work() {
             self.residency.flush()?;
             self.state.draw_counter = 0;
@@ -414,6 +415,9 @@ impl NativeExecution<'_> {
         }
         self.state.statistics.batches += 1;
         self.state.statistics.submits = self.residency.device().submitted_tick();
+        if self.state.statistics.batches.is_multiple_of(128) {
+            self.residency.maintain_budget_pressure().map_err(runtime)?;
+        }
         Ok(result)
     }
 }

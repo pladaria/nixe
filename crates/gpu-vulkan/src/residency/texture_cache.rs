@@ -313,9 +313,6 @@ impl TextureCache {
 }
 impl TextureCache {
     pub(super) fn delete_image(&mut self, id: ImageId) {
-        self.remove_image(id, false);
-    }
-    fn remove_image(&mut self, id: ImageId, remapped: bool) {
         self.forget_astc_content(id);
         if self.images[id].reactive_download {
             self.forget_nvn_readback(id);
@@ -343,34 +340,17 @@ impl TextureCache {
             .iter()
             .map(|&id| self.views.erase(id).native)
             .collect();
-        let retire = if remapped {
-            retirement::TextureRetirement::push_remapped
-        } else {
-            retirement::TextureRetirement::push
-        };
-        retire(
-            &mut self.retired,
-            entry.native,
-            views,
-            entry.contents.last_use,
-        );
-        retire(
-            &mut self.retired,
-            entry.original,
-            Vec::new(),
-            entry.contents.last_use,
-        );
+        self.retired
+            .push(entry.native, views, entry.contents.last_use);
+        self.retired
+            .push(entry.original, Vec::new(), entry.contents.last_use);
         if let Some(scaled) = entry.scaled {
-            retire(
-                &mut self.retired,
-                scaled,
-                Vec::new(),
-                entry.contents.last_use,
-            );
+            self.retired
+                .push(scaled, Vec::new(), entry.contents.last_use);
         }
     }
     /// TextureCache::UnmapMemory unregisters actual DAddr overlaps and erases
-    /// their logical slots. Native images/views survive in the destruction ring.
+    /// their logical slots. Pending native images/views survive until completion.
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L667-L679
     pub(super) fn unmap_memory(&mut self, address: u64, bytes: u64) {
         if bytes == 0 {
@@ -464,7 +444,7 @@ impl TextureCache {
         self.bindings.invalidate_image_views(&views);
         self.remove_framebuffers(&views);
         for id in discard {
-            self.remove_image(id, true);
+            self.delete_image(id);
         }
     }
     pub(super) fn advance_image_modification(&mut self, id: ImageId) {

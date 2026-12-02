@@ -165,16 +165,9 @@ impl Residency<'_> {
         }
         match resource {
             Resource::Buffer(id) => Arc::strong_count(&self.buffer_cache.get(id).native) == 1,
-            Resource::Image(id) => {
-                let entry = self.texture_cache.get(id);
-                // The selected image is held by both `native` and its original
-                // or scaled backing field, in addition to its cached views.
-                entry
-                    .views
-                    .iter()
-                    .all(|&id| Arc::strong_count(&self.texture_cache.views[id].native) == 1)
-                    && Arc::strong_count(&entry.native) == 2 + entry.views.len()
-            }
+            // Deletion invalidates cached views and framebuffers. Any retained
+            // native references own their lifetime independently.
+            Resource::Image(_) => true,
         }
     }
     fn evict_resource(&mut self, resource: Resource) -> Result<(), VulkanError> {
@@ -201,6 +194,19 @@ impl Residency<'_> {
     /// Presentation epochs drive maintenance; headless work uses a 16 ms clock.
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/buffer_cache/buffer_cache.h
     pub(crate) fn maintain_budget(&mut self, presentation: bool) -> Result<(), VulkanError> {
+        self.collect_budget(presentation, true)
+    }
+    /// Loading can allocate many images between two presentations. Check the
+    /// actual heap pressure between completed owner operations without aging
+    /// the current frame's resources.
+    pub(crate) fn maintain_budget_pressure(&mut self) -> Result<(), VulkanError> {
+        self.collect_budget(false, false)
+    }
+    fn collect_budget(
+        &mut self,
+        presentation: bool,
+        advance_epoch: bool,
+    ) -> Result<(), VulkanError> {
         let now = Instant::now();
         if !presentation
             && now.duration_since(self.runtime.maintenance_at) < Duration::from_millis(16)
@@ -209,7 +215,9 @@ impl Residency<'_> {
         }
         self.runtime.maintenance_at = now;
         self.texture_cache.retired.tick();
-        self.runtime.epoch = self.runtime.epoch.saturating_add(1);
+        if advance_epoch {
+            self.runtime.epoch = self.runtime.epoch.saturating_add(1);
+        }
         let (available, usage) = self.runtime.device.local_memory_budget();
         let fixed = usage.saturating_sub(self.runtime.budget.used());
         self.runtime.budget.limit = (available * 8 / 10)
@@ -218,12 +226,16 @@ impl Residency<'_> {
         self.runtime.collection_target = (available * 7 / 10)
             .saturating_sub(fixed)
             .min(self.runtime.budget_ceiling / 8 * 7);
+        if !advance_epoch && self.runtime.budget.used() <= self.runtime.budget.limit {
+            return Ok(());
+        }
         if self.runtime.budget.used() <= self.runtime.collection_target {
             self.buffer_cache.lru.scan = None;
             self.texture_cache.lru.scan = None;
             return Ok(());
         }
         self.runtime.device.poll_progress()?;
+        self.texture_cache.retired.tick();
         let hard = self.runtime.budget.used() > self.runtime.budget.limit;
         // Each cache owns its own frame collector and age threshold. Buffers
         // use 60/120 frames, textures 10/25 under critical/high pressure.
@@ -233,6 +245,7 @@ impl Residency<'_> {
                 break;
             }
             let (limit, age) = match (image, hard) {
+                (true, true) if usage > available * 9 / 10 => (128, 1),
                 (false, true) => (64, 60),
                 (false, false) => (32, 120),
                 (true, true) => (40, 10),

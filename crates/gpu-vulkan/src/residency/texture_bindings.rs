@@ -306,7 +306,7 @@ impl Residency<'_> {
 }
 impl TextureCache {
     /// RemoveFramebuffers unregisters every combination containing a removed
-    /// view. Delayed native destruction is owned by the existing retirement ring.
+    /// view. Native queue slots retain framebuffers through GPU completion.
     /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/texture_cache/texture_cache.h#L2444-L2460
     pub(super) fn remove_framebuffers(&mut self, views: &[ImageViewId]) {
         if views.is_empty() {
@@ -320,8 +320,7 @@ impl TextureCache {
             .collect();
         for (key, id) in removed {
             self.framebuffers.remove(&key);
-            self.retired
-                .push_framebuffer(self.slot_framebuffers.erase(id));
+            self.slot_framebuffers.erase(id);
         }
     }
 }

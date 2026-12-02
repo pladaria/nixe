@@ -96,26 +96,21 @@ mod tests {
     }
 }
 
-const TICKS_TO_DESTROY: usize = 8;
 struct Image {
     _native: Arc<AllocatedImage>,
     _views: Vec<Arc<crate::AllocatedImageView>>,
     last_use: Option<WorkTicket>,
 }
 pub(super) struct TextureRetirement {
-    entries: [Vec<Image>; TICKS_TO_DESTROY],
-    remapped: Vec<Image>,
-    framebuffers: [Vec<Arc<execution::PreparedTargets>>; TICKS_TO_DESTROY],
-    index: usize,
+    images: Vec<Image>,
+    completed: u64,
     progress: Arc<crate::queue::progress::SubmissionProgress>,
 }
 impl TextureRetirement {
     pub(super) fn new(progress: Arc<crate::queue::progress::SubmissionProgress>) -> Self {
         Self {
-            entries: std::array::from_fn(|_| Vec::new()),
-            remapped: Vec::new(),
-            framebuffers: std::array::from_fn(|_| Vec::new()),
-            index: 0,
+            images: Vec::new(),
+            completed: 0,
             progress,
         }
     }
@@ -125,26 +120,12 @@ impl TextureRetirement {
         views: Vec<Arc<crate::AllocatedImageView>>,
         last_use: Option<WorkTicket>,
     ) {
-        self.entries[self.index].push(Image {
-            _native: native,
-            _views: views,
-            last_use,
-        });
-    }
-    pub(super) fn push_framebuffer(&mut self, framebuffer: Arc<execution::PreparedTargets>) {
-        self.framebuffers[self.index].push(framebuffer);
-    }
-    pub(super) fn push_remapped(
-        &mut self,
-        native: Arc<AllocatedImage>,
-        views: Vec<Arc<crate::AllocatedImageView>>,
-        last_use: Option<WorkTicket>,
-    ) {
-        let completed = self.progress.completed();
-        self.remapped
-            .retain(|image| image.last_use.is_some_and(|work| work.tick() > completed));
-        if last_use.is_some_and(|work| work.tick() > completed) {
-            self.remapped.push(Image {
+        // Native allocations charge the cache until their last retained
+        // reference is dropped. Reclaim completed images immediately.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h
+        self.tick();
+        if last_use.is_some_and(|work| work.tick() > self.completed) {
+            self.images.push(Image {
                 _native: native,
                 _views: views,
                 last_use,
@@ -152,16 +133,11 @@ impl TextureRetirement {
         }
     }
     pub(super) fn tick(&mut self) {
-        self.index = (self.index + 1) % TICKS_TO_DESTROY;
-        // Native queue slots independently retain VkFramebuffer through GPU
-        // completion, including work older than this cache retirement delay.
-        self.framebuffers[self.index].clear();
         let completed = self.progress.completed();
-        self.remapped
-            .retain(|image| image.last_use.is_some_and(|work| work.tick() > completed));
-        // Frame delay supplies cache retirement; the existing native timeline
-        // protects genuinely pending work even if the GPU falls behind it.
-        self.entries[self.index]
-            .retain(|image| image.last_use.is_some_and(|work| work.tick() > completed));
+        if completed > self.completed {
+            self.completed = completed;
+            self.images
+                .retain(|image| image.last_use.is_some_and(|work| work.tick() > completed));
+        }
     }
 }

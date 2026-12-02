@@ -371,6 +371,9 @@ fn image_budget_reclaims_unused_original_storage() -> Result<(), VulkanError> {
     assert!(allocated > 1);
     for _ in 0..32 {
         residency.maintain_budget(true)?;
+        if !residency.texture_cache.binding_current(image) {
+            break;
+        }
     }
     assert!(!residency.texture_cache.binding_current(image));
     assert!(residency.allocated_bytes() < allocated);
