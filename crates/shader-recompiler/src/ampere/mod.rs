@@ -5,3 +5,4 @@ mod geometry;
 mod indirect;
 pub mod instruction;
 pub mod translate;
+pub(crate) mod vertex_compatibility;

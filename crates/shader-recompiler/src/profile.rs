@@ -20,6 +20,7 @@ pub struct HostTranslateInfo {
     pub support_int64: bool,
     pub support_buffer_device_address: bool,
     pub needs_demote_reorder: bool,
+    pub nvidia_vertex_workarounds: bool,
     pub support_snorm_render_buffer: bool,
     pub support_viewport_index_layer: bool,
     pub support_viewport_mask: bool,

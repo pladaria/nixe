@@ -86,21 +86,18 @@ impl Compiler {
             host.support_conditional_barrier = true;
         }
         let syntax = match env.metadata().isa {
-            crate::environment::ShaderIsa::Maxwell => {
-                let entry = Location::new(env.metadata().entry_address()?)?;
-                let graph = FlowGraph::analyze(env, entry, stage == Stage::VertexA)?;
-                let mut tree = StatementTree::from_flow(&graph)?;
-                build_asl(
-                    env,
-                    &mut self.ir,
-                    &graph,
-                    &mut tree,
-                    &host,
-                    &mut MaxwellTranslator,
-                )?
-            }
+            crate::environment::ShaderIsa::Maxwell => self.maxwell_syntax(env, &host)?,
             crate::environment::ShaderIsa::Ampere => {
-                let graph = crate::ampere::flow::analyze(env)?;
+                let (graph, compatible) = crate::ampere::flow::analyze_for_host(
+                    env,
+                    stage == Stage::VertexB && host.nvidia_vertex_workarounds,
+                )?;
+                if let Some(words) = compatible {
+                    let mut vertex =
+                        crate::ampere::vertex_compatibility::VertexEnvironment::new(env, &words)?;
+                    let syntax = self.maxwell_syntax(&mut vertex, &host)?;
+                    return self.finish_translation(&mut vertex, &host, settings, syntax);
+                }
                 let mut tree = StatementTree::from_flow(&graph)?;
                 build_asl(
                     env,
@@ -112,6 +109,37 @@ impl Compiler {
                 )?
             }
         };
+        self.finish_translation(env, &host, settings, syntax)
+    }
+
+    fn maxwell_syntax(
+        &mut self,
+        env: &mut impl Environment,
+        host: &HostTranslateInfo,
+    ) -> Result<Vec<SyntaxNode>> {
+        let entry = Location::new(env.metadata().entry_address()?)?;
+        let graph = FlowGraph::analyze(env, entry, env.metadata().stage == Stage::VertexA)?;
+        let mut tree = StatementTree::from_flow(&graph)?;
+        build_asl(
+            env,
+            &mut self.ir,
+            &graph,
+            &mut tree,
+            host,
+            &mut MaxwellTranslator,
+        )
+    }
+
+    fn finish_translation(
+        &mut self,
+        env: &mut impl Environment,
+        host: &HostTranslateInfo,
+        settings: &CompilerSettings,
+        syntax: Vec<SyntaxNode>,
+    ) -> Result<ProgramId> {
+        let stage = env.metadata().stage;
+        let native_compute =
+            stage == Stage::Compute && env.metadata().isa == crate::environment::ShaderIsa::Ampere;
         let mut p = Program::new(stage);
         p.syntax = syntax;
         p.blocks = p
@@ -132,7 +160,7 @@ impl Compiler {
             )
         })?;
         p.post_order = self.ir.post_order(first)?;
-        passes::configure_stage(&mut self.ir, &mut p, env, &host)?;
+        passes::configure_stage(&mut self.ir, &mut p, env, host)?;
         if p.blocks.len() != p.post_order.len() {
             let mut retained = Vec::with_capacity(p.blocks.len());
             for (i, &block) in p.blocks.iter().enumerate() {
@@ -142,17 +170,17 @@ impl Compiler {
             }
             p.blocks = retained;
         }
-        passes::early_passes(&mut self.ir, &p, &host)?;
+        passes::early_passes(&mut self.ir, &p, host)?;
         passes::constant_propagation(env, &mut self.ir, &p)?;
         passes::position(env, &mut self.ir, &mut p)?;
-        passes::global_memory_to_storage(&mut self.ir, &mut p, &host, env)?;
+        passes::global_memory_to_storage(&mut self.ir, &mut p, host, env)?;
         // Native pointer tables require the Ampere resource owner, which
         // translates and retains their physical targets before submission.
         if env.metadata().isa == crate::environment::ShaderIsa::Ampere {
-            passes::lower_pointer_tables(&mut self.ir, &mut p, &host)?;
+            passes::lower_pointer_tables(&mut self.ir, &mut p, host)?;
         }
-        passes::geometry_compaction(&mut self.ir, &p, &host)?;
-        passes::texture_pass(&mut self.ir, &mut p, env, &host, &mut self.caches)?;
+        passes::geometry_compaction(&mut self.ir, &p, host)?;
+        passes::texture_pass(&mut self.ir, &mut p, env, host, &mut self.caches)?;
         if settings.resolution_info.active {
             passes::rescaling(&mut self.ir, &p, &settings.resolution_info)?;
         }
@@ -166,7 +194,7 @@ impl Compiler {
             passes::verify_program(&self.ir, &p)?;
         }
         passes::collect_shader_info(env, &self.ir, &mut p)?;
-        passes::layer(&mut self.ir, &mut p, &host)?;
+        passes::layer(&mut self.ir, &mut p, host)?;
         passes::vendor_workaround(&mut self.ir, &p)?;
         passes::collect_interpolation(env, &mut p)?;
         if env.metadata().isa == crate::environment::ShaderIsa::Ampere && p.info.uses_global_memory

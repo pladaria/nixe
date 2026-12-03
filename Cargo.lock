@@ -1325,6 +1325,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nixe-ampere-lowering"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "nixe-applets"
 version = "0.1.0"
 dependencies = [
@@ -1634,7 +1641,9 @@ dependencies = [
 name = "nixe-shader-recompiler"
 version = "0.1.0"
 dependencies = [
+ "nixe-ampere-lowering",
  "serde",
+ "sha2",
  "spirv",
 ]
 
