@@ -4,7 +4,7 @@
 use super::*;
 use nixe_gpu::physical::{ImageFootprint, ImageStorage, WriteDomain};
 
-fn same_storage(a: ImageFootprint, b: ImageFootprint) -> bool {
+pub(super) fn same_storage(a: ImageFootprint, b: ImageFootprint) -> bool {
     if a.packed_bytes != b.packed_bytes
         || a.aspect_offset != b.aspect_offset
         || a.aspect_bytes != b.aspect_bytes
@@ -40,7 +40,7 @@ fn same_storage(a: ImageFootprint, b: ImageFootprint) -> bool {
         _ => false,
     }
 }
-fn same_backing(a: &Footprint, b: &Footprint) -> bool {
+pub(super) fn same_backing(a: &Footprint, b: &Footprint) -> bool {
     if a.mapping().machine() != b.mapping().machine() {
         return false;
     }

@@ -315,6 +315,7 @@ pub(crate) fn attachment_read_only(aspect: vk::ImageAspectFlags, state: &Graphic
 /// BufferCache; this span follows Eden's FillImageViews/CheckFeedbackLoop.
 #[derive(Clone, Copy)]
 pub(crate) struct ShaderImage {
+    pub(crate) view_revision: u64,
     pub(crate) view: Option<ImageViewId>,
     pub(crate) descriptor: usize,
     // The texture cache owns guest samplers; HostProgram owns utility samplers.
@@ -324,6 +325,7 @@ pub(crate) struct ShaderImage {
 impl ShaderImage {
     pub(crate) fn same_selection(self, other: Self) -> bool {
         self.view == other.view
+            && self.view_revision == other.view_revision
             && self.descriptor == other.descriptor
             && self.native.image_view == other.native.image_view
             && self.native.sampler == other.native.sampler

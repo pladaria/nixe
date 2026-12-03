@@ -16,8 +16,8 @@ pub struct ImageRegistration {
 }
 pub(super) struct CachedImage {
     pub(super) info: ImageInfo,
-    address_space: u64,
-    remapped: bool,
+    pub(super) address_space: u64,
+    pub(super) remapped: bool,
     picked: bool,
     cpu_address: u64,
     slices: smallvec::SmallVec<[(u64, [u32; 2]); 16]>,
@@ -150,7 +150,7 @@ impl CachedImage {
         }
         Some([level as u32, layer as u32])
     }
-    fn base(&self, other: &ImageInfo) -> Option<[u32; 2]> {
+    pub(super) fn base(&self, other: &ImageInfo) -> Option<[u32; 2]> {
         let existing = &self.info;
         let a = existing.description;
         let b = other.description;
@@ -316,20 +316,34 @@ impl TextureCache {
 }
 impl TextureCache {
     pub(super) fn delete_image(&mut self, id: ImageId) {
+        let view_ids = std::mem::take(&mut self.images[id].views);
+        self.bindings.invalidate_image_views(&view_ids);
+        self.remove_framebuffers(&view_ids);
+        self.binding_revision = self
+            .binding_revision
+            .checked_add(1)
+            .expect("native binding revision exhausted");
+        let views = view_ids
+            .iter()
+            .map(|&id| self.views.erase(id).native)
+            .collect();
+        self.retire_image_storage(id, views);
+    }
+
+    /// Retire backing storage independently of logical view slots. A family
+    /// migration has already rebound those slots to the canonical target.
+    pub(super) fn retire_image_storage(
+        &mut self,
+        id: ImageId,
+        views: Vec<Arc<crate::AllocatedImageView>>,
+    ) {
         self.forget_astc_content(id);
         if self.images[id].reactive_download {
             self.forget_nvn_readback(id);
         }
         self.unregister_image_aliases(id);
         self.unregister_image_mappings(id);
-        let view_ids = std::mem::take(&mut self.images[id].views);
-        self.bindings.invalidate_image_views(&view_ids);
-        self.remove_framebuffers(&view_ids);
         self.lru.unlink(&mut self.images, id);
-        self.binding_revision = self
-            .binding_revision
-            .checked_add(1)
-            .expect("native binding revision exhausted");
         // These are uncommitted preemptive image reads. Literal DMA snapshots
         // and already committed image publications retain their own storage.
         self.pending_downloads.retain(|pending| {
@@ -339,10 +353,6 @@ impl TextureCache {
         let entry = self.images.erase(id);
         self.physical_retirement
             .remove(id, &entry.contents.geometry);
-        let views = view_ids
-            .iter()
-            .map(|&id| self.views.erase(id).native)
-            .collect();
         self.retired
             .push(entry.native, views, entry.contents.last_use);
         self.retired
@@ -450,6 +460,14 @@ impl TextureCache {
         }
         // Reselect affected slots through FindImage, which excludes remapped entries.
         // Old image/map versions remain indexed for already committed physical uses.
+        for &view in &views {
+            // Old physical snapshots remain available to committed consumers,
+            // but cannot satisfy any new descriptor selection.
+            self.views[view].revision = 0;
+        }
+        if !views.is_empty() {
+            self.binding_revision += 1;
+        }
         self.bindings.invalidate_image_views(&views);
         self.remove_framebuffers(&views);
         for id in discard {
@@ -691,7 +709,12 @@ impl Residency<'_> {
         if multisampled {
             self.multisample_image_for(geometry, description, planes, sample_grid, registration)
         } else if uncompressed {
-            self.image_for(geometry, description, planes, registration)
+            self.insert_canonical_image(
+                geometry,
+                description,
+                planes,
+                registration.expect("guest image registration"),
+            )
         } else {
             self.sampled_image_for(geometry, description, planes, registration)
         }

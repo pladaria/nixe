@@ -449,6 +449,7 @@ pub(crate) struct TextureCache {
     pub(super) astc_content: astc_gpu::ContentIndex,
     pub(super) physical_retirement: retirement::AllocationIndex,
     pub(crate) views: SlotVector<ImageView>,
+    pub(super) view_revision: u64,
     pub(super) attachments: SlotVector<attachment::AttachmentEntry>,
     pub(super) image_pages: HashMap<u64, Vec<ImageId>>,
     pub(super) gpu_image_pages: HashMap<(u64, u64), Vec<ImageId>>,
@@ -502,6 +503,7 @@ impl TextureCache {
             astc_content: Default::default(),
             physical_retirement: Default::default(),
             views: Default::default(),
+            view_revision: 0,
             attachments: Default::default(),
             image_pages: Default::default(),
             gpu_image_pages: Default::default(),
@@ -531,8 +533,24 @@ impl BufferCache {
 }
 
 impl TextureCache {
+    pub(crate) fn view_selection(&self, id: ImageViewId) -> ViewSelection {
+        ViewSelection {
+            id,
+            revision: self.views[id].revision,
+        }
+    }
+
+    pub(crate) fn resolve_view_selection(&self, selection: ViewSelection) -> Option<ImageViewId> {
+        self.views
+            .get(selection.id)
+            .filter(|view| view.revision != 0 && view.revision == selection.revision)
+            .map(|_| selection.id)
+    }
+
     pub(crate) fn binding_current(&self, id: ImageId) -> bool {
-        self.images.contains(id)
+        self.images
+            .get(id)
+            .is_some_and(|entry| !entry.cached.as_ref().is_some_and(|cached| cached.remapped))
     }
 }
 

@@ -148,7 +148,13 @@ impl NativeExecution<'_> {
                 .as_ref()
                 .unwrap();
             if slot.storage_format.is_some()
-                && selected.views[kind | (usize::from(slot.depth) << 1)].is_none()
+                && selected.views[kind | (usize::from(slot.depth) << 1)]
+                    .and_then(|selection| {
+                        self.residency
+                            .texture_cache
+                            .resolve_view_selection(selection)
+                    })
+                    .is_none()
                 && !selected.info.as_ref().unwrap().image.sparse
             {
                 let info = selected.info.as_ref().unwrap();
@@ -200,6 +206,7 @@ impl NativeExecution<'_> {
             vk::Sampler::null()
         };
         Ok(Some(ShaderImage {
+            view_revision: view.map_or(0, |id| self.residency.texture_cache.views[id].revision),
             view,
             descriptor: slot.descriptor,
             native: vk::DescriptorImageInfo::default()

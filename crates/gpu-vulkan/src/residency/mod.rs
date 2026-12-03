@@ -19,6 +19,7 @@ pub(crate) mod commands;
 mod conversion;
 pub(crate) use conversion::stage as helper_stage;
 mod astc_gpu;
+mod astc_mips;
 mod budget;
 mod cpu_readback;
 mod decoded_texture;
@@ -73,7 +74,15 @@ pub(crate) enum Resource {
     Image(ImageId),
 }
 pub type ImageViewId = SlotId;
+/// A descriptor's logical selection survives unrelated cache eviction. Slot
+/// indices can be reused; the revision changes only when this backing changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ViewSelection {
+    pub(crate) id: ImageViewId,
+    pub(crate) revision: u64,
+}
 pub(crate) struct ImageView {
+    pub(crate) revision: u64,
     pub(crate) image: ImageId,
     pub(crate) description: ImageViewDescription,
     pub(crate) native: Arc<crate::AllocatedImageView>,
@@ -253,6 +262,10 @@ pub struct ResidencyStatistics {
     pub astc_bc1_upload_commands: u64,
     pub astc_bc1_uploaded_bytes: u64,
     pub astc_converted_images: u64,
+    pub astc_trimmed_images: u64,
+    pub astc_omitted_mips: u64,
+    /// Dense host backing estimate, independent of sparse tile placement.
+    pub astc_host_bytes_avoided: u64,
     pub astc_reused_images: u64,
     pub astc_reused_batches: u64,
     pub astc_reused_regions: u64,
@@ -263,6 +276,10 @@ pub struct ResidencyStatistics {
     pub cache_hits: u64,
     pub buffer_allocations: u64,
     pub image_allocations: u64,
+    pub canonical_joined_images: u64,
+    pub canonical_rebound_views: u64,
+    pub canonical_join_avoided_upload_planes: u64,
+    pub canonical_join_avoided_upload_bytes: u64,
     pub gpu_only_image_allocations: u64,
     pub sparse_color_allocations: u64,
     pub sparse_native_remap_retirements: u64,

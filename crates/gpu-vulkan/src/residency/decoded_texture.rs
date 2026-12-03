@@ -5,7 +5,27 @@ use nixe_gpu::ImageFormat;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct DecodedImage {
     pub format: vk::Format,
+    /// Guest level represented by native mip zero.
+    pub first_guest_mip: u32,
     pub planes: Vec<ImagePlane>,
+}
+impl ImageEntry {
+    pub(crate) fn sampled_mip_range(
+        &self,
+        base: u32,
+        count: u32,
+        extent: vk::Extent3D,
+    ) -> (u32, u32, vk::Extent3D) {
+        match &self.decoded {
+            Some(decoded) if decoded.first_guest_mip != 0 => super::astc_mips::host_view_range(
+                decoded.first_guest_mip,
+                self.description,
+                base,
+                count,
+            ),
+            _ => (base, count, extent),
+        }
+    }
 }
 pub(super) fn opaque_astc_format(format: vk::Format) -> bool {
     matches!(
@@ -183,6 +203,17 @@ impl Residency<'_> {
             description.flags |=
                 vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY;
         }
+        if description.image_type == vk::ImageType::TYPE_2D {
+            let (block, bytes) =
+                super::format::copy_block(description.format, vk::ImageAspectFlags::COLOR)?;
+            description = super::astc_mips::MipBudget::new(
+                description,
+                block,
+                bytes,
+                self.runtime.device.astc_max_image_bytes,
+            )
+            .host_description(description);
+        }
         let properties = self.sampled_format_properties(description).ok()?;
         if description.extent.width > properties.max_extent.width
             || description.extent.height > properties.max_extent.height
@@ -341,6 +372,52 @@ impl Residency<'_> {
             target.format = native;
             (1, bytes)
         };
+        let mut first_guest_mip = 0;
+        let (geometry, planes) = if format.astc_profile().is_some()
+            && description.image_type == vk::ImageType::TYPE_2D
+            && self.runtime.device.astc_max_image_bytes != 0
+        {
+            let block = vk::Extent2D {
+                width: block_width,
+                height: block_width,
+            };
+            let limit = self.runtime.device.astc_max_image_bytes;
+            let plan = super::astc_mips::MipBudget::new(target, block, bytes, limit);
+            if plan.kept_bytes > limit {
+                log::warn!(
+                    "ASTC host mip budget: {:?} {}x{}x{} needs at least {} MiB for its lowest mip (limit {} MiB)",
+                    target.format,
+                    target.extent.width,
+                    target.extent.height,
+                    target.array_layers,
+                    plan.kept_bytes.div_ceil(1 << 20),
+                    limit >> 20,
+                );
+            }
+            first_guest_mip = plan.first;
+            if plan.first != 0 {
+                log::info!(
+                    "ASTC host mip budget: {}x{}x{} {:?}, keeping guest mips {}..{} ({} MiB of {} MiB, limit {} MiB)",
+                    target.extent.width,
+                    target.extent.height,
+                    target.array_layers,
+                    target.format,
+                    plan.first,
+                    target.mip_levels,
+                    plan.kept_bytes.div_ceil(1 << 20),
+                    plan.full_bytes.div_ceil(1 << 20),
+                    limit >> 20,
+                );
+                self.runtime.statistics.astc_trimmed_images += 1;
+                self.runtime.statistics.astc_omitted_mips += u64::from(plan.first);
+                self.runtime.statistics.astc_host_bytes_avoided +=
+                    plan.full_bytes - plan.kept_bytes;
+                target = plan.host_description(target);
+            }
+            plan.retain_planes(geometry, planes)?
+        } else {
+            (geometry, planes)
+        };
         let native_planes = planes
             .iter()
             .map(|p| ImagePlane {
@@ -360,6 +437,7 @@ impl Residency<'_> {
             native_planes,
             Some(DecodedImage {
                 format: description.format,
+                first_guest_mip,
                 planes,
             }),
             [1, 1],

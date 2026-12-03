@@ -394,6 +394,7 @@ fn run_machine(
     options.anti_aliasing = config.video.anti_aliasing;
     let (up_scale, down_shift) = config.gpu.resolution_scale.ratio();
     options.resolution_scale = nixe_gpu_vulkan::ResolutionScaling::new(up_scale, down_shift);
+    options.astc_max_image_mib = config.gpu.astc_max_image_mib;
     let (device, native_presentation) = if let Some(frontend) = frontend.as_mut() {
         let (device, client) = frontend
             .create_vulkan_device(options)

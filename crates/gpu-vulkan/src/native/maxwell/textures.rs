@@ -102,6 +102,7 @@ impl super::super::NativeExecution<'_> {
             .transpose()?
             .unwrap_or(vk::Sampler::null());
         Ok(Some(crate::residency::execution::ShaderImage {
+            view_revision: view.map_or(0, |id| self.residency.texture_cache.views[id].revision),
             view,
             descriptor: slot.descriptor,
             native: vk::DescriptorImageInfo::default()

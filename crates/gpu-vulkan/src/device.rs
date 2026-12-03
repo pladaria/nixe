@@ -14,15 +14,31 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DeviceOptions {
     pub scaling_filter: nixe_video::ScalingFilter,
     pub anti_aliasing: nixe_video::AntiAliasing,
     pub resolution_scale: nixe_shader_recompiler::profile::ResolutionScaling,
+    /// Per-image estimated host ASTC backing budget; zero is unlimited.
+    pub astc_max_image_mib: u32,
     pub validation: ValidationMode,
     pub api: ApiPreference,
     /// Case-insensitive adapter-name substring. No vendor-specific selection.
     pub adapter: Option<String>,
+}
+
+impl Default for DeviceOptions {
+    fn default() -> Self {
+        Self {
+            scaling_filter: Default::default(),
+            anti_aliasing: Default::default(),
+            resolution_scale: Default::default(),
+            astc_max_image_mib: 512,
+            validation: Default::default(),
+            api: Default::default(),
+            adapter: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -43,6 +59,7 @@ pub struct VulkanDevice {
     pub(crate) scaling_filter: nixe_video::ScalingFilter,
     pub(crate) anti_aliasing: nixe_video::AntiAliasing,
     pub(crate) resolution_scale: crate::ResolutionScaling,
+    pub(crate) astc_max_image_bytes: u64,
     pub(crate) owner: Arc<DeviceOwner>,
     pub(crate) submission: QueueState,
     pub(crate) dispatch: Dispatch,
@@ -292,6 +309,7 @@ impl VulkanDevice {
             scaling_filter: options.scaling_filter,
             anti_aliasing: options.anti_aliasing,
             resolution_scale: options.resolution_scale,
+            astc_max_image_bytes: u64::from(options.astc_max_image_mib) << 20,
             owner,
             dispatch,
             objects,

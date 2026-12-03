@@ -543,18 +543,18 @@ fn nvn_fence_stages_repeated_reads_without_publishing_stale_texels() -> Result<(
 }
 
 #[test]
-fn registering_an_array_preserves_live_layer_aliases() -> Result<(), VulkanError> {
+fn canonical_array_migration_preserves_views_and_layer_contents() -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());
     };
     let validation = device.validation_monitor();
     let machine = Machine::new(16 << 20)?;
-    let allocation = machine.account(4 << 20)?.allocate(8192)?;
+    let allocation = machine.account(4 << 20)?.allocate(12288)?;
     let memory = DeviceMemory::new(machine, 32);
     let address = 0x10000;
     let _mapping = memory.map(
         address,
-        Arc::from([AllocationRange::new(allocation.pin(), 0, 8192)?]),
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 12288)?]),
         true,
     )?;
     let mut cache = VulkanResidency::new(
@@ -574,6 +574,18 @@ fn registering_an_array_preserves_live_layer_aliases() -> Result<(), VulkanError
     let second = info(address + 4096, ImageFormat::R32Uint, 16, 16, layout);
     let first_layer = r.insert_guest_image(&first, &SPACE)?;
     let second_layer = r.insert_guest_image(&second, &SPACE)?;
+    let first_view = r.attachment_view(first_layer, 0)?;
+    let second_view = r.attachment_view(second_layer, 0)?;
+    let unrelated_info = info(address + 8192, ImageFormat::R32Uint, 16, 16, layout);
+    let unrelated = r.insert_guest_image(&unrelated_info, &SPACE)?;
+    let unrelated_view = r.attachment_view(unrelated, 0)?;
+    let unrelated_selection = r.texture_cache.view_selection(unrelated_view);
+    // Storage usage belongs to the backing as a whole, even if only one
+    // of its constituent views required it before the merge.
+    r.use_original_image_grid(first_layer)?;
+    let first_selection = r.texture_cache.view_selection(first_view);
+    let second_selection = r.texture_cache.view_selection(second_view);
+    let old_descriptor_epoch = r.texture_cache.bindings.channel.image_descriptors[0].changes;
     let clear = |r: &mut Residency<'_>, image, value| {
         r.clear_color_image(
             image,
@@ -585,7 +597,7 @@ fn registering_an_array_preserves_live_layer_aliases() -> Result<(), VulkanError
     };
     clear(&mut r, first_layer, 0x1357_9bdf)?;
     clear(&mut r, second_layer, 0x2468_ace0)?;
-    let mut array = first;
+    let mut array = first.clone();
     array.description = ImageDescription::new(
         ImageDimension::Two,
         array.description.extent(),
@@ -598,10 +610,63 @@ fn registering_an_array_preserves_live_layer_aliases() -> Result<(), VulkanError
     .unwrap();
     array.size = 8192;
     let array = r.insert_guest_image(&array, &SPACE)?;
-    assert!(r.texture_cache.binding_current(first_layer));
-    assert!(r.texture_cache.binding_current(second_layer));
-    r.prepare_image(array, false, false)?;
-    clear(&mut r, first_layer, 0xaabb_ccdd)?;
+    assert!(!r.texture_cache.binding_current(first_layer));
+    assert!(!r.texture_cache.binding_current(second_layer));
+    assert_eq!(r.texture_cache.views[first_view].image, array);
+    assert_eq!(r.texture_cache.views[second_view].image, array);
+    assert_eq!(r.texture_cache.views[second_view].description.base_layer, 1);
+    assert_eq!(
+        r.texture_cache.resolve_view_selection(first_selection),
+        None
+    );
+    assert_eq!(
+        r.texture_cache.resolve_view_selection(second_selection),
+        None
+    );
+    assert_eq!(
+        r.texture_cache.bindings.channel.image_descriptors[0].changes,
+        old_descriptor_epoch
+    );
+    assert_eq!(r.find_image(&first, &SPACE)?, Some((array, [0, 0])));
+    assert_eq!(r.find_image(&second, &SPACE)?, Some((array, [0, 1])));
+    assert!(r.texture_cache.get(array).aliases.is_empty());
+    assert!(
+        r.texture_cache
+            .get(array)
+            .cached
+            .as_ref()
+            .unwrap()
+            .storage_access()
+    );
+    assert_eq!(
+        r.texture_cache.resolve_view_selection(unrelated_selection),
+        Some(unrelated_view)
+    );
+    r.texture_cache.delete_image(unrelated);
+    assert_eq!(
+        r.texture_cache.resolve_view_selection(unrelated_selection),
+        None
+    );
+    let new_unrelated = r.insert_guest_image(&unrelated_info, &SPACE)?;
+    let new_view = r.attachment_view(new_unrelated, 0)?;
+    assert_eq!(new_view, unrelated_view);
+    assert_eq!(
+        r.texture_cache.resolve_view_selection(unrelated_selection),
+        None
+    );
+    assert_eq!(
+        r.texture_cache
+            .resolve_view_selection(r.texture_cache.view_selection(new_view)),
+        Some(new_view)
+    );
+    // Both GPU-authored layers survived the migration without a CPU upload.
+    r.download_image_memory(array)?;
+    for (address, value) in [(address, 0x1357_9bdf_u32), (second.address, 0x2468_ace0)] {
+        let mut word = [0; 4];
+        memory.reader().read_block_unsafe(address, &mut word)?;
+        assert_eq!(u32::from_le_bytes(word), value);
+    }
+    clear(&mut r, array, 0xaabb_ccdd)?;
     r.prepare_image(array, false, false)?;
     r.download_image_memory(array)?;
     for (address, value) in [(address, 0xaabb_ccdd_u32), (second.address, 0x2468_ace0)] {
@@ -1356,6 +1421,176 @@ fn native_color_masks_use_only_mapped_tiles() -> Result<(), VulkanError> {
     assert_eq!(&bytes[..tile_width], vec![0x51; tile_width]);
     assert_eq!(&bytes[tile_width..tile_width * 2], vec![0x72; tile_width]);
     assert!(bytes[tile_width * 2..].iter().all(|&value| value == 0));
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
+fn astc_mip_budget_preserves_guest_layout_and_converts_only_retained_planes()
+-> Result<(), VulkanError> {
+    let Some(mut device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    if device.profile().core.texture_compression_astc_ldr != 0
+        || device.profile().core.texture_compression_bc == 0
+    {
+        return Ok(());
+    }
+    let validation = device.validation_monitor();
+    device.astc_max_image_bytes = 160;
+    let compiler = Arc::new(crate::cache::PipelineCompiler::new(
+        &device,
+        Arc::new(nixe_gpu::compilation::CompilePool::with_name(1, "astc-budget-test").unwrap()),
+        &crate::cache::CacheConfiguration::default(),
+    )?);
+    let machine = Machine::new(1 << 20)?;
+    let allocation = machine.account(8192)?.allocate(8192)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _map = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 8192)?]),
+        true,
+    )?;
+    let top = ImageMemoryLayout::PitchLinear {
+        row_pitch: 32,
+        layer_stride: 4096,
+    };
+    let tail = ImageMemoryLayout::PitchLinear {
+        row_pitch: 16,
+        layer_stride: 4096,
+    };
+    let mut image = info(address, ImageFormat::Astc8x8Unorm, 16, 16, top);
+    image.description = ImageDescription::new(
+        ImageDimension::Two,
+        image.description.extent(),
+        ImageFormat::Astc8x8Unorm,
+        ImageKind::Color,
+        3,
+        2,
+        SampleCount::One,
+    )
+    .unwrap();
+    image.size = 8192;
+    image.mip_layouts = Arc::from([(0, top), (512, tail), (1024, tail)]);
+    for layer in 0..2u64 {
+        for level in 0..3u64 {
+            let mut block = [0xff; 16];
+            block[0] = 0xfc;
+            block[1] = 0xfd;
+            let rgba = [
+                ((layer + 1) * 0x3030) as u16,
+                ((level + 1) * 0x3030) as u16,
+                0,
+                0x8080,
+            ];
+            block[8..].copy_from_slice(rgba.map(u16::to_le_bytes).as_flattened());
+            for i in 0..if level == 0 { 4 } else { 1 } {
+                memory.write_contiguous(
+                    address + layer * 4096 + level * 512 + i * 16,
+                    WriteSource::Bytes(&block),
+                )?;
+            }
+        }
+    }
+    let mut cache = VulkanResidency::new(memory, device, 16 << 20, BufferDownloadPolicy::OnRead)?;
+    let mut r = cache.access();
+    r.enable_astc_transcode(compiler);
+    let trimmed = r.insert_guest_image(&image, &SPACE)?;
+    {
+        let entry = r.texture_cache.get(trimmed);
+        assert_eq!(entry.description.format, vk::Format::BC7_UNORM_BLOCK);
+        assert_eq!(entry.description.extent.width, 8);
+        assert_eq!(entry.description.mip_levels, 2);
+        assert_eq!(
+            entry.cached.as_ref().unwrap().info.description,
+            image.description
+        );
+        assert_eq!(entry.cached.as_ref().unwrap().info.layer_stride, 4096);
+        let decoded = entry.decoded.as_ref().unwrap();
+        assert_eq!(decoded.first_guest_mip, 1);
+        assert_eq!(decoded.planes.len(), 4);
+        assert_eq!(decoded.planes[0].offset, 0);
+        for (index, plane) in decoded.planes.iter().enumerate() {
+            let nixe_gpu::physical::WriteDomain::Image(domain) =
+                entry.contents.geometry[index].domain()
+            else {
+                unreachable!();
+            };
+            assert_eq!(
+                domain.base,
+                u64::from(plane.array_layer) * 4096 + u64::from(plane.mip_level + 1) * 512
+            );
+            assert_eq!(domain.native_base, plane.offset);
+        }
+        let (base, count, extent) = entry.sampled_mip_range(
+            0,
+            3,
+            vk::Extent3D {
+                width: 16,
+                height: 16,
+                depth: 1,
+            },
+        );
+        assert_eq!((base, count, extent.width), (0, 2, 8));
+    }
+    r.prepare_image(trimmed, false, false)?;
+    assert_eq!(r.statistics().astc_trimmed_images, 1);
+    assert_eq!(r.statistics().astc_omitted_mips, 1);
+    assert_eq!(r.statistics().astc_host_bytes_avoided, 512);
+    assert_eq!(r.statistics().astc_bc7_uploaded_bytes, 160);
+    // Compare the native output of each retained plane against the full
+    // representation of the same guest bytes, including the second layer.
+    r.runtime.device.astc_max_image_bytes = 0;
+    let full = r.insert_guest_image(&image, &Space(2))?;
+    r.prepare_image(full, false, false)?;
+    let read = |r: &mut Residency<'_>,
+                id: ImageId,
+                mip: u32,
+                layer: u32|
+     -> Result<Vec<u8>, VulkanError> {
+        let plane = *r
+            .texture_cache
+            .get(id)
+            .planes
+            .iter()
+            .find(|p| p.mip_level == mip && p.array_layer == layer)
+            .unwrap();
+        let bytes = plane.row_pitch * u64::from(plane.rows());
+        let (image, range) = r.transfer_image(id, commands::plane_range(plane))?;
+        let (copy, readback) = r
+            .runtime
+            .device
+            .submission
+            .reserve_readback_aligned(bytes, 16)?;
+        r.runtime.barriers.emit(&mut r.runtime.device)?;
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(copy.offset)
+            .image_subresource(plane.layers())
+            .image_extent(plane.extent);
+        unsafe {
+            r.runtime
+                .device
+                .dispatch
+                .copy_image_to_buffer(image, range, copy.buffer, &[region]);
+        }
+        let work = r.flush()?;
+        assert!(
+            r.runtime
+                .device
+                .wait_for_work(work, std::time::Duration::from_secs(5))?
+        );
+        Ok(readback.completed()?.as_ref().to_vec())
+    };
+    for mip in 0..2 {
+        for layer in 0..2 {
+            assert_eq!(
+                read(&mut r, trimmed, mip, layer)?,
+                read(&mut r, full, mip + 1, layer)?
+            );
+        }
+    }
     drop(r);
     drop(cache);
     validation.check()

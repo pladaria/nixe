@@ -1,6 +1,7 @@
 //! Native image representations and persistent compatible views.
 use super::*;
 mod aliases;
+mod canonical;
 mod remap;
 
 #[derive(Clone)]
@@ -290,8 +291,8 @@ impl Residency<'_> {
             .physical_retirement
             .register(id, &geometry);
         self.texture_cache.register_image_mappings(id);
-        // Keep existing image representations and their independent write history.
-        // Registering an array must not replace a previously resident layer.
+        // Incompatible representations keep independent storage and alias
+        // history. Canonical family migration removes compatible edges.
         self.register_image_aliases(id)?;
         if storage_write && !self.texture_cache.images[id].aliases.is_empty() {
             self.use_original_image_grid(id)?;
@@ -311,6 +312,16 @@ impl Residency<'_> {
         let image = cache.get(view.image);
         Some(image.current() && image.aliases_current)
     }
+    pub(crate) fn sampled_selection_ready(&self, selection: ViewSelection) -> Option<bool> {
+        let cache = &self.texture_cache;
+        let view = cache.views.get(selection.id)?;
+        if view.revision == 0 || view.revision != selection.revision {
+            return None;
+        }
+        let image = cache.get(view.image);
+        Some(image.current() && image.aliases_current)
+    }
+
     /// Refresh CPU contents and aliases before consumption, or discard them
     /// for a full clear. Image versions order alias copies. Sparse transfer
     /// writes can also record the tiles that need publication on eviction.
@@ -634,6 +645,18 @@ impl Residency<'_> {
         {
             return Ok(view);
         }
+        let view = self.create_image_view(image, description)?;
+        let view = self.texture_cache.views.insert(view);
+        self.texture_cache.images[image].views.push(view);
+        Ok(view)
+    }
+
+    fn create_image_view(
+        &mut self,
+        image: ImageId,
+        description: ImageViewDescription,
+    ) -> Result<ImageView, VulkanError> {
+        let entry = self.texture_cache.get(image);
         let d = description;
         if d.size.width == 0 || d.size.height == 0 || d.size.depth == 0 {
             return Err(VulkanError::InvalidResource(
@@ -859,17 +882,21 @@ impl Residency<'_> {
             .format_properties(description.format)
             .optimal_tiling_features
             .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_MINMAX);
-        let view = self.texture_cache.views.insert(ImageView {
+        self.runtime.statistics.image_view_allocations += 1;
+        self.texture_cache.view_revision = self
+            .texture_cache
+            .view_revision
+            .checked_add(1)
+            .expect("image view revision exhausted");
+        Ok(ImageView {
+            revision: self.texture_cache.view_revision,
             image,
             description,
             native,
             supports_minmax_filter,
             storage_views: [None; 8],
             downloaded,
-        });
-        self.texture_cache.images[image].views.push(view);
-        self.runtime.statistics.image_view_allocations += 1;
-        Ok(view)
+        })
     }
 }
 

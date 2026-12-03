@@ -178,6 +178,11 @@ impl NativeExecution<'_> {
             .as_ref()
             .unwrap()
             .views[view_kind]
+            .and_then(|selection| {
+                self.residency
+                    .texture_cache
+                    .resolve_view_selection(selection)
+            })
         {
             return self.prepare_shader_texture_view(view);
         }
@@ -240,6 +245,7 @@ impl NativeExecution<'_> {
             [base[0] + u32::from(view_mips.start), base[1]],
             view_kind & 1 != 0,
         )?;
+        let selection = self.residency.texture_cache.view_selection(view);
         self.residency
             .texture_cache
             .bindings
@@ -249,7 +255,7 @@ impl NativeExecution<'_> {
             .value
             .as_mut()
             .unwrap()
-            .views[view_kind] = Some(view);
+            .views[view_kind] = Some(selection);
         self.prepare_shader_texture_view(view)
     }
     pub(in crate::native) fn resolve_shader_sampler(

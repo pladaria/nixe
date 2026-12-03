@@ -112,7 +112,7 @@ pub(crate) trait BoundDescriptor {
 }
 pub(crate) struct ImageDescriptor {
     /// Array/non-array selections for ordinary and depth-comparison sampling.
-    pub(crate) views: [Option<ImageViewId>; 4],
+    pub(crate) views: [Option<ViewSelection>; 4],
     pub(crate) info: Option<nixe_gpu::nvidia::SampledImageInfo>,
 }
 impl BoundDescriptor for ImageDescriptor {
@@ -210,18 +210,16 @@ impl TextureBindings {
             *self.channel = Default::default();
         }
     }
-    pub(super) fn invalidate_image_views(&mut self, removed: &[ImageViewId]) {
+    /// Native storage changed. Descriptor selections carry per-view revisions
+    /// and resolve on demand; only framebuffer/target combinations containing
+    /// the affected IDs need explicit invalidation.
+    pub(super) fn invalidate_image_views(&mut self, moved: &[ImageViewId]) {
         self.has_deleted_images = true;
         self.image_invalidation_serial += 1;
         let invalidate = |bank: &mut TextureChannel| {
-            for table in &mut bank.image_descriptors {
-                // Deletion can invalidate many channels repeatedly in one draw.
-                // Clear bound selections lazily on their next descriptor read.
-                table.invalidate();
-            }
             let mut flags = 0;
             for (slot, current) in bank.render_targets.views.iter_mut().enumerate() {
-                if current.is_some_and(|id| removed.contains(&id)) {
+                if current.is_some_and(|id| moved.contains(&id)) {
                     *current = None;
                     flags |= 1 << slot;
                 }

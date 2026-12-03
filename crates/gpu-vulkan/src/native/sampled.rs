@@ -89,7 +89,11 @@ impl ImageBindings {
         if keep && let Some(view) = old.unwrap().view {
             // A later descriptor read can delete an earlier selection during
             // this same pass. The table epoch is checked again by the resolver.
-            let ready = execution.residency.sampled_image_ready(view);
+            let selection = crate::residency::ViewSelection {
+                id: view,
+                revision: old.unwrap().view_revision,
+            };
+            let ready = execution.residency.sampled_selection_ready(selection);
             if ready.is_none() {
                 self.miss.get_or_insert(TextureMiss::Image);
                 keep = false;

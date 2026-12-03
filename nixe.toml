@@ -112,6 +112,10 @@ nvidia_smooth_motion = false
 # 2.0: 720p => 1440p, 1080p => 2160p
 # 3.0: 720p => 2160p, 1080p => 3240p
 resolution_scale = 1.0
+# Maximum estimated host size in MiB of one transcoded ASTC texture (all layers
+# and mips). Omit the highest-detail mips until it fits, keeping at least one.
+# Defaults to 512; 0 disables trimming. Actual sparse residency may be smaller.
+astc_max_image_mib = 512
 # Compile Maxwell/Ampere MME macros to native AMD64 code. Defaults to true.
 # Selected once per channel; false or a non-AMD64 host uses the interpreter.
 mme_jit = true

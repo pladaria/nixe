@@ -65,6 +65,9 @@ pub struct GpuConfig {
     /// Implement resolved NVN calls in the host. Unsupported invocations stop execution.
     pub nvn_hle: bool,
     pub resolution_scale: ResolutionScale,
+    /// Maximum estimated host backing size for a transcoded ASTC image, in MiB.
+    /// Zero disables mip trimming.
+    pub astc_max_image_mib: u32,
 }
 impl Default for GpuConfig {
     fn default() -> Self {
@@ -73,6 +76,7 @@ impl Default for GpuConfig {
             mme_jit: true,
             nvn_hle: false,
             resolution_scale: ResolutionScale::default(),
+            astc_max_image_mib: default_astc_max_image_mib(),
         }
     }
 }
@@ -151,6 +155,7 @@ impl NixeConfig {
             mme_jit: raw.gpu.mme_jit,
             nvn_hle: raw.gpu.nvn_hle,
             resolution_scale: raw.gpu.resolution_scale,
+            astc_max_image_mib: raw.gpu.astc_max_image_mib,
         };
         gpu.cache_directory = resolve_path(base_directory, gpu.cache_directory);
 
@@ -518,6 +523,8 @@ struct RawGpuConfig {
     nvn_hle: bool,
     #[serde(default)]
     resolution_scale: ResolutionScale,
+    #[serde(default = "default_astc_max_image_mib")]
+    astc_max_image_mib: u32,
 }
 
 impl Default for RawGpuConfig {
@@ -527,6 +534,7 @@ impl Default for RawGpuConfig {
             mme_jit: true,
             nvn_hle: false,
             resolution_scale: ResolutionScale::default(),
+            astc_max_image_mib: default_astc_max_image_mib(),
         }
     }
 }
@@ -666,6 +674,10 @@ fn default_screenshots_path() -> PathBuf {
 
 fn default_sd_card_path() -> PathBuf {
     PathBuf::from("./storage/sdmc")
+}
+
+const fn default_astc_max_image_mib() -> u32 {
+    512
 }
 
 fn default_gpu_cache_directory() -> PathBuf {
@@ -930,6 +942,34 @@ mod tests {
             }
         );
         assert!(config.input.profiles.is_empty());
+    }
+
+    #[test]
+    fn astc_image_budget_defaults_to_512_mib_and_accepts_zero() {
+        let base = r#"
+            version = 2
+            [library]
+            paths = []
+            [system]
+            preferred_languages = []
+            keys = "keys"
+            is_docked = false
+        "#;
+        let file = TemporaryConfig::new(base);
+        assert_eq!(
+            NixeConfig::load(&file.path).unwrap().gpu.astc_max_image_mib,
+            512
+        );
+        for value in [0, 128, 256, 512, 1024] {
+            let file =
+                TemporaryConfig::new(&format!("{base}\n[gpu]\nastc_max_image_mib = {value}\n"));
+            assert_eq!(
+                NixeConfig::load(&file.path).unwrap().gpu.astc_max_image_mib,
+                value
+            );
+        }
+        let file = TemporaryConfig::new(&format!("{base}\n[gpu]\nastc_max_image_mib = -1\n"));
+        assert!(NixeConfig::load(&file.path).is_err());
     }
 
     #[test]

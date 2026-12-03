@@ -241,17 +241,21 @@ impl NativeExecution<'_> {
             ComponentSwizzle::Zero => vk::ComponentSwizzle::ZERO,
             ComponentSwizzle::One => vk::ComponentSwizzle::ONE,
         });
+        let e = description.extent();
+        let (base_mip, mip_count, size) =
+            self.residency.texture_cache.get(native).sampled_mip_range(
+                base_mip,
+                u32::from(description.mip_levels()),
+                vk::Extent3D {
+                    width: e.width,
+                    height: e.height,
+                    depth: e.depth,
+                },
+            );
         self.residency.image_view(
             native,
             ImageViewDescription {
-                size: {
-                    let e = description.extent();
-                    vk::Extent3D {
-                        width: e.width,
-                        height: e.height,
-                        depth: e.depth,
-                    }
-                },
+                size,
                 format: self
                     .residency
                     .texture_cache
@@ -287,7 +291,7 @@ impl NativeExecution<'_> {
                     nixe_gpu::native::GuestImageAspect::Stencil => vk::ImageAspectFlags::STENCIL,
                 },
                 base_mip,
-                mip_count: u32::from(description.mip_levels()),
+                mip_count,
                 base_layer,
                 layer_count: if arrayed {
                     u32::from(description.array_layers())
