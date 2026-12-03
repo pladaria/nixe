@@ -473,7 +473,7 @@ struct Front<'a> {
     writer: &'a mut ampere::ordered::Writer<Control>,
     memory: Memory<'a>,
     dependencies: &'a mut dependencies::Dependencies,
-    pending_write: Option<(u64, u64, u64)>,
+    pending_writes: smallvec::SmallVec<[(u64, u64, u64); 16]>,
     commands: &'a dyn nixe_gpu::command_memory::CommandMemory,
     indirect_grid: bool,
 }
@@ -490,27 +490,32 @@ impl Front<'_> {
             .is_some_and(|(device, _)| memory.memory.may_be_gpu_written(device, 12)))
     }
     fn finish_writes(&mut self) {
-        if let Some((address, bytes, position)) = self.pending_write.take() {
-            self.dependencies
-                .note(&self.memory.space.read().unwrap(), address, bytes, position);
+        if self.pending_writes.is_empty() {
+            return;
+        }
+        let space = self.memory.space.read().unwrap();
+        for (address, bytes, position) in self.pending_writes.drain(..) {
+            self.dependencies.note(&space, address, bytes, position);
         }
     }
     fn finish_draws(&mut self) -> Result<()> {
-        self.finish_writes();
         self.writer.flush_state()?;
         if self.dependencies.pending_draw {
             self.writer
                 .draw_boundary()
                 .map_err(|_| "native preparation stopped before draw boundary")?;
+            self.pending_writes.clear();
             self.dependencies.any(self.writer.position());
             self.dependencies.pending_draw = false;
+        } else {
+            self.finish_writes();
         }
         Ok(())
     }
 }
 impl Front<'_> {
     fn note_write_range(&mut self, address: u64, bytes: u64, position: u64) {
-        if let Some((start, size, old_position)) = self.pending_write.as_mut()
+        if let Some((start, size, old_position)) = self.pending_writes.last_mut()
             && address >= *start
             && address <= start.saturating_add(*size)
             && let Some(end) = address.checked_add(bytes)
@@ -519,8 +524,14 @@ impl Front<'_> {
             *size = (*size).max(end - *start);
             *old_position = position;
         } else {
-            self.finish_writes();
-            self.pending_write = Some((address, bytes, position));
+            // A later unknown writer covers all earlier writes. Delay physical
+            // translation until a dependency must survive such a boundary or
+            // the bounded journal fills. The frontend orders mapping changes
+            // after the current submission's admitted prefix.
+            if self.pending_writes.len() == self.pending_writes.inline_size() {
+                self.finish_writes();
+            }
+            self.pending_writes.push((address, bytes, position));
         }
     }
 }
@@ -579,11 +590,11 @@ impl FrontendHost for Front<'_> {
                 self.dependencies.pending_draw = false;
             }
             ampere::MemoryWrites::Any => {
-                self.pending_write = None;
+                self.pending_writes.clear();
                 self.dependencies.any(position);
             }
             ampere::MemoryWrites::Draw => {
-                self.pending_write = None;
+                self.pending_writes.clear();
                 self.dependencies.any(position);
                 self.dependencies.pending_draw = true;
             }

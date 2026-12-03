@@ -164,7 +164,7 @@ pub(super) fn run(
                             waiters,
                         },
                         dependencies: &mut dependencies,
-                        pending_write: None,
+                        pending_writes: Default::default(),
                         commands: &*commands,
                         indirect_grid,
                     };
