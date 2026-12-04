@@ -5,7 +5,9 @@ use crate::{
     residency::{StorageBuffer, StorageBufferKey},
 };
 
-const BARE_STORAGE_BYTES: u64 = 8 << 20;
+use crate::residency::{
+    MAX_UNSIZED_STORAGE_BYTES as BARE_STORAGE_BYTES, aligned_storage_pointer, storage_binding_size,
+};
 
 // @SPECULATIVE A direct compute parameter, or an aligned graphics NVN slot,
 // can carry a byte count after its pointer. Small values often encode other
@@ -45,17 +47,9 @@ pub(super) fn requested_storage_range(
             }
         }
     };
-    let aligned = target / alignment * alignment;
-    let end = target
-        .checked_add(size)
-        .ok_or_else(|| compilation("native global range overflow"))?;
-    let end = if written {
-        end
-    } else {
-        end.checked_next_multiple_of(nixe_memory::PAGE_SIZE)
-            .ok_or_else(|| compilation("native global alignment overflow"))?
-    };
-    Ok((size, aligned, end - aligned))
+    let aligned = aligned_storage_pointer(target, alignment);
+    let bytes = storage_binding_size(target, aligned, size, written)?;
+    Ok((size, aligned, bytes))
 }
 
 impl NativeExecution<'_> {
@@ -119,23 +113,15 @@ impl NativeExecution<'_> {
                 .storage_buffers[stage][slot.slot] = None;
             return Ok(());
         }
-        let mut key = StorageBufferKey {
+        let key = StorageBufferKey {
             descriptor: [target, declared_size.unwrap_or(u64::MAX)],
             read_hint,
             address_space: memory.image_space_id(),
             mapping_generation: memory.mapping_generation(),
             written: slot.written,
         };
-        if !self
-            .residency
-            .runtime
-            .buffer_bindings
-            .channel
-            .storage_buffers[stage][slot.slot]
-            .as_ref()
-            .is_some_and(|binding| binding.key == key)
-        {
-            let limits = &self.residency.device().profile().limits;
+        self.residency.select_storage_buffer(stage, slot.slot, key, |residency, mut key| {
+            let limits = &residency.device().profile().limits;
             let (size, aligned, mut bytes) = requested_storage_range(
                 limits,
                 target,
@@ -176,13 +162,7 @@ impl NativeExecution<'_> {
                         .ok_or_else(|| compilation("unmapped native global pointer"))?
                         .size
                 };
-                let end = target + contiguous;
-                let end = if slot.written {
-                    end
-                } else {
-                    end.next_multiple_of(nixe_memory::PAGE_SIZE)
-                };
-                let bounded = end - aligned;
+                let bounded = storage_binding_size(target, aligned, contiguous, slot.written)?;
                 #[cfg(feature = "performance-counters")]
                 if bounded != bytes {
                     nixe_gpu::trace::detail_event(
@@ -200,21 +180,8 @@ impl NativeExecution<'_> {
             }
             let device = first.device;
             key.mapping_generation = memory.mapping_generation();
-            self.residency
-                .runtime
-                .buffer_bindings
-                .channel
-                .storage_buffers[stage][slot.slot] = Some(StorageBuffer {
-                key,
-                source: nixe_gpu::native::GuestBufferRange {
-                    address: device,
-                    size: bytes,
-                },
-                gpu_address: aligned,
-                write_bytes: bytes,
-                native: None,
-            });
-        }
+            Ok(Some(StorageBuffer::from_range(key, aligned, device, bytes)))
+        })?;
         // Dispatch dimensions can change while the descriptor and its native
         // selection remain identical. Only narrow dirty ownership, never access.
         let binding = self

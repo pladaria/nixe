@@ -20,7 +20,6 @@ mod control;
 mod dependencies;
 mod dma;
 mod frontend;
-mod nvn;
 mod renderer;
 mod semaphore;
 
@@ -85,7 +84,7 @@ impl AmpereGraphics {
         session.attach(nixe_nvn::Graphics {
             heap: self.heap.clone(),
             surfaces: None,
-            backend: nvn::client(&executor.endpoint, display.clone()),
+            backend: crate::nvn_backend::Client::new(&executor.endpoint, display.clone()),
             display: Some(display),
         })
     }

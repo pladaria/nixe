@@ -403,38 +403,57 @@ impl GpuAddressSpace {
         Ok(())
     }
 
+    /// Walk the actual SMMU owners once, including the reserved sync page.
+    /// All consumers retain the mapping guard; escaping captures also retain
+    /// the original CPU-sharing lease.
+    fn visit_mapped(
+        &self,
+        address: u64,
+        bytes: u64,
+        mut visit: impl FnMut(&DeviceHeapMapping, u64, u64, Option<&Backing>) -> Result<(), MemoryError>,
+    ) -> Result<(), MemoryError> {
+        let end = address
+            .checked_add(bytes)
+            .filter(|&end| end <= VA_END)
+            .ok_or(MemoryError::Invalid("invalid GPU access range"))?;
+        let mut at = address;
+        while at < end {
+            let (base, physical, high, source) = if at >= VA_END - PAGE_SIZE {
+                let map = self
+                    .sync_mapping
+                    .as_deref()
+                    .ok_or(MemoryError::Invalid("unmapped GPU sync page"))?;
+                (VA_END - PAGE_SIZE, map, end, None)
+            } else {
+                let (&base, mapping) = self
+                    .mappings
+                    .range(..=at)
+                    .next_back()
+                    .filter(|(_, mapping)| mapping.end > at)
+                    .ok_or(MemoryError::Invalid("unmapped GPU memory access"))?;
+                (
+                    base,
+                    &*mapping.physical,
+                    end.min(mapping.end),
+                    Some(&mapping.source),
+                )
+            };
+            visit(physical, at - base, high - at, source)?;
+            at = high;
+        }
+        Ok(())
+    }
+
     /// Visit canonical RAM offsets, including aliases through other GPU VAs.
-    /// Mapping ownership is held by the caller; this inspection does not pin,
-    /// allocate, commit missing pages or read their contents.
+    /// This inspection does not pin, allocate, commit missing pages or read contents.
     pub(super) fn for_each_physical(
         &self,
         address: u64,
         bytes: u64,
         mut visit: impl FnMut(u64, u64),
     ) -> bool {
-        let Some(end) = address.checked_add(bytes).filter(|&end| end <= VA_END) else {
-            return false;
-        };
-        let mut at = address;
-        while at < end {
-            let (base, map, high) = if at >= VA_END - PAGE_SIZE {
-                let Some(map) = &self.sync_mapping else {
-                    return false;
-                };
-                (VA_END - PAGE_SIZE, &**map, end)
-            } else {
-                let Some((&base, mapping)) = self
-                    .mappings
-                    .range(..=at)
-                    .next_back()
-                    .filter(|(_, m)| m.end > at)
-                else {
-                    return false;
-                };
-                (base, &*mapping.physical, end.min(mapping.end))
-            };
-            let low = at - base;
-            let stop = high - base;
+        self.visit_mapped(address, bytes, |map, low, bytes, _| {
+            let stop = low + bytes;
             let spans = map.physical().spans();
             let first = spans.partition_point(|s| s.logical + s.bytes <= low);
             let mut covered = low;
@@ -445,48 +464,31 @@ impl GpuAddressSpace {
                 let begin = low.max(span.logical);
                 let finish = stop.min(span.logical + span.bytes);
                 if begin != covered {
-                    return false;
+                    break;
                 }
                 visit(span.start.get() + begin - span.logical, finish - begin);
                 covered = finish;
             }
             if covered != stop {
-                return false;
+                return Err(MemoryError::Invalid("GPU physical span contains holes"));
             }
-            at = high;
-        }
-        true
+            Ok(())
+        })
+        .is_ok()
     }
 
     /// Retain physical bytes and CPU sharing independently of the virtual map.
-    /// Remapping may retire its SMMU entry while an accepted read still owns
-    /// the old backing; physical pins alone would allow premature CPU unsharing.
+    /// Physical pins alone would allow premature CPU unsharing after remapping.
     fn capture(&self, address: u64, bytes: u64) -> Result<GpuCapture, MemoryError> {
-        let end = address
-            .checked_add(bytes)
-            .filter(|&end| end <= VA_END)
-            .ok_or(MemoryError::Invalid("invalid GPU access range"))?;
-        let mut at = address;
         let mut leases = Vec::new();
         let mut ranges = Vec::new();
-        while at < end {
-            if (VA_END - PAGE_SIZE..VA_END).contains(&at)
-                && let Some(sync) = &self.sync_mapping
-            {
-                ranges.extend(sync.physical().pin(at - (VA_END - PAGE_SIZE), end - at)?);
-                break;
+        self.visit_mapped(address, bytes, |map, offset, count, source| {
+            map.pin_into(offset, count, &mut ranges)?;
+            if let Some(source) = source {
+                leases.push(source.clone());
             }
-            let (&start, mapping) = self
-                .mappings
-                .range(..=at)
-                .next_back()
-                .filter(|(_, m)| m.end > at)
-                .ok_or(MemoryError::Invalid("unmapped GPU memory access"))?;
-            let count = (mapping.end.min(end)) - at;
-            ranges.extend(mapping.source.capture(mapping.offset + at - start, count)?);
-            leases.push(mapping.source.clone());
-            at += count;
-        }
+            Ok(())
+        })?;
         let ranges = CapturedMemory::new(ranges)?;
         if ranges.bytes() != bytes {
             return Err(MemoryError::Invalid("GPU memory access contains holes"));

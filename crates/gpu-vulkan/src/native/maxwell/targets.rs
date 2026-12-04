@@ -10,10 +10,8 @@ impl crate::native::NativeExecution<'_> {
         space: &MaxwellGpuMemory,
     ) -> Result<(), Error> {
         self.flush_work().map_err(compilation)?;
-        let clear = state.render_targets().clear();
-        let surface = *clear
-            .last_surface()
-            .value()
+        let r = state.register_words();
+        let surface = MaxwellThreeDClearSurface::parse(r[0x19d0 / 4])
             .ok_or_else(|| compilation("CLEAR_SURFACE state is incomplete"))?;
         if surface.color_mask() == 0 && !surface.depth() && !surface.stencil() {
             return Ok(());
@@ -56,13 +54,7 @@ impl crate::native::NativeExecution<'_> {
             }
             let mut color = [0.; 4];
             for (index, value) in color.iter_mut().enumerate() {
-                *value = f32::from_bits(
-                    clear
-                        .color(index)
-                        .value()
-                        .ok_or_else(|| compilation("missing clear color"))?
-                        .get(),
-                );
+                *value = f32::from_bits(r[0x0d80 / 4 + index]);
             }
             // Eden converts normalized clear registers for integer targets;
             // float and normalized targets consume the registers directly.
@@ -70,24 +62,7 @@ impl crate::native::NativeExecution<'_> {
             let format = state.register_words()
                 [(0x0810 + usize::from(surface.color_target()) * 0x40) / 4]
                 as u8;
-            let integer = match format {
-                0xc2 | 0xc5 | 0xcd | 0xe4 => Some((32, false)),
-                0xc1 | 0xc4 | 0xcc | 0xe3 => Some((32, true)),
-                0xc9 | 0xdd | 0xf1 => Some((16, false)),
-                0xc8 | 0xdc | 0xf0 => Some((16, true)),
-                0xd9 | 0xed | 0xf6 => Some((8, false)),
-                0xd8 | 0xec | 0xf5 => Some((8, true)),
-                _ => None,
-            };
-            let color = match integer {
-                Some((bits, false)) => vk::ClearColorValue {
-                    uint32: color.map(|value| ((bits << 1) as f32 * value) as u32),
-                },
-                Some((bits, true)) => vk::ClearColorValue {
-                    int32: color.map(|value| (((bits - 1) << 1) as f32 * (value - 0.5)) as i32),
-                },
-                None => vk::ClearColorValue { float32: color },
-            };
+            let color = super::super::targets::clear_color_value(u32::from(format), color);
             native.push(
                 vk::ClearAttachment::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -99,21 +74,12 @@ impl crate::native::NativeExecution<'_> {
         let mut value = vk::ClearDepthStencilValue::default();
         if surface.depth() && present_ds.contains(vk::ImageAspectFlags::DEPTH) {
             aspects |= vk::ImageAspectFlags::DEPTH;
-            value.depth = f32::from_bits(
-                clear
-                    .depth()
-                    .value()
-                    .ok_or_else(|| compilation("missing clear depth"))?
-                    .get(),
-            );
+            value.depth = f32::from_bits(r[0x0d90 / 4]);
         }
         if surface.stencil() && present_ds.contains(vk::ImageAspectFlags::STENCIL) {
             aspects |= vk::ImageAspectFlags::STENCIL;
             value.stencil = u32::from(
-                *clear
-                    .stencil()
-                    .value()
-                    .ok_or_else(|| compilation("missing clear stencil"))?,
+                u8::try_from(r[0x0da0 / 4]).map_err(|_| compilation("invalid clear stencil"))?,
             );
         }
         if !aspects.is_empty() {
@@ -138,17 +104,6 @@ impl crate::native::NativeExecution<'_> {
         Ok(())
     }
 
-    pub(in crate::native) fn render_target_view(
-        &mut self,
-        attachment: AttachmentInfo,
-        role: MaxwellThreeDResourceRole,
-        space: &MaxwellGpuMemory,
-    ) -> Result<crate::ImageViewId, crate::VulkanError> {
-        let info = attachment
-            .image_info(role)
-            .map_err(|e| crate::VulkanError::Compilation(e.to_string().into()))?;
-        self.image_target_view(&info, space)
-    }
     pub(in crate::native) fn resolve_render_targets(
         &mut self,
         state: &MaxwellThreeDState,
@@ -182,7 +137,7 @@ impl crate::native::NativeExecution<'_> {
             } else {
                 None
             };
-            info.map(|info| execution.render_target_view(info, role, space))
+            info.map(|info| execution.image_target_view(&info, space))
                 .transpose()
         });
         self.residency.runtime.constructing.truncate(retained);
@@ -204,17 +159,12 @@ impl crate::native::NativeExecution<'_> {
         is_clear: bool,
     ) -> Result<(), crate::VulkanError> {
         let retained = self.residency.runtime.constructing.len();
-        let result: Result<(), crate::VulkanError> = (|| {
-            loop {
-                self.resolve_render_targets(state, space)?;
-                let (images, size) = self.retain_bound_targets();
+        let result = self.prepare_bound_target_writes(
+            |execution| execution.resolve_render_targets(state, space),
+            |execution, size| {
                 let clear = if is_clear {
                     Some(
-                        *state
-                            .render_targets()
-                            .clear()
-                            .last_surface()
-                            .value()
+                        MaxwellThreeDClearSurface::parse(state.register_words()[0x19d0 / 4])
                             .ok_or(crate::VulkanError::InvalidResource(
                                 "CLEAR_SURFACE state is incomplete",
                             ))?,
@@ -232,8 +182,8 @@ impl crate::native::NativeExecution<'_> {
                     };
                     let rect = registers::clear_rect(state.register_words(), area)
                         .map_err(|e| crate::VulkanError::Compilation(e.to_string().into()))?;
-                    if self.residency.is_rescaling() {
-                        self.residency.scale_rect(rect)
+                    if execution.residency.is_rescaling() {
+                        execution.residency.scale_rect(rect)
                     } else {
                         rect
                     }
@@ -250,21 +200,9 @@ impl crate::native::NativeExecution<'_> {
                     }
                     (clear.color_mask() == 15).then_some(clear.color_target() as usize)
                 });
-                self.prepare_target_writes(images, rect, color, depth_stencil)?;
-                if self
-                    .residency
-                    .texture_cache
-                    .bindings
-                    .channel
-                    .invalidated_targets
-                    == 0
-                {
-                    break;
-                }
-                self.residency.runtime.constructing.truncate(retained);
-            }
-            Ok(())
-        })();
+                Ok((rect, color, depth_stencil))
+            },
+        );
         self.residency.runtime.constructing.truncate(retained);
         result
     }

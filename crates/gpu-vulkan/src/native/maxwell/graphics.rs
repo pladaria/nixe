@@ -5,6 +5,30 @@ use crate::native::state;
 use crate::{Draw, PreparedTargets, VulkanError};
 use ash::vk;
 impl crate::native::NativeExecution<'_> {
+    pub(super) fn update_maxwell_stage_buffers<const STORAGE: bool>(
+        &mut self,
+        stage: usize,
+        group: Option<u8>,
+        resources: &crate::native::pipeline_resources::StageResources,
+        space: &MaxwellGpuMemory,
+    ) -> Result<(), VulkanError> {
+        for uniform in &resources.uniforms {
+            if stage != 5 && group.is_none() {
+                return Err(VulkanError::InvalidResource(
+                    "active uniform stage has no constant-buffer group",
+                ));
+            }
+            self.residency.update_uniform(group, uniform.slot)?;
+        }
+        if STORAGE {
+            for storage in &resources.storage {
+                self.residency
+                    .update_storage_buffer(stage, storage.slot, space)?;
+            }
+        }
+        self.residency.update_texel_buffers(stage, resources)
+    }
+
     fn graphics_constant_address(
         state: &MaxwellThreeDState,
         space: &MaxwellGpuMemory,
@@ -15,12 +39,7 @@ impl crate::native::NativeExecution<'_> {
     ) -> Result<nixe_gpu::GpuVirtualAddress, crate::VulkanError> {
         use crate::VulkanError as V;
         let binding = state
-            .shader_bindings()
-            .groups()
-            .get(group as usize)
-            .and_then(|g| g.constant_buffers().get(slot as usize))
-            .copied()
-            .flatten()
+            .constant_buffer(group, slot as usize)
             .ok_or(V::InvalidResource(
                 "shader reads a disabled constant buffer",
             ))?;
@@ -30,7 +49,7 @@ impl crate::native::NativeExecution<'_> {
             ));
         }
         space
-            .address(binding.address().get() + u64::from(offset))
+            .address(binding.address() + u64::from(offset))
             .map_err(|error| V::Compilation(error.to_string().into()))
     }
     pub(in crate::native) fn bind_guest_storage_buffer(
@@ -64,28 +83,14 @@ impl crate::native::NativeExecution<'_> {
             mapping_generation: space.mapping_generation().get(),
             written,
         };
-        if self
-            .residency
-            .runtime
-            .buffer_bindings
-            .channel
-            .storage_buffers[stage][slot]
-            .as_ref()
-            .is_some_and(|binding| binding.key == key)
-        {
-            return Ok(());
-        }
-        let binding = self.resolve_storage_binding(space, key)?;
         self.residency
-            .runtime
-            .buffer_bindings
-            .channel
-            .storage_buffers[stage][slot] = binding;
-        Ok(())
+            .select_storage_buffer(stage, slot, key, |residency, key| {
+                Self::resolve_storage_binding(residency, space, key)
+            })
     }
 
     fn resolve_storage_binding(
-        &self,
+        residency: &crate::Residency<'_>,
         space: &MaxwellGpuMemory,
         key: crate::residency::StorageBufferKey,
     ) -> Result<Option<crate::residency::StorageBuffer>, crate::VulkanError> {
@@ -100,18 +105,17 @@ impl crate::native::NativeExecution<'_> {
         let size = if size_word >> 32 == 0 && packed != 0 && u64::from(packed) <= layout {
             u64::from(packed)
         } else {
-            layout.min(8 * 1024 * 1024)
+            layout.min(crate::residency::MAX_UNSIZED_STORAGE_BYTES)
         };
         if size == 0 {
             return Ok(None);
         }
-        let alignment = self
-            .residency
+        let alignment = residency
             .device()
             .profile()
             .limits
             .min_storage_buffer_offset_alignment;
-        let aligned = target / alignment * alignment;
+        let aligned = crate::residency::aligned_storage_pointer(target, alignment);
         let aligned_gpu = space
             .address(aligned)
             .map_err(|e| V::Compilation(e.to_string().into()))?;
@@ -120,22 +124,19 @@ impl crate::native::NativeExecution<'_> {
             Err(model::MaxwellGpuAccessError::UnmappedAddress { .. }) => return Ok(None),
             Err(error) => return Err(fail(error)),
         };
-        let binding_size = if key.written {
-            target - aligned + size
+        let (pointer, base) = if key.written {
+            (target, aligned)
         } else {
-            let begin = space.device_address(address).map_err(fail)?;
-            (begin + size).div_ceil(nixe_memory::PAGE_SIZE) * nixe_memory::PAGE_SIZE - device
+            (space.device_address(address).map_err(fail)?, device)
         };
-        Ok(Some(crate::residency::StorageBuffer {
+        let binding_size =
+            crate::residency::storage_binding_size(pointer, base, size, key.written)?;
+        Ok(Some(crate::residency::StorageBuffer::from_range(
             key,
-            source: GuestBufferRange {
-                address: device,
-                size: binding_size,
-            },
-            gpu_address: aligned_gpu.get(),
-            write_bytes: binding_size,
-            native: None,
-        }))
+            aligned_gpu.get(),
+            device,
+            binding_size,
+        )))
     }
 }
 
@@ -208,31 +209,6 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
         )?;
         Ok(())
     }
-    fn update_stage_buffers<const STAGE: usize, const STORAGE: bool>(
-        &self,
-        execution: &mut crate::native::NativeExecution<'_>,
-        space: &MaxwellGpuMemory,
-        group: Option<u8>,
-    ) -> Result<(), VulkanError> {
-        let resources = &self.resources.stages[STAGE];
-        for uniform in &resources.uniforms {
-            execution.residency.update_uniform(
-                Some(group.ok_or(VulkanError::InvalidResource(
-                    "active uniform stage has no constant-buffer group",
-                ))?),
-                uniform.slot,
-            )?;
-        }
-        if STORAGE {
-            for storage in &resources.storage {
-                execution
-                    .residency
-                    .update_storage_buffer(STAGE, storage.slot, space)?;
-            }
-        }
-        execution.residency.update_texel_buffers(STAGE, resources)?;
-        Ok(())
-    }
     fn configure_resources<const STAGES: u8, const STORAGE: bool>(
         &self,
         execution: &mut crate::native::NativeExecution<'_>,
@@ -243,41 +219,18 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
     ) -> Result<(), crate::VulkanError> {
         // Observe deletions made by this resource pass. Earlier attachment
         // invalidations are already represented by its own mask and table epochs.
-        execution
-            .residency
-            .texture_cache
-            .bindings
-            .has_deleted_images = false;
-        let bindings = state.shader_bindings();
-        let via_header = bindings.sampler_binding().value()
-            == Some(&model::engines::threed::MaxwellThreeDSamplerBindingMode::ViaTextureHeader);
-        let pool = |address: Option<u64>, maximum: Option<u32>| {
-            address
-                .zip(maximum)
-                .map(|(a, maximum_index)| model::recompiler::TexturePool {
-                    address: a,
-                    maximum_index,
-                    via_header_index: via_header,
-                })
+        execution.residency.texture_cache.has_deleted_images = false;
+        let via_header = state.register_words()[0x1234 / 4] == 1;
+        let image_pool = state.descriptor_pool(0x1574, 0x3fffff);
+        let sampler_pool = if via_header {
+            let count = state.register_words()[0x157c / 4];
+            state
+                .register_address(0x155c)
+                .zip((count <= 0x3fffff).then_some(count))
+        } else {
+            state.descriptor_pool(0x155c, 0xfffff)
         };
-        let image_pool = pool(
-            bindings.texture_headers().address().map(|a| a.get()),
-            bindings.texture_headers().maximum_index().value().copied(),
-        );
-        let sampler_pool = pool(
-            bindings.samplers().address().map(|a| a.get()),
-            if via_header {
-                bindings.texture_headers().maximum_index().value().copied()
-            } else {
-                bindings.samplers().maximum_index().value().copied()
-            },
-        );
-        execution.synchronize_shader_descriptors(
-            false,
-            space.id().get(),
-            image_pool.map(|p| (p.address, p.maximum_index)),
-            sampler_pool.map(|p| (p.address, p.maximum_index)),
-        );
+        execution.synchronize_shader_descriptors(false, space.id().get(), image_pool, sampler_pool);
         // Resolve computed handles across every stage before binding resources
         // or validating cached descriptor bytes that their producers could change.
         if self.resources.computed_handle_count != 0 {
@@ -336,54 +289,29 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                 self.configure_resources::<STAGES, STORAGE>(
                     execution, registers, space, groups, &mut memo,
                 )?;
-                if !execution
-                    .residency
-                    .texture_cache
-                    .bindings
-                    .has_deleted_images
-                {
+                if !execution.residency.texture_cache.has_deleted_images {
                     break;
                 }
             }
             let mut geometry_changed = false;
-            loop {
-                execution
-                    .residency
-                    .runtime
-                    .buffer_bindings
-                    .channel
-                    .has_deleted_buffers = false;
+            execution.prepare_stable_buffers(|execution| {
                 geometry_changed |= execution
                     .residency
                     .update_geometry(registers, draw, space)?;
                 graphics_stages!(STAGES, |STAGE| {
-                    self.update_stage_buffers::<STAGE, STORAGE>(execution, space, groups[STAGE])?;
+                    execution.update_maxwell_stage_buffers::<STORAGE>(
+                        STAGE,
+                        groups[STAGE],
+                        &self.resources.stages[STAGE],
+                        space,
+                    )?;
                 });
-                if !execution
-                    .residency
-                    .runtime
-                    .buffer_bindings
-                    .channel
-                    .has_deleted_buffers
-                {
-                    break;
-                }
-            }
-            let (arguments, native_index) = execution.residency.assemble_quads(
+                Ok(())
+            })?;
+            let (arguments, mut buffers) = execution.residency.prepare_guest_geometry(
                 draw.topology,
                 arguments,
                 draw.inline_indices(),
-            )?;
-            let enabled = execution
-                .residency
-                .runtime
-                .buffer_bindings
-                .channel
-                .enabled_vertex_buffers;
-            let mut buffers = execution.residency.prepare_host_geometry_buffers(
-                enabled,
-                arguments,
-                native_index.as_ref(),
                 |binding| registers.register_words()[0x1c00 / 4 + binding as usize * 4] & 0xfff,
             )?;
             let device = execution.residency.device();
@@ -419,12 +347,7 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                     }
                 }
             }
-            if execution
-                .residency
-                .texture_cache
-                .bindings
-                .has_deleted_images
-            {
+            if execution.residency.texture_cache.has_deleted_images {
                 continue;
             }
             let images = &memo.bindings.images;
@@ -450,12 +373,7 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                 execution.residency.guest_descriptor_update()
             };
             execution.update_render_targets(registers, space, false)?;
-            if execution
-                .residency
-                .texture_cache
-                .bindings
-                .has_deleted_images
-            {
+            if execution.residency.texture_cache.has_deleted_images {
                 continue;
             }
             let targets = execution.residency.current_framebuffer()?;

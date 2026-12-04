@@ -4,6 +4,7 @@
 use crate::VulkanError;
 use crate::cache::{LayoutKey, ShaderArtifact, binding_origins};
 use nixe_gpu::{ShaderStage, nvidia::TextureDimension};
+use nixe_shader_recompiler::{artifact::ResourceSource as S, types::TextureType as T};
 
 pub(crate) struct UniformSlot {
     pub(crate) slot: usize,
@@ -37,6 +38,89 @@ pub(super) enum HandleSource {
         slot: usize,
     },
 }
+impl HandleSource {
+    /// Build the immutable source once at pipeline creation. Array offsets
+    /// address the primary word only; paired descriptors share the sampler.
+    fn from_resource(source: &S, element: u32, programs: &mut usize) -> Result<Self, VulkanError> {
+        use VulkanError::InvalidResource as E;
+        macro_rules! direct {
+            ($d:expr) => {
+                (
+                    ImageHandle {
+                        cbuf: $d.cbuf_index.0,
+                        offset: $d.cbuf_offset.0,
+                        shift: 0,
+                    },
+                    None,
+                    $d.size_shift,
+                    $d.handle_program,
+                )
+            };
+            ($d:expr, sampled) => {
+                (
+                    ImageHandle {
+                        cbuf: $d.cbuf_index.0,
+                        offset: $d.cbuf_offset.0,
+                        shift: if $d.has_secondary { $d.shift_left } else { 0 },
+                    },
+                    $d.has_secondary.then_some(ImageHandle {
+                        cbuf: $d.secondary_cbuf_index.0,
+                        offset: $d.secondary_cbuf_offset.0,
+                        shift: $d.secondary_shift_left,
+                    }),
+                    $d.size_shift,
+                    $d.handle_program,
+                )
+            };
+        }
+        let (mut primary, secondary, size_shift, program) = match source {
+            S::Texture(d) => direct!(d, sampled),
+            S::TextureBuffer(d) => direct!(d, sampled),
+            S::Image(d) => direct!(d),
+            S::ImageBuffer(d) => direct!(d),
+            _ => unreachable!("not an image or texel resource"),
+        };
+        let delta = element
+            .checked_shl(size_shift)
+            .ok_or(E("image descriptor array offset overflow"))?;
+        if let Some(index) = program {
+            let slot = *programs;
+            *programs += 1;
+            return Ok(Self::Program {
+                index: index as usize,
+                element,
+                slot,
+            });
+        }
+        primary.offset = primary
+            .offset
+            .checked_add(delta)
+            .ok_or(E("image handle offset overflow"))?;
+        if primary.shift >= 32 || secondary.is_some_and(|word| word.shift >= 32) {
+            return Err(E("image handle shift overflow"));
+        }
+        Ok(Self::Direct { primary, secondary })
+    }
+}
+
+fn texture_dimension(kind: T) -> Result<TextureDimension, VulkanError> {
+    use TextureDimension as D;
+    Ok(match kind {
+        T::Color1D => D::One,
+        T::ColorArray1D => D::OneArray,
+        T::Color2D | T::Color2DRect => D::Two,
+        T::ColorArray2D => D::TwoArray,
+        T::Color3D => D::Three,
+        T::ColorCube => D::Cube,
+        T::ColorArrayCube => D::CubeArray,
+        kind => {
+            return Err(VulkanError::Compilation(
+                format!("unsupported guest texture dimension: {kind:?}").into(),
+            ));
+        }
+    })
+}
+
 pub(super) struct ImageSlot {
     pub(super) rescaling_index: usize,
     pub(super) descriptor: usize,
@@ -73,8 +157,6 @@ impl PipelineResources {
         layout: &LayoutKey,
         uniform_limits: [u32; 6],
     ) -> Result<Self, VulkanError> {
-        use TextureDimension as D;
-        use nixe_shader_recompiler::{artifact::ResourceSource as S, types::TextureType as T};
         let fail = VulkanError::InvalidResource;
         let mut uniforms: [Vec<UniformSlot>; 6] = std::array::from_fn(|_| Vec::new());
         let mut storage: [Vec<StorageSlot>; 6] = std::array::from_fn(|_| Vec::new());
@@ -118,7 +200,8 @@ impl PipelineResources {
                 .find(|s| s.stage == origin.stage)
                 .and_then(|s| s.guest.as_ref())
                 .ok_or(fail("guest pipeline requires guest shader metadata"))?;
-            match &metadata.bindings[origin.descriptor].source {
+            let source = &metadata.bindings[origin.descriptor].source;
+            match source {
                 S::ConstantBuffer(d) => {
                     if d.index.0 >= uniform_limits[stage] {
                         return Err(fail("uniform slot exceeds the guest hardware stage bank"));
@@ -150,193 +233,46 @@ impl PipelineResources {
                         descriptor,
                     });
                 }
-                S::Texture(d) => {
-                    if d.is_multisample {
-                        return Err(fail("multisample shader texture binding unsupported"));
-                    }
-                    let offset = origin
-                        .element
-                        .checked_shl(d.size_shift)
-                        .ok_or(fail("texture descriptor array offset overflow"))?;
-                    let handle = |cbuf, base: u32, delta: u32, shift: u32| {
-                        if shift >= 32 {
-                            return Err(fail("texture handle shift overflow"));
+                S::Texture(_) | S::Image(_) => {
+                    let (dimension, depth, sampler, storage_format) = match source {
+                        S::Texture(d) => {
+                            if d.is_multisample {
+                                return Err(fail("multisample shader texture binding unsupported"));
+                            }
+                            (d.texture_type, d.is_depth, origin.sampler.is_some(), None)
                         }
-                        Ok(ImageHandle {
-                            cbuf,
-                            offset: base
-                                .checked_add(delta)
-                                .ok_or(fail("texture handle offset overflow"))?,
-                            shift,
-                        })
+                        S::Image(d) => (d.texture_type, false, false, Some(d.format)),
+                        _ => unreachable!(),
                     };
                     images[stage].push(ImageSlot {
-                        rescaling_index: scale_bases[stage][0]
+                        rescaling_index: scale_bases[stage][usize::from(storage_format.is_some())]
                             + metadata.bindings[origin.descriptor].resource_index.0 as usize,
                         descriptor,
-                        handle: if let Some(index) = d.handle_program {
-                            let slot = computed_handle_count;
-                            computed_handle_count += 1;
-                            HandleSource::Program {
-                                index: index as usize,
-                                element: origin.element,
-                                slot,
-                            }
-                        } else {
-                            HandleSource::Direct {
-                                primary: handle(
-                                    d.cbuf_index.0,
-                                    d.cbuf_offset.0,
-                                    offset,
-                                    if d.has_secondary { d.shift_left } else { 0 },
-                                )?,
-                                // Every element shares the sampler word; only texture handles form the array.
-                                secondary: d
-                                    .has_secondary
-                                    .then(|| {
-                                        handle(
-                                            d.secondary_cbuf_index.0,
-                                            d.secondary_cbuf_offset.0,
-                                            0,
-                                            d.secondary_shift_left,
-                                        )
-                                    })
-                                    .transpose()?,
-                            }
-                        },
-                        dimension: match d.texture_type {
-                            T::Color1D => D::One,
-                            T::ColorArray1D => D::OneArray,
-                            T::Color2D | T::Color2DRect => D::Two,
-                            T::ColorArray2D => D::TwoArray,
-                            T::Color3D => D::Three,
-                            T::ColorCube => D::Cube,
-                            T::ColorArrayCube => D::CubeArray,
-                            kind => {
-                                return Err(VulkanError::Compilation(
-                                    format!("unsupported guest texture dimension: {kind:?}").into(),
-                                ));
-                            }
-                        },
-                        sampler: origin.sampler.is_some(),
-                        depth: d.is_depth,
-                        storage_format: None,
+                        handle: HandleSource::from_resource(
+                            source,
+                            origin.element,
+                            &mut computed_handle_count,
+                        )?,
+                        dimension: texture_dimension(dimension)?,
+                        sampler,
+                        depth,
+                        storage_format,
                     });
                 }
-                S::Image(d) => {
-                    let offset = origin
-                        .element
-                        .checked_shl(d.size_shift)
-                        .and_then(|offset| d.cbuf_offset.0.checked_add(offset))
-                        .ok_or(fail("storage image descriptor array offset overflow"))?;
-                    images[stage].push(ImageSlot {
-                        rescaling_index: scale_bases[stage][1]
-                            + metadata.bindings[origin.descriptor].resource_index.0 as usize,
-                        descriptor,
-                        handle: if let Some(index) = d.handle_program {
-                            let slot = computed_handle_count;
-                            computed_handle_count += 1;
-                            HandleSource::Program {
-                                index: index as usize,
-                                element: origin.element,
-                                slot,
-                            }
-                        } else {
-                            HandleSource::Direct {
-                                primary: ImageHandle {
-                                    cbuf: d.cbuf_index.0,
-                                    offset,
-                                    shift: 0,
-                                },
-                                secondary: None,
-                            }
-                        },
-                        dimension: match d.texture_type {
-                            T::Color1D => D::One,
-                            T::ColorArray1D => D::OneArray,
-                            T::Color2D | T::Color2DRect => D::Two,
-                            T::ColorArray2D => D::TwoArray,
-                            T::Color3D => D::Three,
-                            T::ColorCube => D::Cube,
-                            T::ColorArrayCube => D::CubeArray,
-                            kind => {
-                                return Err(VulkanError::Compilation(
-                                    format!("unsupported guest storage image dimension: {kind:?}")
-                                        .into(),
-                                ));
-                            }
-                        },
-                        sampler: false,
-                        depth: false,
-                        storage_format: Some(d.format),
-                    });
-                }
-                S::ImageBuffer(d) => {
-                    let offset = origin
-                        .element
-                        .checked_shl(d.size_shift)
-                        .and_then(|offset| d.cbuf_offset.0.checked_add(offset))
-                        .ok_or(fail("texel handle offset overflow"))?;
-                    let handle = if let Some(index) = d.handle_program {
-                        let slot = computed_handle_count;
-                        computed_handle_count += 1;
-                        HandleSource::Program {
-                            index: index as usize,
-                            element: origin.element,
-                            slot,
-                        }
-                    } else {
-                        HandleSource::Direct {
-                            primary: ImageHandle {
-                                cbuf: d.cbuf_index.0,
-                                offset,
-                                shift: 0,
-                            },
-                            secondary: None,
-                        }
-                    };
+                S::TextureBuffer(_) | S::ImageBuffer(_) => {
                     let slot = texels[stage].len();
                     texels[stage].push(TexelSlot {
                         slot,
                         descriptor,
-                        handle,
-                        storage_format: Some(d.format),
-                    });
-                }
-                S::TextureBuffer(d) => {
-                    let offset = origin
-                        .element
-                        .checked_shl(d.size_shift)
-                        .and_then(|offset| d.cbuf_offset.0.checked_add(offset))
-                        .ok_or(fail("texel handle offset overflow"))?;
-                    let handle = if let Some(index) = d.handle_program {
-                        let slot = computed_handle_count;
-                        computed_handle_count += 1;
-                        HandleSource::Program {
-                            index: index as usize,
-                            element: origin.element,
-                            slot,
-                        }
-                    } else {
-                        HandleSource::Direct {
-                            primary: ImageHandle {
-                                cbuf: d.cbuf_index.0,
-                                offset,
-                                shift: if d.has_secondary { d.shift_left } else { 0 },
-                            },
-                            secondary: d.has_secondary.then_some(ImageHandle {
-                                cbuf: d.secondary_cbuf_index.0,
-                                offset: d.secondary_cbuf_offset.0,
-                                shift: d.secondary_shift_left,
-                            }),
-                        }
-                    };
-                    let slot = texels[stage].len();
-                    texels[stage].push(TexelSlot {
-                        slot,
-                        descriptor,
-                        handle,
-                        storage_format: None,
+                        handle: HandleSource::from_resource(
+                            source,
+                            origin.element,
+                            &mut computed_handle_count,
+                        )?,
+                        storage_format: match source {
+                            S::ImageBuffer(d) => Some(d.format),
+                            _ => None,
+                        },
                     });
                 }
                 source => {
@@ -387,5 +323,57 @@ pub(in crate::native) fn hardware_resource_stage(stage: ShaderStage, task: bool)
         ShaderStage::Mesh if task => 2,
         ShaderStage::Mesh => 0,
         _ => stage as usize,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nixe_shader_recompiler::{
+        artifact::{ImageBufferDescriptor, TextureDescriptor},
+        types::{ByteOffset, CbufIndex},
+    };
+
+    #[test]
+    fn handle_sources_keep_array_offsets_and_shared_sampler_words() {
+        let source = S::Texture(TextureDescriptor {
+            cbuf_index: CbufIndex(2),
+            cbuf_offset: ByteOffset(32),
+            has_secondary: true,
+            shift_left: 4,
+            secondary_cbuf_index: CbufIndex(3),
+            secondary_cbuf_offset: ByteOffset(12),
+            secondary_shift_left: 20,
+            size_shift: 3,
+            ..Default::default()
+        });
+        let mut programs = 0;
+        let HandleSource::Direct {
+            primary,
+            secondary: Some(secondary),
+        } = HandleSource::from_resource(&source, 3, &mut programs).unwrap()
+        else {
+            panic!("expected paired direct handle")
+        };
+        assert_eq!((primary.cbuf, primary.offset, primary.shift), (2, 56, 4));
+        assert_eq!(
+            (secondary.cbuf, secondary.offset, secondary.shift),
+            (3, 12, 20)
+        );
+        assert_eq!(programs, 0);
+        let source = S::ImageBuffer(ImageBufferDescriptor {
+            handle_program: Some(9),
+            size_shift: 2,
+            ..Default::default()
+        });
+        assert!(matches!(
+            HandleSource::from_resource(&source, 7, &mut programs).unwrap(),
+            HandleSource::Program {
+                index: 9,
+                element: 7,
+                slot: 0
+            }
+        ));
+        assert_eq!(programs, 1);
     }
 }

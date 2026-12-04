@@ -2,6 +2,7 @@
 //! Like Eden UpdateBlending, masks, enables and equations consume their own
 //! canonical dirty flags and are captured by the existing recording scheduler.
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+use super::super::nvidia_state as native;
 use super::registers::{Regs, unsupported};
 use crate::{
     DeviceProfile, VulkanError,
@@ -147,9 +148,9 @@ pub(super) fn pack_attachment(r: &Regs, target: usize) -> Result<u32, VulkanErro
     }
     let methods = equation_methods(r, target)?;
     let component = |index: usize| -> Result<_, VulkanError> {
-        let op = pack_operation(methods[index] as u32, r[methods[index] / 4])?;
-        let src = pack_factor(methods[index + 1] as u32, r[methods[index + 1] / 4])?;
-        let dst = pack_factor(methods[index + 2] as u32, r[methods[index + 2] / 4])?;
+        let op = operation(methods[index] as u32, r[methods[index] / 4])?.as_raw() as u32;
+        let src = factor(methods[index + 1] as u32, r[methods[index + 1] / 4])?.as_raw() as u32;
+        let dst = factor(methods[index + 2] as u32, r[methods[index + 2] / 4])?.as_raw() as u32;
         Ok((op, src, dst))
     };
     let (rgb, src_rgb, dst_rgb) = component(1)?;
@@ -190,10 +191,9 @@ fn mask_bits(r: &Regs, target: usize) -> Result<u32, VulkanError> {
     let target = if boolean(r, 0x0f90)? { 0 } else { target };
     let method = 0x1a00 + target * 4;
     let raw = r[method / 4];
-    if raw & !0x1111 != 0 {
-        return Err(unsupported(method as u32, raw, "invalid color write mask"));
-    }
-    Ok(raw & 1 | ((raw >> 3) & 2) | ((raw >> 6) & 4) | ((raw >> 9) & 8))
+    native::color_mask(raw)
+        .map(|mask| mask.as_raw())
+        .ok_or_else(|| unsupported(method as u32, raw, "invalid color write mask"))
 }
 fn equation(r: &Regs, target: usize, out: &mut BlendState) -> Result<(), VulkanError> {
     let methods = equation_methods(r, target)?;
@@ -235,71 +235,17 @@ fn equation_methods(r: &Regs, target: usize) -> Result<[usize; 7], VulkanError> 
         [0x133c, 0x1340, 0x1344, 0x1348, 0x134c, 0x1350, 0x1358]
     })
 }
-fn pack_operation(method: u32, value: u32) -> Result<u32, VulkanError> {
-    Ok(match value {
-        1 | 0x8006 => 0,
-        2 | 0x800a => 1,
-        3 | 0x800b => 2,
-        4 | 0x8007 => 3,
-        5 | 0x8008 => 4,
-        _ => return Err(unsupported(method, value, "unsupported blend operation")),
-    })
-}
 fn operation(method: u32, value: u32) -> Result<vk::BlendOp, VulkanError> {
-    Ok(vk::BlendOp::from_raw(pack_operation(method, value)? as i32))
-}
-fn pack_factor(method: u32, value: u32) -> Result<u32, VulkanError> {
-    Ok(match value {
-        1 | 0x4000 => 0,
-        2 | 0x4001 => 1,
-        3 | 0x4300 => 2,
-        4 | 0x4301 => 3,
-        5 | 0x4302 => 4,
-        6 | 0x4303 => 5,
-        7 | 0x4304 => 6,
-        8 | 0x4305 => 7,
-        9 | 0x4306 => 8,
-        10 | 0x4307 => 9,
-        11 | 0x4308 => 10,
-        14 | 0xc001 => 15,
-        15 | 0xc002 => 16,
-        12 | 0xc003 => 17,
-        13 | 0xc004 => 18,
-        _ => {
-            return Err(unsupported(
-                method,
-                value,
-                "unsupported blend factor (including dual source)",
-            ));
-        }
-    })
-}
-fn unpack_factor(value: u32) -> Result<vk::BlendFactor, VulkanError> {
-    Ok(match value {
-        0 => vk::BlendFactor::ZERO,
-        1 => vk::BlendFactor::ONE,
-        2 => vk::BlendFactor::SRC_COLOR,
-        3 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
-        4 => vk::BlendFactor::SRC_ALPHA,
-        5 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
-        6 => vk::BlendFactor::DST_ALPHA,
-        7 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
-        8 => vk::BlendFactor::DST_COLOR,
-        9 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
-        10 => vk::BlendFactor::SRC_ALPHA_SATURATE,
-        15 => vk::BlendFactor::CONSTANT_COLOR,
-        16 => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
-        17 => vk::BlendFactor::CONSTANT_ALPHA,
-        18 => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
-        _ => {
-            return Err(VulkanError::InvalidResource(
-                "invalid or unsupported packed blend factor",
-            ));
-        }
-    })
+    native::blend_op(value).ok_or_else(|| unsupported(method, value, "unsupported blend operation"))
 }
 fn factor(method: u32, value: u32) -> Result<vk::BlendFactor, VulkanError> {
-    unpack_factor(pack_factor(method, value)?)
+    native::blend_factor(value).ok_or_else(|| {
+        unsupported(
+            method,
+            value,
+            "unsupported blend factor (including dual source)",
+        )
+    })
 }
 fn validate_attachment(
     profile: &DeviceProfile,
@@ -337,13 +283,20 @@ pub(super) fn unpack(raw: u32) -> Result<BlendState, VulkanError> {
         ..BlendState::opaque()
     };
     if raw & (1 << 30) != 0 {
+        let factor = |shift: u32| {
+            let value = (raw >> shift) & 31;
+            if value > vk::BlendFactor::SRC_ALPHA_SATURATE.as_raw() as u32 {
+                return Err(VulkanError::InvalidResource("invalid packed blend factor"));
+            }
+            Ok(vk::BlendFactor::from_raw(value as i32))
+        };
         blend.enabled = true;
         blend.color_op = vk::BlendOp::from_raw(((raw >> 4) & 7) as i32);
         blend.alpha_op = vk::BlendOp::from_raw(((raw >> 7) & 7) as i32);
-        blend.src_color = unpack_factor((raw >> 10) & 31)?;
-        blend.dst_color = unpack_factor((raw >> 15) & 31)?;
-        blend.src_alpha = unpack_factor((raw >> 20) & 31)?;
-        blend.dst_alpha = unpack_factor((raw >> 25) & 31)?;
+        blend.src_color = factor(10)?;
+        blend.dst_color = factor(15)?;
+        blend.src_alpha = factor(20)?;
+        blend.dst_alpha = factor(25)?;
     }
     Ok(blend)
 }

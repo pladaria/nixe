@@ -13,31 +13,7 @@ pub(super) fn same_storage(a: ImageFootprint, b: ImageFootprint) -> bool {
     }
     match (a.storage, b.storage) {
         (ImageStorage::Pitch { row_pitch: a }, ImageStorage::Pitch { row_pitch: b }) => a == b,
-        (
-            ImageStorage::BlockLinear {
-                block_height_log2: ah,
-                block_depth_log2: ad,
-                ..
-            },
-            ImageStorage::BlockLinear {
-                block_height_log2: bh,
-                block_depth_log2: bd,
-                ..
-            },
-        )
-        | (
-            ImageStorage::BlockLinearAmpere {
-                block_height_log2: ah,
-                block_depth_log2: ad,
-                ..
-            },
-            ImageStorage::BlockLinearAmpere {
-                block_height_log2: bh,
-                block_depth_log2: bd,
-                ..
-            },
-        ) => ah == bh && ad == bd && a.gobs_per_row() == b.gobs_per_row(),
-        _ => false,
+        _ => a.storage.same_block_shape(b.storage) && a.gobs_per_row() == b.gobs_per_row(),
     }
 }
 pub(super) fn same_backing(a: &Footprint, b: &Footprint) -> bool {

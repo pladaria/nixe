@@ -6,14 +6,46 @@ fn failed(error: impl std::fmt::Display) -> VulkanError {
     VulkanError::Compilation(error.to_string().into())
 }
 impl NativeExecution<'_> {
-    pub(super) fn finish_shader_image(
+    pub(super) fn bind_descriptor_texel(
         &mut self,
+        stage: usize,
+        slot: &pipeline_resources::TexelSlot,
+        index: u32,
+        bytes: [u8; 32],
+        translate: impl FnOnce(&mut Self, u64, u64) -> Result<u64, VulkanError>,
+    ) -> Result<(), VulkanError> {
+        let (address, size, format, element_bytes) = texels::interpretation(slot, index, bytes)?;
+        let source = if address == 0 {
+            None
+        } else {
+            Some(nixe_gpu::native::GuestBufferRange {
+                address: translate(self, address, size)?,
+                size,
+            })
+        };
+        self.residency
+            .bind_texel_buffer(stage, slot.slot, source, format, element_bytes);
+        Ok(())
+    }
+
+    /// Both native engines consume the same admitted TIC/TSC view and
+    /// descriptor records. Ampere commits writable native holes before this
+    /// point, while Maxwell has already applied its pool limit.
+    pub(super) fn resolve_admitted_image(
+        &mut self,
+        space: &impl nixe_gpu::native::ImageAddressSpace,
         slot: &pipeline_resources::ImageSlot,
         compute: bool,
-        view: Option<ImageViewId>,
+        index: u32,
         sampler: Option<u32>,
+        kind: Option<usize>,
     ) -> Result<Option<crate::residency::execution::ShaderImage>, VulkanError> {
-        if self.residency.texture_cache.bindings.has_deleted_images {
+        #[cfg(feature = "performance-counters")]
+        self.residency.note_sampled_slot(false);
+        let view = kind
+            .map(|kind| self.resolve_shader_texture(compute, space, index, kind, slot.depth))
+            .transpose()?;
+        if self.residency.texture_cache.has_deleted_images {
             return Ok(None);
         }
         let view = if let Some(format) = slot.storage_format {
@@ -22,7 +54,7 @@ impl NativeExecution<'_> {
         } else {
             view
         };
-        if self.residency.texture_cache.bindings.has_deleted_images {
+        if self.residency.texture_cache.has_deleted_images {
             return Ok(None);
         }
         let sampler = sampler

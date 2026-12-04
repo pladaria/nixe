@@ -379,7 +379,7 @@ impl NativeExecution<'_> {
         memory: &mut impl RenderMemory,
     ) -> Result<(), VulkanError> {
         loop {
-            self.residency.texture_cache.bindings.has_deleted_images = false;
+            self.residency.texture_cache.has_deleted_images = false;
             self.resolve_ampere_targets(r, state, memory)?;
             let views = self
                 .residency
@@ -391,11 +391,11 @@ impl NativeExecution<'_> {
             for view in views.into_iter().flatten() {
                 let image = self.residency.texture_cache.views[view].image;
                 self.residency.prepare_image(image, false, false)?;
-                if self.residency.texture_cache.bindings.has_deleted_images {
+                if self.residency.texture_cache.has_deleted_images {
                     break;
                 }
             }
-            if !self.residency.texture_cache.bindings.has_deleted_images {
+            if !self.residency.texture_cache.has_deleted_images {
                 break;
             }
         }
@@ -957,7 +957,7 @@ impl NativeExecution<'_> {
                 self.state.statistics.reuse.texture_misses[reason as usize] += 1;
             }
             let images = &textures.bindings.images;
-            if self.residency.texture_cache.bindings.has_deleted_images {
+            if self.residency.texture_cache.has_deleted_images {
                 continue 'draw;
             }
             let mut draw = draw;
@@ -971,13 +971,8 @@ impl NativeExecution<'_> {
                     state.dirty.mark(D::BUFFERS);
                     state.uniform_dirty = [u32::MAX; 5];
                 }
-                loop {
-                    self.residency
-                        .runtime
-                        .buffer_bindings
-                        .channel
-                        .has_deleted_buffers = false;
-                    let mut disabled = self
+                self.prepare_stable_buffers(|execution| {
+                    let mut disabled = execution
                         .residency
                         .runtime
                         .buffer_bindings
@@ -987,7 +982,7 @@ impl NativeExecution<'_> {
                     while disabled != 0 {
                         let slot = disabled.trailing_zeros();
                         disabled &= disabled - 1;
-                        self.residency.bind_vertex_buffer(slot, None)?;
+                        execution.residency.bind_vertex_buffer(slot, None)?;
                     }
                     for binding in selection.raster.fixed.vertex_bindings.iter() {
                         let slot = binding.binding;
@@ -995,7 +990,7 @@ impl NativeExecution<'_> {
                             continue;
                         }
                         if !state.dirty.is_dirty(1 << (D::VERTEX_SHIFT + slot))
-                            && self
+                            && execution
                                 .residency
                                 .runtime
                                 .buffer_bindings
@@ -1008,13 +1003,13 @@ impl NativeExecution<'_> {
                         let address = r.address(0x1c04 + slot * 16, 0x1c08 + slot * 16);
                         // Native stream sizes are byte bounds, not end addresses.
                         let size = r.address(0x600 + slot * 8, 0x604 + slot * 8);
-                        let range = self.ampere_buffer(
+                        let range = execution.ampere_buffer(
                             memory,
                             address,
                             size,
                             vk::BufferUsageFlags::VERTEX_BUFFER,
                         )?;
-                        self.residency.bind_vertex_buffer(
+                        execution.residency.bind_vertex_buffer(
                             slot,
                             Some(crate::VertexBuffer {
                                 binding: slot,
@@ -1043,7 +1038,7 @@ impl NativeExecution<'_> {
                         };
                         let size = (first_index as u64 + indices as u64) * element;
                         if state.dirty.is_dirty(D::INDEX)
-                            || self
+                            || execution
                                 .residency
                                 .runtime
                                 .buffer_bindings
@@ -1051,22 +1046,24 @@ impl NativeExecution<'_> {
                                 .index_buffer
                                 .is_none_or(|b| b.size < size || b.kind != kind)
                         {
-                            let range = self.ampere_buffer(
+                            let range = execution.ampere_buffer(
                                 memory,
                                 r.address(0x17c8, 0x17cc),
                                 size,
                                 vk::BufferUsageFlags::INDEX_BUFFER,
                             )?;
-                            self.residency.bind_index_buffer(Some(crate::IndexBuffer {
-                                buffer: range.buffer,
-                                offset: range.offset,
-                                size: range.size,
-                                kind,
-                            }))?;
+                            execution
+                                .residency
+                                .bind_index_buffer(Some(crate::IndexBuffer {
+                                    buffer: range.buffer,
+                                    offset: range.offset,
+                                    size: range.size,
+                                    kind,
+                                }))?;
                             state.dirty.take(D::INDEX);
                         }
                     } else {
-                        self.residency.bind_index_buffer(None)?;
+                        execution.residency.bind_index_buffer(None)?;
                     }
                     for (stage, group) in groups.into_iter().enumerate() {
                         let Some(group) = group else {
@@ -1075,7 +1072,7 @@ impl NativeExecution<'_> {
                         for uniform in &pipeline.resources.stages[stage].uniforms {
                             let required = state.constants[group as usize][uniform.slot]
                                 .map_or(0, |(_, size)| u64::from(size.min(uniform.size)));
-                            let current = self
+                            let current = execution
                                 .residency
                                 .runtime
                                 .buffer_bindings
@@ -1086,25 +1083,14 @@ impl NativeExecution<'_> {
                                     && current
                                         .is_none_or(|binding| binding.resolved_size < required))
                             {
-                                let source = state.constants[group as usize][uniform.slot]
-                                    .map(|(address, _)| {
-                                        // The declared native bank size is an upper limit;
-                                        // code-adjacent tables can end at the mapping boundary.
-                                        // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/buffer_cache/buffer_cache.h#L2605-L2620
-                                        let size = memory
-                                            .buffer_layout_size(address, required)
-                                            .map_err(compilation)?;
-                                        self.ampere_address(memory, address, size).map(|address| {
-                                            nixe_gpu::native::GuestBufferRange { address, size }
-                                        })
-                                    })
-                                    .transpose()?;
-                                self.residency.runtime.buffer_bindings.bind_uniform(
+                                execution.bind_ampere_uniform(
+                                    memory,
                                     Some(group),
                                     uniform.slot,
-                                    source,
-                                );
-                                if let Some(binding) = self
+                                    state.constants[group as usize][uniform.slot],
+                                    required,
+                                )?;
+                                if let Some(binding) = execution
                                     .residency
                                     .runtime
                                     .buffer_bindings
@@ -1116,10 +1102,12 @@ impl NativeExecution<'_> {
                                 }
                                 state.uniform_dirty[group as usize] &= !(1 << uniform.slot);
                             }
-                            self.residency.update_uniform(Some(group), uniform.slot)?;
+                            execution
+                                .residency
+                                .update_uniform(Some(group), uniform.slot)?;
                         }
                         for storage in &pipeline.resources.stages[stage].storage {
-                            self.ampere_storage(
+                            execution.ampere_storage(
                                 memory,
                                 &state.constants[group as usize],
                                 stage,
@@ -1127,7 +1115,7 @@ impl NativeExecution<'_> {
                                 None,
                             )?;
                         }
-                        self.ampere_stage_texels(
+                        execution.ampere_stage_texels(
                             memory,
                             &state.constants[group as usize],
                             &pipeline.resources.stages[stage],
@@ -1135,33 +1123,17 @@ impl NativeExecution<'_> {
                             textures::graphics_linked(r)?,
                         )?;
                     }
-                    if !self
-                        .residency
-                        .runtime
-                        .buffer_bindings
-                        .channel
-                        .has_deleted_buffers
-                    {
-                        break;
-                    }
-                }
-                let enabled = self
-                    .residency
-                    .runtime
-                    .buffer_bindings
-                    .channel
-                    .enabled_vertex_buffers;
-                if self.residency.texture_cache.bindings.has_deleted_images {
+                    Ok(())
+                })?;
+                if self.residency.texture_cache.has_deleted_images {
                     continue 'draw;
                 }
-                let (assembled, index) = self.residency.assemble_quads(topology, draw, None)?;
+                let (assembled, mut buffers) =
+                    self.residency
+                        .prepare_guest_geometry(topology, draw, None, |slot| {
+                            r.get(0x1c00 + slot * 16) & 0xfff
+                        })?;
                 draw = assembled;
-                let mut buffers = self.residency.prepare_host_geometry_buffers(
-                    enabled,
-                    draw,
-                    index.as_ref(),
-                    |slot| r.get(0x1c00 + slot * 16) & 0xfff,
-                )?;
                 let stages = groups.iter().enumerate().fold(0, |mask, (index, group)| {
                     mask | if group.is_some() { 1 << index } else { 0 }
                 });
@@ -1176,7 +1148,7 @@ impl NativeExecution<'_> {
                 )?;
                 buffers
             };
-            if self.residency.texture_cache.bindings.has_deleted_images {
+            if self.residency.texture_cache.has_deleted_images {
                 continue 'draw;
             }
             self.residency.buffer_cache.release();
@@ -1193,7 +1165,7 @@ impl NativeExecution<'_> {
                     "native render-area shader parameters are not implemented",
                 ));
             }
-            if self.residency.texture_cache.bindings.has_deleted_images {
+            if self.residency.texture_cache.has_deleted_images {
                 continue 'draw;
             }
             // Attachment writes participate in the same alias and CPU-publication
@@ -1211,14 +1183,14 @@ impl NativeExecution<'_> {
                 let image = self.residency.texture_cache.views[view].image;
                 self.residency
                     .prepare_image(image, !draw.is_empty(), false)?;
-                if self.residency.texture_cache.bindings.has_deleted_images {
+                if self.residency.texture_cache.has_deleted_images {
                     continue 'draw;
                 }
             }
 
             let rate_view = if rate_enabled {
                 let view = cache.shading_rate.prepare(self, memory)?;
-                if self.residency.texture_cache.bindings.has_deleted_images {
+                if self.residency.texture_cache.has_deleted_images {
                     continue 'draw;
                 }
                 view

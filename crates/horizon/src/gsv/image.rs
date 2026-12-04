@@ -159,14 +159,14 @@ impl Pool {
                     size,
                     extent,
                     row_pitch: p[5] * 64,
-                    layout: nixe_gpu::ImageMemoryLayout::BlockLinearAmpere(
-                        nixe_gpu::BlockLinearLayout {
+                    layout: nixe_gpu::ImageMemoryLayout {
+                        storage: nixe_gpu::ImageStorage::BlockLinearAmpere {
                             row_alignment_log2: 0,
                             block_height_log2: (p[4] - 3) as u8,
                             block_depth_log2: 0,
-                            layer_stride: size,
                         },
-                    ),
+                        layer_stride: size,
+                    },
                     crop: nixe_gpu::FrameCrop {
                         left: 0,
                         top: 0,

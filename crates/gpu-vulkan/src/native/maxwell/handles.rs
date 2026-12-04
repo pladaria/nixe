@@ -25,13 +25,8 @@ impl HandleBuffers<'_> {
     ) -> Result<Option<GpuVirtualAddress>, VulkanError> {
         let binding = match *self {
             Self::Graphics(state, group) => state
-                .shader_bindings()
-                .groups()
-                .get(group as usize)
-                .and_then(|g| g.constant_buffers().get(index as usize))
-                .copied()
-                .flatten()
-                .map(|b| (b.address().get(), u64::from(b.size()))),
+                .constant_buffer(group, index as usize)
+                .map(|b| (b.address(), u64::from(b.size()))),
             Self::Compute(launch) => {
                 if index >= 8 {
                     return Err(VulkanError::InvalidResource(

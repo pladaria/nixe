@@ -2,34 +2,24 @@
 //! persistent selections belong to the renderer caches.
 //!
 //! Maxwell GPU virtual addresses and PTE kinds are interpreted here, while
-//! canonical storage and neutral resource views retain their own identities.
+//! physical storage and native views retain their own identities.
 //! No host layout, swizzle operation, or backend object crosses this boundary.
 
 mod attachment;
+pub use attachment::{blit_image_infos, render_target_info, solid_image_info};
 use nixe_gpu::native::{ImageInfo, ImagePacking};
-mod targets;
-pub use attachment::{
-    AttachmentInfo, attachment_description, blit_image_infos, render_target_info, solid_image_info,
-};
 
-use std::{
-    fmt::{Display, Formatter},
-    sync::Arc,
-};
+use std::fmt::{Display, Formatter};
 
 use nixe_gpu::{
-    BlockLinearLayout, ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind,
-    ImageMemoryLayout, SampleCount, Swizzle,
+    ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind, SampleCount,
 };
 
-use crate::{MaxwellGpuAccessError, MaxwellGpuMemory, MaxwellMappingId};
+use crate::{MaxwellGpuAccessError, MaxwellGpuMemory};
+#[cfg(test)]
+use nixe_gpu::ImageMemoryLayout;
 
-use super::{
-    MaxwellThreeDAttachmentReadiness, MaxwellThreeDColorTargetFormat,
-    MaxwellThreeDColorTargetState, MaxwellThreeDDepthArrayControl, MaxwellThreeDDepthStencilFormat,
-    MaxwellThreeDDepthStencilTargetState, MaxwellThreeDImageKind, MaxwellThreeDImageLayout,
-    MaxwellThreeDSampleMode, MaxwellThreeDState, MaxwellThreeDUnresolvedAddress,
-};
+use super::MaxwellThreeDState;
 
 // Single-sample 2CZ depth kinds preserve distinct guest depth/stencil packing.
 // They require materialization, not a generic block-linear byte import.
@@ -50,15 +40,6 @@ pub enum MaxwellThreeDResourceRole {
     DepthStencilTarget,
     BlitSource,
     BlitDestination,
-}
-
-/// Original Maxwell texel encoding, independent of native component semantics.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum MaxwellThreeDGuestImageFormat {
-    /// Canonical texels authored by another device frontend (for example VIC).
-    Canonical(ImageFormat),
-    Color(MaxwellThreeDColorTargetFormat),
-    DepthStencil(MaxwellThreeDDepthStencilFormat),
 }
 
 struct MaxwellImageDescriptionRequest {
@@ -82,20 +63,6 @@ fn color_image_format(
     // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/surface.cpp
     nixe_gpu::nvidia::render_target_format(u32::from(format))
         .ok_or(MaxwellThreeDResourceError::UnsupportedColorFormat { role, format })
-}
-
-fn unresolved(upper: Option<&u8>, lower: Option<&u32>) -> Option<MaxwellThreeDUnresolvedAddress> {
-    Some(MaxwellThreeDUnresolvedAddress::new(*upper?, *lower?))
-}
-fn align_up(
-    value: u64,
-    alignment: u64,
-    role: MaxwellThreeDResourceRole,
-) -> Result<u64, MaxwellThreeDResourceError> {
-    value
-        .checked_add(alignment - 1)
-        .map(|value| value & !(alignment - 1))
-        .ok_or(MaxwellThreeDResourceError::ArithmeticOverflow { role })
 }
 
 fn image_description(
@@ -138,10 +105,6 @@ pub enum MaxwellThreeDResourceError {
         role: MaxwellThreeDResourceRole,
         error: MaxwellGpuAccessError,
     },
-    StaleMapping {
-        mapping: MaxwellMappingId,
-        generation: nixe_gpu::MappingGeneration,
-    },
     UnsupportedColorFormat {
         role: MaxwellThreeDResourceRole,
         format: u8,
@@ -163,13 +126,8 @@ pub enum MaxwellThreeDResourceError {
     },
     UnsupportedSampleMode {
         role: MaxwellThreeDResourceRole,
-        mode: MaxwellThreeDSampleMode,
+        mode: u32,
     },
-    InvalidNeutralView {
-        role: MaxwellThreeDResourceRole,
-    },
-    Memory(Arc<nixe_memory::MemoryError>),
-    ResourceExhausted,
 }
 
 impl Display for MaxwellThreeDResourceError {
@@ -191,13 +149,6 @@ impl Display for MaxwellThreeDResourceError {
             Self::Resolution { role, error } => write!(
                 formatter,
                 "Maxwell resource resolution failed: role={role:?} error=[{error}]"
-            ),
-            Self::StaleMapping {
-                mapping,
-                generation,
-            } => write!(
-                formatter,
-                "Maxwell resource retained a stale mapping: {mapping} {generation}"
             ),
             Self::UnsupportedColorFormat { role, format } => write!(
                 formatter,
@@ -227,14 +178,6 @@ impl Display for MaxwellThreeDResourceError {
                 formatter,
                 "Maxwell sample mode has no neutral image interpretation: role={role:?} mode={mode:?}"
             ),
-            Self::InvalidNeutralView { role } => write!(
-                formatter,
-                "resolved Maxwell resource cannot form a neutral view: {role:?}"
-            ),
-            Self::Memory(error) => write!(formatter, "resource memory access failed: {error}"),
-            Self::ResourceExhausted => {
-                formatter.write_str("Maxwell resource resolution exhausted host bookkeeping")
-            }
         }
     }
 }

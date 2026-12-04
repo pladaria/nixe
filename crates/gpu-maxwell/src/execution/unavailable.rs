@@ -98,12 +98,4 @@ impl MaxwellFrontend for MissingRenderer {
     ) -> Result<(), MaxwellSubmissionExecutionError> {
         unavailable()
     }
-    fn lower_nv12_conversion(
-        &mut self,
-        _: nixe_gpu::ConversionImage,
-        _: nixe_gpu::Nv12Planes,
-        _: nixe_gpu::Nv12ColorTransform,
-    ) -> Result<NativeNv12Conversion, crate::MaxwellLoweringError> {
-        Err(crate::MaxwellLoweringError::RendererUnavailable)
-    }
 }

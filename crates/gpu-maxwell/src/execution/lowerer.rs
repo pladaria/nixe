@@ -75,10 +75,4 @@ pub trait MaxwellFrontend: 'static {
         address_space: &MaxwellGpuMemory,
         access: &mut nixe_gpu::MemoryAccess<'_>,
     ) -> Result<(), MaxwellSubmissionExecutionError>;
-    fn lower_nv12_conversion(
-        &mut self,
-        destination: nixe_gpu::ConversionImage,
-        source: nixe_gpu::Nv12Planes,
-        transform: nixe_gpu::Nv12ColorTransform,
-    ) -> Result<NativeNv12Conversion, MaxwellLoweringError>;
 }

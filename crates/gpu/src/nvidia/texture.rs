@@ -239,9 +239,9 @@ pub fn sampled_image_info(
         SampledMipChain {
             layouts: vec![(
                 0,
-                ImageMemoryLayout::PitchLinear {
-                    row_pitch,
-                    layer_stride,
+                ImageMemoryLayout {
+                    storage: ImageStorage::Pitch { row_pitch },
+                    layer_stride: layer_stride,
                 },
             )],
             layer_stride,
@@ -257,13 +257,9 @@ pub fn sampled_image_info(
             tiling,
         )?
     };
-    let layout = match mip_layouts[0].1 {
-        ImageMemoryLayout::BlockLinear(mut blocks)
-        | ImageMemoryLayout::BlockLinearAmpere(mut blocks) => {
-            blocks.layer_stride = layer_stride;
-            tiling.layout(blocks)
-        }
-        layout => layout,
+    let layout = ImageMemoryLayout {
+        layer_stride,
+        ..mip_layouts[0].1
     };
     let size = if layers == 1 {
         layer_size
@@ -378,12 +374,10 @@ fn sampled_mip_layouts(
             })?;
         layouts.push((
             offset,
-            tiling.layout(BlockLinearLayout {
-                row_alignment_log2,
-                block_height_log2: gob_height,
-                block_depth_log2: gob_depth,
+            ImageMemoryLayout {
+                storage: tiling.storage(row_alignment_log2, gob_height, gob_depth),
                 layer_stride: size,
-            }),
+            },
         ));
         offset = offset.checked_add(size).ok_or(DescriptorError {
             descriptor: descriptor_index,
@@ -466,14 +460,20 @@ mod tests {
         .unwrap();
         assert_eq!(tiled.layer_stride, 5120);
         assert_eq!(tiled.layouts[1].0, 4096);
-        let ImageMemoryLayout::BlockLinearAmpere(base) = tiled.layouts[0].1 else {
-            panic!("expected Ampere GOB storage")
-        };
-        assert_eq!(base.gobs_per_row(36 * 4), 4);
-        let ImageMemoryLayout::BlockLinearAmpere(tail) = tiled.layouts[1].1 else {
-            panic!("expected Ampere GOB storage")
-        };
-        assert_eq!(tail.row_alignment_log2, 0);
+        let base = tiled.layouts[0].1;
+        assert!(matches!(
+            base.storage,
+            ImageStorage::BlockLinearAmpere { .. }
+        ));
+        assert_eq!(base.storage.gobs_per_row(36 * 4), 4);
+        let tail = tiled.layouts[1].1;
+        assert!(matches!(
+            tail.storage,
+            ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 0,
+                ..
+            }
+        ));
         assert_eq!(tail.layer_stride, 1024);
     }
 }

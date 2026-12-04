@@ -3,7 +3,12 @@ use crate::image_layout::plane_layout;
 use nixe_gpu::ImageFormat;
 use std::sync::Arc;
 pub(crate) fn planes(
-    info: &nixe_gpu::native::ImageInfo,
+    description: nixe_gpu::ImageDescription,
+    layout: nixe_gpu::ImageMemoryLayout,
+    mip_layouts: &[(u64, nixe_gpu::ImageMemoryLayout)],
+    array_pitch: u64,
+    sample_grid: [u32; 2],
+    packing: nixe_gpu::native::ImagePacking,
     mapping: Arc<nixe_memory::PhysicalMapping>,
 ) -> Result<
     (
@@ -15,7 +20,6 @@ pub(crate) fn planes(
     use crate::VulkanError as V;
     use nixe_gpu::native::GuestImageAspect as A;
     use nixe_gpu::physical::{Footprint, WriteDomain};
-    let description = info.description;
     let format = description.format();
     let [bw, bh] = format.block_extent();
     let packed = u32::from(format.plane_bytes_per_block(0).unwrap());
@@ -23,7 +27,7 @@ pub(crate) fn planes(
         format,
         ImageFormat::Depth24UnormStencil8Uint | ImageFormat::Depth32FloatStencil8Uint
     );
-    let high_depth = info.packing == nixe_gpu::native::ImagePacking::Depth24High;
+    let high_depth = packing == nixe_gpu::native::ImagePacking::Depth24High;
     let aspects: &[A] = if stencil {
         &[A::Depth, A::Stencil]
     } else if format.is_depth_stencil() {
@@ -34,17 +38,13 @@ pub(crate) fn planes(
     let mut geometry = Vec::new();
     let mut planes = Vec::new();
     let mut native_offset = 0u64;
-    let layer_stride = if info.layer_stride != 0 {
-        info.layer_stride
+    let layer_stride = if array_pitch != 0 {
+        array_pitch
     } else {
-        match info.layout {
-            nixe_gpu::ImageMemoryLayout::PitchLinear { layer_stride, .. } => layer_stride,
-            nixe_gpu::ImageMemoryLayout::BlockLinear(layout)
-            | nixe_gpu::ImageMemoryLayout::BlockLinearAmpere(layout) => layout.layer_stride,
-        }
+        layout.layer_stride
     };
-    let [sx, sy] = info.sample_grid;
-    for (level, &(mip_offset, layout)) in info.mip_layouts.iter().enumerate() {
+    let [sx, sy] = sample_grid;
+    for (level, &(mip_offset, layout)) in mip_layouts.iter().enumerate() {
         let mip = description.mip_extent(level as u8).unwrap();
         let columns = (mip.width * sx).div_ceil(bw);
         let rows = (mip.height * sy).div_ceil(bh);

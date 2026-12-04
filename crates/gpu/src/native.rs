@@ -1,9 +1,6 @@
 //! Owned guest facts at the native execution boundary. No host handles,
 //! resource-creation transactions, pass commands or aggregate access plans.
-use crate::physical::Footprint;
 use crate::*;
-use nixe_memory::AllocationRange;
-use std::sync::Arc;
 mod image;
 pub use image::{ImageAddressSpace, ImageInfo, ImagePacking, MappedGpuRange};
 
@@ -63,15 +60,6 @@ pub struct NativePresentationImage {
     pub allow_canonical_import: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct GuestImage {
-    pub planes: Arc<[GuestImagePlane]>,
-    pub description: ImageDescription,
-    pub swizzle: Swizzle,
-    /// Frontend-defined sample grid in each guest plane. Native raster
-    /// coordinates stay in pixels; each plane includes every stored sample.
-    pub sample_grid: [u32; 2],
-}
 /// Canonical renderer flags are set by register writes and consumed directly
 /// by raster state, shader, buffer and texture owners on the GPU thread.
 /// The engine owns this bank exclusively. Resource retirement invalidates the
@@ -240,41 +228,13 @@ pub type GuestShaderCode = crate::shader_compilation::ShaderInputs;
 #[derive(Clone, Debug)]
 pub struct NativeNv12Conversion {
     pub frontend: FrontendSubmissionId,
-    pub destination: Box<GuestImage>,
+    pub destination: Box<ConversionImage>,
     pub source: Nv12Planes,
     pub transform: Nv12ColorTransform,
 }
-impl NativeNv12Conversion {
-    pub fn retain_inputs(
-        &self,
-        inputs: &mut Vec<AllocationRange>,
-    ) -> Result<(), nixe_memory::MemoryError> {
-        for plane in self.destination.planes.iter() {
-            let range = plane.footprint.bounds();
-            inputs.extend(
-                plane
-                    .footprint
-                    .mapping()
-                    .pin(range.start, range.end - range.start)?,
-            );
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GuestImageAspect {
     Color,
     Depth,
     Stencil,
-}
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct GuestImagePlane {
-    pub depth_slice: u32,
-    pub mip_level: u32,
-    pub array_layer: u32,
-    pub aspect: GuestImageAspect,
-    pub footprint: Arc<Footprint>,
-    pub row_pitch: u64,
-    pub bytes_per_block: u32,
 }

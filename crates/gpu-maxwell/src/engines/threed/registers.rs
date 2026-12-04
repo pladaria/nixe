@@ -38,122 +38,6 @@ const fn output_state(method: u32) -> bool {
     }
 }
 
-pub(super) const fn passive_action(action: MethodAction) -> bool {
-    // Exhaustive: every new action explicitly chooses execution or passive state.
-    match action {
-        MethodAction::NotifyAddress
-        | MethodAction::Delay
-        | MethodAction::VpcPerfKnob
-        | MethodAction::InstrumentationHeader
-        | MethodAction::InstrumentationData
-        | MethodAction::IteratedBlend
-        | MethodAction::IteratedBlendPassCount
-        | MethodAction::SubtilingPerfKnobA
-        | MethodAction::SubtilingPerfKnobB
-        | MethodAction::TiledCacheEnable
-        | MethodAction::TiledCacheTileSize
-        | MethodAction::TiledCacheUnknownConfig
-        | MethodAction::ShaderWatermarks
-        | MethodAction::L1Configuration
-        | MethodAction::ColorReductionThresholdsEnable
-        | MethodAction::ColorReductionThresholdsUnorm8
-        | MethodAction::ColorReductionThresholdsUnorm10
-        | MethodAction::ColorReductionThresholdsUnorm16
-        | MethodAction::ColorReductionThresholdsFp16
-        | MethodAction::ColorReductionThresholdsSrgb8
-        | MethodAction::OpportunisticEarlyZHysteresis
-        | MethodAction::ApiMandatedEarlyZ
-        | MethodAction::PostPsInitialCoverage
-        | MethodAction::PostZPixelShaderImask
-        | MethodAction::PixelShaderInterlockControl
-        | MethodAction::ConstantColorRenderingEnable
-        | MethodAction::ConstantColorRenderingComponent
-        | MethodAction::AlphaFraction
-        | MethodAction::TirMode
-        | MethodAction::TirControl
-        | MethodAction::TirModulation
-        | MethodAction::TirModulationFunction
-        | MethodAction::CoverageToColor
-        | MethodAction::AlphaToCoverageOverride
-        | MethodAction::AlphaToCoverageDither
-        | MethodAction::HybridAntiAliasControl
-        | MethodAction::SampleLocations
-        | MethodAction::RasterBoundingBox
-        | MethodAction::VafL2CacheControl
-        | MethodAction::RopL2CacheControl
-        | MethodAction::ReportSemaphoreAddressUpper
-        | MethodAction::ReportSemaphoreAddressLower
-        | MethodAction::ReportSemaphorePayload
-        | MethodAction::PointSize
-        | MethodAction::PointSpriteSelect
-        | MethodAction::PointCenterMode
-        | MethodAction::EdgeFlag
-        | MethodAction::ViewportZClip
-        | MethodAction::RenderEnableControl
-        | MethodAction::RenderEnableAddressUpper
-        | MethodAction::RenderEnableAddressLower
-        | MethodAction::RenderEnableOverride
-        | MethodAction::PsOutputSampleMaskUsage
-        | MethodAction::VisibleCallLimit
-        | MethodAction::SmTimeoutCounterBit
-        | MethodAction::ShaderExceptionsEnable
-        | MethodAction::ShaderLocalMemoryWindowBaseAddress
-        | MethodAction::ShaderLocalMemoryAddressUpper
-        | MethodAction::ShaderLocalMemoryAddressLower
-        | MethodAction::ShaderLocalMemorySizeUpper
-        | MethodAction::ShaderLocalMemorySizeLower
-        | MethodAction::ShaderLocalMemoryDefaultSizePerWarp
-        | MethodAction::CsaaEnable
-        | MethodAction::AliasedLineWidthEnable
-        | MethodAction::ActiveZCullRegion
-        | MethodAction::ZCullStorage
-        | MethodAction::ZCullSubregionAllocation
-        | MethodAction::ZCullSubregionAlgorithm
-        | MethodAction::ZCullReportSelection
-        | MethodAction::ZCullReportType
-        | MethodAction::ZCullRegionLocation
-        | MethodAction::ZCullRegionAliquots
-        | MethodAction::ZCullRegionFormat
-        | MethodAction::ZCullRegionSize
-        | MethodAction::ZCullRegionPixelOffset
-        | MethodAction::ZCullSubregion
-        | MethodAction::ZCullDirectionFormat
-        | MethodAction::ZCullStatsEnable
-        | MethodAction::ZPassPixelCountEnable
-        | MethodAction::StatisticsCounterEnable
-        | MethodAction::StreamOutputEnable
-        | MethodAction::ZCullCriterion
-        | MethodAction::ZCullEnable
-        | MethodAction::ZCullBounds => true,
-        MethodAction::Notify
-        | MethodAction::RenderEnableMode
-        | MethodAction::NoOperation
-        | MethodAction::DecompressSurface
-        | MethodAction::WaitForIdle
-        | MethodAction::PixelShaderBarrier
-        | MethodAction::TiledCacheBarrier
-        | MethodAction::DiscardRenderTarget
-        | MethodAction::MmeShadowRamControl
-        | MethodAction::MutableMethodControl
-        | MethodAction::FalconFirmwareCall4
-        | MethodAction::TiledCacheFlush
-        | MethodAction::CheckSphVersion
-        | MethodAction::CheckAamVersion
-        | MethodAction::ReportSemaphoreTrigger
-        | MethodAction::InvalidateShaderCaches
-        | MethodAction::InvalidateShaderCachesNoWfi
-        | MethodAction::InvalidateTextureCacheNoWfi(..)
-        | MethodAction::InvalidateTextureCache(..)
-        | MethodAction::FlushPendingWrites
-        | MethodAction::IncrementSyncpoint
-        | MethodAction::ZCullMaintenance
-        | MethodAction::ClearReportValue
-        | MethodAction::VertexCount
-        | MethodAction::IndexCount
-        | MethodAction::Missing(..) => false,
-    }
-}
-
 // Like Eden's execution mask and dirty tables, method routing is fixed at build time.
 // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/engines/maxwell_3d.cpp
 // Each word maps directly to its canonical consumer flags. There is no
@@ -371,7 +255,10 @@ const fn passive_method(index: usize) -> bool {
     {
         true
     } else if let Some(declaration) = METHODS_BY_DWORD[index] {
-        passive_action(declaration.action)
+        matches!(
+            declaration.action,
+            MethodAction::Passive | MethodAction::RasterState
+        )
     } else {
         false
     }
@@ -482,55 +369,7 @@ const fn dirty_domains(method: u32) -> u16 {
         flags |= SAMPLE_MODE;
     }
     if let Some(declaration) = METHODS_BY_DWORD[(method / 4) as usize]
-        && matches!(
-            declaration.action,
-            MethodAction::IteratedBlend
-                | MethodAction::IteratedBlendPassCount
-                | MethodAction::SubtilingPerfKnobA
-                | MethodAction::SubtilingPerfKnobB
-                | MethodAction::ShaderWatermarks
-                | MethodAction::L1Configuration
-                | MethodAction::ColorReductionThresholdsEnable
-                | MethodAction::ColorReductionThresholdsUnorm8
-                | MethodAction::ColorReductionThresholdsUnorm10
-                | MethodAction::ColorReductionThresholdsUnorm16
-                | MethodAction::ColorReductionThresholdsFp16
-                | MethodAction::ColorReductionThresholdsSrgb8
-                | MethodAction::ApiMandatedEarlyZ
-                | MethodAction::PostPsInitialCoverage
-                | MethodAction::PostZPixelShaderImask
-                | MethodAction::PixelShaderInterlockControl
-                | MethodAction::AlphaFraction
-                | MethodAction::RasterBoundingBox
-                | MethodAction::PointSize
-                | MethodAction::PointSpriteSelect
-                | MethodAction::PointCenterMode
-                | MethodAction::EdgeFlag
-                | MethodAction::ViewportZClip
-                | MethodAction::PsOutputSampleMaskUsage
-                | MethodAction::HybridAntiAliasControl
-                | MethodAction::TirMode
-                | MethodAction::TirControl
-                | MethodAction::TirModulation
-                | MethodAction::TirModulationFunction
-                | MethodAction::CoverageToColor
-                | MethodAction::AlphaToCoverageOverride
-                | MethodAction::AlphaToCoverageDither
-                | MethodAction::SampleLocations
-                | MethodAction::RenderEnableControl
-                | MethodAction::VisibleCallLimit
-                | MethodAction::SmTimeoutCounterBit
-                | MethodAction::ShaderExceptionsEnable
-                | MethodAction::ShaderLocalMemoryWindowBaseAddress
-                | MethodAction::ShaderLocalMemoryAddressUpper
-                | MethodAction::ShaderLocalMemoryAddressLower
-                | MethodAction::ShaderLocalMemorySizeUpper
-                | MethodAction::ShaderLocalMemorySizeLower
-                | MethodAction::ShaderLocalMemoryDefaultSizePerWarp
-                | MethodAction::CsaaEnable
-                | MethodAction::AliasedLineWidthEnable
-                | MethodAction::StreamOutputEnable
-        )
+        && matches!(declaration.action, MethodAction::RasterState)
     {
         flags |= DRAW | PARAMETERS;
     }

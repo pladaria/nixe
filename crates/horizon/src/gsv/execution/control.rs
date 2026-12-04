@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 enum Request {
     Access(DeviceAccessRequest),
     Present(Box<crate::gsv::display::Frame>, Reply),
-    Nvn(nvn::Request),
+    Nvn(crate::nvn_backend::Request<Permit>),
     Released(MachineId, AllocationId),
     Retired(MachineId, AllocationId, Box<[Extent]>),
     Pressure(MachineId, u64),
@@ -78,42 +78,6 @@ impl Endpoint {
         let (reply, completion) = Completion::new();
         self.send(Request::Present(Box::new(frame), reply));
         completion
-    }
-    pub(super) fn nvn_work(&self, work: crate::nvn_backend::Work) -> Result<()> {
-        let (request, reply) = nvn::Request::new(work, &self.nvn_budget);
-        let mut inbox = self.inbox.lock().unwrap();
-        if inbox.stopped {
-            return Err("native GPU owner stopped".into());
-        }
-        inbox.requests.push_back(Request::Nvn(request));
-        drop(inbox);
-        self.wake();
-        if let Some(reply) = reply {
-            reply.recv().map_err(|_| "native GPU owner stopped")?
-        } else {
-            Ok(())
-        }
-    }
-    pub(super) fn nvn_present(
-        &self,
-        queue: u64,
-        texture: nixe_nvn::Texture,
-        interval: u32,
-        flip: bool,
-        crop: [u32; 4],
-        receipt: nixe_nvn::display::PresentReceipt,
-    ) -> Result<()> {
-        let sequence = self.frame_sequence.fetch_add(1, Ordering::Relaxed);
-        self.nvn_work(crate::nvn_backend::Work::Present {
-            queue,
-            texture,
-            interval,
-            flip,
-            crop,
-            mailbox: self.presenter.clone(),
-            sequence,
-            receipt: Some(receipt),
-        })
     }
     pub fn stop(&self) {
         let mut inbox = self.inbox.lock().unwrap();
@@ -218,5 +182,54 @@ impl DeviceAccessEndpoint for Endpoint {
     }
     fn allocation_pressure(&self, machine: MachineId, bytes: u64) {
         self.send(Request::Pressure(machine, bytes));
+    }
+}
+
+impl crate::nvn_backend::NvnOwner for Endpoint {
+    type Display = Arc<nixe_nvn::display::DisplayHistory>;
+    const ASYNC_DRAIN: bool = true;
+    fn enqueue_nvn(&self, work: crate::nvn_backend::Work) -> nixe_nvn::Result<()> {
+        let bytes = work.allocation_bytes().max(MAX_INPUT / 64);
+        let permit = self
+            .nvn_budget
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&next| next <= MAX_INPUT)
+            })
+            .is_ok()
+            .then(|| Permit {
+                bytes,
+                budget: self.nvn_budget.clone(),
+            });
+        let (request, reply) = crate::nvn_backend::Request::new(work, permit, false);
+        let mut inbox = self.inbox.lock().unwrap();
+        if inbox.stopped {
+            return Err("native GPU owner stopped".into());
+        }
+        inbox.requests.push_back(Request::Nvn(request));
+        drop(inbox);
+        self.wake();
+        if let Some(reply) = reply {
+            reply.recv().map_err(|_| "native GPU owner stopped")?
+        } else {
+            Ok(())
+        }
+    }
+
+    fn present_target(
+        &self,
+        display: &Self::Display,
+    ) -> (
+        Option<nixe_video::FrameMailbox>,
+        u64,
+        Option<nixe_nvn::display::PresentReceipt>,
+    ) {
+        // Receipt and sequence belong to the GSV display timeline, not the
+        // Maxwell client's mailbox sequence.
+        let receipt = display.queue();
+        (
+            self.presenter.clone(),
+            self.frame_sequence.fetch_add(1, Ordering::Relaxed),
+            Some(receipt),
+        )
     }
 }

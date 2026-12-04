@@ -5,6 +5,7 @@ use super::reads::ReadSlot;
 use super::*;
 use crate::native::pipeline_resources::{HandleSource, ImageHandle, PipelineResources};
 use crate::native::sampled::{ImageBindings, SampledKey};
+use crate::residency::texture_bindings::{ImageDescriptor, SamplerDescriptor};
 use nixe_shader_recompiler::{
     environment::Observations,
     types::{TexturePixelFormat, TextureType},
@@ -262,8 +263,12 @@ impl SampledTextures {
             {
                 revision
             } else {
-                let (_, revision) =
-                    textures::image_descriptor(&mut execution.residency, memory, compute, tic)?;
+                let (_, revision) = textures::descriptor::<ImageDescriptor>(
+                    &mut execution.residency,
+                    memory,
+                    compute,
+                    tic,
+                )?;
                 images.push((tic, revision));
                 revision
             };
@@ -274,7 +279,7 @@ impl SampledTextures {
                     if let Some(&(_, revision)) = samplers.iter().find(|entry| entry.0 == tsc) {
                         revision
                     } else {
-                        let (_, revision) = textures::sampler_descriptor(
+                        let (_, revision) = textures::descriptor::<SamplerDescriptor>(
                             &mut execution.residency,
                             memory,
                             compute,

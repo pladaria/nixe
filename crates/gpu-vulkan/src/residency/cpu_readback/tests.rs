@@ -400,8 +400,8 @@ fn single_texel(r: &mut Residency<'_>, address: u64) -> Result<ImageId, VulkanEr
     };
     let plane = crate::image_layout::plane_footprint(
         r.runtime.device_memory.read_mapping(address, 4)?,
-        nixe_gpu::ImageMemoryLayout::PitchLinear {
-            row_pitch: 4,
+        nixe_gpu::ImageMemoryLayout {
+            storage: nixe_gpu::ImageStorage::Pitch { row_pitch: 4 },
             layer_stride: 4,
         },
         [0, 0],

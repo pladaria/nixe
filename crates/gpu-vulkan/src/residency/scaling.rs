@@ -87,7 +87,7 @@ impl TextureCache {
     fn invalidate_scale(&mut self, id: ImageId) {
         self.images[id].scale_tick = self.images[id].scale_tick.max(self.frame_tick + 1);
         let removed = std::mem::take(&mut self.images[id].views);
-        self.bindings.invalidate_image_views(&removed);
+        self.invalidate_image_views(&removed);
         self.remove_framebuffers(&removed);
         self.binding_revision += 1;
         let views = removed
@@ -146,7 +146,7 @@ impl Residency<'_> {
             for slot in &mut self.runtime.device.submission.slots {
                 slot.graphics_state = Default::default();
             }
-            self.texture_cache.bindings.reset_resolution();
+            self.texture_cache.reset_resolution();
             Ok(())
         })();
         self.runtime.constructing.truncate(retained);

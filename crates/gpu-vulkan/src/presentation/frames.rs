@@ -232,10 +232,7 @@ impl Frames {
         source: &NativePresentationImage,
         format: vk::Format,
     ) -> Result<Arc<AllocatedImage>, VulkanError> {
-        use nixe_gpu::{
-            ImageMemoryLayout,
-            physical::{ByteRect, ImageFootprint, ImageStorage, WriteDomain},
-        };
+        use nixe_gpu::physical::{ByteRect, ImageFootprint, WriteDomain};
         if self
             .raw_image
             .as_ref()
@@ -268,19 +265,6 @@ impl Frames {
         };
         let row_pitch = u64::from(source.extent[0]) * u64::from(bytes_per_pixel);
         let size = row_pitch * u64::from(source.extent[1]);
-        let storage = match source.layout {
-            ImageMemoryLayout::PitchLinear { row_pitch, .. } => ImageStorage::Pitch { row_pitch },
-            ImageMemoryLayout::BlockLinearAmpere(block) => ImageStorage::BlockLinearAmpere {
-                row_alignment_log2: block.row_alignment_log2,
-                block_height_log2: block.block_height_log2,
-                block_depth_log2: block.block_depth_log2,
-            },
-            ImageMemoryLayout::BlockLinear(block) => ImageStorage::BlockLinear {
-                row_alignment_log2: block.row_alignment_log2,
-                block_height_log2: block.block_height_log2,
-                block_depth_log2: block.block_depth_log2,
-            },
-        };
         let domain = WriteDomain::Image(ImageFootprint {
             depth_slice: 0,
             base: 0,
@@ -289,7 +273,7 @@ impl Frames {
             packed_bytes: bytes_per_pixel,
             aspect_offset: 0,
             aspect_bytes: bytes_per_pixel,
-            storage,
+            storage: source.layout.storage,
             native_base: 0,
             native_element_bytes: bytes_per_pixel,
             native_row_pitch: row_pitch,

@@ -32,8 +32,8 @@ impl Residency<'_> {
         };
         if registration.address_space == crate::native::NVN_IMAGE_SPACE_ID
             || !matches!(
-                info.layout,
-                nixe_gpu::ImageMemoryLayout::BlockLinearAmpere(_)
+                info.layout.storage,
+                nixe_gpu::ImageStorage::BlockLinearAmpere { .. }
             )
             || !matches!(
                 info.description.dimension(),
@@ -260,7 +260,7 @@ impl Residency<'_> {
                 .retire_image_storage(source.image, retired);
             self.runtime.statistics.canonical_joined_images += 1;
         }
-        self.texture_cache.bindings.invalidate_image_views(&moved);
+        self.texture_cache.invalidate_image_views(&moved);
         self.texture_cache.remove_framebuffers(&moved);
         self.texture_cache.binding_revision += 1;
         self.runtime.statistics.canonical_rebound_views += moved.len() as u64;

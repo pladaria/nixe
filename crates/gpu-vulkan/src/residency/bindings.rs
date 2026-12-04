@@ -7,12 +7,7 @@ use nixe_gpu::native::{GraphicsDirty, GuestBufferRange};
 /// GPU-owner channel storage; CPU coherence and fence publication share only
 /// BufferCache contents. Channel state and engine dirty flags never leave this owner.
 /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/control/channel_state_cache.h
-#[derive(Default)]
-pub(crate) struct BufferBindings {
-    pub(crate) channel: Box<BufferChannel>,
-    channels: HashMap<u64, Option<Box<BufferChannel>>>,
-    current_channel: Option<u64>,
-}
+pub(crate) type BufferBindings = ChannelBanks<BufferChannel>;
 pub(crate) struct BufferChannel {
     // Buffer retirement and remapping invalidate actual current slots. Engine
     // register changes are consumed directly from the GPU-owned register bank.
@@ -92,6 +87,38 @@ pub(crate) struct StorageBufferKey {
     pub(crate) mapping_generation: u64,
     pub(crate) written: bool,
 }
+pub(crate) const MAX_UNSIZED_STORAGE_BYTES: u64 = 8 << 20;
+
+pub(crate) fn aligned_storage_pointer(pointer: u64, alignment: u64) -> u64 {
+    let alignment = alignment.max(1);
+    pointer / alignment * alignment
+}
+
+/// Compute the exact bound range, keeping the read-only end page aligned.
+pub(crate) fn storage_binding_size(
+    pointer: u64,
+    aligned: u64,
+    size: u64,
+    written: bool,
+) -> Result<u64, VulkanError> {
+    let end = pointer
+        .checked_add(size)
+        .ok_or(VulkanError::InvalidResource(
+            "storage pointer range overflows",
+        ))?;
+    let end = if written {
+        end
+    } else {
+        end.checked_next_multiple_of(nixe_memory::PAGE_SIZE)
+            .ok_or(VulkanError::InvalidResource(
+                "storage pointer alignment overflows",
+            ))?
+    };
+    end.checked_sub(aligned).ok_or(VulkanError::InvalidResource(
+        "storage range precedes aligned pointer",
+    ))
+}
+
 #[derive(Clone)]
 pub(crate) struct StorageBuffer {
     pub(crate) key: StorageBufferKey,
@@ -103,6 +130,23 @@ pub(crate) struct StorageBuffer {
     pub(crate) native: Option<StorageBufferBinding>,
 }
 impl StorageBuffer {
+    pub(crate) fn from_range(
+        key: StorageBufferKey,
+        gpu_address: u64,
+        device: u64,
+        size: u64,
+    ) -> Self {
+        Self {
+            key,
+            source: GuestBufferRange {
+                address: device,
+                size,
+            },
+            gpu_address,
+            write_bytes: size,
+            native: None,
+        }
+    }
     pub(crate) fn set_write_extent(&mut self, extent: Option<u64>) {
         // The proof starts at the guest pointer; native bindings start at its
         // aligned address. Keep the complete readable range and bound only writes.
@@ -119,10 +163,7 @@ pub(crate) enum StorageBufferBinding {
     MultiRange(super::multi_range::MultiRangeBinding),
     PointerTable(Arc<super::pointer_table::PointerTableBinding>),
 }
-impl BufferBindings {
-    pub(super) fn current_channel(&self) -> Option<u64> {
-        self.current_channel
-    }
+impl ChannelBanks<BufferChannel> {
     pub(crate) fn create_channel(&mut self, id: u64, vertices: usize, groups: usize, slots: usize) {
         let channel = BufferChannel {
             address_space: None,
@@ -135,32 +176,7 @@ impl BufferBindings {
                 .collect(),
             ..Default::default()
         };
-        assert!(
-            self.channels.insert(id, Some(Box::new(channel))).is_none(),
-            "buffer channel already exists"
-        );
-    }
-    pub(crate) fn bind_channel(&mut self, id: u64) {
-        if self.current_channel == Some(id) {
-            return;
-        }
-        let next = self
-            .channels
-            .get_mut(&id)
-            .expect("registered buffer channel")
-            .take()
-            .expect("inactive buffer channel");
-        let old = std::mem::replace(&mut self.channel, next);
-        if let Some(previous) = self.current_channel.replace(id) {
-            *self.channels.get_mut(&previous).unwrap() = Some(old);
-        }
-    }
-    pub(crate) fn close_channel(&mut self, id: u64) {
-        self.channels.remove(&id);
-        if self.current_channel == Some(id) {
-            self.current_channel = None;
-            *self.channel = Default::default();
-        }
+        self.insert_channel(id, channel);
     }
     fn invalidate_buffer_channel(channel: &mut BufferChannel, id: BufferId) {
         channel.has_deleted_buffers = true;
@@ -221,8 +237,7 @@ impl BufferBindings {
         }
     }
     pub(super) fn invalidate_selections(&mut self, id: BufferId) {
-        Self::invalidate_buffer_channel(&mut self.channel, id);
-        for channel in self.channels.values_mut().flatten() {
+        for channel in self.banks_mut() {
             Self::invalidate_buffer_channel(channel, id);
         }
     }
@@ -249,6 +264,23 @@ impl BufferBindings {
     }
 }
 impl Residency<'_> {
+    pub(crate) fn select_storage_buffer(
+        &mut self,
+        stage: usize,
+        slot: usize,
+        key: StorageBufferKey,
+        resolve: impl FnOnce(&mut Self, StorageBufferKey) -> Result<Option<StorageBuffer>, VulkanError>,
+    ) -> Result<(), VulkanError> {
+        if !self.runtime.buffer_bindings.channel.storage_buffers[stage][slot]
+            .as_ref()
+            .is_some_and(|binding| binding.key == key)
+        {
+            let binding = resolve(self, key)?;
+            self.runtime.buffer_bindings.channel.storage_buffers[stage][slot] = binding;
+        }
+        Ok(())
+    }
+
     /// Bind the actual buffer-cache slot. Native recording reads this bank;
     /// there is no copied geometry list owned by a prepared draw.
     pub fn bind_vertex_buffer(
@@ -293,6 +325,19 @@ impl Residency<'_> {
             self.runtime.buffer_bindings.channel.enabled_vertex_buffers &= !(1 << slot);
         }
         Ok(())
+    }
+    /// Native guest draw assembly and ownership of the resulting geometry.
+    pub(crate) fn prepare_guest_geometry(
+        &mut self,
+        topology: u32,
+        draw: Draw,
+        inline: Option<&[u8]>,
+        stride: impl Fn(u32) -> u32,
+    ) -> Result<(Draw, draw_bindings::DrawBuffers), VulkanError> {
+        let (draw, native) = self.assemble_quads(topology, draw, inline)?;
+        let enabled = self.runtime.buffer_bindings.channel.enabled_vertex_buffers;
+        let buffers = self.prepare_host_geometry_buffers(enabled, draw, native.as_ref(), stride)?;
+        Ok((draw, buffers))
     }
     /// Build the complete native geometry half on the buffer owner. The
     /// recorder is responsible for comparing it with its actual command slot.
@@ -508,6 +553,24 @@ impl Residency<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_ranges_align_read_ends_but_preserve_exact_write_extents() {
+        let pointer = 0x1234;
+        let aligned = aligned_storage_pointer(pointer, 0x100);
+        assert_eq!(aligned, 0x1200);
+        assert_eq!(
+            storage_binding_size(pointer, aligned, 0x234, true).unwrap(),
+            0x268
+        );
+        assert_eq!(
+            storage_binding_size(pointer, aligned, 0x234, false).unwrap(),
+            0xe00
+        );
+        assert_eq!(aligned_storage_pointer(pointer, 0), pointer);
+        assert!(storage_binding_size(u64::MAX, aligned, 1, true).is_err());
+        assert!(storage_binding_size(u64::MAX, aligned, 0, false).is_err());
+    }
 
     #[test]
     fn uniform_binding_retains_unchanged_source_in_both_banks() {

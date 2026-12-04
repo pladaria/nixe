@@ -10,7 +10,6 @@ use nixe_gpu::{
     native::{ImageInfo, ImagePacking},
     *,
 };
-use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Blit {
@@ -54,15 +53,10 @@ fn copy_surface(
             .ok_or("invalid copy format")?,
     );
     let extent = info.description.extent();
-    let storage = match info.layout {
-        ImageMemoryLayout::PitchLinear { row_pitch, .. } => ImageStorage::Pitch { row_pitch },
-        ImageMemoryLayout::BlockLinearAmpere(block) => ImageStorage::BlockLinearAmpere {
-            row_alignment_log2: block.row_alignment_log2,
-            block_height_log2: block.block_height_log2,
-            block_depth_log2: block.block_depth_log2,
-        },
-        _ => return Err("invalid native 2D copy layout".into()),
-    };
+    let storage = info.layout.storage;
+    if matches!(storage, ImageStorage::BlockLinear { .. }) {
+        return Err("invalid native 2D copy layout".into());
+    }
     let columns = extent.width.checked_mul(bpp).ok_or("copy width overflow")?;
     crate::dma::surface(
         info.address,
@@ -152,52 +146,16 @@ fn surface(surface: Surface) -> Result<ImageInfo> {
     }
     let width = surface.width;
     let height = surface.height;
-    let bpp = u64::from(
-        format
-            .plane_bytes_per_texel(0)
-            .ok_or("invalid 2D color format")?,
-    );
-    let (layout, size, dimension) = match surface.layout {
+    let dimension = if matches!(
+        surface.layout,
         ImageStorage::BlockLinearAmpere {
-            row_alignment_log2,
-            block_height_log2,
-            block_depth_log2,
-        } => {
-            let size = (u64::from(width) * bpp)
-                .next_multiple_of(64)
-                .checked_mul(u64::from(height).next_multiple_of(8 << block_height_log2))
-                .and_then(|size| size.checked_mul(1 << block_depth_log2))
-                .ok_or("2D surface storage overflow")?;
-            (
-                ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-                    row_alignment_log2,
-                    block_height_log2,
-                    block_depth_log2,
-                    layer_stride: size,
-                }),
-                size,
-                if block_depth_log2 == 0 {
-                    ImageDimension::Two
-                } else {
-                    ImageDimension::Three
-                },
-            )
+            block_depth_log2: 1..,
+            ..
         }
-        ImageStorage::Pitch { row_pitch } => {
-            if row_pitch < u64::from(width) * bpp {
-                return Err("2D row pitch does not cover the surface width".into());
-            }
-            let size = row_pitch * u64::from(height);
-            (
-                ImageMemoryLayout::PitchLinear {
-                    row_pitch,
-                    layer_stride: size,
-                },
-                size,
-                ImageDimension::Two,
-            )
-        }
-        _ => unreachable!("Ampere surface"),
+    ) {
+        ImageDimension::Three
+    } else {
+        ImageDimension::Two
     };
     let description = ImageDescription::new(
         dimension,
@@ -209,20 +167,17 @@ fn surface(surface: Surface) -> Result<ImageInfo> {
         SampleCount::One,
     )
     .map_err(|e| e.to_string().into_boxed_str())?;
-    let mut info = ImageInfo {
-        address: surface.address,
+    let mut info = nixe_gpu::nvidia::target_image(
+        surface.address,
         description,
-        swizzle: Swizzle::IDENTITY,
-        layout,
-        mip_layouts: Arc::from([(0, layout)]),
-        layer_stride: size,
-        maybe_unaligned_layer_stride: size,
-        size,
-        packing: ImagePacking::Native,
-        sparse: false,
-        storage: false,
-        sample_grid: [1, 1],
-    };
+        description.extent(),
+        surface.layout,
+        0,
+        ImagePacking::Native,
+    )
+    .map_err(|error| error.to_string().into_boxed_str())?;
+    info.layer_stride = info.size;
+    info.maybe_unaligned_layer_stride = info.size;
     // Only capture the addressed slice's enclosing byte range, including its
     // interleaved gaps, rather than extending beyond a last volume slice.
     info.size = copy_surface(

@@ -2,6 +2,7 @@
 //! Constant address reads replace neutral raster/depth/stencil/viewport objects.
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/fixed_pipeline_state.cpp
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+use super::super::nvidia_state as native;
 use crate::{DeviceProfile, VulkanError};
 use ash::vk;
 use nixe_gpu_maxwell::engines::threed::state::GeneratedPrimitive;
@@ -10,77 +11,23 @@ pub(super) type Regs = [u32; 0xe00];
 /// Eden MakeRenderPassKey/MaxwellToVK. Image layout/footprint belongs to ImageInfo.
 /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 pub(super) fn color_attachment_format(raw: u8, index: usize) -> Result<vk::Format, VulkanError> {
-    Ok(match raw {
-        0xc1 => vk::Format::R32G32B32A32_SINT,
-        0xc2 => vk::Format::R32G32B32A32_UINT,
-        0xc4 => vk::Format::R32G32B32A32_SINT,
-        0xc5 => vk::Format::R32G32B32A32_UINT,
-        0xc8 => vk::Format::R16G16B16A16_SINT,
-        0xc9 => vk::Format::R16G16B16A16_UINT,
-        0xcc => vk::Format::R32G32_SINT,
-        0xcd => vk::Format::R32G32_UINT,
-        0xd8 => vk::Format::R8G8B8A8_SINT,
-        0xd9 => vk::Format::R8G8B8A8_UINT,
-        0xdc => vk::Format::R16G16_SINT,
-        0xdd => vk::Format::R16G16_UINT,
-        0xe3 => vk::Format::R32_SINT,
-        0xe4 => vk::Format::R32_UINT,
-        0xec => vk::Format::R8G8_SINT,
-        0xed => vk::Format::R8G8_UINT,
-        0xf0 => vk::Format::R16_SINT,
-        0xf1 => vk::Format::R16_UINT,
-        0xf5 => vk::Format::R8_SINT,
-        0xf6 => vk::Format::R8_UINT,
-        0xc6 => vk::Format::R16G16B16A16_UNORM,
-        0xc7 => vk::Format::R16G16B16A16_SNORM,
-        0xd7 => vk::Format::R8G8B8A8_SNORM,
-        0xda => vk::Format::R16G16_UNORM,
-        0xdb => vk::Format::R16G16_SNORM,
-        0xdf => vk::Format::A2R10G10B10_UNORM_PACK32,
-        0xe9 | 0xf8 => vk::Format::A1R5G5B5_UNORM_PACK16,
-        0xeb => vk::Format::R8G8_SNORM,
-        0xee => vk::Format::R16_UNORM,
-        0xef => vk::Format::R16_SNORM,
-        0xf4 => vk::Format::R8_SNORM,
-        0 => vk::Format::UNDEFINED,
-        0xc0 | 0xc3 => vk::Format::R32G32B32A32_SFLOAT,
-        0xca | 0xce => vk::Format::R16G16B16A16_SFLOAT,
-        0xcb => vk::Format::R32G32_SFLOAT,
-        0xcf | 0xe6 => vk::Format::B8G8R8A8_UNORM,
-        0xd0 | 0xe7 => vk::Format::B8G8R8A8_SRGB,
-        0xd1 => vk::Format::A2B10G10R10_UNORM_PACK32,
-        0xd5 | 0xf9 => vk::Format::R8G8B8A8_UNORM,
-        0xd6 | 0xfa => vk::Format::R8G8B8A8_SRGB,
-        0xde => vk::Format::R16G16_SFLOAT,
-        0xe0 => vk::Format::B10G11R11_UFLOAT_PACK32,
-        0xe5 => vk::Format::R32_SFLOAT,
-        0xe8 => vk::Format::R5G6B5_UNORM_PACK16,
-        0xea => vk::Format::R8G8_UNORM,
-        0xf2 => vk::Format::R16_SFLOAT,
-        0xf3 => vk::Format::R8_UNORM,
-        value => {
-            return Err(unsupported(
+    if raw == 0 {
+        return Ok(vk::Format::UNDEFINED);
+    }
+    nixe_gpu::nvidia::render_target_format(u32::from(raw))
+        .map(super::super::images::format)
+        .ok_or_else(|| {
+            unsupported(
                 0x0810 + index as u32 * 0x40,
-                u32::from(value),
+                u32::from(raw),
                 "unsupported color attachment format",
-            ));
-        }
-    })
+            )
+        })
 }
 pub(super) fn depth_attachment_format(raw: u32) -> Result<vk::Format, VulkanError> {
-    Ok(match raw {
-        0x0a => vk::Format::D32_SFLOAT,
-        0x13 => vk::Format::D16_UNORM,
-        0x14 | 0x16 => vk::Format::D24_UNORM_S8_UINT,
-        0x19 => vk::Format::D32_SFLOAT_S8_UINT,
-        value => {
-            return Err(unsupported(
-                0x0fe8,
-                value,
-                "unsupported depth attachment format",
-            ));
-        }
-    })
+    nixe_gpu::nvidia::depth_target_format(raw)
+        .map(|(format, _)| super::super::images::format(format))
+        .ok_or_else(|| unsupported(0x0fe8, raw, "unsupported depth attachment format"))
 }
 pub(super) fn attachment_samples(raw: u32) -> Result<vk::SampleCountFlags, VulkanError> {
     Ok(match raw {
@@ -158,11 +105,9 @@ pub(super) fn unsupported(method: u32, value: u32, reason: &str) -> VulkanError 
     VulkanError::Compilation(format!("MAXWELL_B {method:#06x}={value:#x}: {reason}").into())
 }
 pub(super) fn pack_comparison(method: u32, raw: u32) -> Result<u32, VulkanError> {
-    match raw {
-        0x200..=0x207 => Ok(raw - 0x200),
-        1..=8 => Ok(raw - 1),
-        _ => Err(unsupported(method, raw, "unsupported comparison operation")),
-    }
+    Ok(native::compare(raw)
+        .ok_or_else(|| unsupported(method, raw, "unsupported comparison operation"))?
+        .as_raw() as u32)
 }
 pub(super) fn compare(method: u32, raw: u32) -> Result<vk::CompareOp, VulkanError> {
     Ok(vk::CompareOp::from_raw(pack_comparison(method, raw)? as i32))
@@ -182,12 +127,13 @@ pub(super) fn pack_front_face(r: &Regs) -> Result<u32, VulkanError> {
             "unsupported window origin",
         ));
     }
-    let face = match r[0x191c / 4] {
-        0x900 => 0,
-        0x901 => 1,
-        value => return Err(unsupported(0x191c, value, "unsupported front face")),
-    };
-    Ok(face ^ ((r[0x13ac / 4] >> 4) & 1))
+    // Preserve the established clockwise-zero packed cache encoding.
+    Ok(
+        (native::front_face(r[0x191c / 4], r[0x13ac / 4] & 0x10 != 0)
+            .ok_or_else(|| unsupported(0x191c, r[0x191c / 4], "unsupported front face"))?
+            .as_raw() as u32)
+            ^ 1,
+    )
 }
 pub(super) fn unpack_front_face(packed: u32) -> vk::FrontFace {
     // Maxwell GL clockwise packs to zero; Vulkan counter-clockwise is zero.
@@ -202,35 +148,30 @@ pub(super) fn pack_cull_face(r: &Regs) -> Result<u32, VulkanError> {
     if !boolean(r, 0x1918)? {
         return Ok(0);
     }
-    match r[0x1920 / 4] {
-        0x404 => Ok(0),
-        0x405 => Ok(1),
-        0x408 => Ok(2),
-        value => Err(unsupported(0x1920, value, "unsupported cull face")),
-    }
+    Ok(native::cull_face(r[0x1920 / 4])
+        .ok_or_else(|| unsupported(0x1920, r[0x1920 / 4], "unsupported cull face"))?
+        .as_raw()
+        - 1)
 }
 pub(super) fn pack_polygon(r: &Regs) -> Result<u32, VulkanError> {
     if r[0x113c / 4] == 2 {
         return Ok(3);
     }
-    match r[0x0dac / 4] {
-        0x1b00..=0x1b02 => Ok(r[0x0dac / 4] - 0x1b00),
-        value => Err(unsupported(0x0dac, value, "unsupported polygon mode")),
-    }
+    Ok(2 - native::polygon(r[0x0dac / 4])
+        .ok_or_else(|| unsupported(0x0dac, r[0x0dac / 4], "unsupported polygon mode"))?
+        .as_raw() as u32)
 }
 /// W-only and XY clipping retain geometry outside the depth interval. Match
 /// Eden's UpdateDepthClampEnable and its static pipeline fallback.
 /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L1754-L1768
 pub(super) fn depth_clamp_enabled(r: &Regs) -> Result<bool, VulkanError> {
-    match (r[0x193c / 4] >> 11) & 7 {
-        0 | 2 | 4 | 6 => Ok(true),
-        1 | 3 | 5 => Ok(false),
-        _ => Err(unsupported(
+    native::depth_clamp(r[0x193c / 4]).ok_or_else(|| {
+        unsupported(
             0x193c,
             r[0x193c / 4],
             "invalid viewport geometry clipping mode",
-        )),
-    }
+        )
+    })
 }
 
 pub(super) fn depth_bias_enabled(r: &Regs, topology: u32) -> Result<bool, VulkanError> {
@@ -242,17 +183,9 @@ pub(super) fn depth_bias_enabled(r: &Regs, topology: u32) -> Result<bool, Vulkan
     boolean(r, method)
 }
 fn stencil_op(method: u32, raw: u32) -> Result<u16, VulkanError> {
-    Ok(match raw {
-        0x1e00 | 1 => 0,
-        0 | 2 => 1,
-        0x1e01 | 3 => 2,
-        0x1e02 | 4 => 3,
-        0x1e03 | 5 => 4,
-        0x150a | 6 => 5,
-        0x8507 | 7 => 6,
-        0x8508 | 8 => 7,
-        _ => return Err(unsupported(method, raw, "unsupported stencil operation")),
-    })
+    Ok(native::stencil_op(raw)
+        .ok_or_else(|| unsupported(method, raw, "unsupported stencil operation"))?
+        .as_raw() as u16)
 }
 pub(super) fn stencil_enabled(r: &Regs) -> bool {
     r[0x1538 / 4] != 0 && r[0x1380 / 4] == 1
@@ -411,44 +344,20 @@ pub(super) fn viewport(r: &Regs, profile: &DeviceProfile) -> Result<vk::Viewport
                 "invalid viewport depth mode",
             ));
         }
-        let mut depth = [
-            offset - if r[0x0d7c / 4] == 0 { scale } else { 0. },
-            offset + scale,
-        ];
-        if !profile.depth_range_unrestricted {
-            depth = depth.map(|value| value.clamp(0., 1.));
-        }
-        vk::Viewport {
-            x: ox - sx,
-            y: oy - sy,
-            width: sx * 2.,
-            height: sy * 2.,
-            min_depth: depth[0],
-            max_depth: depth[1],
-        }
+        native::viewport(
+            [sx, sy, scale],
+            [ox, oy, offset],
+            r[0x0d7c / 4] == 0,
+            profile.depth_range_unrestricted,
+        )
     };
-    let v = viewport;
-    let limits = &profile.limits;
-    if [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth]
-        .iter()
-        .any(|value| !value.is_finite())
-        || v.width <= 0.
-        || v.height == 0.
-        || v.width > limits.max_viewport_dimensions[0] as f32
-        || v.height.abs() > limits.max_viewport_dimensions[1] as f32
-        || v.x < limits.viewport_bounds_range[0]
-        || v.x + v.width > limits.viewport_bounds_range[1]
-        || v.y.min(v.y + v.height) < limits.viewport_bounds_range[0]
-        || v.y.max(v.y + v.height) > limits.viewport_bounds_range[1]
-        || (!profile.depth_range_unrestricted
-            && (!(0. ..=1.).contains(&v.min_depth) || !(0. ..=1.).contains(&v.max_depth)))
-    {
-        return Err(unsupported(
+    crate::residency::execution::validate_viewport(profile, viewport).map_err(|_| {
+        unsupported(
             0x0a00,
             r[0x0a00 / 4],
             "viewport exceeds enabled native bounds",
-        ));
-    }
+        )
+    })?;
     Ok(viewport)
 }
 /// Scissors follow the current viewport control and their own register bounds;
@@ -482,29 +391,13 @@ fn scissor_state(r: &Regs) -> vk::Rect2D {
             },
         };
     }
-    let sx = r[0x0e04 / 4];
-    let sy = r[0x0e08 / 4];
-    let x = sx & 0xffff;
-    let end_x = sx >> 16;
-    let (y, end_y) = if r[0x13ac / 4] & 1 != 0 {
-        let height = (r[0x0ff8 / 4] >> 16) as i32;
-        (
-            (height - (sy >> 16) as i32).max(0) as u32,
-            (height - (sy & 0xffff) as i32).max(0) as u32,
-        )
-    } else {
-        (sy & 0xffff, sy >> 16)
-    };
-    vk::Rect2D {
-        offset: vk::Offset2D {
-            x: x as i32,
-            y: y as i32,
-        },
-        extent: vk::Extent2D {
-            width: end_x.saturating_sub(x),
-            height: end_y.saturating_sub(y),
-        },
-    }
+    native::scissor_bounds(
+        r[0x0e04 / 4],
+        r[0x0e08 / 4],
+        (r[0x0ff8 / 4] >> 16) as i32,
+        r[0x13ac / 4] & 1 != 0,
+        true,
+    )
 }
 
 /// Clear uses GetScissorState directly, independently of viewport enable, and

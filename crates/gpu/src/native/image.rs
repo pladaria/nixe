@@ -1,5 +1,6 @@
 //! Image storage facts after generation-specific register/descriptor decoding.
 use super::*;
+use std::sync::Arc;
 
 /// Packed depth/stencil byte order, independently of the host view format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

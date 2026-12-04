@@ -5,7 +5,7 @@ use crate::{
     native::pipeline_resources::{HandleSource, ImageHandle},
     residency::execution::ShaderImage,
     residency::texture_bindings::{
-        BoundDescriptor, DescriptorMapping, DescriptorSource, DescriptorTable, TextureChannel,
+        BoundDescriptor, DescriptorMapping, DescriptorSource, ImageDescriptor,
     },
 };
 use nixe_gpu::nvidia::TextureTiling;
@@ -24,16 +24,16 @@ pub(super) fn indices(linked: bool, handle: u32) -> (u32, u32) {
         (handle & 0xfffff, handle >> 20)
     }
 }
-fn descriptor<'r, T: BoundDescriptor + 'r>(
+pub(super) fn descriptor<'r, T: BoundDescriptor + 'r>(
     residency: &'r mut Residency<'_>,
     memory: &mut impl RenderMemory,
+    compute: bool,
     index: u32,
-    table: impl for<'a> Fn(&'a mut TextureChannel) -> &'a mut DescriptorTable<T>,
 ) -> Result<(&'r [u8; 32], u64), VulkanError> {
-    residency.read_descriptor(
+    residency.read_descriptor::<_, T>(
         memory,
         index,
-        table,
+        compute,
         |memory, _| DescriptorMapping::Guarded(memory.mapping_generation()),
         |memory, _, address| {
             Ok(
@@ -53,26 +53,6 @@ fn descriptor<'r, T: BoundDescriptor + 'r>(
         |_, _, _, _| Err(compilation("native descriptor has no retained input")),
     )
 }
-pub(super) fn image_descriptor<'r>(
-    residency: &'r mut Residency<'_>,
-    memory: &mut impl RenderMemory,
-    compute: bool,
-    index: u32,
-) -> Result<(&'r [u8; 32], u64), VulkanError> {
-    descriptor(residency, memory, index, |channel| {
-        &mut channel.image_descriptors[usize::from(compute)]
-    })
-}
-pub(super) fn sampler_descriptor<'r>(
-    residency: &'r mut Residency<'_>,
-    memory: &mut impl RenderMemory,
-    compute: bool,
-    index: u32,
-) -> Result<(&'r [u8; 32], u64), VulkanError> {
-    descriptor(residency, memory, index, |channel| {
-        &mut channel.sampler_descriptors[usize::from(compute)]
-    })
-}
 pub(super) fn texture_words(
     residency: &mut Residency<'_>,
     memory: &mut impl RenderMemory,
@@ -81,7 +61,7 @@ pub(super) fn texture_words(
     linked: bool,
 ) -> Result<[u32; 8], VulkanError> {
     let (index, _) = indices(linked, handle);
-    let (bytes, _) = image_descriptor(residency, memory, compute, index)?;
+    let (bytes, _) = descriptor::<ImageDescriptor>(residency, memory, compute, index)?;
     Ok(std::array::from_fn(|i| {
         u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
     }))
@@ -127,13 +107,9 @@ impl NativeExecution<'_> {
         tic: u32,
         tsc: u32,
     ) -> Result<Option<ShaderImage>, VulkanError> {
-        #[cfg(feature = "performance-counters")]
-        {
-            self.residency.note_sampled_slot(false);
-        }
         let kind =
             self.admit_shader_texture(compute, slot.dimension, tic, TextureTiling::Ampere)?;
-        let view = if let Some(kind) = kind {
+        if let Some(kind) = kind {
             // Sampling resolves the resident portions and reads zeros from
             // holes. Committing a mip chain on read would turn sparse GPU
             // reservations into large physical allocations.
@@ -186,11 +162,15 @@ impl NativeExecution<'_> {
                     .invalidate();
                 }
             }
-            Some(self.resolve_shader_texture(compute, memory, tic, kind, slot.depth)?)
-        } else {
-            None
-        };
-        self.finish_shader_image(slot, compute, view, slot.sampler.then_some(tsc))
+        }
+        self.resolve_admitted_image(
+            memory,
+            slot,
+            compute,
+            tic,
+            slot.sampler.then_some(tsc),
+            kind,
+        )
     }
     pub(super) fn ampere_image_pools(
         &mut self,
@@ -231,19 +211,12 @@ impl NativeExecution<'_> {
                 handle |= constant_word(&mut self.residency, memory, constants, secondary)?;
             }
             let (index, _) = indices(linked, handle);
-            let (bytes, _) = image_descriptor(&mut self.residency, memory, stage == 5, index)?;
-            let (address, size, format, element_bytes) =
-                super::super::texels::interpretation(slot, index, *bytes)?;
-            let source = if address == 0 {
-                None
-            } else {
-                Some(nixe_gpu::native::GuestBufferRange {
-                    address: self.ampere_address(memory, address, size)?,
-                    size,
-                })
-            };
-            self.residency
-                .bind_texel_buffer(stage, slot.slot, source, format, element_bytes);
+            let (bytes, _) =
+                descriptor::<ImageDescriptor>(&mut self.residency, memory, stage == 5, index)?;
+            let bytes = *bytes;
+            self.bind_descriptor_texel(stage, slot, index, bytes, |execution, address, size| {
+                execution.ampere_address(memory, address, size)
+            })?;
         }
         self.residency.update_texel_buffers(stage, resources)
     }

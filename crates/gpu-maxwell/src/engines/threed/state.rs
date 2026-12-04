@@ -34,8 +34,7 @@ pub(super) const VIEWPORT_CLIP_MIN_Z_RESET: u32 = 0;
 pub(super) const VIEWPORT_CLIP_MAX_Z_RESET: u32 = 0x3f80_0000;
 
 use super::{
-    MAXWELL_COLOR_TARGET_COUNT, MAXWELL_PIPELINE_SHADER_COUNT, MaxwellThreeDRenderEnableState,
-    MaxwellThreeDRenderTargetState, MaxwellThreeDShaderBindingState,
+    MAXWELL_COLOR_TARGET_COUNT, MAXWELL_PIPELINE_SHADER_COUNT,
     render_targets::{
         MAXWELL_THREE_D_COLOR_COMPRESSION_BASE_METHOD, MAXWELL_THREE_D_COLOR_COMPRESSION_RESET,
         MAXWELL_THREE_D_COLOR_COMPRESSION_STRIDE, MAXWELL_THREE_D_COLOR_TARGET_BASE_METHOD,
@@ -234,44 +233,6 @@ pub(super) const fn verified_raw_register_reset(method: GpuMethodId) -> Option<u
 }
 
 /// Decoded register bits and value. Command provenance stays at execution boundaries.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MaxwellThreeDRegister<T> {
-    raw: Option<u32>,
-    value: Option<T>,
-}
-
-impl<T> MaxwellThreeDRegister<T> {
-    /// Exact method/reset bits retained before later semantic interpretation.
-    #[must_use]
-    pub const fn raw(&self) -> Option<u32> {
-        self.raw
-    }
-
-    /// Typed value, available when the stored encoding is supported.
-    #[must_use]
-    pub const fn value(&self) -> Option<&T> {
-        self.value.as_ref()
-    }
-}
-
-impl<T> Default for MaxwellThreeDRegister<T> {
-    fn default() -> Self {
-        Self {
-            raw: None,
-            value: None,
-        }
-    }
-}
-
-impl<T> MaxwellThreeDRegister<T> {
-    pub(super) const fn decoded(raw: u32, value: T) -> Self {
-        Self {
-            raw: Some(raw),
-            value: Some(value),
-        }
-    }
-}
-
 // The 0xe00 class words end where macro call/data methods begin.
 // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/engines/maxwell_3d.h
 const CLASS_REGISTER_WORDS: usize = 0xe00;
@@ -357,19 +318,6 @@ impl MaxwellThreeDRawRegisterFile {
         self.values[(method.0 / 4) as usize]
     }
 
-    #[inline]
-    pub(super) fn read<T>(
-        &self,
-        method: u32,
-        decode: impl FnOnce(u32) -> Option<T>,
-    ) -> MaxwellThreeDRegister<T> {
-        let raw = self.word(GpuMethodId(method));
-        MaxwellThreeDRegister {
-            raw: Some(raw),
-            value: decode(raw),
-        }
-    }
-
     pub(super) fn write(&mut self, method: GpuMethodId, value: u32) {
         self.values[(method.0 / 4) as usize] = value;
     }
@@ -380,7 +328,10 @@ impl MaxwellThreeDRawRegisterFile {
 pub struct MaxwellThreeDState {
     pub(super) registers: MaxwellThreeDRawRegisterFile,
     graphics_dirty: nixe_gpu::native::GraphicsDirty,
-    shader_resources: super::bindings::MaxwellThreeDShaderResources,
+    constant_buffers: Box<
+        [[Option<super::MaxwellThreeDConstantBufferBinding>;
+            super::MAXWELL_CONSTANT_BUFFER_SLOT_COUNT]; super::MAXWELL_BIND_GROUP_COUNT],
+    >,
     pub(super) inline_transfer: Option<super::super::inline_to_memory::PendingTransfer>,
 }
 
@@ -390,7 +341,10 @@ impl Default for MaxwellThreeDState {
         Self {
             registers,
             graphics_dirty: Default::default(),
-            shader_resources: Default::default(),
+            constant_buffers: Box::new(
+                [[None; super::MAXWELL_CONSTANT_BUFFER_SLOT_COUNT];
+                    super::MAXWELL_BIND_GROUP_COUNT],
+            ),
             inline_transfer: Default::default(),
         }
     }
@@ -540,25 +494,16 @@ impl MaxwellThreeDState {
         &self.graphics_dirty
     }
 
-    #[must_use]
-    pub fn render_targets(&self) -> MaxwellThreeDRenderTargetState<'_> {
-        MaxwellThreeDRenderTargetState {
-            registers: &self.registers,
-        }
-    }
-
-    pub fn shader_bindings(&self) -> MaxwellThreeDShaderBindingState<'_> {
-        MaxwellThreeDShaderBindingState {
-            registers: &self.registers,
-            resources: &self.shader_resources,
-        }
-    }
-
-    #[must_use]
-    pub fn render_enable(&self) -> MaxwellThreeDRenderEnableState<'_> {
-        MaxwellThreeDRenderEnableState {
-            registers: &self.registers,
-        }
+    pub fn constant_buffer(
+        &self,
+        group: u8,
+        slot: usize,
+    ) -> Option<super::MaxwellThreeDConstantBufferBinding> {
+        self.constant_buffers
+            .get(group as usize)?
+            .get(slot)
+            .copied()
+            .flatten()
     }
 
     /// Patches consume the tessellator's output primitive, not their input topology.
@@ -567,10 +512,7 @@ impl MaxwellThreeDState {
         match topology {
             0 => Some(Output::Points),
             1 | 2 | 3 | 10 | 11 => Some(Output::Lines),
-            14 => self
-                .shader_bindings()
-                .tessellation_mode()
-                .value()?
+            14 => super::MaxwellThreeDTessellationMode::new(self.register_words()[0x0320 / 4])
                 .lower()
                 .ok()
                 .map(|mode| match mode.output {
@@ -590,25 +532,6 @@ impl MaxwellThreeDEngineState {
         slot: u8,
         binding: Option<super::MaxwellThreeDConstantBufferBinding>,
     ) {
-        self.operation.shader_resources.groups[group as usize].constant_buffers[slot as usize] =
-            binding;
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct MaxwellThreeDUnresolvedAddress {
-    upper: u8,
-    lower: u32,
-}
-
-impl MaxwellThreeDUnresolvedAddress {
-    #[must_use]
-    pub const fn new(upper: u8, lower: u32) -> Self {
-        Self { upper, lower }
-    }
-
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        (self.upper as u64) << 32 | self.lower as u64
+        self.operation.constant_buffers[group as usize][slot as usize] = binding;
     }
 }

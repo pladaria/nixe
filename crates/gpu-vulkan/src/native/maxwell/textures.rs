@@ -2,26 +2,26 @@
 //! bytes; unchanged native selections survive shader and pipeline changes.
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h
 use super::*;
+use crate::VulkanError;
 use crate::residency::texture_bindings::{
-    BoundDescriptor, DescriptorMapping, DescriptorSource, DescriptorTable, TextureChannel,
+    BoundDescriptor, DescriptorMapping, DescriptorSource, ImageDescriptor,
 };
-use crate::{VulkanError, residency::ImageViewId};
-use nixe_gpu::nvidia::TextureDimension as Dimension;
+use nixe_gpu::nvidia::TextureTiling;
 
 fn failed(error: impl Display) -> VulkanError {
     VulkanError::Compilation(error.to_string().into())
 }
 impl super::super::NativeExecution<'_> {
-    fn read_maxwell_descriptor<'r, T: BoundDescriptor + 'r>(
+    pub(super) fn read_maxwell_descriptor<'r, T: BoundDescriptor + 'r>(
         &'r mut self,
         mut space: &MaxwellGpuMemory,
+        compute: bool,
         index: u32,
-        table: impl for<'a> Fn(&'a mut TextureChannel) -> &'a mut DescriptorTable<T>,
     ) -> Result<(&'r [u8; 32], u64), VulkanError> {
-        self.residency.read_descriptor(
+        self.residency.read_descriptor::<_, T>(
             &mut space,
             index,
-            table,
+            compute,
             |space, device| DescriptorMapping::Concurrent {
                 gpu: space.mapping_generation().get(),
                 device: device.generation(),
@@ -50,26 +50,6 @@ impl super::super::NativeExecution<'_> {
             },
         )
     }
-    pub(in crate::native) fn maxwell_image_descriptor(
-        &mut self,
-        space: &MaxwellGpuMemory,
-        compute: bool,
-        index: u32,
-    ) -> Result<(&[u8; 32], u64), VulkanError> {
-        self.read_maxwell_descriptor(space, index, |channel| {
-            &mut channel.image_descriptors[usize::from(compute)]
-        })
-    }
-    pub(in crate::native) fn maxwell_sampler_descriptor(
-        &mut self,
-        space: &MaxwellGpuMemory,
-        compute: bool,
-        index: u32,
-    ) -> Result<(&[u8; 32], u64), VulkanError> {
-        self.read_maxwell_descriptor(space, index, |channel| {
-            &mut channel.sampler_descriptors[usize::from(compute)]
-        })
-    }
     pub(in crate::native) fn resolve_maxwell_texture(
         &mut self,
         space: &MaxwellGpuMemory,
@@ -78,37 +58,22 @@ impl super::super::NativeExecution<'_> {
         index: u32,
         sampler: Option<u32>,
     ) -> Result<Option<crate::residency::execution::ShaderImage>, VulkanError> {
-        #[cfg(feature = "performance-counters")]
-        self.residency.note_sampled_slot(false);
-        let view = self.shader_texture_view(compute, space, slot.dimension, index, slot.depth)?;
-        self.finish_shader_image(slot, compute, view, sampler)
-    }
-    pub(in crate::native) fn shader_texture_view(
-        &mut self,
-        compute: bool,
-        space: &MaxwellGpuMemory,
-        required: Dimension,
-        index: u32,
-        depth: bool,
-    ) -> Result<Option<ImageViewId>, VulkanError> {
-        let bank = usize::from(compute);
-        let table = &self
-            .residency
-            .texture_cache
-            .bindings
-            .channel
-            .image_descriptors[bank];
-        if index > table.maximum {
-            return Ok(None);
-        }
-        let kind = self.admit_shader_texture(
-            compute,
-            required,
-            index,
-            nixe_gpu::nvidia::TextureTiling::Maxwell,
-        )?;
-        kind.map(|kind| self.resolve_shader_texture(compute, space, index, kind, depth))
-            .transpose()
+        // Maxwell treats an out-of-pool TIC as a null texture. Ampere's
+        // descriptor admission still rejects out-of-pool indices.
+        let kind = if index
+            <= self
+                .residency
+                .texture_cache
+                .bindings
+                .channel
+                .image_descriptors[usize::from(compute)]
+            .maximum
+        {
+            self.admit_shader_texture(compute, slot.dimension, index, TextureTiling::Maxwell)?
+        } else {
+            None
+        };
+        self.resolve_admitted_image(space, slot, compute, index, sampler, kind)
     }
 }
 
@@ -124,21 +89,14 @@ impl super::super::NativeExecution<'_> {
         for slot in &resources.texels {
             let handle = super::handles::read_handle(self, space, buffers, &slot.handle, computed)?;
             let index = handle & 0xfffff;
-            let (bytes, _) = self.maxwell_image_descriptor(space, stage == 5, index)?;
-            let (address, size, format, element_bytes) =
-                super::super::texels::interpretation(slot, index, *bytes)?;
-            let source = if address == 0 {
-                None
-            } else {
-                Some(nixe_gpu::native::GuestBufferRange {
-                    address: space
-                        .device_address(space.address(address).map_err(failed)?)
-                        .map_err(failed)?,
-                    size,
-                })
-            };
-            self.residency
-                .bind_texel_buffer(stage, slot.slot, source, format, element_bytes);
+            let (bytes, _) =
+                self.read_maxwell_descriptor::<ImageDescriptor>(space, stage == 5, index)?;
+            let bytes = *bytes;
+            self.bind_descriptor_texel(stage, slot, index, bytes, |_, address, _| {
+                space
+                    .device_address(space.address(address).map_err(failed)?)
+                    .map_err(failed)
+            })?;
         }
         Ok(())
     }

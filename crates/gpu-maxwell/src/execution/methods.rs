@@ -176,8 +176,7 @@ impl<L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'_, L, H> {
             self.cache.borrow_mut().bind_graphics_uniform(
                 group,
                 slot,
-                three_d.shader_bindings().groups()[group as usize].constant_buffers()
-                    [slot as usize],
+                three_d.constant_buffer(group, slot as usize),
                 &self.address_space.borrow(),
             )?;
             Ok(())
@@ -209,7 +208,6 @@ impl<L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'_, L, H> {
         trigger: MaxwellThreeDSynchronizationTrigger,
     ) -> Result<(), MaxwellSubmissionExecutionError> {
         use crate::{
-            MaxwellThreeDColorCompressionMode as Compression,
             MaxwellThreeDReportSemaphoreOperation as ReportOperation,
             MaxwellThreeDReportSemaphoreStructureSize as ReportSize,
             MaxwellThreeDSynchronizationError as SyncError,
@@ -222,19 +220,15 @@ impl<L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'_, L, H> {
             let invalid = MaxwellSubmissionExecutionError::ThreeDSynchronization;
             let maintenance = match trigger {
                 Trigger::DecompressSurface { request, .. } => {
-                    let compression = three_d
-                        .render_targets()
-                        .color(usize::from(request.color_target()))
-                        .compression()
-                        .value()
-                        .copied()
-                        .ok_or_else(|| {
-                            invalid(SyncError::IncompleteDecompressSurfaceState {
-                                source,
-                                target: request.color_target(),
-                            })
-                        })?;
-                    if compression == Compression::Enabled {
+                    let compression =
+                        three_d.register_words()[0x19e0 / 4 + usize::from(request.color_target())];
+                    if compression > 1 {
+                        return Err(invalid(SyncError::IncompleteDecompressSurfaceState {
+                            source,
+                            target: request.color_target(),
+                        }));
+                    }
+                    if compression == 1 {
                         return Err(invalid(
                             SyncError::CompressedSurfaceDecompressionUnavailable {
                                 source,

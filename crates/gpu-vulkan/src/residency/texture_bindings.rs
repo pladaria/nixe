@@ -105,7 +105,8 @@ pub(crate) enum DescriptorSource {
     /// preserves the memory manager's hole semantics under the consuming owner.
     Virtual(u64),
 }
-pub(crate) trait BoundDescriptor {
+pub(crate) trait BoundDescriptor: Sized {
+    fn table(channel: &mut TextureChannel, compute: bool) -> &mut DescriptorTable<Self>;
     #[cfg(feature = "performance-counters")]
     const DIAGNOSTIC_INDEX: usize;
     fn invalidate_selection(&mut self);
@@ -116,6 +117,9 @@ pub(crate) struct ImageDescriptor {
     pub(crate) info: Option<nixe_gpu::nvidia::SampledImageInfo>,
 }
 impl BoundDescriptor for ImageDescriptor {
+    fn table(channel: &mut TextureChannel, compute: bool) -> &mut DescriptorTable<Self> {
+        &mut channel.image_descriptors[usize::from(compute)]
+    }
     #[cfg(feature = "performance-counters")]
     const DIAGNOSTIC_INDEX: usize = 0;
     fn invalidate_selection(&mut self) {
@@ -128,20 +132,12 @@ pub(crate) struct SamplerDescriptor {
     pub(crate) variants: [Option<vk::Sampler>; 8],
 }
 impl BoundDescriptor for SamplerDescriptor {
+    fn table(channel: &mut TextureChannel, compute: bool) -> &mut DescriptorTable<Self> {
+        &mut channel.sampler_descriptors[usize::from(compute)]
+    }
     #[cfg(feature = "performance-counters")]
     const DIAGNOSTIC_INDEX: usize = 1;
     fn invalidate_selection(&mut self) {}
-}
-/// Channel selections and texture contents share the actual texture-cache
-/// mutex, including CPU coherence and native image deletion.
-/// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/control/channel_state_cache.h
-#[derive(Default)]
-pub(crate) struct TextureBindings {
-    pub(crate) channel: Box<TextureChannel>,
-    channels: HashMap<u64, Option<Box<TextureChannel>>>,
-    current_channel: Option<u64>,
-    pub(crate) has_deleted_images: bool,
-    pub(crate) image_invalidation_serial: u64,
 }
 #[derive(Default)]
 pub(crate) struct TextureChannel {
@@ -174,40 +170,13 @@ impl TextureChannel {
             .expect("render target serial exhausted");
     }
 }
-impl TextureBindings {
+impl TextureCache {
     pub(super) fn reset_resolution(&mut self) {
-        for bank in std::iter::once(&mut *self.channel)
-            .chain(self.channels.values_mut().flatten().map(Box::as_mut))
-        {
+        for bank in self.bindings.banks_mut() {
             bank.rescaled = false;
             bank.invalidated_targets = 0x1ff;
             bank.last_framebuffer_id = None;
             bank.render_targets_changed();
-        }
-    }
-    pub(crate) fn create_channel(&mut self, id: u64) {
-        assert!(self.channels.insert(id, Some(Box::default())).is_none());
-    }
-    pub(crate) fn bind_channel(&mut self, id: u64) {
-        if self.current_channel == Some(id) {
-            return;
-        }
-        let next = self
-            .channels
-            .get_mut(&id)
-            .expect("registered texture channel")
-            .take()
-            .expect("inactive texture channel");
-        let old = std::mem::replace(&mut self.channel, next);
-        if let Some(previous) = self.current_channel.replace(id) {
-            *self.channels.get_mut(&previous).unwrap() = Some(old);
-        }
-    }
-    pub(crate) fn close_channel(&mut self, id: u64) {
-        self.channels.remove(&id);
-        if self.current_channel == Some(id) {
-            self.current_channel = None;
-            *self.channel = Default::default();
         }
     }
     /// Native storage changed. Descriptor selections carry per-view revisions
@@ -216,7 +185,7 @@ impl TextureBindings {
     pub(super) fn invalidate_image_views(&mut self, moved: &[ImageViewId]) {
         self.has_deleted_images = true;
         self.image_invalidation_serial += 1;
-        let invalidate = |bank: &mut TextureChannel| {
+        for bank in self.bindings.banks_mut() {
             let mut flags = 0;
             for (slot, current) in bank.render_targets.views.iter_mut().enumerate() {
                 if current.is_some_and(|id| moved.contains(&id)) {
@@ -229,10 +198,6 @@ impl TextureBindings {
                 bank.last_framebuffer_id = None;
                 bank.render_targets_changed();
             }
-        };
-        invalidate(&mut self.channel);
-        for bank in self.channels.values_mut().flatten() {
-            invalidate(bank);
         }
     }
 }

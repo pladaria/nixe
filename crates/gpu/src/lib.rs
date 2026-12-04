@@ -3,9 +3,7 @@
 //! Console frontends and host backends meet at this boundary without sharing
 //! Horizon ABI, console packet formats, or concrete host graphics objects.
 
-mod access;
 mod address;
-mod allocation;
 pub mod memory_tracker;
 pub mod page_filter;
 pub mod physical;
@@ -34,37 +32,26 @@ mod submission;
 mod synchronization;
 mod view;
 
-pub use access::{
-    AccessDescriptionError, AccessMode, AccessScope, AccessTarget, BufferRange, PipelineStages,
-    QueryRange, ResourceAccess, ResourceDependency, ResourceUsage,
-};
 pub use address::{
     GpuVirtualAddress, GpuVirtualAddressError, MappingGeneration, MappingGenerationExhausted,
 };
-pub use allocation::{
-    AllocationDescriptionError, BackingView, BackingViewError, GpuAllocationDescription,
-    GpuAllocationId,
-};
 
 pub use command::{
-    AlphaCompareOperation, AlphaTest, AttachmentLoad, AttachmentStore, BlitFilter,
-    CacheMaintenanceOperation, ClearValue, CommandDescriptionError, DepthCompareOperation,
-    ImageOrigin, PrimitiveTopology, ScissorRect, VertexAttribute, VertexComponentCount,
-    VertexComponentWidth, VertexFormat, VertexPositionTransform, VertexStepMode,
+    AttachmentLoad, AttachmentStore, CacheMaintenanceOperation, ClearValue, DepthCompareOperation,
+    PrimitiveTopology, ScissorRect, VertexComponentCount, VertexComponentWidth, VertexFormat,
 };
 pub use diagnostics::{
     CpuVirtualAddress, GpfifoEntryIndex, GpuChannelId, GpuClassId, GpuMethodId,
     GraphicsAllocationId, GraphicsGapKind,
 };
+pub use physical::ImageStorage;
 pub use presentation::{
     FrameCrop, FrameTransform, PresentationImageFormat, PresentationImageId, PresentationLease,
     PresentationRelease, ResidentImage,
 };
 pub use resource::{
-    AddressMode, BufferDescription, BufferId, DescriptorTableId, FilterMode, ImageDescription,
-    ImageDimension, ImageExtent, ImageFormat, ImageId, ImageKind, PipelineId, QueryKind,
-    QueryPoolId, RenderPassId, ResourceDescriptionError, SampleCount, SamplerDescription,
-    SamplerId, SamplerReduction, ShaderId, ShaderStage,
+    AddressMode, FilterMode, ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind,
+    ResourceDescriptionError, SampleCount, SamplerDescription, SamplerReduction, ShaderStage,
 };
 pub use runtime::BackendRuntimeError;
 pub use submission::{BackendInstanceId, BackendSubmissionToken, FrontendSubmissionId};
@@ -73,11 +60,7 @@ pub use synchronization::{
     ReservedTimelinePoint, SyncpointComparisonError, TimelineAdvanceError, TimelineIncrementError,
     TimelineInstanceId, TimelineOwnerId, TimelinePointComparisonError, TimelineReservationError,
 };
-pub use view::{
-    BlockLinearLayout, BufferView, BufferViewError, ComponentSwizzle, ImageMemoryKind,
-    ImageMemoryLayout, ImageSubresourceBinding, ImageSubresourceRange, ImageView, ImageViewError,
-    Swizzle,
-};
+pub use view::{ComponentSwizzle, ImageMemoryLayout, Swizzle};
 
 pub mod cache_counters;
 pub mod frame_metrics;

@@ -74,26 +74,17 @@ impl MaxwellThreeDTessellationMode {
 pub fn patch_state(
     state: &super::MaxwellThreeDState,
 ) -> Result<Option<nixe_gpu::TessellationState>, super::MaxwellLoweringError> {
-    use super::{
-        MaxwellLoweringError as Error, MaxwellShaderStage as Stage, MaxwellThreeDTessellationLod,
-    };
+    use super::{MaxwellLoweringError as Error, MaxwellShaderStage as Stage};
     use nixe_gpu::{TessellationControl, TessellationState};
-    let bindings = state.shader_bindings();
     let enabled = |stage| {
-        (0..super::MAXWELL_PIPELINE_SHADER_COUNT)
-            .map(|i| bindings.pipeline(i))
-            .any(|p| p.enabled().value() == Some(&true) && p.stage().value() == Some(&stage))
+        (0..super::MAXWELL_PIPELINE_SHADER_COUNT).any(|i| state.program_stage(i) == Some(stage))
     };
     let size = u8::try_from(state.register_words()[0x0dcc / 4])
         .map_err(|_| Error::IncompleteDraw("SET_PATCH"))?;
     if size == 0 {
         return Err(Error::InvalidPatchSize(size));
     }
-    let register = bindings.tessellation_mode();
-    let value = register
-        .value()
-        .copied()
-        .ok_or(Error::IncompleteDraw("SET_TESSELLATION_PARAMETERS"))?;
+    let value = super::MaxwellThreeDTessellationMode::new(state.register_words()[0x0320 / 4]);
     let mode = value
         .lower()
         .map_err(|reason| Error::TessellationMode { value, reason })?;
@@ -113,12 +104,7 @@ pub fn patch_state(
     } else {
         // The architectural register bank supplies all six levels from reset.
         // Keep their exact bits, including zeros, infinities and NaN payloads.
-        let levels: [u32; 6] = std::array::from_fn(|i| {
-            *bindings
-                .tessellation_lod(MaxwellThreeDTessellationLod::from_index(i as u8))
-                .value()
-                .expect("tessellation levels retain raw register bits")
-        });
+        let levels = &state.register_words()[0x0324 / 4..0x0324 / 4 + 6];
         TessellationControl::DefaultLevels {
             outer: levels[..4].try_into().unwrap(),
             inner: levels[4..].try_into().unwrap(),

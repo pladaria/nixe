@@ -6,6 +6,8 @@ pub(crate) mod draw_bindings;
 pub use buffer::BufferRange;
 mod buffer_download;
 pub(crate) mod cache_owners;
+mod channel_banks;
+use channel_banks::ChannelBanks;
 mod command_pages;
 use command_pages::CommandCopyRequests;
 mod multi_range;
@@ -346,7 +348,10 @@ pub struct ResidencyStatistics {
 /// handle registry, virtual resource dispatch or guest-ISA branch in its hot path.
 mod bindings;
 mod texels;
-pub(crate) use bindings::{StorageBuffer, StorageBufferBinding, StorageBufferKey};
+pub(crate) use bindings::{
+    MAX_UNSIZED_STORAGE_BYTES, StorageBuffer, StorageBufferBinding, StorageBufferKey,
+    aligned_storage_pointer, storage_binding_size,
+};
 pub(crate) mod texture_bindings;
 pub struct VulkanResidency {
     pub(crate) caches: Arc<CacheOwners>,

@@ -456,26 +456,6 @@ impl Residency<'_> {
         }
         Ok(())
     }
-    pub(crate) fn update_compute_buffers(
-        &mut self,
-        resources: &StageResources,
-        space: &nixe_gpu_maxwell::MaxwellGpuMemory,
-    ) -> Result<(), VulkanError> {
-        self.invalidate_device_mappings()?;
-        loop {
-            self.runtime.buffer_bindings.channel.has_deleted_buffers = false;
-            for uniform in &resources.uniforms {
-                self.update_uniform(None, uniform.slot)?;
-            }
-            for storage in &resources.storage {
-                self.update_storage_buffer(5, storage.slot, space)?;
-            }
-            self.update_texel_buffers(5, resources)?;
-            if !self.runtime.buffer_bindings.channel.has_deleted_buffers {
-                return Ok(());
-            }
-        }
-    }
     pub(crate) fn dispatch_guest(
         &mut self,
         pipeline: &NativePipeline,

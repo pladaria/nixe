@@ -474,35 +474,24 @@ impl NativeExecution<'_> {
         self.flush_ampere_work()?;
         let retained = self.residency.runtime.constructing.len();
         let result = (|| {
-            loop {
-                self.resolve_ampere_targets(r, state, memory)?;
-                let (images, size) = self.retain_bound_targets();
-                let mut rect = clear_rect(r, size)?;
-                if self.residency.is_rescaling() {
-                    rect = self.residency.scale_rect(rect);
-                }
-                let mut discard_aspects = aspects;
-                if stencil_mask != 0xff {
-                    discard_aspects &= !vk::ImageAspectFlags::STENCIL;
-                }
-                self.prepare_target_writes(
-                    images,
-                    rect,
-                    (color_mask == 15).then_some(color_slot),
-                    discard_aspects,
-                )?;
-                if self
-                    .residency
-                    .texture_cache
-                    .bindings
-                    .channel
-                    .invalidated_targets
-                    == 0
-                {
-                    break;
-                }
-                self.residency.runtime.constructing.truncate(retained);
-            }
+            self.prepare_bound_target_writes(
+                |execution| execution.resolve_ampere_targets(r, state, memory),
+                |execution, size| {
+                    let mut rect = clear_rect(r, size)?;
+                    if execution.residency.is_rescaling() {
+                        rect = execution.residency.scale_rect(rect);
+                    }
+                    let mut discard_aspects = aspects;
+                    if stencil_mask != 0xff {
+                        discard_aspects &= !vk::ImageAspectFlags::STENCIL;
+                    }
+                    Ok((
+                        rect,
+                        (color_mask == 15).then_some(color_slot),
+                        discard_aspects,
+                    ))
+                },
+            )?;
             let targets = self.residency.current_framebuffer()?;
             aspects &= targets.depth_stencil_aspects();
             let masked_stencil =
@@ -524,24 +513,7 @@ impl NativeExecution<'_> {
             if color_mask != 0 && targets.has_color(color_slot) {
                 let format = r.get(0x810 + color_slot as u32 * 64);
                 let values = std::array::from_fn(|i| f32::from_bits(r.get(0xd80 + i as u32 * 4)));
-                let integer = match format {
-                    0xc2 | 0xc5 | 0xcd | 0xe4 => Some((32, false)),
-                    0xc1 | 0xc4 | 0xcc | 0xe3 => Some((32, true)),
-                    0xc9 | 0xdd | 0xf1 => Some((16, false)),
-                    0xc8 | 0xdc | 0xf0 => Some((16, true)),
-                    0xd9 | 0xed | 0xf6 => Some((8, false)),
-                    0xd8 | 0xec | 0xf5 => Some((8, true)),
-                    _ => None,
-                };
-                let color = match integer {
-                    Some((bits, false)) => vk::ClearColorValue {
-                        uint32: values.map(|v| ((bits << 1) as f32 * v) as u32),
-                    },
-                    Some((bits, true)) => vk::ClearColorValue {
-                        int32: values.map(|v| (((bits - 1) << 1) as f32 * (v - 0.5)) as i32),
-                    },
-                    None => vk::ClearColorValue { float32: values },
-                };
+                let color = super::targets::clear_color_value(format, values);
                 clears.push(
                     vk::ClearAttachment::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)

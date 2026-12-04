@@ -6,8 +6,6 @@ use std::fmt::{Display, Formatter};
 
 #[derive(Clone, Debug)]
 pub enum MaxwellLoweringError {
-    RendererUnavailable,
-    ImageBacking(String),
     UnsupportedClearStencilMaskSemantics,
     InvalidPatchSize(u8),
     TessellationMode {
@@ -25,11 +23,6 @@ pub enum MaxwellLoweringError {
 impl Display for MaxwellLoweringError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::RendererUnavailable => formatter.write_str("GPU renderer is not configured"),
-            Self::ImageBacking(reason) => write!(
-                formatter,
-                "Maxwell image backing cannot be lowered: {reason}"
-            ),
             Self::UnsupportedClearStencilMaskSemantics => formatter.write_str(
                 "MAXWELL_B partial stencil write mask on clear is not supported by the renderer",
             ),

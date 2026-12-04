@@ -4,8 +4,8 @@ use nixe_gpu::native::{
 };
 use nixe_gpu::physical::{ByteRect, ImageFootprint, ImageStorage};
 use nixe_gpu::{
-    BlockLinearLayout, ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind,
-    ImageMemoryLayout, SampleCount, Swizzle,
+    ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind, ImageMemoryLayout,
+    SampleCount, Swizzle,
 };
 use nixe_memory::{
     AllocationRange, Machine, MemoryError, WriteSource, device_memory::DeviceMemory,
@@ -159,8 +159,8 @@ fn nvn_image_reselects_after_mapping_a_hole() -> Result<(), VulkanError> {
         )
     };
     let _first = map(0)?;
-    let layout = ImageMemoryLayout::PitchLinear {
-        row_pitch: 512,
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::Pitch { row_pitch: 512 },
         layer_stride: 2 * page,
     };
     let mut image = info(base, ImageFormat::Rgba8Unorm, 128, 16, layout);
@@ -227,12 +227,14 @@ fn nvn_remap_patches_a_dense_image_without_replacing_its_view() -> Result<(), Vu
     };
     let _first = map(0, 0x51)?;
     let _third = map(2, 0xa2)?;
-    let layout = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-        row_alignment_log2: 0,
-        block_height_log2: 0,
-        block_depth_log2: 0,
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::BlockLinearAmpere {
+            row_alignment_log2: 0,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        },
         layer_stride: 16 << 20,
-    });
+    };
     let mut image = info(base, ImageFormat::R8Unorm, 4096, 4096, layout);
     image.size = 16 << 20;
     image.layer_stride = image.size;
@@ -323,12 +325,14 @@ fn encoded_copy_patches_a_partial_gpu_owned_bc6h_image() -> Result<(), VulkanErr
     let validation = device.validation_monitor();
     let machine = Machine::new(16 << 20)?;
     let memory = DeviceMemory::new(machine.clone(), 32);
-    let layout = ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-        row_alignment_log2: 0,
-        block_height_log2: 0,
-        block_depth_log2: 0,
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::BlockLinear {
+            row_alignment_log2: 0,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        },
         layer_stride: 4096,
-    });
+    };
     let [old, update, target] = [0x10000, 0x11000, 0x12000];
     let account = machine.account(4096 * 3)?;
     let mut mappings = Vec::new();
@@ -430,8 +434,8 @@ fn image_budget_reclaims_unused_original_storage() -> Result<(), VulkanError> {
             ImageFormat::R32Uint,
             16,
             16,
-            ImageMemoryLayout::PitchLinear {
-                row_pitch: 128,
+            ImageMemoryLayout {
+                storage: ImageStorage::Pitch { row_pitch: 128 },
                 layer_stride: 4096,
             },
         ),
@@ -479,8 +483,8 @@ fn explicit_render_targets_publish_each_gpu_version_on_demand() -> Result<(), Vu
             ImageFormat::R32Uint,
             1,
             1,
-            ImageMemoryLayout::PitchLinear {
-                row_pitch: 128,
+            ImageMemoryLayout {
+                storage: ImageStorage::Pitch { row_pitch: 128 },
                 layer_stride: 4096,
             },
         ),
@@ -529,15 +533,23 @@ fn nvn_fence_stages_repeated_reads_without_publishing_stale_texels() -> Result<(
         BufferDownloadPolicy::OnRead,
     )?;
     let mut r = cache.access();
-    let block_layout = BlockLinearLayout {
-        row_alignment_log2: 0,
-        block_height_log2: 0,
-        block_depth_log2: 0,
-        layer_stride: 4096,
-    };
     for (index, layout) in [
-        ImageMemoryLayout::BlockLinear(block_layout),
-        ImageMemoryLayout::BlockLinearAmpere(block_layout),
+        ImageMemoryLayout {
+            storage: ImageStorage::BlockLinear {
+                row_alignment_log2: 0,
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+            layer_stride: 4096,
+        },
+        ImageMemoryLayout {
+            storage: ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 0,
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+            layer_stride: 4096,
+        },
     ]
     .into_iter()
     .enumerate()
@@ -634,12 +646,14 @@ fn canonical_array_migration_preserves_views_and_layer_contents() -> Result<(), 
         BufferDownloadPolicy::OnRead,
     )?;
     let mut r = cache.access();
-    let layout = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-        row_alignment_log2: 0,
-        block_height_log2: 0,
-        block_depth_log2: 0,
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::BlockLinearAmpere {
+            row_alignment_log2: 0,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        },
         layer_stride: 4096,
-    });
+    };
     let first = info(address, ImageFormat::R32Uint, 16, 16, layout);
     let second = info(address + 4096, ImageFormat::R32Uint, 16, 16, layout);
     let first_layer = r.insert_guest_image(&first, &SPACE)?;
@@ -767,12 +781,14 @@ fn storage_write_restores_the_guest_grid_for_aliased_targets() -> Result<(), Vul
     let mut cache = VulkanResidency::new(memory, device, 64 << 20, BufferDownloadPolicy::OnRead)?;
     let mut r = cache.access();
     r.change_resolution(crate::ResolutionScaling::new(2, 0))?;
-    let layout = ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-        row_alignment_log2: 0,
-        block_height_log2: 0,
-        block_depth_log2: 0,
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::BlockLinear {
+            row_alignment_log2: 0,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        },
         layer_stride: bytes,
-    });
+    };
     let mut target = info(address, ImageFormat::R32Uint, 16, 320, layout);
     target.layer_stride = bytes;
     target.maybe_unaligned_layer_stride = bytes;
@@ -821,8 +837,8 @@ fn nvn_buffer_upload_uses_independent_row_and_layer_strides() -> Result<(), Vulk
         ImageFormat::R32Uint,
         2,
         2,
-        ImageMemoryLayout::PitchLinear {
-            row_pitch: 128,
+        ImageMemoryLayout {
+            storage: ImageStorage::Pitch { row_pitch: 128 },
             layer_stride: 4096,
         },
     );
@@ -956,20 +972,22 @@ fn check_alias(format: ImageFormat, packing: ImagePacking) -> Result<(), VulkanE
         BufferDownloadPolicy::OnRead,
     )?;
     let mut r = cache.access();
-    let tiled = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-        row_alignment_log2: 0,
-        block_height_log2: 0,
-        block_depth_log2: 0,
+    let tiled = ImageMemoryLayout {
+        storage: ImageStorage::BlockLinearAmpere {
+            row_alignment_log2: 0,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        },
         layer_stride: 4096,
-    });
+    };
     let target = r.insert_guest_image(&info(dst, ImageFormat::R8Unorm, 64, 6, tiled), &SPACE)?;
     let mut alias_info = info(
         alias,
         format,
         64,
         8,
-        ImageMemoryLayout::PitchLinear {
-            row_pitch: 256,
+        ImageMemoryLayout {
+            storage: ImageStorage::Pitch { row_pitch: 256 },
             layer_stride: 4096,
         },
     );
@@ -1217,8 +1235,8 @@ fn inline_upload_preserves_gpu_texels_and_supersedes_an_earlier_fence() -> Resul
         BufferDownloadPolicy::OnRead,
     )?;
     let mut r = cache.access();
-    let layout = ImageMemoryLayout::PitchLinear {
-        row_pitch: 256,
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::Pitch { row_pitch: 256 },
         layer_stride: 4096,
     };
     let image = r.insert_guest_image(
@@ -1312,13 +1330,13 @@ fn sparse_eviction_publishes_only_written_resident_tiles() -> Result<(), VulkanE
         ));
         memory.write_contiguous(address, WriteSource::Bytes(&vec![value; page as usize]))?;
     }
-    let layout = |layer_stride| {
-        ImageMemoryLayout::BlockLinear(BlockLinearLayout {
+    let layout = |layer_stride| ImageMemoryLayout {
+        storage: ImageStorage::BlockLinear {
             row_alignment_log2: 0,
             block_height_log2: 0,
             block_depth_log2: 0,
-            layer_stride,
-        })
+        },
+        layer_stride: layer_stride,
     };
     let format = ImageFormat::Bc6hRgbUfloat;
     let mut sparse = info(target, format, 8192, 8192, layout(layer_stride));
@@ -1421,12 +1439,14 @@ fn native_color_masks_use_only_mapped_tiles() -> Result<(), VulkanError> {
         Ok(mapping)
     };
     let _first = map(0, 0x51)?;
-    let layout = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-        row_alignment_log2: 0,
-        block_height_log2: 0,
-        block_depth_log2: 0,
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::BlockLinearAmpere {
+            row_alignment_log2: 0,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        },
         layer_stride: size,
-    });
+    };
     let mut image = info(base, ImageFormat::R8Unorm, 8192, 8192, layout);
     image.size = size;
     image.layer_stride = size;
@@ -1523,12 +1543,12 @@ fn astc_mip_budget_preserves_guest_layout_and_converts_only_retained_planes()
         Arc::from([AllocationRange::new(allocation.pin(), 0, 8192)?]),
         true,
     )?;
-    let top = ImageMemoryLayout::PitchLinear {
-        row_pitch: 32,
+    let top = ImageMemoryLayout {
+        storage: ImageStorage::Pitch { row_pitch: 32 },
         layer_stride: 4096,
     };
-    let tail = ImageMemoryLayout::PitchLinear {
-        row_pitch: 16,
+    let tail = ImageMemoryLayout {
+        storage: ImageStorage::Pitch { row_pitch: 16 },
         layer_stride: 4096,
     };
     let mut image = info(address, ImageFormat::Astc8x8Unorm, 16, 16, top);
@@ -1687,8 +1707,8 @@ fn astc_content_reuse_preserves_independent_images() -> Result<(), VulkanError> 
     let machine = Machine::new(1 << 20)?;
     let account = machine.account(3 * 4096)?;
     let memory = DeviceMemory::new(machine, 32);
-    let layout = ImageMemoryLayout::PitchLinear {
-        row_pitch: 16,
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::Pitch { row_pitch: 16 },
         layer_stride: 4096,
     };
     let color = |rgba: [u16; 4]| {
@@ -1818,12 +1838,14 @@ fn remapped_native_compressed_snapshots_retire_with_pending_reads() -> Result<()
         )
     };
     let _first = map(0)?;
-    let layout = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-        row_alignment_log2: 0,
-        block_height_log2: 0,
-        block_depth_log2: 0,
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::BlockLinearAmpere {
+            row_alignment_log2: 0,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        },
         layer_stride: size,
-    });
+    };
     let mut image = info(base, ImageFormat::Bc7RgbaUnorm, 8192, 8192, layout);
     image.sparse = true;
     image.size = size;

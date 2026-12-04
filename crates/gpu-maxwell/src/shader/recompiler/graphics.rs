@@ -1,5 +1,5 @@
 use super::*;
-use crate::{MaxwellThreeDSamplerBindingMode, MaxwellThreeDState};
+use crate::MaxwellThreeDState;
 
 /// Shader selection facts, without capturing unused constant-buffer bindings.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -17,18 +17,12 @@ pub fn graphics_source(
     state: &MaxwellThreeDState,
     pipeline_index: usize,
 ) -> Result<GraphicsSource> {
-    let bindings = state.shader_bindings();
     if pipeline_index >= crate::MAXWELL_PIPELINE_SHADER_COUNT {
         return Err(invalid("Graphics pipeline slot is out of range"));
     }
-    let pipeline = bindings.pipeline(pipeline_index);
-    if pipeline.enabled().value() != Some(&true) {
-        return Err(invalid("Graphics pipeline slot is disabled"));
-    }
-    let stage = match pipeline
-        .stage()
-        .value()
-        .ok_or_else(|| invalid("Graphics stage selector is missing"))?
+    let stage = match state
+        .program_stage(pipeline_index)
+        .ok_or_else(|| invalid("Graphics pipeline slot disabled or invalid"))?
     {
         MaxwellShaderStage::VertexCullBeforeFetch => Stage::VertexA,
         MaxwellShaderStage::Vertex => Stage::VertexB,
@@ -40,33 +34,25 @@ pub fn graphics_source(
             return Err(invalid("Compute cannot occupy a graphics pipeline slot"));
         }
     };
-    let base = bindings
-        .program_region()
-        .address()
-        .ok_or_else(|| invalid("Graphics program region is missing"))?
-        .get();
-    let offset = *pipeline
-        .program_offset()
-        .value()
-        .ok_or_else(|| invalid("Graphics program offset is missing"))?;
+    let r = state.register_words();
+    let base = state
+        .register_address(0x1608)
+        .ok_or_else(|| invalid("Graphics program region is missing"))?;
+    let offset = r[0x2004 / 4 + pipeline_index * 16];
     let address = base
         .checked_add(u64::from(offset))
         .ok_or_else(|| invalid("Graphics program address overflows"))?;
-    let texture_cbuf = bindings
-        .bindless_texture_constant_buffer_slot()
-        .value()
-        .copied()
-        .unwrap_or(0);
+    let raw = r[0x2608 / 4];
+    let texture_cbuf = if raw <= 31 { raw } else { 0 };
     Ok(GraphicsSource {
         stage,
         address,
-        group: pipeline.effective_group(),
+        group: state.program_group(pipeline_index),
         start_address: offset & 31,
-        texture_cbuf: u32::from(texture_cbuf),
+        texture_cbuf,
         viewport_transform: viewport_transform(state),
         geometry_passthrough_mask: (stage == Stage::Geometry)
-            .then(|| bindings.geometry_passthrough_mask())
-            .flatten(),
+            .then(|| r[0x1240 / 4..0x1240 / 4 + 8].try_into().unwrap()),
     })
 }
 
@@ -75,19 +61,14 @@ pub fn graphics_request(
     pipeline_index: usize,
 ) -> Result<CaptureRequest> {
     let source = graphics_source(state, pipeline_index)?;
-    let bindings = state.shader_bindings();
     let mut capture_bindings = CaptureBindings {
         texture_pool: texture_pool(state),
         viewport_transform: source.viewport_transform,
         geometry_passthrough_mask: source.geometry_passthrough_mask,
         ..Default::default()
     };
-    if let Some(group) = source.group {
-        let group = bindings
-            .groups()
-            .get(group as usize)
-            .ok_or_else(|| invalid("Graphics constant buffer group is out of range"))?;
-        for index in 0..group.constant_buffers().len() {
+    if source.group.is_some() {
+        for index in 0..crate::MAXWELL_CONSTANT_BUFFER_SLOT_COUNT {
             capture_bindings.constant_buffers[index] = constant_buffer(state, source.group, index);
         }
     }
@@ -106,16 +87,13 @@ pub fn graphics_request(
 }
 
 fn texture_pool(state: &MaxwellThreeDState) -> Option<TexturePool> {
-    let bindings = state.shader_bindings();
-    let pool = bindings.texture_headers();
-    pool.address()
-        .zip(pool.maximum_index().value().copied())
-        .zip(bindings.sampler_binding().value())
-        .map(|((address, maximum_index), mode)| TexturePool {
-            address: address.get(),
-            maximum_index,
-            via_header_index: *mode == MaxwellThreeDSamplerBindingMode::ViaTextureHeader,
-        })
+    let (address, maximum_index) = state.descriptor_pool(0x1574, 0x3fffff)?;
+    let mode = state.register_words()[0x1234 / 4];
+    (mode <= 1).then_some(TexturePool {
+        address,
+        maximum_index,
+        via_header_index: mode == 1,
+    })
 }
 fn viewport_transform(state: &MaxwellThreeDState) -> Option<u32> {
     let raw = state.register_words()[0x192c / 4];
@@ -127,13 +105,9 @@ fn constant_buffer(
     group: Option<u8>,
     index: usize,
 ) -> Option<BufferBinding> {
-    let binding = group
-        .and_then(|group| state.shader_bindings().groups().get(group as usize))
-        .and_then(|group| group.constant_buffers().get(index))
-        .copied()
-        .flatten()?;
+    let binding = state.constant_buffer(group?, index)?;
     Some(BufferBinding {
-        address: binding.address().get(),
+        address: binding.address(),
         size: u64::from(binding.size()),
     })
 }

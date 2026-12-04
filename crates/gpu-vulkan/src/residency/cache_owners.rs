@@ -510,7 +510,11 @@ pub(crate) struct TextureCache {
     // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache_base.h
     pub(crate) samplers: crate::cache::SamplerCache,
     pub(super) retired: retirement::TextureRetirement,
-    pub(crate) bindings: texture_bindings::TextureBindings,
+    // Cache-owned channel banks are visible to CPU-side image retirement under
+    // this same texture-cache mutex. Invalidation is global, not per channel.
+    pub(crate) bindings: ChannelBanks<texture_bindings::TextureChannel>,
+    pub(crate) has_deleted_images: bool,
+    pub(crate) image_invalidation_serial: u64,
     pub(super) framebuffers: HashMap<texture_bindings::FramebufferKey, SlotId>,
     pub(crate) slot_framebuffers: SlotVector<Arc<execution::PreparedTargets>>,
     pub(crate) binding_revision: u64,
@@ -564,6 +568,8 @@ impl TextureCache {
             sparse_native_remap_retirements: 0,
             sparse_native_remap_retired_bytes: 0,
             bindings: Default::default(),
+            has_deleted_images: false,
+            image_invalidation_serial: 0,
             framebuffers: Default::default(),
             slot_framebuffers: Default::default(),
             binding_revision: 1,

@@ -122,11 +122,7 @@ impl crate::native::pipeline_cache::ComputePipeline {
             .realize_deferred_clear()?;
         let mut memo = self.textures.borrow_mut();
         loop {
-            execution
-                .residency
-                .texture_cache
-                .bindings
-                .has_deleted_images = false;
+            execution.residency.texture_cache.has_deleted_images = false;
             self.configure_resources(execution, launch, space, groups, &mut memo)?;
             let before = super::sampled::SampledTextures::identity(execution, space, true);
             let force = memo.bindings.begin(before);
@@ -146,15 +142,16 @@ impl crate::native::pipeline_cache::ComputePipeline {
             };
             let after = super::sampled::SampledTextures::identity(execution, space, true);
             memo.bindings.finish(before, after, reused && !force);
-            execution
-                .residency
-                .update_compute_buffers(&self.resources.stages[5], space)?;
-            if execution
-                .residency
-                .texture_cache
-                .bindings
-                .has_deleted_images
-            {
+            execution.residency.invalidate_device_mappings()?;
+            execution.prepare_stable_buffers(|execution| {
+                execution.update_maxwell_stage_buffers::<true>(
+                    5,
+                    None,
+                    &self.resources.stages[5],
+                    space,
+                )
+            })?;
+            if execution.residency.texture_cache.has_deleted_images {
                 continue;
             }
             let push = memo

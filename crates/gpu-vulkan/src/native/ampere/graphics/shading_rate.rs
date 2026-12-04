@@ -4,8 +4,8 @@
 //! https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa/+/055cee26b2db2ab0cead9c3b6d8b1fc4a3e267c2/src/nouveau/vulkan/nvk_shader.c
 use super::*;
 use nixe_gpu::{
-    BlockLinearLayout, ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind,
-    ImageMemoryLayout, SampleCount, Swizzle,
+    ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind, ImageMemoryLayout,
+    ImageStorage, SampleCount, Swizzle,
     native::{ImageInfo, ImagePacking},
 };
 
@@ -66,12 +66,14 @@ impl Surface {
             SampleCount::One,
         )
         .map_err(compilation)?;
-        let layout = ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-            row_alignment_log2: 0,
-            block_height_log2: block_height as u8,
-            block_depth_log2: 0,
-            layer_stride,
-        });
+        let layout = ImageMemoryLayout {
+            storage: ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 0,
+                block_height_log2: block_height as u8,
+                block_depth_log2: 0,
+            },
+            layer_stride: layer_stride,
+        };
         Ok(ImageInfo {
             address: (u64::from(high) << 32) | u64::from(low),
             description,
@@ -196,11 +198,7 @@ impl Cache {
             return Ok(None);
         };
         let mapping = memory.identity();
-        let invalidation = native
-            .residency
-            .texture_cache
-            .bindings
-            .image_invalidation_serial;
+        let invalidation = native.residency.texture_cache.image_invalidation_serial;
         let view = match self.resolved {
             Some((prior, identity, serial, view))
                 if prior == surface && identity == mapping && serial == invalidation =>
@@ -227,11 +225,7 @@ impl Cache {
                     let image = native.residency.insert_guest_image(&info, memory)?;
                     native.residency.image_view(image, view)?
                 };
-                let invalidation = native
-                    .residency
-                    .texture_cache
-                    .bindings
-                    .image_invalidation_serial;
+                let invalidation = native.residency.texture_cache.image_invalidation_serial;
                 self.resolved = Some((surface, mapping, invalidation, view));
                 view
             }

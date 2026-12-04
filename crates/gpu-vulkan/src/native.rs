@@ -20,6 +20,7 @@ pub use maxwell::{MaxwellVulkanRasterizer, NativeFrontendStatistics};
 mod ampere;
 pub(crate) mod image_planes;
 pub(crate) mod images;
+mod nvidia_state;
 mod state;
 mod targets;
 mod texels;
@@ -236,6 +237,33 @@ impl NativeGpuExecution {
 }
 
 impl NativeExecution<'_> {
+    /// Resolve all live buffer bindings against the same cache generation.
+    /// A merge/retirement during the pass can invalidate a binding already
+    /// visited; only then repeat. All engine-specific input decoding remains
+    /// in the caller, and no intermediate resource list is constructed.
+    fn prepare_stable_buffers(
+        &mut self,
+        mut prepare: impl FnMut(&mut Self) -> Result<(), VulkanError>,
+    ) -> Result<(), VulkanError> {
+        loop {
+            self.residency
+                .runtime
+                .buffer_bindings
+                .channel
+                .has_deleted_buffers = false;
+            prepare(self)?;
+            if !self
+                .residency
+                .runtime
+                .buffer_bindings
+                .channel
+                .has_deleted_buffers
+            {
+                return Ok(());
+            }
+        }
+    }
+
     fn service_host(&mut self) -> Result<(), BackendRuntimeError> {
         if self.state.host.is_none() {
             self.residency.maintain_budget(false).map_err(runtime)?;
@@ -298,6 +326,20 @@ impl NativeExecution<'_> {
             transform,
             ..
         } = conversion;
+        let description = destination.description;
+        if description.samples() != nixe_gpu::SampleCount::One
+            || description.dimension() != nixe_gpu::ImageDimension::Two
+            || description.mip_levels() != 1
+            || description.array_layers() != 1
+            || !matches!(
+                description.format(),
+                nixe_gpu::ImageFormat::Rgba8Unorm | nixe_gpu::ImageFormat::Bgra8Unorm
+            )
+        {
+            return Err(VulkanError::InvalidResource(
+                "unsupported video conversion image representation",
+            ));
+        }
         self.prepare_nv12_pipeline(images::format(destination.description.format()))?;
         let extent = crate::residency::Nv12Inputs::dimensions(source)?;
         if self
@@ -320,7 +362,18 @@ impl NativeExecution<'_> {
             .as_mut()
             .unwrap()
             .upload(&mut self.residency, source)?;
-        let output = self.allocate_guest_image(destination)?;
+        let (geometry, planes) = image_planes::planes(
+            description,
+            destination.layout,
+            &[(0, destination.layout)],
+            0,
+            [1, 1],
+            ImagePacking::Native,
+            destination.mapping.clone(),
+        )?;
+        let output =
+            self.residency
+                .image_for(geometry, images::description(description), planes, None)?;
         let pipeline =
             (self.state.video_pipelines[&images::format(destination.description.format())]).clone();
         let conversion = self.residency.prepare_nv12(
@@ -443,7 +496,7 @@ impl NativeGpuExecution {
             .lock()
             .unwrap()
             .bindings
-            .create_channel(channel);
+            .insert_channel(channel, Default::default());
         self.residency.runtime.buffer_bindings.create_channel(
             channel,
             vertex_slots,
@@ -1159,3 +1212,120 @@ impl NativeGpuExecution {
 }
 
 mod textures;
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::*;
+    use nixe_gpu::{
+        ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind, ImageMemoryLayout,
+        ImageStorage, SampleCount,
+    };
+    use nixe_memory::{AllocationRange, Machine, PhysicalMapping, device_memory::DeviceMemory};
+
+    mod support {
+        use crate as nixe_gpu_vulkan;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/device.rs"
+        ));
+    }
+
+    #[test]
+    fn vic_conversion_uses_canonical_physical_planes() -> Result<(), Box<dyn std::error::Error>> {
+        let Some(device) = support::device_for_test(ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let validation = device.validation_monitor();
+        let machine = Machine::new(16 << 20)?;
+        let allocation = machine.account(4 << 20)?.allocate(8192)?;
+        let memory = DeviceMemory::new(machine, 32);
+        let address = 0x10000;
+        let ranges = [AllocationRange::new(allocation.pin(), 0, 8192)?];
+        let mapping = PhysicalMapping::new(&ranges)?;
+        let _pin = memory.map(address, Arc::from(ranges), true)?;
+        let mut gpu = NativeGpuExecution::new(
+            memory.clone(),
+            device,
+            CacheConfiguration::default(),
+            64 << 20,
+            BufferDownloadPolicy::OnRead,
+        )?;
+        for (index, (format, layout, expected)) in [
+            (
+                ImageFormat::Rgba8Unorm,
+                ImageMemoryLayout {
+                    storage: ImageStorage::Pitch { row_pitch: 32 },
+                    layer_stride: 4096,
+                },
+                [64, 128, 192, 255],
+            ),
+            (
+                ImageFormat::Bgra8Unorm,
+                ImageMemoryLayout {
+                    storage: ImageStorage::BlockLinear {
+                        row_alignment_log2: 0,
+                        block_height_log2: 0,
+                        block_depth_log2: 0,
+                    },
+                    layer_stride: 4096,
+                },
+                [192, 128, 64, 255],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = index as u64 * 4096;
+            let description = ImageDescription::new(
+                ImageDimension::Two,
+                ImageExtent::new(4, 4, 1)?,
+                format,
+                ImageKind::Color,
+                1,
+                1,
+                SampleCount::One,
+            )?;
+            let work = NativeNv12Conversion {
+                frontend: FrontendSubmissionId::new(index as u64 + 1),
+                destination: Box::new(nixe_gpu::ConversionImage {
+                    description,
+                    layout,
+                    mapping: mapping.slice(offset, 4096)?,
+                }),
+                source: nixe_gpu::Nv12Planes {
+                    bytes: [
+                        Arc::from([64u8; 16]),
+                        Arc::from([128u8, 192, 128, 192, 128, 192, 128, 192]),
+                    ],
+                    widths: [4, 2],
+                },
+                transform: nixe_gpu::Nv12ColorTransform {
+                    coefficients: [[0; 4]; 3],
+                    shift: 0,
+                    enabled: false,
+                    clamp: [0, 1023],
+                    alpha: 255,
+                    source_origin: [0, 0],
+                },
+            };
+            gpu.execution().record_conversion(&work)?;
+            gpu.residency
+                .access()
+                .flush_read_span(address + offset, 4096)?;
+            let mut pixels = [0; 4096];
+            memory
+                .reader()
+                .read_block_unsafe(address + offset, &mut pixels)?;
+            let domain = crate::image_layout::plane_layout(layout, [0, 0], [4, 4], 4, 4, (0, 4))?;
+            for y in 0..4 {
+                for x in 0..4 {
+                    let at = domain.offset(x * 4, y) as usize;
+                    assert_eq!(pixels[at..at + 4], expected);
+                }
+            }
+        }
+        drop(gpu);
+        validation.check()?;
+        Ok(())
+    }
+}

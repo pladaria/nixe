@@ -86,3 +86,32 @@ impl NativeGpuExecution {
         Ok(())
     }
 }
+
+impl NativeExecution<'_> {
+    pub(super) fn bind_ampere_uniform(
+        &mut self,
+        memory: &mut impl RenderMemory,
+        group: Option<u8>,
+        slot: usize,
+        binding: Option<(u64, u32)>,
+        required: u64,
+    ) -> Result<(), VulkanError> {
+        // Native bank size is an upper limit; code-adjacent constant tables
+        // can end at the mapping boundary.
+        // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/buffer_cache/buffer_cache.h#L2605-L2620
+        let source = binding
+            .map(|(address, _)| {
+                let size = memory
+                    .buffer_layout_size(address, required)
+                    .map_err(compilation)?;
+                self.ampere_address(memory, address, size)
+                    .map(|address| nixe_gpu::native::GuestBufferRange { address, size })
+            })
+            .transpose()?;
+        self.residency
+            .runtime
+            .buffer_bindings
+            .bind_uniform(group, slot, source);
+        Ok(())
+    }
+}

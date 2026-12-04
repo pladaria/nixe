@@ -8,7 +8,6 @@ use crate::{
     MaxwellThreeDResourceError, MaxwellThreeDSynchronizationError,
 };
 pub use lowerer::MaxwellFrontend;
-use nixe_gpu::native::NativeNv12Conversion;
 use nixe_gpu::{
     CacheMaintenanceOperation, FrontendSubmissionId, GuestSyncpointId, GuestTimelinePoint,
     ReservedTimelinePoint,
@@ -467,12 +466,10 @@ fn physical_subrange(
 ) -> Result<Vec<AllocationRange>, Arc<MemoryError>> {
     let mut ranges = Vec::new();
     for (segment, backing_offset, indices) in memory_copy_segments(range, offset, size) {
-        ranges.extend(
-            segment
-                .mapping()
-                .capture(backing_offset, indices.len() as u64)
-                .map_err(Arc::new)?,
-        );
+        segment
+            .mapping()
+            .capture_into(backing_offset, indices.len() as u64, &mut ranges)
+            .map_err(Arc::new)?;
     }
     Ok(ranges)
 }

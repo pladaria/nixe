@@ -90,12 +90,7 @@ impl ImageBindings {
                 keep = false;
             } else if ready == Some(false) {
                 keep = execution.prepare_shader_texture_view(view)? == view;
-                if execution
-                    .residency
-                    .texture_cache
-                    .bindings
-                    .has_deleted_images
-                {
+                if execution.residency.texture_cache.has_deleted_images {
                     self.miss.get_or_insert(TextureMiss::Image);
                     return Ok(None);
                 }

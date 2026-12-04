@@ -2,11 +2,11 @@
 //! Entries and views retire with the actual native image, including sparse maps.
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L1214-L1273
 use super::*;
+use nixe_gpu::ImageDimension;
 use nixe_gpu::native::ImageAddressSpace;
 use nixe_gpu::native::ImageInfo;
 use nixe_gpu::native::MemoryCopySurface;
 use nixe_gpu::physical::{ImageFootprint, ImageStorage};
-use nixe_gpu::{ImageDimension, ImageMemoryLayout};
 const PAGE_BITS: u32 = 20;
 pub struct ImageRegistration {
     pub(super) info: ImageInfo,
@@ -42,7 +42,16 @@ impl CachedImage {
     pub(super) fn can_rescale(&self, depth: bool) -> bool {
         let info = &self.info;
         !info.storage
-            && matches!(info.layout, ImageMemoryLayout::BlockLinear(block) | ImageMemoryLayout::BlockLinearAmpere(block) if block.block_depth_log2 == 0)
+            && matches!(
+                info.layout.storage,
+                ImageStorage::BlockLinear {
+                    block_depth_log2: 0,
+                    ..
+                } | ImageStorage::BlockLinearAmpere {
+                    block_depth_log2: 0,
+                    ..
+                }
+            )
             && info.description.dimension() == ImageDimension::Two
             && info.description.mip_levels() == 1
             && (info.description.extent().height > 288 || depth)
@@ -53,17 +62,27 @@ impl CachedImage {
             let [bw, bh] = info.description.format().block_extent();
             let bytes = u64::from(info.description.format().plane_bytes_per_block(0).unwrap());
             for (level, &(mip_offset, layout)) in info.mip_layouts.iter().enumerate() {
-                let (ImageMemoryLayout::BlockLinear(block)
-                | ImageMemoryLayout::BlockLinearAmpere(block)) = layout
+                let (ImageStorage::BlockLinear {
+                    block_height_log2,
+                    block_depth_log2,
+                    ..
+                }
+                | ImageStorage::BlockLinearAmpere {
+                    block_height_log2,
+                    block_depth_log2,
+                    ..
+                }) = layout.storage
                 else {
                     unreachable!("volume layout")
                 };
                 let size = info.description.mip_extent(level as u8).unwrap();
-                let gob_shift = block.block_height_log2 + 9;
-                let slice_size = (block.gobs_per_row(u64::from(size.width.div_ceil(bw)) * bytes)
-                    * u64::from(size.height.div_ceil(bh)).div_ceil(8 << block.block_height_log2))
+                let gob_shift = block_height_log2 + 9;
+                let slice_size = (layout
+                    .storage
+                    .gobs_per_row(u64::from(size.width.div_ceil(bw)) * bytes)
+                    * u64::from(size.height.div_ceil(bh)).div_ceil(8 << block_height_log2))
                     << gob_shift;
-                let z_mask = (1u64 << block.block_depth_log2) - 1;
+                let z_mask = (1u64 << block_depth_log2) - 1;
                 for slice in 0..u64::from(size.depth) {
                     let offset = mip_offset
                         + ((slice & z_mask) << gob_shift)
@@ -109,30 +128,19 @@ impl CachedImage {
             .position(|(base, _)| *base == offset)?;
         // A matching extent alone is insufficient: the GOB order and mip's
         // block geometry must agree before interpreting its native image.
-        let block = match (info.mip_layouts[level].1, layout.storage) {
-            (
-                ImageMemoryLayout::BlockLinear(block),
+        let storage = info.mip_layouts[level].1.storage;
+        if !storage.same_block_shape(layout.storage)
+            || !matches!(
+                storage,
                 ImageStorage::BlockLinear {
-                    block_height_log2,
-                    block_depth_log2,
+                    block_depth_log2: 0,
                     ..
-                },
+                } | ImageStorage::BlockLinearAmpere {
+                    block_depth_log2: 0,
+                    ..
+                }
             )
-            | (
-                ImageMemoryLayout::BlockLinearAmpere(block),
-                ImageStorage::BlockLinearAmpere {
-                    block_height_log2,
-                    block_depth_log2,
-                    ..
-                },
-            ) if block.block_height_log2 == block_height_log2
-                && block.block_depth_log2 == block_depth_log2 =>
-            {
-                block
-            }
-            _ => return None,
-        };
-        if block.block_depth_log2 != 0 {
+        {
             return None;
         }
         let size = info.description.mip_extent(level as u8)?;
@@ -140,7 +148,7 @@ impl CachedImage {
         let [block_width, block_height] = info.description.format().block_extent();
         // IsSubCopy's BPP-relaxed comparison uses GOB-aligned byte widths and
         // eight-row heights; DMA's image operand has one byte per element.
-        if block
+        if storage
             .gobs_per_row(u64::from(size.width.div_ceil(block_width)) * u64::from(samples[0]) * bpp)
             != layout.gobs_per_row()
             || (u64::from(size.height.div_ceil(block_height)) * u64::from(samples[1])).div_ceil(8)
@@ -161,30 +169,27 @@ impl CachedImage {
         if diff >= existing.size {
             return None;
         }
-        match (existing.layout, other.layout) {
+        match (existing.layout.storage, other.layout.storage) {
             (
-                ImageMemoryLayout::PitchLinear { row_pitch: x, .. },
-                ImageMemoryLayout::PitchLinear { row_pitch: y, .. },
+                ImageStorage::Pitch { row_pitch: x, .. },
+                ImageStorage::Pitch { row_pitch: y, .. },
             ) => {
                 return (diff == 0 && x == y && a.extent() == b.extent()).then_some([0, 0]);
             }
-            (ImageMemoryLayout::BlockLinear(_), ImageMemoryLayout::BlockLinear(_))
-            | (ImageMemoryLayout::BlockLinearAmpere(_), ImageMemoryLayout::BlockLinearAmpere(_)) => {
-            }
+            (ImageStorage::BlockLinear { .. }, ImageStorage::BlockLinear { .. })
+            | (ImageStorage::BlockLinearAmpere { .. }, ImageStorage::BlockLinearAmpere { .. }) => {}
             _ => return None,
         }
         let (level, layer) = if a.dimension() == ImageDimension::Three {
             let &(_, [level, layer]) = self.slices.iter().find(|(offset, _)| *offset == diff)?;
             // Volume slices retain the parent GOB geometry. Array strides do
             // not participate in their addressing; the slice offset above does.
-            match (existing.mip_layouts[level as usize].1, other.layout) {
-                (ImageMemoryLayout::BlockLinear(x), ImageMemoryLayout::BlockLinear(y))
-                | (
-                    ImageMemoryLayout::BlockLinearAmpere(x),
-                    ImageMemoryLayout::BlockLinearAmpere(y),
-                ) if x.block_height_log2 == y.block_height_log2
-                    && x.block_depth_log2 == y.block_depth_log2 => {}
-                _ => return None,
+            if !existing.mip_layouts[level as usize]
+                .1
+                .storage
+                .same_block_shape(other.layout.storage)
+            {
+                return None;
             }
             (level, u64::from(layer))
         } else {
@@ -317,7 +322,7 @@ impl TextureCache {
 impl TextureCache {
     pub(super) fn delete_image(&mut self, id: ImageId) {
         let view_ids = std::mem::take(&mut self.images[id].views);
-        self.bindings.invalidate_image_views(&view_ids);
+        self.invalidate_image_views(&view_ids);
         self.remove_framebuffers(&view_ids);
         self.binding_revision = self
             .binding_revision
@@ -468,7 +473,7 @@ impl TextureCache {
         if !views.is_empty() {
             self.binding_revision += 1;
         }
-        self.bindings.invalidate_image_views(&views);
+        self.invalidate_image_views(&views);
         self.remove_framebuffers(&views);
         for id in discard {
             self.delete_image(id);
@@ -649,7 +654,7 @@ impl Residency<'_> {
         // descriptor without the sparse bit. Use the actual backing to avoid
         // allocating or converting its unmapped ASTC tiles.
         if address_space != crate::native::NVN_IMAGE_SPACE_ID
-            && matches!(info.layout, ImageMemoryLayout::BlockLinearAmpere(_))
+            && matches!(info.layout.storage, ImageStorage::BlockLinearAmpere { .. })
             && info.description.format().block_extent() != [1, 1]
             && info.size >= 64 << 20
         {
@@ -677,7 +682,15 @@ impl Residency<'_> {
             let mapped: u64 = mapping.spans().iter().map(|span| span.bytes).sum();
             info.sparse |= mapped < info.size;
         }
-        let (geometry, planes) = crate::native::image_planes::planes(&info, mapping)?;
+        let (geometry, planes) = crate::native::image_planes::planes(
+            info.description,
+            info.layout,
+            &info.mip_layouts,
+            info.layer_stride,
+            info.sample_grid,
+            info.packing,
+            mapping,
+        )?;
         let description = crate::native::images::description(info.description);
         let cpu_address = if let Some(cpu) = first_cpu {
             cpu

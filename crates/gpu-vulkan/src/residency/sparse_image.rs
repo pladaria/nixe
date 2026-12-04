@@ -66,7 +66,13 @@ pub(super) fn sparse_color_candidate(info: &nixe_gpu::native::ImageInfo) -> bool
         && info.description.samples() == nixe_gpu::SampleCount::One
         && !info.description.format().is_depth_stencil()
         && info.description.format().block_extent() == [1, 1]
-        && matches!(info.layout,nixe_gpu::ImageMemoryLayout::BlockLinearAmpere(block) if block.block_depth_log2==0)
+        && matches!(
+            info.layout.storage,
+            nixe_gpu::ImageStorage::BlockLinearAmpere {
+                block_depth_log2: 0,
+                ..
+            }
+        )
 }
 
 pub(super) fn uses_sparse_image(

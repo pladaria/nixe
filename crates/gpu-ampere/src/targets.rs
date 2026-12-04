@@ -5,7 +5,10 @@ use nixe_gpu::{
     native::{ImageInfo, ImagePacking},
     *,
 };
-use std::sync::Arc;
+use nixe_gpu::{
+    nvidia::{depth_target_format, target_image},
+    physical::ImageStorage,
+};
 
 /// The attachment format and active slot are pipeline state. Storage
 /// geometry and GPU addresses belong to the texture owner.
@@ -28,13 +31,8 @@ pub fn target_format(r: &Registers, slot: usize) -> Result<Option<ImageFormat>> 
             _ => return Err("invalid depth-target enable".into()),
         }
         let raw = r.get(0xfe8);
-        let format = match raw {
-            0x13 => ImageFormat::Depth16Unorm,
-            0x14 | 0x16 => ImageFormat::Depth24UnormStencil8Uint,
-            0xa => ImageFormat::Depth32Float,
-            0x19 => ImageFormat::Depth32FloatStencil8Uint,
-            _ => return Err(format!("unsupported depth-target format {raw:#x}").into()),
-        };
+        let (format, _) = depth_target_format(raw)
+            .ok_or_else(|| format!("unsupported depth-target format {raw:#x}"))?;
         (format, r.address(0xfe0, 0xfe4))
     };
     Ok((address != 0).then_some(format))
@@ -84,11 +82,7 @@ pub fn target(r: &Registers, slot: usize) -> Result<Option<ImageInfo>> {
                 r.get(0xff0),
                 ImageDimension::Two,
                 ImageKind::DepthStencil,
-                if raw == 0x14 {
-                    ImagePacking::Depth24High
-                } else {
-                    ImagePacking::Native
-                },
+                depth_target_format(raw).expect("admitted depth target").1,
             )
         };
     let linear = memory & 0x1000 != 0;
@@ -146,67 +140,31 @@ pub fn target(r: &Registers, slot: usize) -> Result<Option<ImageInfo>> {
         },
     )
     .map_err(|e| e.to_string().into_boxed_str())?;
-    let row = u64::from(stored_width) * bpp;
-    let compact = row
-        .checked_mul(u64::from(height))
-        .and_then(|s| s.checked_mul(u64::from(depth)))
-        .ok_or("target size overflow")?;
-    // ARRAY_PITCH counts dwords. WIDTH counts stored samples for block-linear
-    // targets and bytes for pitch-linear targets.
-    // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/texture_cache/image_info.cpp
-    let array_pitch = if linear { 0 } else { u64::from(pitch) * 4 };
-    let minimum = if linear {
-        u64::from(width) * u64::from(height)
-    } else {
-        row.next_multiple_of(64)
-            .checked_mul(u64::from(height).next_multiple_of(8 << bh))
-            .and_then(|s| s.checked_mul(u64::from(depth).next_multiple_of(1 << bd)))
-            .ok_or("target storage overflow")?
-    };
-    let stride = if array_pitch == 0 {
-        minimum
-    } else {
-        array_pitch
-    };
-    if stride < compact || (sample_grid != [1, 1] && stride < minimum) {
-        return Err("target array pitch does not cover its samples".into());
-    }
-    let layout = if linear {
-        ImageMemoryLayout::PitchLinear {
+    let storage = if linear {
+        ImageStorage::Pitch {
             row_pitch: u64::from(width),
-            layer_stride: stride,
         }
     } else {
-        ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
+        ImageStorage::BlockLinearAmpere {
             row_alignment_log2: 0,
             block_height_log2: bh,
             block_depth_log2: bd,
-            layer_stride: stride,
-        })
+        }
     };
-    Ok(Some(ImageInfo {
+    target_image(
         address,
         description,
-        swizzle: Swizzle::IDENTITY,
-        layout,
-        mip_layouts: Arc::from([(0, layout)]),
-        layer_stride: array_pitch,
-        maybe_unaligned_layer_stride: array_pitch,
-        // A single layer occupies its own tile footprint, even when ARRAY_PITCH
-        // still describes the parent texture's complete mip chain.
-        // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/texture_cache/util.cpp#L583-L596
-        size: if layers == 1 {
-            minimum
-        } else {
-            stride
-                .checked_mul(u64::from(layers))
-                .ok_or("target size overflow")?
+        ImageExtent {
+            width: stored_width,
+            height,
+            depth,
         },
+        storage,
+        pitch,
         packing,
-        sparse: false,
-        storage: false,
-        sample_grid,
-    }))
+    )
+    .map(Some)
+    .map_err(|error| error.to_string().into_boxed_str())
 }
 
 pub(crate) fn color_format(format: u32) -> Result<ImageFormat> {

@@ -223,6 +223,51 @@ pub enum ImageStorage {
     },
 }
 impl ImageStorage {
+    pub fn gobs_per_row(self, row_bytes: u64) -> u64 {
+        let alignment = match self {
+            Self::BlockLinear {
+                row_alignment_log2, ..
+            }
+            | Self::BlockLinearAmpere {
+                row_alignment_log2, ..
+            } => row_alignment_log2,
+            Self::Pitch { .. } => unreachable!("pitched images do not contain GOBs"),
+        };
+        row_bytes.div_ceil(64).next_multiple_of(1 << alignment)
+    }
+
+    /// Compare GOB order and block height/depth without requiring identical
+    /// row alignment. Subcopy admission compares the actual row widths.
+    pub fn same_block_shape(self, other: Self) -> bool {
+        match (self, other) {
+            (
+                Self::BlockLinear {
+                    block_height_log2: ah,
+                    block_depth_log2: ad,
+                    ..
+                },
+                Self::BlockLinear {
+                    block_height_log2: bh,
+                    block_depth_log2: bd,
+                    ..
+                },
+            )
+            | (
+                Self::BlockLinearAmpere {
+                    block_height_log2: ah,
+                    block_depth_log2: ad,
+                    ..
+                },
+                Self::BlockLinearAmpere {
+                    block_height_log2: bh,
+                    block_depth_log2: bd,
+                    ..
+                },
+            ) => ah == bh && ad == bd,
+            _ => false,
+        }
+    }
+
     /// @SPECULATIVE: native GOB byte order follows observed Switch 2 surfaces;
     /// the complete platform layout is not publicly specified.
     /// https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/textures/decoders.cpp
@@ -461,18 +506,8 @@ impl ImageFootprint {
         Some((packed, lanes))
     }
     pub fn gobs_per_row(self) -> u64 {
-        let row_alignment_log2 = match self.storage {
-            ImageStorage::BlockLinear {
-                row_alignment_log2, ..
-            }
-            | ImageStorage::BlockLinearAmpere {
-                row_alignment_log2, ..
-            } => row_alignment_log2,
-            ImageStorage::Pitch { .. } => unreachable!("pitched images do not contain GOBs"),
-        };
-        (u64::from(self.columns) * u64::from(self.packed_bytes))
-            .div_ceil(64)
-            .next_multiple_of(1 << row_alignment_log2)
+        self.storage
+            .gobs_per_row(u64::from(self.columns) * u64::from(self.packed_bytes))
     }
 
     /// Offset within validated storage, using absolute byte X and row Y.

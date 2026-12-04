@@ -309,14 +309,7 @@ impl PipelineCache {
                     info.as_ref().map(|info| {
                         nixe_gpu_maxwell::recompiler::graphics_request(registers, index)
                             .map(|request| {
-                                (
-                                    registers
-                                        .shader_bindings()
-                                        .pipeline(index)
-                                        .effective_group(),
-                                    request,
-                                    info.size_bytes,
-                                )
+                                (registers.program_group(index), request, info.size_bytes)
                             })
                             .map_err(|e| VulkanError::Compilation(e.to_string().into()))
                     })

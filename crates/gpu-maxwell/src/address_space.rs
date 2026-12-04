@@ -293,20 +293,17 @@ impl MaxwellGpuMapping {
         self.allocation
     }
 
-    /// Capture from the current SMMU owner instead of retaining another copy
-    /// of physical address metadata in every GMMU mapping descriptor.
-    pub fn capture(&self, offset: u64, bytes: u64) -> Result<Vec<AllocationRange>, MemoryError> {
+    pub(crate) fn capture_into(
+        &self,
+        offset: u64,
+        bytes: u64,
+        ranges: &mut Vec<AllocationRange>,
+    ) -> Result<(), MemoryError> {
         let device = self
             .device
             .upgrade()
             .ok_or(MemoryError::Invalid("GPU mapping's SMMU pin has retired"))?;
-        let address = device
-            .address()
-            .checked_add(offset)
-            .ok_or(MemoryError::Invalid(
-                "GPU mapping offset overflows device address space",
-            ))?;
-        device.read_mapping(address, bytes)?.pin(0, bytes)
+        device.pin_into(offset, bytes, ranges)
     }
 
     #[must_use]

@@ -1,6 +1,7 @@
 //! C797 register consumption. Vulkan values belong to the shared recorder;
 //! generation-specific register interpretation stays here.
 //! https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc797.h
+use super::super::nvidia_state as native;
 use super::graphics::shading_rate::{self, Mode as ShadingRate};
 use super::*;
 use crate::cache::{BlendState, GraphicsState, StencilState, VertexAttribute, VertexBinding};
@@ -20,24 +21,10 @@ fn boolean(r: &Registers, method: u32) -> Result<bool, VulkanError> {
     }
 }
 fn compare(r: &Registers, method: u32) -> Result<vk::CompareOp, VulkanError> {
-    Ok(vk::CompareOp::from_raw(match r.get(method) {
-        1..=8 => r.get(method) - 1,
-        0x200..=0x207 => r.get(method) - 0x200,
-        _ => return Err(fail(r, method, "invalid comparison")),
-    } as i32))
+    native::compare(r.get(method)).ok_or_else(|| fail(r, method, "invalid comparison"))
 }
 fn stencil_op(r: &Registers, method: u32) -> Result<vk::StencilOp, VulkanError> {
-    Ok(match r.get(method) {
-        1 | 0x1e00 => vk::StencilOp::KEEP,
-        2 | 0 => vk::StencilOp::ZERO,
-        3 | 0x1e01 => vk::StencilOp::REPLACE,
-        4 | 0x1e02 => vk::StencilOp::INCREMENT_AND_CLAMP,
-        5 | 0x1e03 => vk::StencilOp::DECREMENT_AND_CLAMP,
-        6 | 0x150a => vk::StencilOp::INVERT,
-        7 | 0x8507 => vk::StencilOp::INCREMENT_AND_WRAP,
-        8 | 0x8508 => vk::StencilOp::DECREMENT_AND_WRAP,
-        _ => return Err(fail(r, method, "invalid stencil operation")),
-    })
+    native::stencil_op(r.get(method)).ok_or_else(|| fail(r, method, "invalid stencil operation"))
 }
 fn stencil_face(r: &Registers, base: u32) -> Result<StencilState, VulkanError> {
     Ok(StencilState {
@@ -48,54 +35,31 @@ fn stencil_face(r: &Registers, base: u32) -> Result<StencilState, VulkanError> {
     })
 }
 fn blend_op(raw: u32) -> Result<vk::BlendOp, VulkanError> {
-    Ok(match raw {
-        1 | 0x8006 => vk::BlendOp::ADD,
-        2 | 0x800a => vk::BlendOp::SUBTRACT,
-        3 | 0x800b => vk::BlendOp::REVERSE_SUBTRACT,
-        4 | 0x8007 => vk::BlendOp::MIN,
-        5 | 0x8008 => vk::BlendOp::MAX,
-        _ => return Err(compilation(format!("C797 blend operation {raw:#x}"))),
-    })
+    native::blend_op(raw).ok_or_else(|| compilation(format!("C797 blend operation {raw:#x}")))
 }
 fn blend_factor(raw: u32) -> Result<vk::BlendFactor, VulkanError> {
-    Ok(match raw {
-        1 | 0x4000 => vk::BlendFactor::ZERO,
-        2 | 0x4001 => vk::BlendFactor::ONE,
-        3 | 0x4300 => vk::BlendFactor::SRC_COLOR,
-        4 | 0x4301 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
-        5 | 0x4302 => vk::BlendFactor::SRC_ALPHA,
-        6 | 0x4303 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
-        7 | 0x4304 => vk::BlendFactor::DST_ALPHA,
-        8 | 0x4305 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
-        9 | 0x4306 => vk::BlendFactor::DST_COLOR,
-        10 | 0x4307 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
-        11 | 0x4308 => vk::BlendFactor::SRC_ALPHA_SATURATE,
-        14 | 0xc001 => vk::BlendFactor::CONSTANT_COLOR,
-        15 | 0xc002 => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
-        0xc003 => vk::BlendFactor::CONSTANT_ALPHA,
-        0xc004 => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
-        _ => {
-            return Err(compilation(format!(
-                "C797 blend factor {raw:#x} is not implemented"
-            )));
-        }
-    })
+    // C797 has no compact constant-alpha aliases 12/13.
+    if !matches!(raw, 12 | 13)
+        && let Some(value) = native::blend_factor(raw)
+    {
+        return Ok(value);
+    }
+    Err(compilation(format!(
+        "C797 blend factor {raw:#x} is not implemented"
+    )))
 }
 fn blending(r: &Registers, target: u32, format: vk::Format) -> Result<BlendState, VulkanError> {
     let mask_target = if boolean(r, 0xf90)? { 0 } else { target };
     let mask = r.get(0x1a00 + mask_target * 4);
-    if mask & !0x1111 != 0 {
-        return Err(fail(r, 0x1a00 + mask_target * 4, "invalid write mask"));
-    }
+    let mask = native::color_mask(mask)
+        .ok_or_else(|| fail(r, 0x1a00 + mask_target * 4, "invalid write mask"))?;
     let enabled_target = if boolean(r, 0x135c)? { 0 } else { target };
     let mut b = BlendState {
         // Integer attachments store the shader's integer result directly.
         // The channel's blend enable is only effective on blendable formats.
         enabled: super::super::images::color_kind(format) == 0
             && boolean(r, 0x1360 + enabled_target * 4)?,
-        write_mask: vk::ColorComponentFlags::from_raw(
-            (mask & 1) | ((mask >> 3) & 2) | ((mask >> 6) & 4) | ((mask >> 9) & 8),
-        ),
+        write_mask: mask,
         ..BlendState::opaque()
     };
     if !b.enabled {
@@ -254,36 +218,19 @@ pub(super) fn fixed(
             state.front
         };
     }
-    state.front_face = match r.get(0x191c) {
-        0x900 => vk::FrontFace::CLOCKWISE,
-        0x901 => vk::FrontFace::COUNTER_CLOCKWISE,
-        _ => return Err(fail(r, 0x191c, "invalid front face")),
-    };
-    if r.get(0x13ac) & 0x10 != 0 {
-        state.front_face = vk::FrontFace::from_raw(state.front_face.as_raw() ^ 1);
-    }
+    state.front_face = native::front_face(r.get(0x191c), r.get(0x13ac) & 0x10 != 0)
+        .ok_or_else(|| fail(r, 0x191c, "invalid front face"))?;
     if boolean(r, 0x1918)? {
-        state.cull = match r.get(0x1920) {
-            0x404 => vk::CullModeFlags::FRONT,
-            0x405 => vk::CullModeFlags::BACK,
-            0x408 => vk::CullModeFlags::FRONT_AND_BACK,
-            _ => return Err(fail(r, 0x1920, "invalid cull face")),
-        };
+        state.cull =
+            native::cull_face(r.get(0x1920)).ok_or_else(|| fail(r, 0x1920, "invalid cull face"))?;
     }
-    state.polygon = match r.get(0xdac) {
-        0x1b00 => vk::PolygonMode::POINT,
-        0x1b01 => vk::PolygonMode::LINE,
-        0x1b02 => vk::PolygonMode::FILL,
-        _ => return Err(fail(r, 0xdac, "invalid polygon mode")),
-    };
+    state.polygon =
+        native::polygon(r.get(0xdac)).ok_or_else(|| fail(r, 0xdac, "invalid polygon mode"))?;
     if r.get(0xdb0) != r.get(0xdac) {
         return Err(fail(r, 0xdb0, "separate polygon modes are not implemented"));
     }
-    state.depth_clamp = match (r.get(0x193c) >> 11) & 7 {
-        0 | 2 | 4 | 6 => true,
-        1 | 3 | 5 => false,
-        _ => return Err(fail(r, 0x193c, "invalid geometry clip mode")),
-    };
+    state.depth_clamp = native::depth_clamp(r.get(0x193c))
+        .ok_or_else(|| fail(r, 0x193c, "invalid geometry clip mode"))?;
     state.sample_mask = (r.get(0xfbc) as u64)
         | ((r.get(0xfc0) as u64) << 16)
         | ((r.get(0xfc4) as u64) << 32)
@@ -400,20 +347,12 @@ pub(super) fn record_dynamic(
             } else {
                 f(0xa10)
             };
-            let mut viewport = vk::Viewport {
-                x: ox - sx,
-                y: oy - sy,
-                width: sx * 2.,
-                height: sy * 2.,
-                min_depth: (f(0xa14)
-                    - if runtime.ndc_minus_one_to_one {
-                        f(0xa08)
-                    } else {
-                        0.
-                    })
-                .clamp(0., 1.),
-                max_depth: (f(0xa14) + f(0xa08)).clamp(0., 1.),
-            };
+            let mut viewport = native::viewport(
+                [sx, sy, f(0xa08)],
+                [ox, oy, f(0xa14)],
+                runtime.ndc_minus_one_to_one,
+                false,
+            );
             if rescaled {
                 viewport.x *= scaling.up_factor;
                 viewport.y *= scaling.up_factor;
@@ -435,16 +374,8 @@ pub(super) fn record_dynamic(
                 },
             };
             if boolean(r, 0xe00)? {
-                let x = r.get(0xe04);
-                let y = r.get(0xe08);
-                clip.offset.x = (x & 0xffff) as i32;
-                clip.offset.y = if flip {
-                    (size[1] as i32 - (y >> 16) as i32).max(0)
-                } else {
-                    (y & 0xffff) as i32
-                };
-                clip.extent.width = (x >> 16).saturating_sub(x & 0xffff);
-                clip.extent.height = (y >> 16).saturating_sub(y & 0xffff);
+                clip =
+                    native::scissor_bounds(r.get(0xe04), r.get(0xe08), size[1] as i32, flip, false);
             }
             if rescaled {
                 clip.offset.x = scaling.scale_signed(clip.offset.x);

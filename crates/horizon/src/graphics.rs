@@ -8,11 +8,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
-use nixe_gpu::{
-    BlockLinearLayout, GuestSyncpointId, GuestSyncpointValue, GuestTimelinePoint,
-    ImageMemoryLayout, PresentationImageFormat,
-};
 use nixe_gpu::{FrameCrop, FrameTransform};
+use nixe_gpu::{
+    GuestSyncpointId, GuestSyncpointValue, GuestTimelinePoint, ImageMemoryLayout, ImageStorage,
+    PresentationImageFormat,
+};
 use nixe_runtime::{EventObject, ReadableEventObject, WritableEventObject};
 use nixe_video::FrameMailbox;
 mod conductor;
@@ -1839,18 +1839,22 @@ fn presentable_image_request(
         PresentFormat::Rgba4444 => PresentationImageFormat::Rgba4444,
     };
     let layout = if plane.layout == 1 {
-        ImageMemoryLayout::PitchLinear {
-            row_pitch: u64::from(plane.pitch),
+        ImageMemoryLayout {
+            storage: ImageStorage::Pitch {
+                row_pitch: u64::from(plane.pitch),
+            },
             layer_stride: pixel_size,
         }
     } else {
-        ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-            row_alignment_log2: 0,
-            block_height_log2: u8::try_from(plane.block_height_log2)
-                .expect("validated block height fits u8"),
-            block_depth_log2: 0,
+        ImageMemoryLayout {
+            storage: ImageStorage::BlockLinear {
+                row_alignment_log2: 0,
+                block_height_log2: u8::try_from(plane.block_height_log2)
+                    .expect("validated block height fits u8"),
+                block_depth_log2: 0,
+            },
             layer_stride: pixel_size,
-        })
+        }
     };
     let mapping = nvdrv
         .pin_framebuffer(object)

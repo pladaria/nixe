@@ -741,12 +741,10 @@ impl MaxwellGpuMemory {
     ) -> Result<Vec<AllocationRange>, MaxwellGpuAccessError> {
         let mut ranges = Vec::new();
         for segment in resolved.segments.iter() {
-            ranges.extend(
-                segment
-                    .mapping
-                    .capture(segment.backing_offset, segment.size)
-                    .map_err(|error| MaxwellGpuAccessError::Backing(Arc::new(error)))?,
-            );
+            segment
+                .mapping
+                .capture_into(segment.backing_offset, segment.size, &mut ranges)
+                .map_err(|error| MaxwellGpuAccessError::Backing(Arc::new(error)))?;
         }
         Ok(ranges)
     }

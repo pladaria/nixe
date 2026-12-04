@@ -1,7 +1,7 @@
 use super::*;
 use nixe_gpu::{
-    BlockLinearLayout, ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind,
-    ImageMemoryLayout, SampleCount, Swizzle,
+    ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind, ImageMemoryLayout,
+    ImageStorage, SampleCount, Swizzle,
 };
 pub(super) struct PoolSpace;
 impl ImageAddressSpace for PoolSpace {
@@ -24,23 +24,26 @@ impl ImageAddressSpace for PoolSpace {
     }
 }
 fn mip_layout(t: Texture, l: &nixe_nvn::Layout, m: nixe_nvn::Mip) -> ImageMemoryLayout {
-    if t.flags & 0x50 != 0 || t.target == 10 {
-        ImageMemoryLayout::PitchLinear {
+    let storage = if t.flags & 0x50 != 0 || t.target == 10 {
+        ImageStorage::Pitch {
             row_pitch: m.pitch.into(),
-            layer_stride: l.layer_stride,
+        }
+    } else if t.ampere_gob_order() {
+        ImageStorage::BlockLinearAmpere {
+            row_alignment_log2: 0,
+            block_height_log2: m.block_height,
+            block_depth_log2: m.block_depth,
         }
     } else {
-        let layout = BlockLinearLayout {
+        ImageStorage::BlockLinear {
             row_alignment_log2: 0,
-            block_depth_log2: m.block_depth,
             block_height_log2: m.block_height,
-            layer_stride: l.layer_stride,
-        };
-        if t.ampere_gob_order() {
-            ImageMemoryLayout::BlockLinearAmpere(layout)
-        } else {
-            ImageMemoryLayout::BlockLinear(layout)
+            block_depth_log2: m.block_depth,
         }
+    };
+    ImageMemoryLayout {
+        storage,
+        layer_stride: l.layer_stride,
     }
 }
 pub(super) fn layout(t: Texture) -> Result<(nixe_nvn::Layout, ImageMemoryLayout), VulkanError> {

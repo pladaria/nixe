@@ -19,12 +19,6 @@ impl Surface {
     ) -> Result<nixe_gpu::ConversionImage, String> {
         use nixe_gpu::*;
         let (whole, offset) = region(mappings, address, self.length())?;
-        let (_, mapping) = mappings
-            .range(..=u32::try_from(address).map_err(|_| "VIC address exceeds 32 bits")?)
-            .next_back()
-            .ok_or("VIC mapping was lost")?;
-        let allocation =
-            GpuAllocationDescription::new(whole.bytes(), 1).map_err(|e| e.to_string())?;
         let description = ImageDescription::new(
             ImageDimension::Two,
             ImageExtent::new(self.width as u32, self.height as u32, 1)
@@ -36,45 +30,30 @@ impl Surface {
             SampleCount::One,
         )
         .map_err(|e| e.to_string())?;
-        let backing = BackingView::new(
-            GpuAllocationId::new(mapping.object.id().raw()),
-            allocation,
-            offset,
-            whole
-                .slice(offset, self.length() as u64)
-                .map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
         let layout = if self.kind == 1 {
-            ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-                row_alignment_log2: 0,
-                block_height_log2: self.block_height as u8,
-                block_depth_log2: 0,
+            ImageMemoryLayout {
+                storage: ImageStorage::BlockLinear {
+                    row_alignment_log2: 0,
+                    block_height_log2: self.block_height as u8,
+                    block_depth_log2: 0,
+                },
                 layer_stride: self.length() as u64,
-            })
+            }
         } else {
-            ImageMemoryLayout::PitchLinear {
-                row_pitch: self.pitch as u64,
+            ImageMemoryLayout {
+                storage: ImageStorage::Pitch {
+                    row_pitch: self.pitch as u64,
+                },
                 layer_stride: self.length() as u64,
             }
         };
-        let view = ImageView::new(
-            ImageId::new(0),
+        Ok(ConversionImage {
             description,
-            Swizzle::IDENTITY,
-            vec![(
-                ImageSubresourceRange {
-                    mip_level: 0,
-                    base_layer: 0,
-                    layer_count: 1,
-                    plane: 0,
-                },
-                layout,
-                backing,
-            )],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(ConversionImage { description, view })
+            layout,
+            mapping: whole
+                .slice(offset, self.length() as u64)
+                .map_err(|e| e.to_string())?,
+        })
     }
     pub(super) fn decode(bytes: &[u8], bytes_per_pixel: usize) -> Result<Self, String> {
         let layout = word(bytes, 0);

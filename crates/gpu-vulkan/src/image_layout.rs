@@ -1,10 +1,15 @@
 //! Exact physical image/aspect coverage consumed by the native owner.
 use nixe_gpu::ImageMemoryLayout;
-use nixe_gpu::physical::{ByteRect, Footprint, ImageFootprint, ImageStorage, WriteDomain};
+use nixe_gpu::physical::{ByteRect, ImageFootprint, ImageStorage};
+#[cfg(test)]
+use nixe_gpu::physical::{Footprint, WriteDomain};
 use nixe_memory::MemoryError;
+#[cfg(test)]
 use nixe_memory::PhysicalMapping;
+#[cfg(test)]
 use std::sync::Arc;
 
+#[cfg(test)]
 pub(crate) fn plane_footprint(
     backing: Arc<PhysicalMapping>,
     layout: ImageMemoryLayout,
@@ -36,45 +41,26 @@ pub(crate) fn plane_layout(
 ) -> Result<ImageFootprint, MemoryError> {
     let [columns, rows] = extent;
     let [layer, depth_slice] = subresource;
-    let (base, storage) = match layout {
-        ImageMemoryLayout::PitchLinear {
-            row_pitch,
-            layer_stride,
-        } => (
-            u64::from(layer)
-                .checked_mul(layer_stride)
-                .ok_or(MemoryError::Invalid("image layer offset overflows"))?,
-            ImageStorage::Pitch { row_pitch },
-        ),
-        ImageMemoryLayout::BlockLinear(blocks) | ImageMemoryLayout::BlockLinearAmpere(blocks) => {
-            if blocks.row_alignment_log2 > 5
-                || blocks.block_depth_log2 > 5
-                || blocks.block_height_log2 > 5
-            {
-                return Err(MemoryError::Invalid(
-                    "unsupported GOB alignment/height/depth",
-                ));
-            }
-            (
-                u64::from(layer)
-                    .checked_mul(blocks.layer_stride)
-                    .ok_or(MemoryError::Invalid("image layer offset overflows"))?,
-                if matches!(layout, ImageMemoryLayout::BlockLinearAmpere(_)) {
-                    ImageStorage::BlockLinearAmpere {
-                        row_alignment_log2: blocks.row_alignment_log2,
-                        block_height_log2: blocks.block_height_log2,
-                        block_depth_log2: blocks.block_depth_log2,
-                    }
-                } else {
-                    ImageStorage::BlockLinear {
-                        row_alignment_log2: blocks.row_alignment_log2,
-                        block_height_log2: blocks.block_height_log2,
-                        block_depth_log2: blocks.block_depth_log2,
-                    }
-                },
-            )
-        }
-    };
+    let base = u64::from(layer)
+        .checked_mul(layout.layer_stride)
+        .ok_or(MemoryError::Invalid("image layer offset overflows"))?;
+    let storage = layout.storage;
+    if let ImageStorage::BlockLinear {
+        row_alignment_log2,
+        block_height_log2,
+        block_depth_log2,
+    }
+    | ImageStorage::BlockLinearAmpere {
+        row_alignment_log2,
+        block_height_log2,
+        block_depth_log2,
+    } = storage
+        && (row_alignment_log2 > 5 || block_height_log2 > 5 || block_depth_log2 > 5)
+    {
+        return Err(MemoryError::Invalid(
+            "unsupported GOB alignment/height/depth",
+        ));
+    }
     let (offset, aspect_bytes) = aspect;
     Ok(ImageFootprint {
         depth_slice,
@@ -100,7 +86,7 @@ pub(crate) fn plane_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nixe_gpu::BlockLinearLayout;
+    use nixe_gpu::ImageStorage;
     use nixe_memory::{AllocationRange, Machine};
 
     fn memory(bytes: u64) -> (nixe_memory::Allocation, Arc<PhysicalMapping>) {
@@ -114,12 +100,14 @@ mod tests {
         let size = 120 * 8192 * 9;
         let (allocation, source) = memory(size);
         let machine = allocation.machine().clone();
-        let layout = ImageMemoryLayout::BlockLinear(BlockLinearLayout {
-            row_alignment_log2: 0,
-            block_height_log2: 4,
-            block_depth_log2: 0,
+        let layout = ImageMemoryLayout {
+            storage: ImageStorage::BlockLinear {
+                row_alignment_log2: 0,
+                block_height_log2: 4,
+                block_depth_log2: 0,
+            },
             layer_stride: size,
-        });
+        };
         for (bytes, offset, meaningful) in [(4, 1, 3), (1, 0, 1)] {
             let footprint = plane_footprint(
                 source.clone(),

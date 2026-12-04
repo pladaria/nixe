@@ -1,4 +1,5 @@
 use super::*;
+use crate::residency::texture_bindings::ImageDescriptor;
 use nixe_memory::{AllocationRange, Machine, WriteSource, device_memory::DeviceMemory};
 use std::cell::Cell;
 
@@ -38,10 +39,10 @@ fn live_descriptor_reads_follow_publication_and_concurrent_remaps() -> Result<()
     let samples = Cell::new(0);
     let locations = Cell::new(0);
     let read = |r: &mut Residency<'_>| {
-        r.read_descriptor(
+        r.read_descriptor::<_, ImageDescriptor>(
             &mut (),
             0,
-            |t| &mut t.image_descriptors[0],
+            false,
             |_, _| {
                 samples.set(samples.get() + 1);
                 DescriptorMapping::Guarded(1)
@@ -85,10 +86,10 @@ fn live_descriptor_reads_follow_publication_and_concurrent_remaps() -> Result<()
     // Force a remap inside the fragmented read, after its coherence call.
     // Only the retry's bytes and revision may be published to the table.
     let mut generation = 1;
-    let (bytes, revision) = r.read_descriptor(
+    let (bytes, revision) = r.read_descriptor::<_, ImageDescriptor>(
         &mut generation,
         0,
-        |t| &mut t.image_descriptors[0],
+        false,
         |g, device| DescriptorMapping::Concurrent {
             gpu: *g,
             device: device.generation(),

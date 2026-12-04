@@ -7,6 +7,7 @@ use crate::native::{
     NativeExecution,
     pipeline_resources::{PipelineResources, StageResources},
 };
+use crate::residency::texture_bindings::{ImageDescriptor, SamplerDescriptor};
 
 pub(in crate::native) struct SampledTextures {
     pub bindings: ImageBindings,
@@ -67,12 +68,16 @@ impl SampledTextures {
                 .image_descriptors[usize::from(compute)]
             .maximum;
             let image_revision = if image <= limit {
-                execution.maxwell_image_descriptor(space, compute, image)?.1
+                execution
+                    .read_maxwell_descriptor::<ImageDescriptor>(space, compute, image)?
+                    .1
             } else {
                 0
             };
             let sampler_revision = sampler
-                .map(|index| execution.maxwell_sampler_descriptor(space, compute, index))
+                .map(|index| {
+                    execution.read_maxwell_descriptor::<SamplerDescriptor>(space, compute, index)
+                })
                 .transpose()?
                 .map_or(0, |(_, revision)| revision);
             let key = SampledKey {

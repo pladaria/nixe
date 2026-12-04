@@ -73,6 +73,7 @@ struct Owner<
         >,
 > {
     active: Option<ActiveSubmission>,
+    next_video_submission: u64,
     suspended: std::collections::BTreeMap<FrontendSubmissionId, ActiveSubmission>,
     composite_sender: CommandSender,
     control: Arc<Mutex<NvHostControl>>,
@@ -121,6 +122,7 @@ where
             #[cfg(feature = "performance-counters")]
             coherent_ns: 0,
             active: None,
+            next_video_submission: 1,
             suspended: Default::default(),
             composite_sender,
             control,
@@ -475,16 +477,21 @@ where
                     backend.begin_frame_work();
                 }
                 let result = (|| {
-                    let work = self
-                        .frontend
-                        .borrow_mut()
-                        .lower_nv12_conversion(*destination, source, transform)
-                        .map_err(|e| self.failure(FrontendSubmissionId::new(0), e.to_string()))?;
-                    let id = work.frontend;
+                    let id = FrontendSubmissionId::new(u64::MAX - self.next_video_submission);
+                    self.next_video_submission = self
+                        .next_video_submission
+                        .checked_add(1)
+                        .expect("native video submission counter exhausted");
+                    let work = nixe_gpu::native::NativeNv12Conversion {
+                        frontend: id,
+                        destination,
+                        source,
+                        transform,
+                    };
                     self.backend
                         .borrow_mut()
                         .as_mut()
-                        .expect("installed backend")
+                        .ok_or_else(|| self.failure(id, "GPU renderer is not configured"))?
                         .convert_nv12(&work)
                         .map_err(|e| self.runtime_failure(id, e))?;
                     let completed_reply = reply.clone();

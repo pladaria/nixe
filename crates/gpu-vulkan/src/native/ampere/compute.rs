@@ -237,7 +237,7 @@ impl NativeExecution<'_> {
                 .pipeline
                 .matches(self, memory, constants, linked)?
         {
-            prepared = !self.residency.texture_cache.bindings.has_deleted_images;
+            prepared = !self.residency.texture_cache.has_deleted_images;
             pipeline = Some(selection.pipeline.clone());
         }
         if pipeline.is_none()
@@ -245,7 +245,7 @@ impl NativeExecution<'_> {
         {
             for candidate in candidates {
                 if candidate.matches(self, memory, constants, linked)? {
-                    prepared = !self.residency.texture_cache.bindings.has_deleted_images;
+                    prepared = !self.residency.texture_cache.has_deleted_images;
                     pipeline = Some(Arc::clone(candidate));
                     break;
                 }
@@ -329,7 +329,7 @@ impl NativeExecution<'_> {
             let resources = &pipeline.resources.stages[5];
             let mut textures = pipeline.textures.lock().unwrap();
             'resources: loop {
-                self.residency.texture_cache.bindings.has_deleted_images = false;
+                self.residency.texture_cache.has_deleted_images = false;
                 if !prepared
                     && textures
                         .prepare_compute(self, memory, constants, &pipeline.resources, linked)?
@@ -338,36 +338,26 @@ impl NativeExecution<'_> {
                     continue 'dispatch;
                 }
                 prepared = false;
-                if self.residency.texture_cache.bindings.has_deleted_images {
+                if self.residency.texture_cache.has_deleted_images {
                     continue 'resources;
                 }
 
-                loop {
-                    self.residency
-                        .runtime
-                        .buffer_bindings
-                        .channel
-                        .has_deleted_buffers = false;
+                self.prepare_stable_buffers(|execution| {
                     for uniform in &resources.uniforms {
-                        let source = constants[uniform.slot]
-                            .map(|(address, size)| {
-                                let size = memory
-                                    .buffer_layout_size(address, u64::from(size.min(uniform.size)))
-                                    .map_err(compilation)?;
-                                self.ampere_address(memory, address, size).map(|address| {
-                                    nixe_gpu::native::GuestBufferRange { address, size }
-                                })
-                            })
-                            .transpose()?;
-                        self.residency.runtime.buffer_bindings.bind_uniform(
+                        let binding = constants[uniform.slot];
+                        let required =
+                            binding.map_or(0, |(_, size)| u64::from(size.min(uniform.size)));
+                        execution.bind_ampere_uniform(
+                            memory,
                             None,
                             uniform.slot,
-                            source,
-                        );
-                        self.residency.update_uniform(None, uniform.slot)?;
+                            binding,
+                            required,
+                        )?;
+                        execution.residency.update_uniform(None, uniform.slot)?;
                     }
                     for storage in &resources.storage {
-                        self.ampere_storage(
+                        execution.ampere_storage(
                             memory,
                             constants,
                             5,
@@ -378,19 +368,11 @@ impl NativeExecution<'_> {
                             ),
                         )?;
                     }
-                    self.ampere_stage_texels(memory, constants, resources, 5, linked)?;
-                    if !self
-                        .residency
-                        .runtime
-                        .buffer_bindings
-                        .channel
-                        .has_deleted_buffers
-                    {
-                        break;
-                    }
-                }
+                    execution.ampere_stage_texels(memory, constants, resources, 5, linked)?;
+                    Ok(())
+                })?;
 
-                if self.residency.texture_cache.bindings.has_deleted_images {
+                if self.residency.texture_cache.has_deleted_images {
                     continue 'resources;
                 }
                 let push = textures

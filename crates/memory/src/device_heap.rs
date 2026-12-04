@@ -155,15 +155,33 @@ impl DeviceHeapMapping {
     pub fn memory_machine(&self) -> crate::MachineId {
         self.memory.machine().identity()
     }
-    pub fn read_mapping(
-        &self,
-        address: u64,
-        bytes: u64,
-    ) -> Result<Arc<PhysicalMapping>, MemoryError> {
-        self.memory.device().read_mapping(address, bytes)
-    }
     pub fn physical(&self) -> &Arc<PhysicalMapping> {
         self.pin.physical()
+    }
+    /// Pin accepted input from the existing SMMU owner. A Maxwell nvmap
+    /// reservation can extend past the allocation to its alignment boundary;
+    /// those padding addresses still use the actual device page table.
+    pub fn pin_into(
+        &self,
+        offset: u64,
+        bytes: u64,
+        ranges: &mut Vec<AllocationRange>,
+    ) -> Result<(), MemoryError> {
+        let end = offset
+            .checked_add(bytes)
+            .ok_or(MemoryError::Invalid("GPU mapping input overflow"))?;
+        if end <= self.physical().bytes() {
+            self.physical().pin_into(offset, bytes, ranges)
+        } else {
+            let address = self
+                .address()
+                .checked_add(offset)
+                .ok_or(MemoryError::Invalid("GPU mapping offset overflow"))?;
+            self.memory
+                .device()
+                .read_mapping(address, bytes)?
+                .pin_into(0, bytes, ranges)
+        }
     }
     /// Pin a surviving slice before retiring the old mapping. The address
     /// reservation remains owned until every slice and GPU capture retires.
@@ -183,5 +201,43 @@ impl DeviceHeapMapping {
     }
     pub fn belongs_to(&self, memory: &DeviceHeapMemory) -> bool {
         self.memory.device().same_device(memory.device())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_uses_the_owned_mapping_and_resolves_mapped_reservation_padding() {
+        let machine = Machine::new(4 << 20).unwrap();
+        let account = machine.account(1 << 20).unwrap();
+        let a = account.allocate(PAGE_SIZE).unwrap();
+        let b = account.allocate(PAGE_SIZE).unwrap();
+        let heap = DeviceHeapMemory::new(DeviceMemory::new(machine, 32));
+        let owner = heap
+            .map(
+                Arc::from([AllocationRange::new(a.pin(), 0, PAGE_SIZE).unwrap()]),
+                2 * PAGE_SIZE,
+                None,
+            )
+            .unwrap();
+        let _padding = heap
+            .device()
+            .map(
+                owner.address() + PAGE_SIZE,
+                Arc::from([AllocationRange::new(b.pin(), 0, PAGE_SIZE).unwrap()]),
+                true,
+            )
+            .unwrap();
+        let mut ranges = Vec::new();
+        owner.pin_into(16, 32, &mut ranges).unwrap();
+        assert_eq!(ranges[0].allocation().identity(), a.identity());
+        assert_eq!(ranges[0].offset(), 16);
+        owner.pin_into(PAGE_SIZE - 16, 32, &mut ranges).unwrap();
+        assert_eq!(ranges[1].allocation().identity(), a.identity());
+        assert_eq!(ranges[1].bytes(), 16);
+        assert_eq!(ranges[2].allocation().identity(), b.identity());
+        assert_eq!(ranges[2].bytes(), 16);
     }
 }

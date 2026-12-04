@@ -2,7 +2,6 @@
 use super::*;
 use texture_bindings::{
     BoundDescriptor, DescriptorMapping, DescriptorRecord, DescriptorSource, DescriptorTable,
-    TextureChannel,
 };
 
 impl<T: BoundDescriptor> DescriptorTable<T> {
@@ -75,7 +74,7 @@ impl Residency<'_> {
         &'r mut self,
         memory: &mut M,
         index: u32,
-        table: impl for<'b> Fn(&'b mut TextureChannel) -> &'b mut DescriptorTable<T>,
+        compute: bool,
         identity: impl Fn(&M, &nixe_memory::device_memory::DeviceMemory) -> DescriptorMapping,
         mut locate: impl FnMut(
             &mut M,
@@ -91,7 +90,7 @@ impl Residency<'_> {
         }
         loop {
             let mut mapping = identity(memory, &self.runtime.device_memory);
-            let table_ref = table(&mut self.texture_cache.bindings.channel);
+            let table_ref = T::table(&mut self.texture_cache.bindings.channel, compute);
             // Pool/base/limit changes clear the records. Every populated slot
             // has already passed admission at this index.
             let cached = table_ref
@@ -188,7 +187,7 @@ impl Residency<'_> {
                 }
                 continue;
             }
-            let entry = table(&mut self.texture_cache.bindings.channel).observe(
+            let entry = T::table(&mut self.texture_cache.bindings.channel, compute).observe(
                 index,
                 bytes,
                 relocated,

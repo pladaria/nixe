@@ -2,98 +2,6 @@
 
 use std::fmt::{Display, Formatter};
 
-macro_rules! resource_id {
-    ($(#[$meta:meta])* $name:ident, $label:literal) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-        #[repr(transparent)]
-        pub struct $name(u64);
-
-        impl $name {
-            /// Creates an identity from a value assigned by the resource owner.
-            #[must_use]
-            pub const fn new(value: u64) -> Self {
-                Self(value)
-            }
-
-            /// Returns the owner-assigned numeric representation.
-            #[must_use]
-            pub const fn get(self) -> u64 {
-                self.0
-            }
-        }
-
-        impl Display for $name {
-            fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-                write!(formatter, concat!($label, "=0x{:016x}"), self.0)
-            }
-        }
-    };
-}
-
-resource_id!(
-    /// Logical buffer identity.
-    BufferId,
-    "buffer"
-);
-resource_id!(
-    /// Logical image identity.
-    ImageId,
-    "image"
-);
-resource_id!(
-    /// Logical sampler identity.
-    SamplerId,
-    "sampler"
-);
-resource_id!(
-    /// Logical shader identity.
-    ShaderId,
-    "shader"
-);
-resource_id!(
-    /// Logical pipeline identity.
-    PipelineId,
-    "pipeline"
-);
-resource_id!(
-    /// Logical descriptor table identity.
-    DescriptorTableId,
-    "descriptor-table"
-);
-resource_id!(
-    /// Logical render-pass identity.
-    RenderPassId,
-    "render-pass"
-);
-resource_id!(
-    /// Logical query-pool identity.
-    QueryPoolId,
-    "query-pool"
-);
-
-/// Immutable logical buffer description, without backing storage.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct BufferDescription {
-    size: u64,
-}
-
-impl BufferDescription {
-    /// Describes a non-empty byte-addressable buffer.
-    pub const fn new(size: u64) -> Result<Self, ResourceDescriptionError> {
-        if size == 0 {
-            return Err(ResourceDescriptionError::EmptyBuffer);
-        }
-        Ok(Self { size })
-    }
-
-    /// Returns the logical byte size.
-    #[must_use]
-    pub const fn size(self) -> u64 {
-        self.size
-    }
-}
-
 /// Dimensional interpretation of an image.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ImageDimension {
@@ -717,18 +625,9 @@ pub enum ShaderStage {
     Mesh,
 }
 
-/// Type of values stored by a query pool.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum QueryKind {
-    Occlusion,
-    Timestamp,
-    PipelineStatistics,
-}
-
 /// Failure to construct an immutable neutral resource description.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResourceDescriptionError {
-    EmptyBuffer,
     EmptyImageExtent,
     EmptyImageSubresources,
     InvalidImageDimension,
@@ -738,15 +637,11 @@ pub enum ResourceDescriptionError {
     ImageKindFormatMismatch,
     InvalidLodRange,
     InvalidAnisotropy,
-    EmptyDescriptorTable,
-    InvalidRenderPassAttachments,
-    EmptyQueryPool,
 }
 
 impl Display for ResourceDescriptionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::EmptyBuffer => formatter.write_str("buffer size is zero"),
             Self::EmptyImageExtent => formatter.write_str("image extent contains a zero dimension"),
             Self::EmptyImageSubresources => {
                 formatter.write_str("image has no mip levels or array layers")
@@ -772,11 +667,6 @@ impl Display for ResourceDescriptionError {
             Self::InvalidAnisotropy => {
                 formatter.write_str("sampler anisotropy is non-finite or less than one")
             }
-            Self::EmptyDescriptorTable => formatter.write_str("descriptor table has no bindings"),
-            Self::InvalidRenderPassAttachments => {
-                formatter.write_str("render pass attachment sequence is invalid")
-            }
-            Self::EmptyQueryPool => formatter.write_str("query pool has no queries"),
         }
     }
 }
@@ -844,16 +734,6 @@ mod tests {
                 SampleCount::Four
             ),
             Err(ResourceDescriptionError::InvalidMultisampleImage)
-        );
-    }
-
-    #[test]
-    fn resource_id_domains_are_distinct_and_stably_formatted() {
-        assert_eq!(BufferId::new(3).to_string(), "buffer=0x0000000000000003");
-        assert_eq!(ImageId::new(3).to_string(), "image=0x0000000000000003");
-        assert_eq!(
-            DescriptorTableId::new(3).to_string(),
-            "descriptor-table=0x0000000000000003"
         );
     }
 }
