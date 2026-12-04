@@ -190,32 +190,7 @@ impl NativeExecution<'_> {
         } else {
             None
         };
-        if self.residency.texture_cache.bindings.has_deleted_images {
-            return Ok(None);
-        }
-        let view = if let Some(format) = slot.storage_format {
-            view.map(|view| self.residency.storage_image_view(view, format))
-                .transpose()?
-        } else {
-            view
-        };
-        let sampler = if slot.sampler {
-            self.resolve_shader_sampler(compute, tsc)?;
-            self.sampler_for_view(compute, tsc, view, slot.depth)?
-        } else {
-            vk::Sampler::null()
-        };
-        Ok(Some(ShaderImage {
-            view_revision: view.map_or(0, |id| self.residency.texture_cache.views[id].revision),
-            view,
-            descriptor: slot.descriptor,
-            native: vk::DescriptorImageInfo::default()
-                .image_view(view.map_or(vk::ImageView::null(), |v| {
-                    self.residency.texture_cache.views[v].native.handle
-                }))
-                .image_layout(vk::ImageLayout::GENERAL)
-                .sampler(sampler),
-        }))
+        self.finish_shader_image(slot, compute, view, slot.sampler.then_some(tsc))
     }
     pub(super) fn ampere_image_pools(
         &mut self,

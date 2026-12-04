@@ -172,7 +172,7 @@ pub(crate) struct Slot {
     pub bound_graphics_layout: vk::PipelineLayout,
     pub bound_compute: usize,
     pub bound_graphics: usize,
-    pub geometry_owner: Option<GeometryOwner>,
+    pub vertex_bindings: [Option<crate::residency::draw_bindings::NativeVertexBinding>; 32],
     pub index_binding: Option<(vk::Buffer, u64, vk::IndexType)>,
     pub push_layout: vk::PipelineLayout,
     pub push_stages: vk::ShaderStageFlags,
@@ -205,7 +205,7 @@ impl Slot {
             bound_graphics_layout: vk::PipelineLayout::null(),
             bound_compute: 0,
             bound_graphics: 0,
-            geometry_owner: None,
+            vertex_bindings: [None; 32],
             index_binding: None,
             push_layout: vk::PipelineLayout::null(),
             push_stages: vk::ShaderStageFlags::empty(),
@@ -234,6 +234,8 @@ pub struct RecordingStatistics {
     pub index_binds: u64,
     pub push_updates: u64,
     pub graphics_updates: u64,
+    pub ampere_dynamic_fields_emitted: u64,
+    pub ampere_dynamic_fields_omitted: u64,
     pub rendering_scopes: u64,
     pub draw_calls: u64,
     #[cfg(feature = "execution-trace")]
@@ -266,6 +268,9 @@ pub(crate) struct QueueState {
     in_flight: std::collections::VecDeque<usize>,
     pub recording: Option<usize>,
     pub(crate) deferred_clear: Option<crate::residency::execution::DeferredClear>,
+    /// Storage writes are not covered by the attachment barriers that end
+    /// a render pass. Remember them until an explicit fragment dependency.
+    pub(crate) fragment_shader_writes: bool,
     next_slot: usize,
     pub scheduled: u64,
     submitted_serial: u64,
@@ -324,6 +329,7 @@ impl QueueState {
             in_flight: Default::default(),
             recording: None,
             deferred_clear: None,
+            fragment_shader_writes: false,
             next_slot: 0,
             statistics: Default::default(),
             #[cfg(feature = "performance-counters")]
@@ -588,7 +594,7 @@ impl QueueState {
         slot.tick = tick;
         slot.bound_compute = 0;
         slot.bound_graphics = 0;
-        slot.geometry_owner = None;
+        slot.vertex_bindings = [None; 32];
         slot.index_binding = None;
         slot.push_layout = vk::PipelineLayout::null();
         slot.push_stages = vk::ShaderStageFlags::empty();
@@ -666,10 +672,10 @@ impl QueueState {
         )?;
         Ok(slice)
     }
-    pub(crate) fn retain_predicate(&mut self, buffer: &Arc<AllocatedBuffer>) {
+    pub(crate) fn retain_buffer(&mut self, buffer: &Arc<AllocatedBuffer>) {
         let slot = &mut self.slots[self
             .recording
-            .expect("predicate requires active command buffer")];
+            .expect("retained buffer requires active command buffer")];
         if !slot
             .retired_buffers
             .last()
@@ -933,8 +939,7 @@ impl QueueState {
         #[cfg(feature = "performance-counters")]
         let waited_at = std::time::Instant::now();
         const WAIT_SLICE: Duration = Duration::from_millis(50);
-        let mut stalled_since = None;
-        let mut reported = false;
+        let mut stall = progress::TimelineStall::default();
         let result = loop {
             self.progress.check(ticket.tick)?;
             let remaining = deadline.map_or(Duration::MAX, |d| {
@@ -951,26 +956,11 @@ impl QueueState {
             }
             // Earlier submissions can finish while this particular ticket is pending.
             // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp#L156-L182
-            let previous = self.completed;
             let completed = self.refresh_completed()?;
             if completed >= ticket.tick {
                 break Ok(());
             }
-            if completed > previous {
-                stalled_since = None;
-            } else if !reported {
-                let elapsed = stalled_since.get_or_insert_with(Instant::now).elapsed();
-                if elapsed >= Duration::from_secs(2) {
-                    log::warn!(
-                        "Vulkan timeline has not advanced for {elapsed:?}: completed={completed} target={} submitted={} scheduled={} waiter={}",
-                        ticket.tick,
-                        self.progress.submitted(),
-                        self.scheduled,
-                        std::panic::Location::caller()
-                    );
-                    reported = true;
-                }
-            }
+            stall.timed_out(&self.progress, ticket.tick, "owner");
             if remaining <= slice {
                 break result;
             }
@@ -1221,9 +1211,3 @@ impl Drop for VulkanDevice {
 
 #[cfg(test)]
 mod tests;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GeometryOwner {
-    Channel(u64),
-    StaticPipeline(usize),
-}

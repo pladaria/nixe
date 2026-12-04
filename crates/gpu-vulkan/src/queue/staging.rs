@@ -99,6 +99,8 @@ pub(crate) struct StagingPool {
     used_cursor: u64,
     free_cursor: u64,
     ticks: [u64; REGIONS],
+    pending_stream: u16,
+    pending_pooled: Vec<Arc<Entry>>,
     next_index: u64,
     uploads: [Level; 64],
     downloads: [Level; 64],
@@ -115,6 +117,8 @@ impl StagingPool {
             used_cursor: 0,
             free_cursor: 0,
             ticks: [0; REGIONS],
+            pending_stream: 0,
+            pending_pooled: Vec::new(),
             next_index: 0,
             uploads: std::array::from_fn(|_| Level::default()),
             downloads: std::array::from_fn(|_| Level::default()),
@@ -127,7 +131,7 @@ impl StagingPool {
         Ok(pool)
     }
     fn active(&self, begin: usize, end: usize, completed: u64) -> bool {
-        (begin..end).any(|i| self.ticks[i] > completed)
+        (begin..end).any(|i| self.pending_stream & (1 << i) != 0 || self.ticks[i] > completed)
     }
     pub fn reserve(
         &mut self,
@@ -359,6 +363,42 @@ impl StagingPool {
     pub fn is_stream(&self, slice: &Slice) -> bool {
         matches!(slice.source, Source::Stream)
     }
+    /// A descriptor may consume an upload after preparation has submitted
+    /// earlier work. Protect that exact staging range until the consuming
+    /// command is recorded, rather than creating another upload allocator.
+    pub(crate) fn retain_for_draw(&mut self, slice: &Slice) {
+        match slice.source {
+            Source::Stream => {
+                let first = slice.offset / REGION_BYTES;
+                let end = (slice.offset + slice.size).div_ceil(REGION_BYTES);
+                self.pending_stream |= (((1u32 << end) - 1) ^ ((1u32 << first) - 1)) as u16;
+            }
+            source => {
+                let entry = self.entry(source);
+                assert_ne!(entry.usage, Usage::Download);
+                if !self
+                    .pending_pooled
+                    .iter()
+                    .any(|pending| Arc::ptr_eq(pending, entry))
+                {
+                    self.pending_pooled.push(entry.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish_draw(&mut self, tick: u64) {
+        let mut regions = std::mem::take(&mut self.pending_stream);
+        while regions != 0 {
+            let index = regions.trailing_zeros() as usize;
+            regions &= regions - 1;
+            self.ticks[index] = self.ticks[index].max(tick);
+        }
+        for entry in self.pending_pooled.drain(..) {
+            entry.tick.fetch_max(tick, Ordering::Relaxed);
+        }
+    }
+
     pub fn retained_readbacks(&self) -> usize {
         self.downloads
             .iter()
@@ -404,6 +444,8 @@ impl StagingPool {
         self.used_cursor = 0;
         self.free_cursor = 0;
         self.ticks.fill(0);
+        self.pending_stream = 0;
+        self.pending_pooled.clear();
     }
     pub fn stream_capacity(&self) -> u64 {
         self.stream.as_ref().map_or(0, |b| b.size())
@@ -416,5 +458,39 @@ impl StagingPool {
             .flat_map(|level| &level.entries)
             .map(|e| e.buffer.size())
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_uploads_survive_intervening_tick_completion() -> Result<(), VulkanError> {
+        let Some(device) = crate::test_device::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let mut pool = StagingPool::new(device.owner.clone())?;
+        let first = pool.reserve(256, 256, Usage::Upload, 1, 0)?;
+        assert_eq!(first.offset, 0);
+        pool.retain_for_draw(&first);
+
+        // Earlier work can complete while the draw is still being prepared.
+        // Force the ring to its wrap boundary; its pending first region must
+        // not be recycled even though the reservation's original tick ended.
+        pool.cursor = STREAM_BYTES - 256;
+        pool.used_cursor = pool.cursor;
+        pool.free_cursor = pool.cursor;
+        let pooled = pool.reserve(256, 256, Usage::Upload, 2, 1)?;
+        assert!(!pool.is_stream(&pooled));
+        pool.retain_for_draw(&pooled);
+        let next = pool.reserve_pooled(256, 256, Usage::Upload, 3, 2)?;
+        assert_ne!(next.buffer, pooled.buffer);
+
+        pool.finish_draw(4);
+        assert!(pool.active(0, 1, 3));
+        assert!(!pool.active(0, 1, 4));
+        assert_eq!(pool.entry(pooled.source).tick.load(Ordering::Relaxed), 4);
+        Ok(())
     }
 }

@@ -21,13 +21,11 @@ pub(crate) struct BufferChannel {
     pub(crate) enabled_vertex_buffers: u32,
     // Selection updates consume hardware dirty bits; native binds consume
     // these slot bits after resource preparation has finished.
-    pub(crate) dirty_vertex_buffers: u32,
     pub(crate) index_buffer: Option<IndexBuffer>,
     pub(crate) storage_buffers: [Box<[Option<StorageBuffer>]>; 6],
     pub(crate) texel_buffers: [Vec<Option<TexelBuffer>>; 6],
     pub(crate) compute_uniform_buffers: Box<[Option<UniformBuffer>]>,
     pub(crate) has_deleted_buffers: bool,
-    pub(crate) streamed_uniforms: [u32; 6],
     pub(crate) uniform_buffers: Vec<Box<[Option<UniformBuffer>]>>,
     pub(crate) uniform_bind_changes: [u32; nixe_gpu_maxwell::MAXWELL_BIND_GROUP_COUNT],
     pub(crate) address_space: Option<u64>,
@@ -43,7 +41,6 @@ impl Default for BufferChannel {
             invalidated_buffers: 0,
             vertex_buffers: Vec::new(),
             enabled_vertex_buffers: 0,
-            dirty_vertex_buffers: 0,
             index_buffer: None,
             uniform_buffers: Vec::new(),
             uniform_bind_changes: [0; nixe_gpu_maxwell::MAXWELL_BIND_GROUP_COUNT],
@@ -53,13 +50,20 @@ impl Default for BufferChannel {
             compute_uniform_buffers: vec![None; 8].into_boxed_slice(),
             texel_buffers: Default::default(),
             has_deleted_buffers: false,
-            streamed_uniforms: [0; 6],
             address_space: None,
             mapping_generation: 0,
             indexed: false,
             uniform_cache_hits: [0; 18],
             uniform_cache_shots: [0; 18],
             uniform_stream_limit: 4096,
+        }
+    }
+}
+impl BufferChannel {
+    fn uniform_binding(&mut self, group: Option<u8>, slot: usize) -> &mut Option<UniformBuffer> {
+        match group {
+            Some(group) => &mut self.uniform_buffers[group as usize][slot],
+            None => &mut self.compute_uniform_buffers[slot],
         }
     }
 }
@@ -222,38 +226,26 @@ impl BufferBindings {
             Self::invalidate_buffer_channel(channel, id);
         }
     }
-    pub(crate) fn bind_compute_uniform(&mut self, slot: usize, source: GuestBufferRange) {
-        if self.channel.compute_uniform_buffers[slot]
-            .is_some_and(|binding| binding.source == source)
-        {
+    /// Repeated bindings retain their selection. Buffer retirement and
+    /// physical remaps invalidate the native ID independently.
+    pub(crate) fn bind_uniform(
+        &mut self,
+        group: Option<u8>,
+        slot: usize,
+        source: Option<GuestBufferRange>,
+    ) {
+        let binding = self.channel.uniform_binding(group, slot);
+        if binding.map(|binding| binding.source) == source {
             return;
         }
-        self.channel.compute_uniform_buffers[slot] = Some(UniformBuffer {
+        *binding = source.map(|source| UniformBuffer {
             resolved_size: source.size,
             source,
             native: None,
         });
-    }
-    /// A repeated binding retains its selection. Content changes are tracked
-    /// by BufferCache; physical remaps and retirement invalidate native IDs.
-    pub(crate) fn bind_graphics_uniform(
-        &mut self,
-        group: u8,
-        slot: u8,
-        source: Option<GuestBufferRange>,
-    ) {
-        if self.channel.uniform_buffers[group as usize][slot as usize].map(|binding| binding.source)
-            == source
-        {
-            return;
+        if let Some(group) = group {
+            self.channel.uniform_bind_changes[group as usize] |= 1 << slot;
         }
-        self.channel.uniform_buffers[group as usize][slot as usize] =
-            source.map(|source| UniformBuffer {
-                resolved_size: source.size,
-                source,
-                native: None,
-            });
-        self.channel.uniform_bind_changes[group as usize] |= 1 << slot;
     }
 }
 impl Residency<'_> {
@@ -295,7 +287,6 @@ impl Residency<'_> {
             slots.resize(slot as usize + 1, None);
         }
         slots[slot as usize] = vertex;
-        self.runtime.buffer_bindings.channel.dirty_vertex_buffers |= 1 << slot;
         if vertex.is_some() {
             self.runtime.buffer_bindings.channel.enabled_vertex_buffers |= 1 << slot;
         } else {
@@ -303,32 +294,55 @@ impl Residency<'_> {
         }
         Ok(())
     }
-    /// Index conversion finishes before any native geometry binding, including
-    /// the cold LUT path that replaces storage after finishing a scheduler prefix.
-    pub(crate) fn bind_host_geometry_buffers(
+    /// Build the complete native geometry half on the buffer owner. The
+    /// recorder is responsible for comparing it with its actual command slot.
+    pub(crate) fn prepare_host_geometry_buffers(
         &mut self,
-        channel: Option<crate::queue::GeometryOwner>,
-        enabled: u32,
+        mut enabled: u32,
         draw: Draw,
         native_index: Option<&NativeIndexBuffer>,
         stride: impl Fn(u32) -> u32,
-    ) -> Result<(), VulkanError> {
+    ) -> Result<draw_bindings::DrawBuffers, VulkanError> {
+        let mut half = draw_bindings::DrawBuffers::default();
         if draw.is_empty() {
-            return Ok(());
+            return Ok(half);
         }
         if matches!(
             draw,
             Draw::Indexed { .. } | Draw::Indirect { indexed: true, .. }
         ) {
-            self.bind_host_index_buffer(draw, native_index)?;
+            half.index = Some(self.prepare_host_index_buffer(draw, native_index)?);
+            if native_index.is_none()
+                && let Some(index) = self.runtime.buffer_bindings.channel.index_buffer
+            {
+                half.retain(&self.buffer_cache.get(index.buffer).native);
+            }
         }
-        self.bind_host_vertex_buffers(channel, enabled, stride)
+        while enabled != 0 {
+            let binding = enabled.trailing_zeros();
+            enabled &= enabled - 1;
+            let vertex = self.runtime.buffer_bindings.channel.vertex_buffers[binding as usize]
+                .ok_or(VulkanError::InvalidResource("active vertex slot is null"))?;
+            self.ensure_buffer_range(vertex.buffer, vertex.offset, vertex.size)?;
+            let buffer = self.use_buffer(vertex.buffer, vertex.offset, vertex.size)?;
+            half.retain(&self.buffer_cache.get(vertex.buffer).native);
+            half.vertices.push((
+                binding,
+                draw_bindings::NativeVertexBinding {
+                    buffer,
+                    offset: vertex.offset,
+                    size: vertex.size,
+                    stride: u64::from(stride(binding)),
+                },
+            ));
+        }
+        Ok(half)
     }
-    fn bind_host_index_buffer(
+    fn prepare_host_index_buffer(
         &mut self,
         draw: Draw,
         native: Option<&NativeIndexBuffer>,
-    ) -> Result<(), VulkanError> {
+    ) -> Result<(vk::Buffer, u64, vk::IndexType), VulkanError> {
         let (buffer, offset, size, kind) = if let Some(native) = native {
             (native.buffer, native.offset, native.size, native.kind)
         } else {
@@ -362,121 +376,19 @@ impl Residency<'_> {
                 ));
             }
         }
-        let recording = self.runtime.device.submission.recording.unwrap();
-        let selected = &mut self.runtime.device.submission.slots[recording].index_binding;
-        let binding = (buffer, offset, kind);
-        if *selected == Some(binding) {
-            return Ok(());
-        }
-        *selected = Some(binding);
-        self.runtime.device.submission.statistics.index_binds += 1;
-        unsafe {
-            self.runtime
-                .device
-                .dispatch
-                .cmd_bind_index_buffer(buffer, offset, kind);
-        }
-        Ok(())
+        Ok((buffer, offset, kind))
     }
-    /// Synchronize active slots and bind changed contiguous groups, as Eden's
-    /// BindHostVertexBuffers. The command context owns only channel identity;
-    /// resource selections and dirty flags remain in BufferCache.
-    /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/buffer_cache/buffer_cache.h#L810-L860
-    fn bind_host_vertex_buffers(
+
+    pub(crate) fn bind_host_geometry_buffers(
         &mut self,
-        channel: Option<crate::queue::GeometryOwner>,
-        mut enabled: u32,
+        enabled: u32,
+        draw: Draw,
+        native: Option<&NativeIndexBuffer>,
         stride: impl Fn(u32) -> u32,
     ) -> Result<(), VulkanError> {
-        let work = self.runtime.device.current_work();
-        let recording = self.runtime.device.submission.recording.unwrap();
-        let slot = &mut self.runtime.device.submission.slots[recording];
-        if channel.is_none() || slot.geometry_owner != channel {
-            self.runtime.buffer_bindings.channel.dirty_vertex_buffers |= enabled;
-        }
-        slot.geometry_owner = channel;
-        let mut first = 0;
-        let mut buffers = smallvec::SmallVec::<[vk::Buffer; 32]>::new();
-        let mut offsets = smallvec::SmallVec::<[u64; 32]>::new();
-        let mut sizes = smallvec::SmallVec::<[u64; 32]>::new();
-        let mut strides = smallvec::SmallVec::<[u64; 32]>::new();
-        while enabled != 0 {
-            let index = enabled.trailing_zeros();
-            enabled &= enabled - 1;
-            let vertex = self.runtime.buffer_bindings.channel.vertex_buffers[index as usize]
-                .ok_or(VulkanError::InvalidResource("active vertex slot is null"))?;
-            self.touch(Resource::Buffer(vertex.buffer));
-            self.ensure_buffer_range(vertex.buffer, vertex.offset, vertex.size)?;
-            let dirty = self.runtime.buffer_bindings.channel.dirty_vertex_buffers;
-            if dirty & (1 << index) == 0 {
-                self.emit_vertex_buffers(first, &buffers, &offsets, &sizes, &strides);
-                buffers.clear();
-                offsets.clear();
-                sizes.clear();
-                strides.clear();
-                continue;
-            }
-            self.runtime.buffer_bindings.channel.dirty_vertex_buffers &= !(1 << index);
-            let entry = &mut self.buffer_cache.buffers[vertex.buffer];
-            entry.used.mark(vertex.offset, vertex.size);
-            entry.contents.last_use = Some(work);
-            let handle = entry.native.handle;
-            if !buffers.is_empty() && index != first + buffers.len() as u32 {
-                self.emit_vertex_buffers(first, &buffers, &offsets, &sizes, &strides);
-                buffers.clear();
-                offsets.clear();
-                sizes.clear();
-                strides.clear();
-            }
-            if buffers.is_empty() {
-                first = index;
-            }
-            buffers.push(handle);
-            offsets.push(vertex.offset);
-            sizes.push(vertex.size);
-            strides.push(u64::from(stride(index)));
-        }
-        self.emit_vertex_buffers(first, &buffers, &offsets, &sizes, &strides);
+        let half = self.prepare_host_geometry_buffers(enabled, draw, native, stride)?;
+        half.play(&mut self.runtime.device);
         Ok(())
-    }
-    fn emit_vertex_buffers(
-        &mut self,
-        first: u32,
-        buffers: &[vk::Buffer],
-        offsets: &[u64],
-        sizes: &[u64],
-        strides: &[u64],
-    ) {
-        let available = self
-            .runtime
-            .device
-            .profile()
-            .limits
-            .max_vertex_input_bindings
-            .saturating_sub(first) as usize;
-        let count = buffers.len().min(available);
-        if count == 0 {
-            return;
-        }
-        let buffers = &buffers[..count];
-        let offsets = &offsets[..count];
-        let sizes = &sizes[..count];
-        let strides = &strides[..count];
-        self.runtime.device.submission.statistics.vertex_binds += 1;
-        // Dispatch captures the native arguments; actual use ticks retain storage.
-        unsafe {
-            if self.runtime.device.profile().dynamic_state.base {
-                self.runtime
-                    .device
-                    .dispatch
-                    .cmd_bind_vertex_buffers2(first, buffers, offsets, sizes, strides);
-            } else {
-                self.runtime
-                    .device
-                    .dispatch
-                    .cmd_bind_vertex_buffers(first, buffers, offsets);
-            }
-        }
     }
     pub fn bind_index_buffer(&mut self, index: Option<IndexBuffer>) -> Result<(), VulkanError> {
         if self.runtime.buffer_bindings.channel.index_buffer == index {
@@ -560,55 +472,76 @@ impl Residency<'_> {
             .native = Some(native);
         Ok(())
     }
-    pub(crate) fn compute_uniform(
+    pub(crate) fn update_uniform(
         &mut self,
+        group: Option<u8>,
         slot: usize,
-    ) -> Result<Option<BufferRange>, VulkanError> {
-        let Some(binding) = self.runtime.buffer_bindings.channel.compute_uniform_buffers[slot]
+    ) -> Result<(), VulkanError> {
+        let Some(binding) = *self
+            .runtime
+            .buffer_bindings
+            .channel
+            .uniform_binding(group, slot)
         else {
-            return Ok(None);
+            return Ok(());
         };
-        if let Some(native) = binding.native {
-            return Ok(Some(native));
+        if binding.native.is_none() {
+            let range = self.device_buffer(
+                binding.source.address,
+                binding.source.size,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+                false,
+                false,
+            )?;
+            self.runtime
+                .buffer_bindings
+                .channel
+                .uniform_binding(group, slot)
+                .as_mut()
+                .unwrap()
+                .native = Some(range);
         }
-        let range = self.device_buffer(
-            binding.source.address,
-            binding.source.size,
-            vk::BufferUsageFlags::UNIFORM_BUFFER,
-            false,
-            false,
-        )?;
-        self.runtime.buffer_bindings.channel.compute_uniform_buffers[slot]
-            .as_mut()
-            .unwrap()
-            .native = Some(range);
-        Ok(Some(range))
+        Ok(())
     }
-    pub(crate) fn graphics_uniform(
-        &mut self,
-        group: u8,
-        slot: u8,
-    ) -> Result<Option<BufferRange>, VulkanError> {
-        let Some(binding) =
-            self.runtime.buffer_bindings.channel.uniform_buffers[group as usize][slot as usize]
-        else {
-            return Ok(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_binding_retains_unchanged_source_in_both_banks() {
+        let mut bindings = BufferBindings::default();
+        bindings.create_channel(1, 0, 5, 32);
+        bindings.bind_channel(1);
+        let source = GuestBufferRange {
+            address: 0x1000,
+            size: 64,
         };
-        if let Some(range) = binding.native {
-            return Ok(Some(range));
+        for group in [None, Some(0)] {
+            bindings.bind_uniform(group, 0, Some(source));
+            bindings
+                .channel
+                .uniform_binding(group, 0)
+                .as_mut()
+                .unwrap()
+                .resolved_size = 128;
+            bindings.channel.uniform_bind_changes[0] = 0;
+            bindings.bind_uniform(group, 0, Some(source));
+            assert_eq!(
+                bindings
+                    .channel
+                    .uniform_binding(group, 0)
+                    .unwrap()
+                    .resolved_size,
+                128
+            );
+            assert_eq!(bindings.channel.uniform_bind_changes[0], 0);
         }
-        let source = binding.source;
-        let range = self.device_buffer(
-            source.address,
-            source.size,
-            vk::BufferUsageFlags::UNIFORM_BUFFER,
-            false,
-            false,
-        )?;
-        self.runtime.buffer_bindings.channel.uniform_buffers[group as usize][slot as usize]
-            .as_mut()
-            .unwrap()
-            .native = Some(range);
-        Ok(Some(range))
+        bindings.bind_uniform(None, 0, None);
+        assert!(bindings.channel.uniform_binding(None, 0).is_none());
+        assert!(bindings.channel.uniform_binding(Some(0), 0).is_some());
+        bindings.bind_uniform(Some(0), 0, None);
+        assert_eq!(bindings.channel.uniform_bind_changes[0], 1);
     }
 }

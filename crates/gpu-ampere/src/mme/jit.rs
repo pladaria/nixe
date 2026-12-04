@@ -48,6 +48,13 @@ struct Invocation {
     saved_output: u32,
     queued_total: u64,
     batch_calls: u64,
+    pure_bank: *const u32,
+    deferred_state_reads: u64,
+    native_shadow: *mut u32,
+    native_owned: *const u32,
+    native_queue: u32,
+    native_skipped: u32,
+    native_words: u64,
 }
 const _: () = {
     assert!(size_of::<Instruction>() == 22);
@@ -56,7 +63,9 @@ const _: () = {
     assert!(std::mem::offset_of!(Invocation, owned) == 232);
     assert!(std::mem::offset_of!(Invocation, flush_batch) == 256);
     assert!(std::mem::offset_of!(Invocation, queued) == 272);
-    assert!(size_of::<Invocation>() == 552);
+    assert!(std::mem::offset_of!(Invocation, pure_bank) == 552);
+    assert!(std::mem::offset_of!(Invocation, native_shadow) == 568);
+    assert!(size_of::<Invocation>() == 600);
 };
 #[repr(C)]
 struct CompileError {
@@ -70,6 +79,7 @@ unsafe extern "C" {
         uploaded: *const u8,
         count: usize,
         track_ownership: bool,
+        native_admission: bool,
         function: *mut Option<NativeProgram>,
         code_bytes: *mut usize,
         error: *mut CompileError,
@@ -123,6 +133,7 @@ impl Cache {
                     uploaded.as_ptr(),
                     count,
                     H::TRACK_OWNERSHIP,
+                    !host.native_admission().0.is_null(),
                     &mut function,
                     &mut code_bytes,
                     &mut error,
@@ -140,6 +151,9 @@ impl Cache {
                 runtime: runtime.clone(),
                 batch_records: std::cell::Cell::new(0),
                 batch_calls: std::cell::Cell::new(0),
+                deferred_state_reads: std::cell::Cell::new(0),
+                native_skipped: std::cell::Cell::new(0),
+                native_words: std::cell::Cell::new(0),
             });
             log::debug!(
                 "Ampere MME JIT compiled instruction RAM: {} instructions; {code_bytes} native bytes",
@@ -158,9 +172,25 @@ struct Program {
     runtime: Rc<nixe_mme_jit::Runtime>,
     batch_records: std::cell::Cell<u64>,
     batch_calls: std::cell::Cell<u64>,
+    deferred_state_reads: std::cell::Cell<u64>,
+    native_skipped: std::cell::Cell<u64>,
+    native_words: std::cell::Cell<u64>,
 }
 impl Drop for Program {
     fn drop(&mut self) {
+        if self.native_skipped.get() != 0 || self.native_words.get() != 0 {
+            log::info!(
+                "Ampere native register admission: omitted={} published={}",
+                self.native_skipped.get(),
+                self.native_words.get()
+            );
+        }
+        if self.deferred_state_reads.get() != 0 {
+            log::info!(
+                "Ampere MME forwarded STATE reads: {}",
+                self.deferred_state_reads.get()
+            );
+        }
         log::info!(
             "Ampere MME emission arena: {} output words in {} batches",
             self.batch_records.get(),
@@ -197,7 +227,7 @@ unsafe extern "C" fn emit<H: super::Host>(state: *mut Invocation, method: u32, v
     // SAFETY: installed only for this invocation and this monomorphized host.
     let state = unsafe { &mut *state };
     let host = unsafe { &mut *state.host.cast::<Host<'_, '_, H>>() };
-    host.callback(|host| {
+    let result = host.callback(|host| {
         if host.engine.stopped() {
             return Err("MME execution cancelled".into());
         }
@@ -215,7 +245,15 @@ unsafe extern "C" fn emit<H: super::Host>(state: *mut Invocation, method: u32, v
         } else {
             Ok(())
         }
-    })
+    });
+    refresh_admission(state, host);
+    result
+}
+
+fn refresh_admission<H: super::Host>(state: &mut Invocation, host: &mut Host<'_, '_, H>) {
+    if !state.native_shadow.is_null() {
+        (state.native_shadow, state.native_owned) = host.engine.native_admission();
+    }
 }
 
 unsafe extern "C" fn flush_batch<H: super::Host>(state: *mut Invocation) -> u32 {
@@ -230,37 +268,49 @@ unsafe extern "C" fn flush_batch<H: super::Host>(state: *mut Invocation) -> u32 
         return 1;
     }
     let words = unsafe { std::slice::from_raw_parts(state.queued.as_ptr().cast::<u64>(), count) };
+    let native = std::mem::take(&mut state.native_queue) != 0;
     state.queued_count = 0;
     state.queued_total += count as u64;
     state.batch_calls += 1;
     let host = unsafe { &mut *state.host.cast::<Host<'_, '_, H>>() };
-    host.callback(|host| {
+    let result = host.callback(|host| {
         if host.engine.stopped() {
             return Err("MME execution cancelled".into());
         }
-        host.engine.emit_batch(words)
-    })
+        if native {
+            state.native_words += count as u64;
+            host.engine.emit_admitted(words)
+        } else {
+            host.engine.emit_batch(words)
+        }
+    });
+    refresh_admission(state, host);
+    result
 }
 unsafe extern "C" fn resolve<H: super::Host>(state: *mut Invocation, index: u32) -> u32 {
     // SAFETY: native execution is suspended and this callback is paired with H.
     let state = unsafe { &mut *state };
     let host = unsafe { &mut *state.host.cast::<Host<'_, '_, H>>() };
-    host.callback(|host| {
+    let result = host.callback(|host| {
         state.state_value = host.engine.state(index * 4)?;
         Ok(())
-    })
+    });
+    refresh_admission(state, host);
+    result
 }
 unsafe extern "C" fn poll<H: super::Host>(state: *mut Invocation) -> u32 {
     // SAFETY: as for emit; no reference is retained across the callback.
     let state = unsafe { &mut *state };
     let host = unsafe { &mut *state.host.cast::<Host<'_, '_, H>>() };
-    host.callback(|host| {
+    let result = host.callback(|host| {
         if host.engine.stopped() {
             Err("MME execution cancelled".into())
         } else {
             Ok(())
         }
-    })
+    });
+    refresh_admission(state, host);
+    result
 }
 impl Program {
     fn execute<H: super::Host>(
@@ -272,6 +322,8 @@ impl Program {
     ) -> Result<()> {
         let (bank, valid_bank, owned) = engine.bank();
         let ordinary_bank = engine.ordinary_bank();
+        let pure_bank = engine.pure_bank();
+        let (native_shadow, native_owned) = engine.native_admission();
         let mut host = Host {
             engine,
             fifo,
@@ -321,6 +373,13 @@ impl Program {
             saved_output: 0,
             queued_total: 0,
             batch_calls: 0,
+            pure_bank,
+            deferred_state_reads: 0,
+            native_shadow,
+            native_owned,
+            native_queue: 0,
+            native_skipped: 0,
+            native_words: 0,
         };
         // SAFETY: the generated ABI is checked above. Slices and bank remain
         // alive and exclusively owned throughout execution and callbacks.
@@ -338,6 +397,13 @@ impl Program {
             .set(self.batch_records.get() + state.queued_total);
         self.batch_calls
             .set(self.batch_calls.get() + state.batch_calls);
+        self.deferred_state_reads
+            .set(self.deferred_state_reads.get() + state.deferred_state_reads);
+
+        self.native_skipped
+            .set(self.native_skipped.get() + u64::from(state.native_skipped));
+        self.native_words
+            .set(self.native_words.get() + state.native_words);
         host.fifo.set_consumed(state.consumed);
         if let Some(panic) = host.panic {
             resume_unwind(panic);
@@ -386,6 +452,9 @@ mod arena_tests {
         valid: [u32; 0xe00 / 32],
         seen: Vec<(u32, u32)>,
         batches: Vec<usize>,
+        forward: bool,
+        native: bool,
+        shadow: Box<[u32; 0xe00]>,
     }
     impl TestHost {
         fn new() -> Self {
@@ -395,6 +464,9 @@ mod arena_tests {
                 valid: [u32::MAX; 0xe00 / 32],
                 seen: Vec::new(),
                 batches: Vec::new(),
+                forward: false,
+                native: false,
+                shadow: Box::new([0; 0xe00]),
             };
             for index in 0x600 / 4..0x700 / 4 {
                 host.ordinary[index / 32] |= 1 << (index % 32);
@@ -432,8 +504,32 @@ mod arena_tests {
                 OWNED.as_ptr(),
             )
         }
+        fn pure_bank(&self) -> *const u32 {
+            static NONE: [u32; 0xe00 / 32] = [0; 0xe00 / 32];
+            if self.forward {
+                self.ordinary.as_ptr()
+            } else {
+                NONE.as_ptr()
+            }
+        }
         fn ordinary_bank(&self) -> *const u32 {
             self.ordinary.as_ptr()
+        }
+        fn native_admission(&mut self) -> (*mut u32, *const u32) {
+            static OWNED: [u32; 0xe00 / 32] = [0; 0xe00 / 32];
+            if self.native {
+                (self.shadow.as_mut_ptr(), OWNED.as_ptr())
+            } else {
+                (std::ptr::null_mut(), std::ptr::null())
+            }
+        }
+        fn emit_admitted(&mut self, words: &[u64]) -> Result<()> {
+            self.batches.push(words.len());
+            for &word in words {
+                let method = word as u32 & 0x3fff;
+                self.seen.push((method, (word >> 32) as u32));
+            }
+            Ok(())
         }
     }
     fn ordinary(method: Option<u16>, value: u16) -> Instruction {
@@ -455,6 +551,71 @@ mod arena_tests {
             host,
         )
     }
+    #[test]
+    fn pure_state_reads_forward_without_splitting_the_emission_arena() -> Result<()> {
+        let first = ordinary(Some((0x600 / 4) | 0x1000), 0x1234);
+        let mut read = Instruction {
+            end: true,
+            output: [[6, 1], [0, 0]],
+            ..Default::default()
+        };
+        read.alu[0] = Alu {
+            op: 22,
+            dst: 1,
+            x: 25,
+            y: 24,
+            imm: 0x600 / 4,
+        };
+        read.alu[1].imm = 0x604 / 4;
+        let mut host = TestHost::new();
+        host.forward = true;
+        execute(&[first, read, Instruction::default()], &mut host)?;
+        assert_eq!(host.seen, [(0x600, 0x1234), (0x604, 0x1234)]);
+        assert_eq!(host.batches, [2]);
+        // An independent bank word also needs no callback.
+        host.seen.clear();
+        host.batches.clear();
+        host.bank[0x608 / 4].set(0x5678);
+        read.alu[0].imm = 0x608 / 4;
+        execute(&[first, read, Instruction::default()], &mut host)?;
+        assert_eq!(host.seen, [(0x600, 0x1234), (0x604, 0x5678)]);
+        assert_eq!(host.batches, [2]);
+        Ok(())
+    }
+
+    #[test]
+    fn native_pure_admission_omits_only_identical_live_and_shadow_values() -> Result<()> {
+        let first = ordinary(Some(0x600 / 4), 0x1234);
+        let mut read = Instruction {
+            end: true,
+            output: [[6, 1], [0, 0]],
+            ..Default::default()
+        };
+        read.alu[0] = Alu {
+            op: 22,
+            dst: 1,
+            x: 25,
+            y: 24,
+            imm: 0x600 / 4,
+        };
+        read.alu[1].imm = 0x100 / 4;
+        let mut host = TestHost::new();
+        host.forward = true;
+        host.native = true;
+        execute(&[first, first, read, Instruction::default()], &mut host)?;
+        assert_eq!(host.seen, [(0x600, 0x1234), (0x100, 0x1234)]);
+        assert_eq!(host.bank[0x600 / 4].get(), 0x1234);
+        assert_eq!(host.shadow[0x600 / 4], 0x1234);
+        host.seen.clear();
+        host.shadow[0x600 / 4] = 0;
+        execute(&[first, first, read, Instruction::default()], &mut host)?;
+        assert_eq!(host.seen, [(0x600, 0x1234), (0x100, 0x1234)]);
+        host.seen.clear();
+        execute(&[first, first, read, Instruction::default()], &mut host)?;
+        assert_eq!(host.seen, [(0x100, 0x1234)]);
+        Ok(())
+    }
+
     #[test]
     fn state_and_effects_consume_earlier_batched_outputs() -> Result<()> {
         let first = ordinary(Some((0x600 / 4) | 0x1000), 0x1234);

@@ -13,7 +13,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     fs,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
@@ -623,7 +623,10 @@ impl Archive {
     }
 }
 impl NativeGpuExecution {
-    pub fn load_nvn_disk_resources(&mut self, directory: &Path, stop: &AtomicBool) {
+    pub fn load_nvn_disk_resources(&mut self, stop: &AtomicBool) {
+        let Some(directory) = self.compiler.disk_directory() else {
+            return;
+        };
         let start = Instant::now();
         let profile = self.device_profile();
         let mut h = Sha256::new();

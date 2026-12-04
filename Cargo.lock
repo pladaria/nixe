@@ -1443,6 +1443,7 @@ dependencies = [
  "nixe-gpu",
  "nixe-memory",
  "nixe-mme-jit",
+ "smallvec",
 ]
 
 [[package]]
@@ -1486,6 +1487,7 @@ dependencies = [
  "sha2",
  "smallvec",
  "tempfile",
+ "toml",
  "twox-hash",
  "x11-dl",
 ]

@@ -50,15 +50,15 @@ struct Compiler {
   std::vector<Label> labels;
   std::vector<bool> after_end, loop_end;
   std::vector<Fault> faults;
-  Label table, dispatch, success, leave;
+  Label table, dispatch, success, leave, output_stub, output_failure;
   u32 pc = 0;
-  bool track_ownership;
+  bool track_ownership, native_admission;
   std::vector<std::array<bool, 2>> carry_live;
 
   Compiler(NixeMmeRuntime &runtime_, std::span<const Inst> code_,
-           std::span<const uint8_t> uploaded_, bool track_ownership_)
+           std::span<const uint8_t> uploaded_, bool track_ownership_, bool native_admission_)
       : runtime(runtime_), a(nullptr), code(code_), uploaded(uploaded_),
-        track_ownership(track_ownership_) {
+        track_ownership(track_ownership_), native_admission(native_admission_) {
     check(holder.init(runtime.jit.environment(), runtime.jit.cpu_features()));
     holder.set_error_handler(&errors);
     check(holder.attach(&a));
@@ -68,6 +68,7 @@ struct Compiler {
     dispatch = a.new_label();
     success = a.new_label();
     leave = a.new_label();
+    output_stub = a.new_label(); output_failure = a.new_label();
   }
   static Mem reg(u32 r) {
     return dword_ptr(rbx, offsetof(State, regs) + r * 4);
@@ -81,18 +82,24 @@ struct Compiler {
     return label;
   }
   // Flush the compact output arena only at observable host dependencies.
-  void flush_outputs() {
+  void flush_outputs(bool shared = false) {
     auto empty = a.new_label();
     a.cmp(word(offsetof(State, queued_count)), 0);
     a.je(empty);
     a.mov(arg0, rbx);
-    a.mov(word(offsetof(State, error_pc)), pc);
+    if (!shared) a.mov(word(offsetof(State, error_pc)), pc);
     a.call(pointer(offsetof(State, flush_batch)));
     a.test(eax, eax);
-    a.jz(fault(10));
+    a.jz(shared ? output_failure : fault(10));
     a.bind(empty);
   }
   void emit_output() {
+    a.mov(word(offsetof(State, error_pc)), pc);
+    a.call(output_stub);
+    a.test(eax, eax);
+    a.jz(fault(10));
+  }
+  void emit_output_body() {
     // EAX carries the already evaluated output value. The method field is
     // in byte units, while the admission bitmap indexes register words.
     auto effect = a.new_label(), done = a.new_label();
@@ -104,26 +111,83 @@ struct Compiler {
     a.mov(r8, pointer(offsetof(State, ordinary_bank)));
     a.bt(dword_ptr(r8), ecx);
     a.jnc(effect);
+    // A pure native prefix owns the frontend's live/shadow cells. Never
+    // move such an assignment across an unconsumed raw effect. Back-owned
+    // banks, shadow replay and implicit effects use the original callback.
+    if (native_admission) {
+      auto raw = a.new_label(), pure = a.new_label(), changed = a.new_label();
+      auto skip_shadow = a.new_label(), omitted = a.new_label(), enqueue = a.new_label();
+      auto raw_ready = a.new_label();
+      a.mov(r8, pointer(offsetof(State, native_shadow)));
+      a.test(r8, r8);
+      a.jz(raw);
+      a.mov(r9, pointer(offsetof(State, pure_bank)));
+      a.bt(dword_ptr(r9), ecx);
+      a.jnc(raw);
+      a.mov(r9, pointer(offsetof(State, native_owned)));
+      a.bt(dword_ptr(r9), ecx);
+      a.jc(raw);
+      a.mov(r9, pointer(offsetof(State, bank)));
+      a.mov(r10d, dword_ptr(r9, 0x124));
+      a.cmp(r10d, 2);
+      a.ja(raw);
+      a.cmp(word(offsetof(State, queued_count)), 0);
+      a.je(pure);
+      a.cmp(word(offsetof(State, native_queue)), 0);
+      a.je(raw);
+      a.bind(pure);
+      a.cmp(dword_ptr(r9, rcx, 2), eax);
+      a.jne(changed);
+      a.cmp(r10d, 2);
+      a.je(omitted);
+      a.cmp(dword_ptr(r8, rcx, 2), eax);
+      a.je(omitted);
+      a.mov(dword_ptr(r8, rcx, 2), eax);
+      a.or_(edx, 0x8000); // same live value, changed shadow: reconcile
+      a.jmp(enqueue);
+      a.bind(changed);
+      a.mov(dword_ptr(r9, rcx, 2), eax);
+      a.cmp(r10d, 2);
+      a.je(skip_shadow);
+      a.mov(dword_ptr(r8, rcx, 2), eax);
+      a.bind(skip_shadow);
+      a.bind(enqueue);
+      a.mov(word(offsetof(State, native_queue)), 1);
+      a.jmp(raw_ready);
+      a.bind(omitted);
+      a.inc(word(offsetof(State, native_skipped)));
+      a.jmp(done);
+      a.bind(raw);
+      a.cmp(word(offsetof(State, native_queue)), 0);
+      a.je(raw_ready);
+      a.mov(word(offsetof(State, saved_output)), eax);
+      flush_outputs(true);
+      a.mov(eax, word(offsetof(State, saved_output)));
+      a.mov(edx, word(offsetof(State, method)));
+      a.bind(raw_ready);
+    }
     a.mov(ecx, word(offsetof(State, queued_count)));
-    a.or_(edx, pc << 16); // retain the actual emitted instruction for faults
+    // Node-specific provenance is supplied by the shared caller.
+    a.mov(r8d, word(offsetof(State, error_pc)));
+    a.shl(r8d, 16);
+    a.or_(edx, r8d);
     a.mov(dword_ptr(rbx, rcx, 3, offsetof(State, queued)), edx);
     a.mov(dword_ptr(rbx, rcx, 3, offsetof(State, queued)+4), eax);
     a.inc(ecx);
     a.mov(word(offsetof(State, queued_count)), ecx);
     a.cmp(ecx, 32);
     a.jne(done);
-    flush_outputs();
+    flush_outputs(true);
     a.jmp(done);
     a.bind(effect);
     a.mov(word(offsetof(State, saved_output)), eax);
-    flush_outputs();
+    flush_outputs(true);
     a.mov(arg2.r32(), word(offsetof(State, saved_output)));
     a.mov(arg1.r32(), word(offsetof(State, method)));
     a.mov(arg0, rbx);
-    a.mov(word(offsetof(State, error_pc)), pc);
     a.call(pointer(offsetof(State, emit)));
     a.test(eax, eax);
-    a.jz(fault(10));
+    a.jz(output_failure);
     a.bind(done);
   }
   static bool flow(u32 op) { return op >= 23 && op <= 29; }
@@ -314,6 +378,19 @@ struct Compiler {
     a.add(rsp, 40);
     for (Gp r : {r15, r14, r13, r12, rbp, rbx})
       a.pop(r);
+    a.ret();
+    // An internal call adds a return address. Restore alignment and the
+    // Windows ABI shadow space before any Rust callback.
+    a.align(AlignMode::kCode, 32);
+    a.bind(output_stub);
+    a.sub(rsp, 40);
+    emit_output_body();
+    a.mov(eax, 1);
+    a.add(rsp, 40);
+    a.ret();
+    a.bind(output_failure);
+    a.xor_(eax, eax);
+    a.add(rsp, 40);
     a.ret();
     for (const auto &f : faults) {
       a.bind(f.label);
@@ -708,17 +785,77 @@ struct Compiler {
     case 22: {
       a.lea(eax, ptr(rcx, rdx));
       a.and_(eax, 0xffff);
-      // STATE must see every earlier ordinary output, including register
-      // ownership transfers and shadow-mode replay.
+      // STATE observes the most recent assignment in the ordered prefix.
+      // Pure assignments in shadow-track modes do not require publishing
+      // that prefix to Rust. Any implicit effect, replay mode or unresolved
+      // backend ownership goes through the original ordered barrier.
       a.mov(word(offsetof(State, saved_output)), eax);
+      auto slow = a.new_label(), local = a.new_label(), done = a.new_label();
+      auto scan = a.new_label(), next = a.new_label(), forwarded = a.new_label(), empty = a.new_label();
+      a.mov(r9d, word(offsetof(State, queued_count)));
+      a.test(r9d, r9d);
+      a.jz(empty);
+      if (native_admission) {
+        auto raw = a.new_label();
+        a.cmp(word(offsetof(State, native_queue)), 0);
+        a.je(raw);
+        a.cmp(eax, 0xe00);
+        a.jae(slow);
+        if (track_ownership) {
+          a.mov(rcx, pointer(offsetof(State, owned)));
+          a.cmp(qword_ptr(rcx, rax, 3), 0);
+          a.jne(slow);
+        }
+        a.jmp(empty);
+        a.bind(raw);
+      }
+      a.cmp(eax, 0xe00);
+      a.jae(slow);
+      a.mov(rcx, pointer(offsetof(State, valid_bank)));
+      a.bt(dword_ptr(rcx), eax);
+      a.jnc(slow);
+      a.mov(rcx, pointer(offsetof(State, bank)));
+      a.cmp(dword_ptr(rcx, 0x124), 1);
+      a.ja(slow);
+      a.mov(r8, pointer(offsetof(State, pure_bank)));
+      a.xor_(r11d, r11d);
+      a.bind(scan);
+      a.dec(r9d);
+      a.movzx(edx, word_ptr(rbx, r9, 3, offsetof(State, queued)));
+      a.shr(edx, 2);
+      a.bt(dword_ptr(r8), edx);
+      a.jnc(slow);
+      a.cmp(edx, eax);
+      a.jne(next);
+      a.test(r11d, r11d);
+      a.jnz(next);
+      a.mov(r10d, dword_ptr(rbx, r9, 3, offsetof(State, queued)+4));
+      a.mov(r11d, 1);
+      a.bind(next);
+      a.test(r9d, r9d);
+      a.jnz(scan);
+      a.test(r11d, r11d);
+      a.jnz(forwarded);
+      if (track_ownership) {
+        a.mov(rcx, pointer(offsetof(State, owned)));
+        a.cmp(qword_ptr(rcx, rax, 3), 0);
+        a.jne(slow);
+      }
+      a.inc(qword_ptr(rbx, offsetof(State, deferred_state_reads)));
+      a.jmp(local);
+      a.bind(forwarded);
+      a.inc(qword_ptr(rbx, offsetof(State, deferred_state_reads)));
+      a.mov(eax, r10d);
+      a.jmp(done);
+      a.bind(slow);
       flush_outputs();
       a.mov(eax, word(offsetof(State, saved_output)));
+      a.bind(empty);
       a.cmp(eax, 0xe00);
       a.jae(fault(13));
       a.mov(rcx, pointer(offsetof(State, valid_bank)));
       a.bt(dword_ptr(rcx), eax);
       a.jnc(fault(13));
-      auto local = a.new_label(), done = a.new_label();
       if (track_ownership) {
         a.mov(rcx, pointer(offsetof(State, owned)));
         a.cmp(qword_ptr(rcx, rax, 3), 0);
@@ -827,7 +964,7 @@ struct Compiler {
 extern "C" bool nixe_ampere_mme_compile(void *runtime,
                                         const AmpereInstruction *instructions,
                                         const uint8_t *uploaded, size_t count,
-                                        bool track_ownership,
+                                        bool track_ownership, bool native_admission,
                                         AmpereProgram *result, size_t *code_bytes,
                                         NixeMmeCompileError *error) noexcept {
   *result = nullptr;
@@ -836,7 +973,7 @@ extern "C" bool nixe_ampere_mme_compile(void *runtime,
     if (count > 0x1000)
       throw std::runtime_error("MME instruction RAM exceeds 4096 instructions");
     Compiler compiler(*static_cast<NixeMmeRuntime *>(runtime),
-                      {instructions, count}, {uploaded, count}, track_ownership);
+                      {instructions, count}, {uploaded, count}, track_ownership, native_admission);
     *result = compiler.generate();
     *code_bytes = compiler.holder.code_size();
     return true;

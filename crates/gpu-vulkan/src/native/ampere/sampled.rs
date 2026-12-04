@@ -20,7 +20,7 @@ enum Handle {
 }
 struct Entry {
     stage: u8,
-    handle: Handle,
+    expression: Handle,
     sampler: bool,
     changed: bool,
     primary: ReadSlot<4>,
@@ -40,7 +40,6 @@ pub(super) struct SampledTextures {
     entries: Vec<Entry>,
     checks: Vec<Check>,
     pub bindings: ImageBindings,
-    eligible: bool,
 }
 impl SampledTextures {
     pub fn new<'b>(
@@ -51,7 +50,6 @@ impl SampledTextures {
             entries: Vec::new(),
             checks: Vec::new(),
             bindings: ImageBindings::new(resources),
-            eligible: Self::eligible(resources),
         };
         for (stage, resources) in resources.stages.iter().enumerate() {
             for image in &resources.images {
@@ -108,7 +106,7 @@ impl SampledTextures {
         let index = self.entries.len();
         self.entries.push(Entry {
             stage,
-            handle,
+            expression: handle,
             sampler,
             changed: true,
             primary: Default::default(),
@@ -135,7 +133,7 @@ impl SampledTextures {
         let entry = self
             .entries
             .iter()
-            .position(|entry| entry.stage == stage && entry.handle == handle)
+            .position(|entry| entry.stage == stage && entry.expression == handle)
             .unwrap_or_else(|| self.add_entry(stage, handle, false));
         self.checks.push(Check {
             entry,
@@ -172,11 +170,11 @@ impl SampledTextures {
                         classify::texture_type(words).map_err(compilation)? == expected;
                 }
                 if check.format.is_some() || check.integer.is_some() {
-                    let format = classify::pixel_format(words).map_err(compilation)?;
-                    check.matches &= check.format.is_none_or(|expected| format == expected)
+                    let actual = classify::pixel_format(words).map_err(compilation)?;
+                    check.matches &= check.format.is_none_or(|expected| actual == expected)
                         && check
                             .integer
-                            .is_none_or(|expected| classify::is_integer(format) == expected);
+                            .is_none_or(|expected| classify::is_integer(actual) == expected);
                 }
             }
             compatible &= check.matches;
@@ -189,22 +187,7 @@ impl SampledTextures {
         memory: &impl RenderMemory,
         compute: bool,
     ) -> [u64; 6] {
-        execution.sampled_scope(
-            [
-                memory.image_space_id(),
-                memory.mapping_generation(),
-                execution.residency.device_memory().generation(),
-            ],
-            compute,
-        )
-    }
-    pub fn eligible(resources: &PipelineResources) -> bool {
-        resources.stages.iter().all(|s| {
-            s.texels.is_empty()
-                && s.images
-                    .iter()
-                    .all(|i| i.sampler && i.storage_format.is_none())
-        })
+        execution.sampled_scope(memory.identity(), compute)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
@@ -246,10 +229,14 @@ impl SampledTextures {
         compute: bool,
     ) -> Result<Option<bool>, VulkanError> {
         let identity = Self::identity(execution, memory, compute);
-        let force = self.bindings.begin(identity, self.eligible);
-        let mut same = !force && self.eligible;
+        let force = self.bindings.begin(identity);
+        let mut same = !force;
+        // Entries sharing one index observe the same live table record in
+        // this draw. Reuse the revision, not another descriptor snapshot.
+        let mut images = smallvec::SmallVec::<[(u32, u64); 16]>::new();
+        let mut samplers = smallvec::SmallVec::<[(u32, u64); 16]>::new();
         for entry in &mut self.entries {
-            let handle = match entry.handle {
+            let handle = match entry.expression {
                 Handle::Constant { primary, secondary } => {
                     let constants = constants(entry.stage);
                     entry.primary.update(
@@ -271,14 +258,31 @@ impl SampledTextures {
                 Handle::Immediate(handle) => handle,
             };
             let (tic, tsc) = textures::indices(linked, handle);
-            let (_, revision) =
-                textures::image_descriptor(&mut execution.residency, memory, compute, tic)?;
+            let revision = if let Some(&(_, revision)) = images.iter().find(|entry| entry.0 == tic)
+            {
+                revision
+            } else {
+                let (_, revision) =
+                    textures::image_descriptor(&mut execution.residency, memory, compute, tic)?;
+                images.push((tic, revision));
+                revision
+            };
             entry.changed = force || entry.indices.0 != tic || entry.tic_revision != revision;
             entry.tic_revision = revision;
             if entry.sampler {
-                let (_, revision) =
-                    textures::sampler_descriptor(&mut execution.residency, memory, compute, tsc)?;
-                entry.tsc_revision = revision;
+                entry.tsc_revision =
+                    if let Some(&(_, revision)) = samplers.iter().find(|entry| entry.0 == tsc) {
+                        revision
+                    } else {
+                        let (_, revision) = textures::sampler_descriptor(
+                            &mut execution.residency,
+                            memory,
+                            compute,
+                            tsc,
+                        )?;
+                        samplers.push((tsc, revision));
+                        revision
+                    };
             }
             entry.indices = (tic, tsc);
         }

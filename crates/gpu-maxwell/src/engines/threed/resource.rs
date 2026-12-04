@@ -27,8 +27,7 @@ use crate::{MaxwellGpuAccessError, MaxwellGpuMemory, MaxwellMappingId};
 use super::{
     MaxwellThreeDAttachmentReadiness, MaxwellThreeDColorTargetFormat,
     MaxwellThreeDColorTargetState, MaxwellThreeDDepthArrayControl, MaxwellThreeDDepthStencilFormat,
-    MaxwellThreeDDepthStencilTargetState, MaxwellThreeDFixedFunctionRegister,
-    MaxwellThreeDFixedFunctionValue, MaxwellThreeDImageKind, MaxwellThreeDImageLayout,
+    MaxwellThreeDDepthStencilTargetState, MaxwellThreeDImageKind, MaxwellThreeDImageLayout,
     MaxwellThreeDSampleMode, MaxwellThreeDState, MaxwellThreeDUnresolvedAddress,
 };
 

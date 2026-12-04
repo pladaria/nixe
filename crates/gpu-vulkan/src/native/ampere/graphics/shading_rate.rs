@@ -196,7 +196,7 @@ impl Cache {
         let Some(surface) = self.selection.as_ref().unwrap().1.surface else {
             return Ok(None);
         };
-        let mapping = memory_identity(&native.residency, memory);
+        let mapping = memory.identity();
         let invalidation = native
             .residency
             .texture_cache

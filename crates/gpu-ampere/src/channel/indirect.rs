@@ -210,7 +210,7 @@ impl Channel {
                     self.indirect.registers.insert(method, tag);
                     let word = self.indirect.word(tag);
                     let writes = if method == 0x1b4 {
-                        engine.upload_writes
+                        engine.upload_writes.data(&engine.regs)
                     } else {
                         crate::MemoryWrites::None
                     };

@@ -12,15 +12,14 @@ use super::*;
 use nixe_gpu_ampere::{self as model, Registers, RenderMemory};
 
 impl NativeGpuExecution {
-    pub fn load_ampere_disk_resources(
-        &mut self,
-        directory: &std::path::Path,
-        stop: &Arc<std::sync::atomic::AtomicBool>,
-    ) {
+    pub fn load_ampere_disk_resources(&mut self, stop: &Arc<std::sync::atomic::AtomicBool>) {
+        let compiler = self.compiler.clone();
+        let Some(directory) = compiler.disk_directory() else {
+            return;
+        };
         let mut configuration = self.residency.device().profile().shader_compiler.clone();
         configuration.settings.resolution_info = self.residency.access().resolution();
         let mut cache = std::mem::take(&mut self.state.ampere);
-        let compiler = self.compiler.clone();
         let profile = self.residency.device().profile_handle();
         cache.load(directory, &compiler, &profile, configuration, stop, || {
             self.service_warmup_ui()
@@ -42,23 +41,19 @@ impl model::Rasterizer for NativeGpuExecution {
             .max_compute_work_group_count;
         limits[0] >= 0x7fff_ffff && limits[1] >= 0xffff && limits[2] >= 0xffff
     }
-    fn capture_indirect(
+    fn transfer_indirect(
         &mut self,
         source: model::Source,
-        snapshot: &Arc<model::IndirectSnapshot>,
-        capture: &nixe_memory::CapturedMemory,
+        operation: &model::IndirectTransfer,
+        backing: &Arc<nixe_memory::PhysicalMapping>,
     ) -> model::Result<()> {
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
             .map_err(|e| e.to_string().into_boxed_str())?;
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                let ranges = capture.capture(0, 12)?;
-                native.indirect.capture(
-                    &mut native.residency,
-                    snapshot,
-                    nixe_memory::PhysicalMapping::new(&ranges)?,
-                )?;
-                Ok(())
+                native
+                    .indirect
+                    .transfer(&mut native.residency, operation, backing)
             })
             .map_err(|e| e.to_string().into())
     }
@@ -69,26 +64,6 @@ impl model::Rasterizer for NativeGpuExecution {
             .read(&mut native.residency, snapshot)
             .map_err(|e| e.to_string().into())
     }
-    fn write_indirect_word(
-        &mut self,
-        source: model::Source,
-        word: &model::IndirectWord,
-        capture: &nixe_memory::CapturedMemory,
-    ) -> model::Result<()> {
-        nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        self.execution()
-            .record(FrontendSubmissionId::new(source.submission), |native| {
-                let ranges = capture.capture(0, 4)?;
-                native.indirect.copy_word(
-                    &mut native.residency,
-                    word,
-                    nixe_memory::PhysicalMapping::new(&ranges)?,
-                )?;
-                Ok(())
-            })
-            .map_err(|e| e.to_string().into())
-    }
     fn service_host_requests(&mut self) -> model::Result<()> {
         self.service_video_settings()
             .map(|_| ())
@@ -97,12 +72,12 @@ impl model::Rasterizer for NativeGpuExecution {
     fn write_constants(
         &mut self,
         source: model::Source,
-        registers: &Registers,
+        target: model::ConstantTarget,
         offset: u32,
         bytes: &[u8],
         memory: &mut impl RenderMemory,
     ) -> model::Result<Option<u64>> {
-        self.write_ampere_constants(source, registers, offset, bytes, memory)
+        self.write_ampere_constants(source, target, offset, bytes, memory)
             .map_err(|e| e.to_string().into())
     }
     fn flush_constants(&mut self) -> model::Result<()> {
@@ -432,64 +407,31 @@ impl NativeExecution<'_> {
         state: &mut model::GraphicsState,
         memory: &mut impl RenderMemory,
     ) -> Result<(), VulkanError> {
-        let bank = &mut self.residency.texture_cache.bindings.channel;
-        if bank.address_space != Some(memory.image_space_id()) {
-            bank.address_space = Some(memory.image_space_id());
-            bank.invalidated_targets = 0x1ff;
-        }
-        loop {
-            let bank = &mut self.residency.texture_cache.bindings.channel;
-            let mut dirty = std::mem::take(&mut state.targets_dirty)
-                | std::mem::take(&mut bank.invalidated_targets);
-            if dirty == 0 {
-                break;
-            }
-            while dirty != 0 {
-                let slot = dirty.trailing_zeros() as usize;
-                dirty &= dirty - 1;
-                let view =
+        self.resolve_target_slots(
+            memory.image_space_id(),
+            std::mem::take(&mut state.targets_dirty),
+            |execution, slot| {
+                Ok(
                     if let Some(info) = model::targets::target(r, slot).map_err(compilation)? {
                         let mapping = memory.mapping_generation();
                         memory.prepare_image(info.address, info.size).map_err(|e| {
                             compilation(format!("native attachment slot={slot} {info:?}: {e}"))
                         })?;
                         if mapping != memory.mapping_generation() {
-                            self.residency.texture_cache.modify_gpu_memory(
+                            execution.residency.texture_cache.modify_gpu_memory(
                                 memory.image_space_id(),
                                 info.address,
                                 info.size,
                             );
                         }
-                        Some(self.image_target_view(&info, memory)?)
+                        Some(execution.image_target_view(&info, memory)?)
                     } else {
                         None
-                    };
-                self.residency.bind_render_target(slot, view);
-            }
-            for view in self
-                .residency
-                .texture_cache
-                .bindings
-                .channel
-                .render_targets
-                .views
-                .into_iter()
-                .flatten()
-            {
-                self.residency.runtime.constructing.push(Resource::Image(
-                    self.residency.texture_cache.views[view].image,
-                ));
-            }
-            self.residency.rescale_render_targets()?;
-        }
-        let size = [r.get(0xff4) >> 16, r.get(0xff8) >> 16];
-        let draw_buffers = std::array::from_fn(|i| ((r.get(0x121c) >> (4 + i * 3)) & 7) as u8);
-        let bank = &mut self.residency.texture_cache.bindings.channel;
-        if bank.render_targets.size != size || bank.render_targets.draw_buffers != draw_buffers {
-            bank.render_targets.size = size;
-            bank.render_targets.draw_buffers = draw_buffers;
-            bank.render_targets_changed();
-        }
+                    },
+                )
+            },
+        )?;
+        self.configure_target_slots([r.get(0xff4) >> 16, r.get(0xff8) >> 16], r.get(0x121c));
         Ok(())
     }
     fn clear_ampere(
@@ -533,53 +475,21 @@ impl NativeExecution<'_> {
         let result = (|| {
             loop {
                 self.resolve_ampere_targets(r, state, memory)?;
-                let bank = &self.residency.texture_cache.bindings.channel;
-                let mut size = bank.render_targets.size;
-                let images = bank.render_targets.views.map(|view| {
-                    view.map(|id| {
-                        let view = &self.residency.texture_cache.views[id];
-                        size[0] = size[0].min(view.description.size.width);
-                        size[1] = size[1].min(view.description.size.height);
-                        view.image
-                    })
-                });
-                self.residency
-                    .runtime
-                    .constructing
-                    .extend(images.into_iter().flatten().map(Resource::Image));
+                let (images, size) = self.retain_bound_targets();
                 let mut rect = clear_rect(r, size)?;
                 if self.residency.is_rescaling() {
                     rect = self.residency.scale_rect(rect);
                 }
-                for (slot, image) in images.into_iter().enumerate() {
-                    let Some(image) = image else {
-                        continue;
-                    };
-                    let affected = if slot == 8 {
-                        aspects
-                            & self
-                                .residency
-                                .texture_cache
-                                .get(image)
-                                .planes
-                                .iter()
-                                .fold(vk::ImageAspectFlags::empty(), |mask, plane| {
-                                    mask | plane.aspect
-                                })
-                    } else if slot == color_slot && color_mask == 15 {
-                        vk::ImageAspectFlags::COLOR
-                    } else {
-                        vk::ImageAspectFlags::empty()
-                    };
-                    let plane = self.residency.texture_cache.get(image).planes[0];
-                    let discard = !affected.is_empty()
-                        && (!affected.contains(vk::ImageAspectFlags::STENCIL)
-                            || stencil_mask == 0xff)
-                        && self
-                            .residency
-                            .is_full_image_clear(image, plane, rect, affected);
-                    self.residency.prepare_image(image, true, discard)?;
+                let mut discard_aspects = aspects;
+                if stencil_mask != 0xff {
+                    discard_aspects &= !vk::ImageAspectFlags::STENCIL;
                 }
+                self.prepare_target_writes(
+                    images,
+                    rect,
+                    (color_mask == 15).then_some(color_slot),
+                    discard_aspects,
+                )?;
                 if self
                     .residency
                     .texture_cache

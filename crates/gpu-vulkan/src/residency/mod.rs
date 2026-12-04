@@ -2,10 +2,12 @@
 mod color_blit;
 pub use color_blit::color_blit_pipeline;
 mod buffer;
+pub(crate) mod draw_bindings;
 pub use buffer::BufferRange;
 mod buffer_download;
 pub(crate) mod cache_owners;
 mod command_pages;
+use command_pages::CommandCopyRequests;
 mod multi_range;
 mod nvn_samples;
 mod pointer_table;
@@ -108,6 +110,9 @@ struct BufferEntry {
     growth: u32,
     sparse_compatible: bool,
     write_tick: u64,
+    needs_clear: bool,
+    pending_merges: Vec<(Arc<AllocatedBuffer>, u64, Option<WorkTicket>)>,
+    multi_range_alias: bool,
     binding_valid: bool,
     device_address: Option<u64>,
     picked: bool,
@@ -242,6 +247,7 @@ pub struct ResidencyStatistics {
     pub uniform_reuses: u64,
     pub uniform_uploads: u64,
     pub uniform_read_bytes: u64,
+    pub adaptive_uniform_uploads: u64,
     pub gpu_copied_bytes: u64,
     pub indirect_snapshots: u64,
     pub indirect_dispatches: u64,
@@ -353,22 +359,25 @@ pub enum BufferDownloadPolicy {
     OnRead,
 }
 
-/// Resource access scoped to one graphics-owner operation. Both actual caches
-/// stay locked while preparation selects resources and records their native use.
+/// Resource access scoped to a native operation. The buffer cache is locked
+/// only by buffer consumers and alias/coherence operations.
 /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L236-L258
 pub struct Residency<'a> {
     caches: &'a Arc<CacheOwners>,
     pub(crate) shader_cache: &'a nixe_gpu::shader_memory::ShaderCache,
-    pub(crate) buffer_cache: std::sync::MutexGuard<'a, BufferCache>,
+    pub(crate) buffer_cache: cache_owners::BufferGuard<'a>,
     pub(crate) texture_cache: std::sync::MutexGuard<'a, TextureCache>,
     pub(crate) runtime: &'a mut ResidencyRuntime,
 }
 pub(crate) struct ResidencyRuntime {
+    // Ordered direct constant writes are ordinary RAM. Their native buffer
+    // invalidation is admitted under the next consumer's existing cache guard.
     quad_indices: quad_indices::QuadIndices,
     astc: astc_gpu::AstcTranscode,
     pub(crate) buffer_bindings: bindings::BufferBindings,
     pub(crate) device: VulkanDevice,
     device_memory: nixe_memory::device_memory::DeviceMemory,
+    device_mapping_generation: u64,
     pub(crate) device_reader: nixe_memory::device_memory::DeviceMemoryReader,
     epoch: u64,
     budget_ceiling: u64,
@@ -396,11 +405,13 @@ impl VulkanResidency {
     }
 
     pub fn access(&mut self) -> Residency<'_> {
+        let texture_cache = self.caches.texture_cache.lock().unwrap();
+        let buffers = cache_owners::BufferGuard::new(&self.caches.buffer_cache);
         Residency {
             caches: &self.caches,
             shader_cache: &self.caches.shader_cache,
-            buffer_cache: self.caches.buffer_cache.lock().unwrap(),
-            texture_cache: self.caches.texture_cache.lock().unwrap(),
+            buffer_cache: buffers,
+            texture_cache,
             runtime: &mut self.runtime,
         }
     }
@@ -416,14 +427,16 @@ impl VulkanResidency {
         }
         let descriptors = crate::cache::DescriptorCache::new(&device);
         let multi_range = multi_range::MultiRangeCache::new(&device);
+        let budget = AllocationBudget::new(bytes);
+        let caches = Arc::new(CacheOwners::new(
+            device_memory.clone(),
+            Arc::clone(&device.submission.progress),
+            Arc::clone(&device.submission.timeline),
+            crate::cache::SamplerCache::new(&device),
+            downloads,
+        ));
         let mut cache = Self {
-            caches: Arc::new(CacheOwners::new(
-                device_memory.clone(),
-                Arc::clone(&device.submission.progress),
-                Arc::clone(&device.submission.timeline),
-                crate::cache::SamplerCache::new(&device),
-                downloads,
-            )),
+            caches,
             runtime: ResidencyRuntime {
                 quad_indices: Default::default(),
                 astc: Default::default(),
@@ -431,13 +444,14 @@ impl VulkanResidency {
                 device,
                 descriptors,
                 device_reader: device_memory.reader(),
+                device_mapping_generation: 0,
                 device_memory,
                 epoch: 0,
                 budget_ceiling: bytes,
                 collection_target: bytes / 8 * 7,
                 maintenance_at: std::time::Instant::now(),
                 memory,
-                budget: AllocationBudget::new(bytes),
+                budget,
                 statistics: ResidencyStatistics::default(),
                 barriers: sync::Barriers::default(),
                 multi_range,
@@ -481,9 +495,11 @@ impl VulkanResidency {
         self.runtime.descriptors.cache_counters()
     }
     pub fn statistics(&self) -> ResidencyStatistics {
-        let buffer = self.caches.buffer_cache.lock().unwrap();
         let texture = self.caches.texture_cache.lock().unwrap();
+        let buffer = self.caches.buffer_cache.lock().unwrap();
         let mut statistics = self.runtime.statistics;
+        statistics.buffer_allocations += buffer.buffer_allocations;
+        statistics.buffer_merges += buffer.buffer_merges;
         statistics.sparse_native_remap_retirements = texture.sparse_native_remap_retirements;
         statistics.sparse_native_remap_retired_bytes = texture.sparse_native_remap_retired_bytes;
         statistics.native_readback_bytes +=
@@ -592,6 +608,8 @@ impl Residency<'_> {
     }
     pub fn statistics(&self) -> ResidencyStatistics {
         let mut statistics = self.runtime.statistics;
+        statistics.buffer_allocations += self.buffer_cache.buffer_allocations;
+        statistics.buffer_merges += self.buffer_cache.buffer_merges;
         statistics.sparse_native_remap_retirements =
             self.texture_cache.sparse_native_remap_retirements;
         statistics.sparse_native_remap_retired_bytes =
@@ -687,6 +705,13 @@ impl Residency<'_> {
                 }
                 if let Some(last_use) = entry.contents.last_use {
                     self.runtime.device.retire_buffer(entry.native, last_use)?;
+                }
+                // If a declined packet left a merged interval uninitialized,
+                // its old local uses still own their real scheduler tickets.
+                for (source, _, last_use) in entry.pending_merges {
+                    if let Some(last_use) = last_use {
+                        self.runtime.device.retire_buffer(source, last_use)?;
+                    }
                 }
             }
             Resource::Image(id) => {
@@ -806,6 +831,7 @@ impl Residency<'_> {
         id: BufferId,
         offset: u64,
         bytes: u64,
+        copies: Option<&mut CommandCopyRequests>,
     ) -> Result<(), VulkanError> {
         let work = self.runtime.device.current_work();
         let entry = &mut self.buffer_cache.buffers[id];
@@ -813,7 +839,7 @@ impl Residency<'_> {
         entry.write_tick = work.tick();
         entry.invalid.subtract(offset, bytes);
         entry.contents.last_use = Some(work);
-        self.buffer_cache.mark_written(id, offset, bytes)?;
+        self.buffer_cache.mark_written(id, offset, bytes, copies)?;
         Ok(())
     }
     pub fn write_buffer(
@@ -835,7 +861,7 @@ impl Residency<'_> {
             slice,
             smallvec::smallvec![vk::BufferCopy::default().dst_offset(offset).size(size)],
         )?;
-        self.finish_buffer_write(id, offset, size)?;
+        self.finish_buffer_write(id, offset, size, None)?;
         Ok(self.runtime.device.current_work())
     }
 
@@ -875,7 +901,7 @@ impl Residency<'_> {
                 true,
             )
         };
-        self.finish_buffer_write(range.buffer, range.offset, size)?;
+        self.finish_buffer_write(range.buffer, range.offset, size, None)?;
         if !short {
             self.write_buffer(range.buffer, range.offset + 8, &timestamp.to_le_bytes())?;
         }
@@ -908,13 +934,15 @@ impl Residency<'_> {
                 .device
                 .defer_sample_report(output, range.offset, timestamp)
         {
-            return self.finish_buffer_write(range.buffer, range.offset, size);
+            return self.finish_buffer_write(range.buffer, range.offset, size, None);
         }
         self.write_sample_report(range, false, timestamp)
     }
     pub(crate) fn has_recorded_work(&self) -> bool {
         let device = &self.runtime.device;
-        self.buffer_cache.nvn_samples.has_events()
+        self.caches
+            .nvn_sample_events
+            .load(std::sync::atomic::Ordering::Acquire)
             || !self.runtime.barriers.is_empty()
             || device.submission.has_recorded_work(&device.dispatch)
     }

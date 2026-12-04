@@ -9,6 +9,20 @@ pub fn texture_address(words: [u32; 8]) -> u64 {
     u64::from(words[1]) | (u64::from(words[2] & 0xffff) << 32)
 }
 
+/// Native TIC dimensional family, independent of the shader's view.
+pub fn texture_dimension(words: [u32; 8]) -> Option<TextureDimension> {
+    Some(match (words[4] >> 23) & 15 {
+        0 => TextureDimension::One,
+        4 => TextureDimension::OneArray,
+        1 | 7 => TextureDimension::Two,
+        2 => TextureDimension::Three,
+        3 => TextureDimension::Cube,
+        5 => TextureDimension::TwoArray,
+        8 => TextureDimension::CubeArray,
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct SampledImageInfo {
     pub image: ImageInfo,

@@ -299,9 +299,12 @@ impl Residency<'_> {
         entry.contents.last_use = Some(work);
         self.runtime.statistics.gpu_copied_bytes += bytes;
         if !MIRROR {
-            return self
-                .buffer_cache
-                .mark_written(destination.buffer, destination.offset, bytes);
+            return self.buffer_cache.mark_written(
+                destination.buffer,
+                destination.offset,
+                bytes,
+                None,
+            );
         }
         if modified {
             self.buffer_cache
@@ -325,11 +328,14 @@ impl Residency<'_> {
         self.buffer_cache
             .release_clean_read_traps(destination_address, bytes);
         if modified {
-            self.buffer_cache.collect_command_copies = true;
-            self.buffer_cache
-                .note_command_write(destination.buffer, destination_address, bytes);
-            self.buffer_cache.collect_command_copies = false;
-            self.copy_command_pages()?;
+            let mut copies = super::command_pages::CommandCopyRequests::default();
+            self.buffer_cache.note_command_write(
+                destination.buffer,
+                destination_address,
+                bytes,
+                Some(&mut copies),
+            );
+            self.copy_command_pages(copies)?;
         }
         Ok(())
     }
@@ -569,11 +575,9 @@ impl Residency<'_> {
             if let Some(attachment) = converted {
                 self.release_attachment(attachment)?;
             }
-            self.buffer_cache.collect_command_copies = true;
-            let writes = self.finish_buffer_write(buffer.buffer, buffer.offset, buffer_size);
-            self.buffer_cache.collect_command_copies = false;
-            writes?;
-            self.copy_command_pages()?;
+            let mut copies = super::command_pages::CommandCopyRequests::default();
+            self.finish_buffer_write(buffer.buffer, buffer.offset, buffer_size, Some(&mut copies))?;
+            self.copy_command_pages(copies)?;
             let end = self.buffer_cache.enqueue_dma_download(
                 super::buffer_download::ReadDownload::image_copy(
                     ticket,

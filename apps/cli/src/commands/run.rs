@@ -464,11 +464,10 @@ fn run_machine(
             let native_memory = memory.clone();
             let cache_configuration = nixe_gpu_vulkan::cache::CacheConfiguration {
                 progress,
-                directory: Some(cache_directory.clone()),
+                directory: Some(cache_directory),
                 ..Default::default()
             };
             let cache_load_stop = Arc::clone(&frontend_stop_requested);
-            let ampere_cache_directory = cache_configuration.directory.clone();
             let nvn_report_clock = hle.then_some(report_clock);
             let ampere = nixe_horizon::AmpereGraphics::new(memory, presenter, mme_jit, move || {
                 let mut renderer = nixe_gpu_vulkan::NativeGpuExecution::new(
@@ -490,12 +489,10 @@ fn run_machine(
                         nixe_gpu::BackendRuntimeError::Backend(e.to_string().into())
                     })?;
                 }
-                if let Some(directory) = &ampere_cache_directory {
-                    if hle {
-                        renderer.load_nvn_disk_resources(directory, &cache_load_stop);
-                    } else {
-                        renderer.load_ampere_disk_resources(directory, &cache_load_stop);
-                    }
+                if hle {
+                    renderer.load_nvn_disk_resources(&cache_load_stop);
+                } else {
+                    renderer.load_ampere_disk_resources(&cache_load_stop);
                 }
                 let _ =
                     diagnostics_sender.send((renderer.cache_monitor(), renderer.frame_metrics()));
@@ -512,12 +509,10 @@ fn run_machine(
                 ));
             let cache_configuration = nixe_gpu_vulkan::cache::CacheConfiguration {
                 progress,
-                directory: Some(cache_directory.clone()),
+                directory: Some(cache_directory),
                 ..Default::default()
             };
             let cache_load_stop = Arc::clone(&frontend_stop_requested);
-            let nvn_directory = cache_directory.clone();
-            let nvn_stop = Arc::clone(&cache_load_stop);
             let maxwell = move |renderer: std::rc::Rc<
                 std::cell::RefCell<Option<nixe_gpu_vulkan::NativeGpuExecution>>,
             >| {
@@ -526,11 +521,11 @@ fn run_machine(
                         .borrow_mut()
                         .as_mut()
                         .expect("installed renderer")
-                        .load_nvn_disk_resources(&nvn_directory, &nvn_stop);
+                        .load_nvn_disk_resources(&cache_load_stop);
                 }
                 let mut frontend = nixe_gpu_vulkan::MaxwellVulkanRasterizer::new(renderer);
                 if !hle {
-                    frontend.load_disk_resources(&cache_directory, &cache_load_stop);
+                    frontend.load_disk_resources(&cache_load_stop);
                 }
                 frontend
             };

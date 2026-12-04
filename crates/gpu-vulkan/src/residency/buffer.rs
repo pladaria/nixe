@@ -1,6 +1,6 @@
 //! Device-address buffer cache and immutable uploads.
 use super::*;
-const CACHE_PAGE_SIZE: u64 = 64 * 1024;
+pub(super) const CACHE_PAGE_SIZE: u64 = 64 * 1024;
 // Eden BufferCache::FindBuffer/ResolveOverlaps use one buffer slot per DAddr page.
 // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/buffer_cache/buffer_cache.h
 pub(super) struct BufferIndex {
@@ -19,7 +19,7 @@ impl BufferIndex {
             .filter(|&slot| slot != 0)
             .map(|slot| SlotId::from_index(slot - 1))
     }
-    fn insert(&mut self, slot: SlotId, address: u64, bytes: u64) {
+    pub(super) fn insert(&mut self, slot: SlotId, address: u64, bytes: u64) {
         let value = slot.value() + 1;
         for page in address / CACHE_PAGE_SIZE..(address + bytes).div_ceil(CACHE_PAGE_SIZE) {
             self.pages[page as usize] = value;
@@ -47,6 +47,260 @@ pub(super) struct BufferStreamRequest {
     pub offset: u64,
     pub size: u64,
     pub alignment: u64,
+}
+/// Native cache allocation and the actual overlapping entries to merge.
+pub(super) struct BufferPlan {
+    pub begin: u64,
+    pub bytes: u64,
+    pub overlaps: smallvec::SmallVec<[BufferId; 16]>,
+    growth: u32,
+    pub fresh: RangeSet,
+    footprint: Arc<Footprint>,
+}
+/// CPU-owned spans of a dirty page run, excluding exact native GPU writes.
+pub(super) fn cpu_spans(
+    written: &RangeSet,
+    address: u64,
+    size: u64,
+) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let mut cursor = address;
+    written
+        .intersections(address, size)
+        .chain(std::iter::once((address + size, 0)))
+        .filter_map(move |(start, bytes)| {
+            let previous = cursor;
+            cursor = start + bytes;
+            (previous < start).then(|| (previous, start - previous))
+        })
+}
+
+pub(super) fn ordinary_usage(
+    usage: vk::BufferUsageFlags,
+    device_address: bool,
+) -> vk::BufferUsageFlags {
+    let usage = if device_address {
+        usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+    } else {
+        usage
+    };
+    usage
+        | vk::BufferUsageFlags::VERTEX_BUFFER
+        | vk::BufferUsageFlags::INDEX_BUFFER
+        | vk::BufferUsageFlags::INDIRECT_BUFFER
+        | vk::BufferUsageFlags::UNIFORM_BUFFER
+        | vk::BufferUsageFlags::STORAGE_BUFFER
+        | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
+        | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
+        | vk::BufferUsageFlags::TRANSFER_SRC
+        | vk::BufferUsageFlags::TRANSFER_DST
+}
+impl BufferEntry {
+    pub(super) fn covers(
+        &self,
+        address: u64,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        sparse: bool,
+    ) -> bool {
+        self.binding_valid
+            && self.usage.contains(usage)
+            && (!sparse || self.sparse_compatible)
+            && self.device_address.is_some_and(|base| {
+                address >= base
+                    && address
+                        .checked_add(size)
+                        .is_some_and(|end| end <= base + self.native.size())
+            })
+    }
+}
+impl BufferCache {
+    pub(super) fn find_device_buffer(
+        &self,
+        address: u64,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        sparse: bool,
+    ) -> Option<BufferId> {
+        self.buffer_index.at(address).filter(|&id| {
+            self.buffers
+                .get(id)
+                .is_some_and(|entry| entry.covers(address, size, usage, sparse))
+        })
+    }
+
+    pub(super) fn resolve_overlaps(
+        &mut self,
+        address: u64,
+        requested_end: u64,
+    ) -> (u64, u64, smallvec::SmallVec<[BufferId; 16]>, u32) {
+        let mut begin = address / CACHE_PAGE_SIZE * CACHE_PAGE_SIZE;
+        let mut end = requested_end.div_ceil(CACHE_PAGE_SIZE) * CACHE_PAGE_SIZE;
+        let mut cursor = begin;
+        let mut overlaps = smallvec::SmallVec::<[BufferId; 16]>::new();
+        let mut score = 0u32;
+        let mut stream_leap = false;
+        while cursor < end {
+            let Some(slot) = self.buffer_index.at(cursor) else {
+                cursor += CACHE_PAGE_SIZE;
+                continue;
+            };
+            let buffer = &self.buffers[slot];
+            let entry = buffer;
+            if entry.picked {
+                cursor += CACHE_PAGE_SIZE;
+                continue;
+            }
+            let base = entry.device_address.unwrap();
+            let stop = base + entry.native.size();
+            let left = base < begin;
+            let right = stop > end;
+            begin = begin.min(base);
+            end = end.max(stop);
+            score = score.saturating_add(entry.growth);
+            let id = slot;
+            self.buffers[slot].picked = true;
+            overlaps.push(id);
+            if score > 16 && !stream_leap {
+                stream_leap = true;
+                if right {
+                    begin = begin
+                        .saturating_sub(CACHE_PAGE_SIZE * 128)
+                        .max(CACHE_PAGE_SIZE);
+                    cursor = begin - CACHE_PAGE_SIZE;
+                }
+                if left {
+                    end = (end + CACHE_PAGE_SIZE * 128).min(1 << self.device_memory.address_bits());
+                }
+            }
+            cursor += CACHE_PAGE_SIZE;
+        }
+        for id in &overlaps {
+            self.buffers[*id].picked = false;
+        }
+        let growth = if stream_leap {
+            0
+        } else {
+            overlaps
+                .iter()
+                .map(|id| self.buffers[*id].growth.saturating_add(1))
+                .sum()
+        };
+        (begin, end, overlaps, growth)
+    }
+
+    pub(super) fn plan_device_buffer(
+        &mut self,
+        address: u64,
+        requested_end: u64,
+    ) -> Result<BufferPlan, VulkanError> {
+        let (begin, end, overlaps, growth) = self.resolve_overlaps(address, requested_end);
+        let bytes = end - begin;
+        let mapping = self.device_memory.buffer_mapping(begin, bytes)?;
+        let footprint = Footprint::new(
+            mapping,
+            nixe_gpu::physical::WriteDomain::Buffer { start: 0, bytes },
+        )?;
+        let mut fresh = RangeSet::from_range(begin, bytes);
+        for &old in &overlaps {
+            let entry = self.get(old);
+            fresh.subtract(entry.device_address.unwrap(), entry.native.size());
+        }
+        Ok(BufferPlan {
+            begin,
+            bytes,
+            overlaps,
+            growth,
+            fresh,
+            footprint,
+        })
+    }
+
+    /// Merge sources retain their actual native allocations; keep the CPU/GPU
+    /// dirty ownership of the old address intervals, not a second import path.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L3969-L4038
+    pub(super) fn install_device_buffer(
+        &mut self,
+        plan: BufferPlan,
+        native: Arc<AllocatedBuffer>,
+        usage: vk::BufferUsageFlags,
+        sparse: bool,
+    ) -> BufferId {
+        let BufferPlan {
+            begin,
+            bytes,
+            overlaps,
+            growth,
+            fresh,
+            footprint,
+        } = plan;
+        let id = self.register_native_buffer(footprint, native, usage, sparse, true);
+        self.buffers[id].device_address = Some(begin);
+        self.buffers[id].growth = growth;
+        self.buffer_index.insert(id, begin, bytes);
+        if !overlaps.is_empty() {
+            self.uniform_streams.invalidate();
+        }
+        for old in overlaps {
+            self.lru.unlink(&mut self.buffers, old);
+            let entry = self.buffers.erase(old);
+            debug_assert!(!entry.needs_clear && entry.pending_merges.is_empty());
+            let old_base = entry.device_address.unwrap();
+            let old_bytes = entry.native.size();
+            let destination = old_base - begin;
+            self.physical_retirement
+                .remove(old, &entry.contents.geometry);
+            self.buffer_index.remove(old, old_base, old_bytes);
+            let merged = &mut self.buffers[id];
+            merged.invalid.subtract(destination, old_bytes);
+            for (offset, bytes) in entry.invalid.iter() {
+                merged.invalid.insert(destination + offset, bytes);
+            }
+            merged
+                .pending_merges
+                .push((entry.native, destination, entry.contents.last_use));
+            self.buffer_merges += 1;
+        }
+        for (at, bytes) in fresh.iter() {
+            self.memory_tracker.cpu_write(at, bytes);
+        }
+        self.buffer_allocations += 1;
+        id
+    }
+
+    pub(super) fn register_native_buffer(
+        &mut self,
+        footprint: Arc<Footprint>,
+        native: Arc<AllocatedBuffer>,
+        usage: vk::BufferUsageFlags,
+        sparse_compatible: bool,
+        needs_clear: bool,
+    ) -> BufferId {
+        let bytes = native.size();
+        let geometry = vec![footprint];
+        let id = self.buffers.insert(BufferEntry {
+            growth: 0,
+            sparse_compatible,
+            write_tick: 0,
+            needs_clear,
+            pending_merges: Vec::new(),
+            multi_range_alias: false,
+            binding_valid: true,
+            device_address: None,
+            picked: false,
+            invalid: RangeSet::from_range(0, bytes),
+            contents: Contents {
+                lru: None,
+                geometry: geometry.clone(),
+                last_use: None,
+                touched: 0,
+            },
+            native,
+            usage,
+            used: sync::UsageTracker::new(bytes),
+        });
+        self.physical_retirement.register(id, &geometry);
+        id
+    }
 }
 impl Residency<'_> {
     /// Match the cache/stream preference over recent guest frames, independently
@@ -99,19 +353,7 @@ impl Residency<'_> {
 }
 impl Residency<'_> {
     fn ordinary_buffer_usage(&self, usage: vk::BufferUsageFlags) -> vk::BufferUsageFlags {
-        let usage = if self.runtime.device.profile().buffer_device_address {
-            usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
-        } else {
-            usage
-        };
-        usage
-            | vk::BufferUsageFlags::VERTEX_BUFFER
-            | vk::BufferUsageFlags::INDEX_BUFFER
-            | vk::BufferUsageFlags::INDIRECT_BUFFER
-            | vk::BufferUsageFlags::UNIFORM_BUFFER
-            | vk::BufferUsageFlags::STORAGE_BUFFER
-            | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
-            | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
+        ordinary_usage(usage, self.runtime.device.profile().buffer_device_address)
     }
     pub fn buffer_for(
         &mut self,
@@ -129,14 +371,13 @@ impl Residency<'_> {
     }
     pub(crate) fn invalidate_device_mappings(&mut self) -> Result<(), VulkanError> {
         let generation = self.runtime.device_memory.generation();
-        if generation == self.buffer_cache.device_mapping_generation {
+        if generation == self.runtime.device_mapping_generation {
             return Ok(());
         }
         if self.runtime.device.submission.has_sample_reports() {
             self.runtime.device.end_rendering()?;
         }
         let changed = self.runtime.device_memory.take_changes();
-        self.buffer_cache.device_mapping_generation = generation;
         self.buffer_cache.uniform_streams.invalidate_host();
         let mut seen = smallvec::SmallVec::<[SlotId; 16]>::new();
         for (address, bytes) in changed.iter() {
@@ -178,6 +419,7 @@ impl Residency<'_> {
             }
         }
 
+        self.runtime.device_mapping_generation = generation;
         Ok(())
     }
     fn create_buffer(
@@ -246,145 +488,71 @@ impl Residency<'_> {
             .ok_or(VulkanError::InvalidResource(
                 "buffer exceeds device address space",
             ))?;
-        if let Some(slot) = self.buffer_cache.buffer_index.at(address) {
-            let buffer = &self.buffer_cache.buffers[slot];
-            let entry = buffer;
-            let base = entry.device_address.unwrap();
-            if entry.binding_valid
-                && entry.usage.contains(usage)
-                && (!sparse_compatible || entry.sparse_compatible)
-                && address >= base
-                && requested_end <= base + entry.native.size()
-            {
-                let id = slot;
-                let offset = address - base;
-                if initialize {
-                    self.ensure_buffer_range(id, offset, requested_bytes)?;
-                }
-                self.touch(Resource::Buffer(id));
-                self.runtime.statistics.cache_hits += 1;
-                return Ok(BufferRange {
-                    buffer: id,
-                    offset,
-                    size: requested_bytes,
-                });
+        if let Some(id) =
+            self.buffer_cache
+                .find_device_buffer(address, requested_bytes, usage, sparse_compatible)
+        {
+            let offset = address - self.buffer_cache.get(id).device_address.unwrap();
+            if initialize {
+                self.ensure_buffer_range(id, offset, requested_bytes)?;
             }
+            self.touch(Resource::Buffer(id));
+            self.runtime.statistics.cache_hits += 1;
+            return Ok(BufferRange {
+                buffer: id,
+                offset,
+                size: requested_bytes,
+            });
         }
-        let mut begin = address / CACHE_PAGE_SIZE * CACHE_PAGE_SIZE;
-        let mut end = requested_end.div_ceil(CACHE_PAGE_SIZE) * CACHE_PAGE_SIZE;
-        let mut cursor = begin;
-        let mut overlaps = smallvec::SmallVec::<[BufferId; 16]>::new();
-        let mut score = 0u32;
-        let mut stream_leap = false;
-        while cursor < end {
-            let Some(slot) = self.buffer_cache.buffer_index.at(cursor) else {
-                cursor += CACHE_PAGE_SIZE;
-                continue;
-            };
-            let buffer = &self.buffer_cache.buffers[slot];
-            let entry = buffer;
-            if entry.picked {
-                cursor += CACHE_PAGE_SIZE;
-                continue;
-            }
-            let base = entry.device_address.unwrap();
-            let stop = base + entry.native.size();
-            let left = base < begin;
-            let right = stop > end;
-            begin = begin.min(base);
-            end = end.max(stop);
-            score = score.saturating_add(entry.growth);
-            let id = slot;
-            self.buffer_cache.buffers[slot].picked = true;
-            overlaps.push(id);
-            if score > 16 && !stream_leap {
-                stream_leap = true;
-                if right {
-                    begin = begin
-                        .saturating_sub(CACHE_PAGE_SIZE * 128)
-                        .max(CACHE_PAGE_SIZE);
-                    cursor = begin - CACHE_PAGE_SIZE;
-                }
-                if left {
-                    end = (end + CACHE_PAGE_SIZE * 128)
-                        .min(1 << self.runtime.device_memory.address_bits());
-                }
-            }
-            cursor += CACHE_PAGE_SIZE;
+        let plan = self
+            .buffer_cache
+            .plan_device_buffer(address, requested_end)?;
+        let offset = address - plan.begin;
+        // Resolving a buffer can close existing sample reports and
+        // sparse aliases before joining their allocations into the new entry.
+        for &old in &plan.overlaps {
+            let bytes = self.buffer_cache.get(old).native.size();
+            self.initialize_buffer(old)?;
+            self.resolve_sample_report_access(old, 0, bytes)?;
+            self.drop_multi_range_owner(old)?;
         }
-        for id in &overlaps {
-            self.buffer_cache.buffers[*id].picked = false;
-        }
-        let growth = if stream_leap {
-            0
+        let alignment = if sparse_compatible {
+            self.runtime.multi_range.block_size
         } else {
-            overlaps
-                .iter()
-                .map(|id| self.buffer_cache.buffers[*id].growth.saturating_add(1))
-                .sum()
+            0
         };
-        let offset = address - begin;
-        let bytes = end - begin;
-        let mapping = self.runtime.device_memory.buffer_mapping(begin, bytes)?;
-        let footprint = Footprint::new(
-            mapping,
-            nixe_gpu::physical::WriteDomain::Buffer { start: 0, bytes },
-        )?;
-        let range = 0..requested_bytes;
         self.runtime
             .constructing
-            .extend(overlaps.iter().copied().map(Resource::Buffer));
-        let created = self.allocate_buffer_entry(footprint, bytes, usage, sparse_compatible);
-        for &id in overlaps.iter().rev() {
-            self.unpin(Resource::Buffer(id));
+            .extend(plan.overlaps.iter().copied().map(Resource::Buffer));
+        let created = self.allocate_buffer(plan.bytes, usage, alignment);
+        for &old in plan.overlaps.iter().rev() {
+            self.unpin(Resource::Buffer(old));
         }
-        let id = created?;
-        self.buffer_cache.buffers[id].device_address = Some(begin);
-        self.buffer_cache.get_mut(id).invalid.clear();
-        self.buffer_cache.buffer_index.insert(id, begin, bytes);
-        let handle = self.use_buffer(id, 0, bytes)?;
-        self.runtime.barriers.emit(&mut self.runtime.device)?;
-        unsafe {
-            self.runtime
-                .device
-                .dispatch
-                .cmd_fill_buffer(handle, 0, bytes, 0);
-        }
-
-        self.runtime.constructing.push(Resource::Buffer(id));
-        let merged = (|| {
-            for old in overlaps {
-                if old == id {
-                    continue;
-                }
-                let _merge = nixe_gpu::trace::span(
-                    "buffer_merge",
-                    u64::from(old.value()),
-                    u64::from(id.value()),
-                    0,
-                );
-                let old_entry = self.buffer_cache.get(old);
-                let destination = old_entry.device_address.unwrap() - begin;
-                let old_bytes = old_entry.native.size();
-                // Preserve native contents without downloading to RAM. Dirty
-                // CPU ranges remain dirty in the new entry until consumption.
-                self.copy_buffer(old, 0, id, destination, old_bytes)?;
-                self.retire_entry(Resource::Buffer(old))?;
-                self.runtime.statistics.buffer_merges += 1;
+        let native = Arc::new(created?);
+        if !plan.overlaps.is_empty() {
+            for &old in &plan.overlaps {
+                self.runtime.buffer_bindings.invalidate_selections(old);
             }
-            self.buffer_cache.buffers[id].growth = growth;
+            self.invalidate_bindings();
+        }
+        let id = self
+            .buffer_cache
+            .install_device_buffer(plan, native, usage, sparse_compatible);
+        self.runtime.constructing.push(Resource::Buffer(id));
+        let result = (|| {
+            self.initialize_buffer(id)?;
             if initialize {
-                self.ensure_buffer_range(id, offset, range.end - range.start)?;
+                self.ensure_buffer_range(id, offset, requested_bytes)?;
             }
             self.touch(Resource::Buffer(id));
             Ok(BufferRange {
                 buffer: id,
                 offset,
-                size: range.end - range.start,
+                size: requested_bytes,
             })
         })();
         self.unpin(Resource::Buffer(id));
-        merged
+        result
     }
     fn allocate_buffer_entry(
         &mut self,
@@ -401,34 +569,19 @@ impl Residency<'_> {
             ));
         }
         let usage = usage | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
-        let geometry = vec![footprint];
         let alignment = if sparse_compatible {
             self.runtime.multi_range.block_size
         } else {
             0
         };
-        let native = self.allocate_buffer(bytes, usage, alignment)?;
-        let id = self.buffer_cache.buffers.insert(BufferEntry {
-            growth: 0,
-            sparse_compatible,
-            write_tick: 0,
-            binding_valid: true,
-            device_address: None,
-            picked: false,
-            invalid: RangeSet::from_range(0, bytes),
-            contents: Contents {
-                lru: None,
-                geometry: geometry.clone(),
-                last_use: None,
-                touched: 0,
-            },
-            native: Arc::new(native),
+        let native = Arc::new(self.allocate_buffer(bytes, usage, alignment)?);
+        let id = self.buffer_cache.register_native_buffer(
+            footprint,
+            native,
             usage,
-            used: sync::UsageTracker::new(bytes),
-        });
-        self.buffer_cache
-            .physical_retirement
-            .register(id, &geometry);
+            sparse_compatible,
+            false,
+        );
         self.runtime.statistics.buffer_allocations += 1;
         self.touch(Resource::Buffer(id));
         Ok(id)
@@ -532,14 +685,14 @@ impl Residency<'_> {
             .profile()
             .limits
             .min_uniform_buffer_offset_alignment;
+        let source = self.use_buffer(id, offset, size)?;
+        self.runtime.barriers.emit(&mut self.runtime.device)?;
         let slice = self.runtime.device.submission.reserve_slice(
             size,
             crate::queue::staging::Usage::Upload,
             alignment.max(4),
         )?;
         let copy = slice.buffer;
-        let source = self.use_buffer(id, offset, size)?;
-        self.runtime.barriers.emit(&mut self.runtime.device)?;
 
         unsafe {
             self.runtime.device.dispatch.cmd_copy_buffer(
@@ -674,18 +827,14 @@ impl Residency<'_> {
             }
         };
         for (start, size) in uploads {
-            let mut cursor = start;
-            for (gpu, bytes) in self
-                .buffer_cache
-                .gpu_modified_ranges
-                .intersections(start, size)
-            {
-                add(cursor, gpu);
-                cursor = gpu + bytes;
+            for (address, bytes) in cpu_spans(&self.buffer_cache.gpu_modified_ranges, start, size) {
+                add(address, address + bytes);
             }
-            add(cursor, start + size);
         }
         if packed != 0 {
+            // The worker can supply the exact dirty copy spans directly
+            // from its retained host-visible page. Preserve the same command
+            // ordering, buffer use tracking and invalidation contract.
             let slice = self.runtime.device.submission.reserve_slice(
                 packed,
                 crate::queue::staging::Usage::Upload,

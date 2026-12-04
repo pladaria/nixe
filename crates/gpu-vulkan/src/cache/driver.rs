@@ -22,33 +22,25 @@ impl DriverCache {
     ) -> Result<Self, VulkanError> {
         let started = Instant::now();
         let path = directory.map(|dir| dir.join("vulkan_pipelines.bin"));
-        let mut initial = path
-            .as_ref()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| {
-                let profile = device.profile();
-                let valid = bytes.len() >= 44
-                    && &bytes[..8] == MAGIC
-                    && bytes[8..12] == super::PERSISTENCE_VERSION.to_le_bytes()
-                    && bytes[12..16] == 32u32.to_le_bytes()
-                    && bytes[16..20] == 1u32.to_le_bytes()
-                    && bytes[20..24] == profile.vendor_id.to_le_bytes()
-                    && bytes[24..28] == profile.device_id.to_le_bytes()
-                    && bytes[28..44] == profile.pipeline_cache_uuid;
-                if valid {
-                    Some(bytes)
-                } else {
-                    log::info!("ignored incompatible Vulkan driver pipeline cache");
-                    None
-                }
-            });
+        let saved = path.as_ref().and_then(|path| std::fs::read(path).ok());
+        let profile = device.profile();
+        let mut initial = saved.as_deref().filter(|bytes| {
+            bytes.len() >= 44
+                && &bytes[..8] == MAGIC
+                && bytes[8..12] == super::PERSISTENCE_VERSION.to_le_bytes()
+                && bytes[12..16] == 32u32.to_le_bytes()
+                && bytes[16..20] == 1u32.to_le_bytes()
+                && bytes[20..24] == profile.vendor_id.to_le_bytes()
+                && bytes[24..28] == profile.device_id.to_le_bytes()
+                && bytes[28..44] == profile.pipeline_cache_uuid
+        });
         let create = |data: &[u8]| unsafe {
             device.owner.device.create_pipeline_cache(
                 &vk::PipelineCacheCreateInfo::default().initial_data(data),
                 None,
             )
         };
-        let handle = match initial.as_deref() {
+        let handle = match initial {
             Some(bytes) => create(&bytes[12..]).or_else(|error| {
                 log::warn!(
                     "Vulkan driver cache rejected ({error:?}); starting with an empty cache"
@@ -59,25 +51,35 @@ impl DriverCache {
             None => create(&[]),
         }
         .map_err(|error| VulkanError::vk("vkCreatePipelineCache", error))?;
-        if let Some(data) = &initial {
+        let cache = Self {
+            owner: Arc::clone(&device.owner),
+            handle,
+            path,
+        };
+        if let Some(data) = initial {
             log::info!(
                 "loaded Vulkan driver pipeline cache: {} bytes in {:?} ({})",
                 data.len() - 12,
                 started.elapsed(),
-                path.as_ref().unwrap().display()
+                cache.path.as_ref().unwrap().display()
             );
-        } else if let Some(path) = &path {
+        } else if let Some(path) = &cache.path {
+            if saved.is_some() {
+                log::warn!(
+                    "Deleting outdated Vulkan driver pipeline cache at {}",
+                    path.display()
+                );
+                if let Err(error) = cache.checkpoint() {
+                    log::warn!("Vulkan driver cache replacement failed: {error}");
+                }
+            }
             log::info!(
                 "initialized empty Vulkan driver pipeline cache in {:?} ({})",
                 started.elapsed(),
                 path.display()
             );
         }
-        Ok(Self {
-            owner: Arc::clone(&device.owner),
-            handle,
-            path,
-        })
+        Ok(cache)
     }
     pub fn checkpoint(&self) -> Result<usize, VulkanError> {
         let Some(path) = &self.path else {
@@ -111,5 +113,23 @@ impl Drop for DriverCache {
         unsafe {
             self.owner.device.destroy_pipeline_cache(self.handle, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opening_replaces_an_incompatible_driver_blob() {
+        let Some(device) = crate::test_device::device_for_test(crate::ApiPreference::Auto) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("vulkan_pipelines.bin");
+        std::fs::write(&blob, b"obsolete driver data").unwrap();
+        let _cache = DriverCache::new(&device, Some(dir.path())).unwrap();
+        let bytes = std::fs::read(blob).unwrap();
+        assert_eq!(&bytes[..8], MAGIC);
+        assert_eq!(&bytes[28..44], &device.profile().pipeline_cache_uuid);
     }
 }

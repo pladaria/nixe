@@ -1,26 +1,20 @@
 //! GM20B `MAXWELL_B` 3D class methods and register transitions.
 
 mod bindings;
-mod color_reduction;
-mod coverage;
 pub(crate) mod draw;
 pub(crate) mod front;
 pub use draw::{MaxwellThreeDDrawIndexBuffer, MaxwellThreeDDrawState};
 mod inline_to_memory;
-mod line;
 mod mme;
 mod operations;
-mod output;
 pub(in crate::engines) mod registers;
 mod render_enable;
 mod render_targets;
 mod resource;
 
-mod shader_execution;
 pub mod state;
 pub(super) use registers::embedded_words;
 pub mod tessellation;
-mod vertex;
 pub use tessellation::{MaxwellTessellationModeError, MaxwellThreeDTessellationMode};
 
 pub use super::lowering::MaxwellLoweringError;
@@ -32,32 +26,10 @@ pub use bindings::{
     MaxwellThreeDProgramRegionState, MaxwellThreeDSamplerBindingMode,
     MaxwellThreeDShaderBindingState, MaxwellThreeDTessellationLod,
 };
-pub use color_reduction::{
-    MaxwellThreeDColorReductionFp16Threshold, MaxwellThreeDColorReductionSrgb8Threshold,
-    MaxwellThreeDColorReductionState, MaxwellThreeDColorReductionThresholdsEnable,
-    MaxwellThreeDColorReductionThresholdsFp16, MaxwellThreeDColorReductionThresholdsSrgb8,
-    MaxwellThreeDColorReductionThresholdsUnorm8, MaxwellThreeDColorReductionThresholdsUnorm10,
-    MaxwellThreeDColorReductionThresholdsUnorm16, MaxwellThreeDUnorm8,
-};
-pub use coverage::{
-    MAXWELL_SAMPLE_LOCATION_GROUP_COUNT, MAXWELL_SAMPLE_LOCATIONS_PER_GROUP,
-    MaxwellThreeDAlphaToCoverageDither, MaxwellThreeDAlphaToCoverageOverride,
-    MaxwellThreeDCoverageState, MaxwellThreeDCoverageToColor, MaxwellThreeDCsaaEnable,
-    MaxwellThreeDHybridAntiAliasCentroid, MaxwellThreeDHybridAntiAliasControl,
-    MaxwellThreeDPostZPixelShaderImask, MaxwellThreeDPsOutputSampleMaskUsage,
-    MaxwellThreeDSampleLocation, MaxwellThreeDSampleLocationGroup, MaxwellThreeDTirControl,
-    MaxwellThreeDTirMode, MaxwellThreeDTirModulationComponentSelect,
-    MaxwellThreeDTirModulationFunction,
-};
 pub use inline_to_memory::{
     MaxwellThreeDInlineToMemoryCompletion, MaxwellThreeDInlineToMemoryLaunch,
     MaxwellThreeDInlineToMemoryLayout, MaxwellThreeDInlineToMemoryState,
     MaxwellThreeDInlineToMemoryStateWrite,
-};
-pub use line::{
-    MaxwellThreeDAliasedLineWidthEnable, MaxwellThreeDAntiAliasedLineEnable,
-    MaxwellThreeDLineState, MaxwellThreeDLineStippleParameters,
-    MaxwellThreeDPolygonClipGeneratedEdge,
 };
 pub use mme::{
     MAXWELL_THREE_D_MME_EMITTED_METHOD_LIMIT, MAXWELL_THREE_D_MME_EXECUTION_INSTRUCTION_LIMIT,
@@ -79,21 +51,6 @@ pub use operations::{
     lower_maxwell_three_d_synchronization,
 };
 
-pub use output::{
-    MAXWELL_SCISSOR_COUNT, MAXWELL_VIEWPORT_COUNT, MAXWELL_WINDOW_CLIP_COUNT,
-    MaxwellThreeDBlendControlState, MaxwellThreeDBlendFloatPixelKillEnable,
-    MaxwellThreeDBlendPerFormatEnable, MaxwellThreeDBlendZeroTimesAnythingIsZero,
-    MaxwellThreeDClipAxis, MaxwellThreeDClipIdTestEnable, MaxwellThreeDCompareOp,
-    MaxwellThreeDCullFace, MaxwellThreeDFixedFunctionRegister, MaxwellThreeDFixedFunctionState,
-    MaxwellThreeDFixedFunctionValue, MaxwellThreeDFrontFace, MaxwellThreeDIteratedBlend,
-    MaxwellThreeDIteratedBlendPassCount, MaxwellThreeDLogicOp, MaxwellThreeDPixelShaderClampRange,
-    MaxwellThreeDPixelShaderSaturate, MaxwellThreeDPolygonMode, MaxwellThreeDProvokingVertex,
-    MaxwellThreeDSampleMode, MaxwellThreeDScissorState, MaxwellThreeDShadeMode,
-    MaxwellThreeDStencilOp, MaxwellThreeDViewportClipControl,
-    MaxwellThreeDViewportCoordinateSwizzle, MaxwellThreeDViewportScaleOffsetEnable,
-    MaxwellThreeDViewportSwizzleComponent, MaxwellThreeDViewportTransformState,
-    MaxwellThreeDWindowClipState, MaxwellThreeDWindowClipType,
-};
 pub use render_enable::{
     MaxwellThreeDConditionalLoadConstantBuffer, MaxwellThreeDRenderEnableMode,
     MaxwellThreeDRenderEnableOverride, MaxwellThreeDRenderEnableState,
@@ -104,10 +61,10 @@ pub use render_targets::{
     MaxwellThreeDColorTargetState, MaxwellThreeDCompressionThreshold,
     MaxwellThreeDDepthArrayControl, MaxwellThreeDDepthStencilFormat,
     MaxwellThreeDDepthStencilTargetState, MaxwellThreeDDepthTargetCount, MaxwellThreeDImageKind,
-    MaxwellThreeDImageLayout, MaxwellThreeDRawValue, MaxwellThreeDRectangle,
-    MaxwellThreeDRenderTargetIndexOffset, MaxwellThreeDRenderTargetLayer,
-    MaxwellThreeDRenderTargetLayerControl, MaxwellThreeDRenderTargetState,
-    MaxwellThreeDSeparateFragmentData, MaxwellThreeDZCompressionMode,
+    MaxwellThreeDImageLayout, MaxwellThreeDRawValue, MaxwellThreeDRenderTargetIndexOffset,
+    MaxwellThreeDRenderTargetLayer, MaxwellThreeDRenderTargetLayerControl,
+    MaxwellThreeDRenderTargetState, MaxwellThreeDSampleMode, MaxwellThreeDSeparateFragmentData,
+    MaxwellThreeDZCompressionMode,
 };
 
 pub use resource::{
@@ -116,41 +73,10 @@ pub use resource::{
 pub use resource::{
     MaxwellThreeDGuestImageFormat, MaxwellThreeDResourceError, MaxwellThreeDResourceRole,
 };
-pub use shader_execution::{
-    MAXWELL_THREE_D_SHADER_LOCAL_MEMORY_PER_WARP_SIZE_MAX,
-    MAXWELL_THREE_D_SM_TIMEOUT_COUNTER_BIT_MAX, MaxwellThreeDApiMandatedEarlyZ,
-    MaxwellThreeDDirectlyAddressableMemory, MaxwellThreeDPixelShaderInterlockControl,
-    MaxwellThreeDPixelShaderInterlockFragmentOrder, MaxwellThreeDPixelShaderInterlockMode,
-    MaxwellThreeDPixelShaderInterlockTileSize, MaxwellThreeDShaderExceptionsEnable,
-    MaxwellThreeDShaderExecutionState, MaxwellThreeDShaderLocalMemoryPerWarpSize,
-    MaxwellThreeDShaderLocalMemoryState, MaxwellThreeDShaderWatermarkRange,
-    MaxwellThreeDShaderWatermarkTarget, MaxwellThreeDSmTimeoutCounterBit,
-    MaxwellThreeDSubtilingPerfKnobA, MaxwellThreeDSubtilingPerfKnobB,
-    MaxwellThreeDVisibleCallLimit,
-};
 pub use state::MaxwellThreeDEngineState;
-pub use state::{
-    MAXWELL_POLYGON_STIPPLE_PATTERN_WORD_COUNT, MaxwellThreeDAlphaFraction,
-    MaxwellThreeDAttributePointSize, MaxwellThreeDConservativeRasterEnable, MaxwellThreeDEdgeFlag,
-    MaxwellThreeDFillViaTriangleMode, MaxwellThreeDPointCenterMode, MaxwellThreeDPointSize,
-    MaxwellThreeDPointSpriteOrigin, MaxwellThreeDPointSpriteRMode, MaxwellThreeDPointSpriteSelect,
-    MaxwellThreeDRasterBoundingBox, MaxwellThreeDRasterBoundingBoxMode, MaxwellThreeDRasterState,
-    MaxwellThreeDRegister, MaxwellThreeDState, MaxwellThreeDViewportPixelCenter,
-    MaxwellThreeDViewportState, MaxwellThreeDViewportZClipRange,
-};
-pub use vertex::{
-    MAXWELL_THREE_D_PRIMITIVE_AREA_MAX, MAXWELL_VERTEX_ATTRIBUTE_COUNT,
-    MAXWELL_VERTEX_STREAM_COUNT, MaxwellThreeDAttributeDefaultVector,
-    MaxwellThreeDAttributeDefaults, MaxwellThreeDBalancedPrimitiveWorkload, MaxwellThreeDBegin,
-    MaxwellThreeDBeginInstance, MaxwellThreeDPatchSize,
-    MaxwellThreeDPrimitiveCircularBufferThrottle, MaxwellThreeDPrimitiveState,
-    MaxwellThreeDPrimitiveTopology, MaxwellThreeDUnresolvedAddress,
-    MaxwellThreeDVertexArrayPrimitiveRestartEnable, MaxwellThreeDVertexAssemblyState,
-    MaxwellThreeDVertexAttributeFormat, MaxwellThreeDVertexComponentWidths,
-    MaxwellThreeDVertexIdUsesArrayStart, MaxwellThreeDVertexInputState,
-    MaxwellThreeDVertexNumericalType, MaxwellThreeDVertexStreamFormat,
-    MaxwellThreeDVertexStreamState, MaxwellThreeDVertexStreamSubstituteState,
-};
+pub use state::{MaxwellThreeDRegister, MaxwellThreeDState};
+pub const MAXWELL_VERTEX_STREAM_COUNT: usize = 32;
+pub use state::MaxwellThreeDUnresolvedAddress;
 
 use nixe_gpu::{GpuClassId, GpuMethodId};
 
@@ -670,7 +596,7 @@ methods!(
     SET_SHADER_LOCAL_MEMORY_E => (
         0x07a0,
         "SET_SHADER_LOCAL_MEMORY_E",
-        MAXWELL_THREE_D_SHADER_LOCAL_MEMORY_PER_WARP_SIZE_MAX,
+        0x03ff_ffff,
         MethodAction::ShaderLocalMemoryDefaultSizePerWarp
     ),
     SET_SHADER_EXCEPTIONS => (
@@ -871,7 +797,7 @@ methods!(
     SET_SM_TIMEOUT_INTERVAL => (
         0x0de4,
         "SET_SM_TIMEOUT_INTERVAL",
-        MAXWELL_THREE_D_SM_TIMEOUT_COUNTER_BIT_MAX,
+        0x3f,
         MethodAction::SmTimeoutCounterBit
     ),
     SET_VIEWPORT_Z_CLIP => (
@@ -1118,28 +1044,7 @@ pub(super) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHos
     // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/engines/draw_manager.cpp#L16-L85
     let consumed_origin = || origin().emitted_by_mme(method, argument);
     match method.0 {
-        0x1618 => {
-            if candidate.has_inline_indices() {
-                return Err(invalid_encoding(
-                    consumed_origin(),
-                    "BEGIN",
-                    "a pending inline primitive requires END",
-                )
-                .into());
-            }
-            let value = MaxwellThreeDBegin::parse(argument).ok_or_else(|| {
-                invalid_encoding(
-                    consumed_origin(),
-                    "BEGIN",
-                    "invalid topology or begin modifier",
-                )
-            })?;
-            if value.instance() == MaxwellThreeDBeginInstance::First {
-                draw::flush(candidate, execution, false)?;
-            }
-            draw::begin(candidate, argument, value, consumed_origin);
-            return Ok(());
-        }
+        0x1618 => return draw::begin(candidate, argument, execution, consumed_origin),
         0x1614 => return draw::end(candidate, argument, execution, consumed_origin),
         0x19d0 => return draw::clear(candidate, argument, execution, consumed_origin),
         0x2400..0x2500 if (method.0 - 0x2400) % 0x20 == 0x10 => {
@@ -1929,12 +1834,4 @@ fn invalid_encoding(
         method_name,
         reason,
     }
-}
-
-fn rectangle(raw: u32) -> Option<MaxwellThreeDRectangle> {
-    let value = MaxwellThreeDRectangle {
-        min: raw as u16,
-        max: (raw >> 16) as u16,
-    };
-    (value.min <= value.max).then_some(value)
 }

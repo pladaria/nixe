@@ -11,10 +11,29 @@ struct Span {
     device: u64,
     host: nixe_memory::HostAddress,
 }
+#[derive(Clone, Copy)]
+enum AfterAdmission {
+    Check { writer: u64, sync: u64 },
+    Copy { sync: Option<u64> },
+    Coherent,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Phase {
+    #[default]
+    Start,
+    Admit {
+        target: u64,
+        next: AfterAdmission,
+    },
+    Copy {
+        sync: Option<u64>,
+    },
+    Coherent,
+}
 #[derive(Default)]
 pub(super) struct Fetch {
-    started: bool,
-    sync: Option<u64>,
+    phase: Phase,
     tick: Option<u64>,
     pending: Option<PendingAccess>,
     completed: Option<Vec<u8>>,
@@ -78,8 +97,7 @@ impl Fetch {
         Ok(true)
     }
     fn finish(&mut self) -> Vec<u8> {
-        self.started = false;
-        self.sync = None;
+        self.phase = Phase::Start;
         self.tick = None;
         self.copied = 0;
         self.mapping = None;
@@ -92,9 +110,19 @@ impl Fetch {
         self.bytes = bytes;
     }
     pub fn started(&self) -> bool {
-        self.started
+        !matches!(self.phase, Phase::Start)
     }
-    pub fn ready(&mut self, commands: &dyn CommandMemory) -> Result<bool> {
+    pub fn needs_poll(&self) -> bool {
+        self.tick.is_some()
+    }
+    pub fn ready(
+        &mut self,
+        commands: &dyn CommandMemory,
+        progress: &super::renderer::Progress,
+    ) -> Result<bool> {
+        if let Phase::Admit { target, .. } = self.phase {
+            return progress.ready_or_notify(target);
+        }
         if let Some(tick) = self.tick {
             return commands
                 .command_tick_done(tick)
@@ -136,32 +164,89 @@ impl Front<'_> {
             fetch.bytes = bytes;
             return Ok(Some(fetch.finish()));
         }
-        if !fetch.started {
-            self.finish_writes();
-            let written = self.commands_written(fetch, address, size)?;
-            let target = if written {
-                self.dependencies.writer
-            } else {
-                self.dependencies.synced_writer
-            };
-            self.writer
-                .wait_until(target)
-                .map_err(|_| "GPU stopped before command producer")?;
-            // Recheck after synchronized producers: this can be a page's first GPU write.
-            if !written && target < self.dependencies.writer {
-                let written = self.commands_written(fetch, address, size)?;
-                if written {
-                    self.writer
-                        .wait_until(self.dependencies.writer)
-                        .map_err(|_| "GPU stopped before command producer")?;
-                }
-            }
-            fetch.started = true;
-            fetch.sync = Some(self.dependencies.synced);
-        }
         fetch.tick = None;
-        fetch.bytes.resize(size, 0);
         loop {
+            let sync = match fetch.phase {
+                Phase::Start => {
+                    self.finish_writes();
+                    let written = self.commands_written(fetch, address, size)?;
+                    let target = self.dependencies.command_target(
+                        &self.memory.space.read().unwrap(),
+                        address,
+                        size as u64,
+                        written,
+                    );
+                    let writer = self.dependencies.command_writer();
+                    let sync = self.dependencies.synced;
+                    let next = if !written && target < writer {
+                        AfterAdmission::Check { writer, sync }
+                    } else {
+                        AfterAdmission::Copy { sync: Some(sync) }
+                    };
+                    // Only publish an outstanding actual dependency.
+                    if !self.render_progress.admitted(target) {
+                        self.writer.flush()?;
+                    }
+                    fetch.phase = Phase::Admit { target, next };
+                    continue;
+                }
+                Phase::Admit { target, next } => {
+                    if !self.render_progress.ready_or_notify(target)? {
+                        self.dependencies.command_waits[match next {
+                            AfterAdmission::Check { .. }
+                            | AfterAdmission::Copy { sync: Some(_) } => 0,
+                            AfterAdmission::Copy { sync: None } => 1,
+                            AfterAdmission::Coherent => 2,
+                        }] += 1;
+                        return Ok(None);
+                    }
+                    fetch.phase = match next {
+                        AfterAdmission::Check { writer, sync } => {
+                            if self.commands_written(fetch, address, size)? {
+                                if !self.render_progress.admitted(writer) {
+                                    self.writer.flush()?;
+                                }
+                                Phase::Admit {
+                                    target: writer,
+                                    next: AfterAdmission::Copy { sync: Some(sync) },
+                                }
+                            } else {
+                                Phase::Copy { sync: Some(sync) }
+                            }
+                        }
+                        AfterAdmission::Copy { sync } => Phase::Copy { sync },
+                        AfterAdmission::Coherent => Phase::Coherent,
+                    };
+                    continue;
+                }
+                Phase::Copy { sync } => sync,
+                Phase::Coherent => {
+                    let capture = Arc::new(
+                        GpuMemory::new(self.memory.space)
+                            .capture(address, size as u64)
+                            .map_err(|e| e.to_string().into_boxed_str())?,
+                    );
+                    match self
+                        .memory
+                        .machine
+                        .read_captured_owned(&capture.ranges, 0, std::mem::take(&mut fetch.bytes))
+                        .map_err(|e| e.to_string().into_boxed_str())?
+                    {
+                        Access::Ready(bytes) => {
+                            fetch.bytes = bytes;
+                            return Ok(Some(fetch.finish()));
+                        }
+                        Access::Pending(mut pending) => {
+                            pending.retain_owner(capture);
+                            let thread = thread::current();
+                            pending.set_waker(Arc::new(move || thread.unpark()));
+                            fetch.pending = Some(pending);
+                            return Ok(None);
+                        }
+                    }
+                }
+            };
+            fetch.bytes.resize(size, 0);
             let result = {
                 let mut view = GpuMemory::new(self.memory.space);
                 let complete = fetch.resolve(&mut view, address, size)?;
@@ -188,7 +273,7 @@ impl Front<'_> {
                     let part = &mut fetch.bytes[offset..offset + count];
                     let state = if view.memory.register_command_pages(device, count as u64) {
                         self.commands
-                            .read_command(device, part, fetch.sync.is_none())
+                            .read_command(device, part, sync.is_none())
                             .map_err(|e| e.to_string().into_boxed_str())?
                     } else {
                         CommandRead::Synced
@@ -221,48 +306,27 @@ impl Front<'_> {
                     return Ok(Some(fetch.finish()));
                 }
                 CommandRead::Pending(tick) => {
+                    self.dependencies.command_waits[3] += 1;
                     fetch.tick = Some(tick);
                     return Ok(None);
                 }
                 CommandRead::NeedsSync => {
-                    let target = fetch
-                        .sync
-                        .take()
-                        .expect("command read requested host sync twice");
-                    self.writer
-                        .wait_until(target)
-                        .map_err(|_| "GPU stopped before command host sync")?;
+                    let target = sync.expect("command read requested host sync twice");
+                    self.writer.flush()?;
+                    fetch.phase = Phase::Admit {
+                        target,
+                        next: AfterAdmission::Copy { sync: None },
+                    };
                 }
                 CommandRead::Unknown => {
-                    // No retained producer exists. Materialize its ordered prefix once;
-                    // the coherent access can then park this channel while other work runs.
+                    // Publish the actual producer prefix once and suspend
+                    // this channel, rather than parking the entire frontend.
                     self.finish_draws()?;
-                    self.writer
-                        .wait_until(self.writer.position())
-                        .map_err(|_| "GPU stopped before command publication")?;
-                    let capture = Arc::new(
-                        GpuMemory::new(self.memory.space)
-                            .capture(address, size as u64)
-                            .map_err(|e| e.to_string().into_boxed_str())?,
-                    );
-                    match self
-                        .memory
-                        .machine
-                        .read_captured_owned(&capture.ranges, 0, std::mem::take(&mut fetch.bytes))
-                        .map_err(|e| e.to_string().into_boxed_str())?
-                    {
-                        Access::Ready(bytes) => {
-                            fetch.bytes = bytes;
-                            return Ok(Some(fetch.finish()));
-                        }
-                        Access::Pending(mut pending) => {
-                            pending.retain_owner(capture);
-                            let thread = thread::current();
-                            pending.set_waker(Arc::new(move || thread.unpark()));
-                            fetch.pending = Some(pending);
-                            return Ok(None);
-                        }
-                    }
+                    self.writer.flush()?;
+                    fetch.phase = Phase::Admit {
+                        target: self.writer.position(),
+                        next: AfterAdmission::Coherent,
+                    };
                 }
                 CommandRead::Synced => unreachable!("RAM words are copied by the command reader"),
             }

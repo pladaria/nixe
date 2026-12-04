@@ -662,13 +662,11 @@ pub(super) fn validate_graphics(
             "hybrid antialiasing requires single-pass per-fragment coverage",
         ));
     }
-    if r[0x1224 / 4] != 0
-        && state
-            .shader_execution()
-            .pixel_shader_interlock_control()
-            .value()
-            .is_some_and(|value| value.conflict_detection_enabled())
-    {
+    // SET_PIXEL_SHADER_INTERLOCK_CONTROL: mode bits 0..1, coalescer
+    // tile size and fragment order in bits 2..3.
+    // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L2030-L2040
+    let interlock = r[0x1224 / 4];
+    if interlock & !0xf == 0 && matches!(interlock & 3, 1 | 2) {
         return Err(unsupported(
             0x1224,
             r[0x1224 / 4],

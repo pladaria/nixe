@@ -752,6 +752,9 @@ impl nixe_gpu::native::ImageAddressSpace for GpuMemory<'_> {
 // SAFETY: the read guard owns the GSV mappings and their SMMU pins. Only a
 // mutable call can release it to commit backing, which advances the generation.
 unsafe impl nixe_gpu_ampere::RenderMemory for GpuMemory<'_> {
+    fn identity(&self) -> [u64; 3] {
+        [self.id, self.generation, self.memory.generation()]
+    }
     fn read_span(
         &mut self,
         address: u64,

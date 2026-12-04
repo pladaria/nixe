@@ -64,6 +64,8 @@ impl Drop for CachedRangeGuard<'_> {
 /// before the old CPU backing disappears. This is not an owner-thread queue.
 /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/core/device_memory_manager.inc#L244-L270
 pub trait DeviceMemoryInterface: Send + Sync + std::fmt::Debug {
+    /// GPU producers publish their physical write history before exposing
+    /// work to the guest. Never-written physical pages need no owner lookup.
     fn must_flush_region(&self, address: u64, bytes: u64) -> bool;
     /// Resolve an already available read without blocking native execution.
     /// Return only preemptive areas. A reactive read must remain pending and
@@ -100,6 +102,9 @@ impl CpuBinding {
         }
     }
     pub fn must_flush(&self, extent: crate::Extent, scratch: &RefCell<Vec<u32>>) -> bool {
+        if !self.device.physical_may_be_gpu_written(extent) {
+            return false;
+        }
         let mut flush = false;
         self.device
             .apply_on_physical(extent, scratch, |address, bytes| {
@@ -661,6 +666,34 @@ impl DeviceMemory {
     pub fn may_be_gpu_written(&self, address: u64, bytes: u64) -> bool {
         self.visit_physical_pages(address, bytes, |page| self.gpu_page_state(page) & 1 != 0)
     }
+    /// Use the same producer history in the CPU's physical coordinates,
+    /// without a reverse SMMU lookup or a rendezvous with either cache owner.
+    #[inline]
+    fn physical_may_be_gpu_written(&self, extent: crate::Extent) -> bool {
+        if extent.bytes == 0 {
+            return false;
+        }
+        let start = extent.start.get() / PAGE_SIZE;
+        let Some(end) = extent.start.get().checked_add(extent.bytes) else {
+            return true;
+        };
+        let end = end.div_ceil(PAGE_SIZE);
+        if end.div_ceil(32) > self.0.gpu_written.len() as u64 {
+            return true;
+        }
+        // Even bits hold monotonic producer history; odd bits are mutable
+        // read-proof invalidations and must not affect this classification.
+        const HISTORY: u64 = 0x5555_5555_5555_5555;
+        for word in start / 32..end.div_ceil(32) {
+            let first = start.saturating_sub(word * 32) * 2;
+            let last = (end - word * 32).min(32) * 2;
+            let mask = HISTORY & (u64::MAX << first) & (u64::MAX >> (64 - last));
+            if self.0.gpu_written[word as usize].load(Ordering::Acquire) & mask != 0 {
+                return true;
+            }
+        }
+        false
+    }
     fn visit_physical_pages(
         &self,
         address: u64,
@@ -683,6 +716,48 @@ impl DeviceMemory {
             }
         }
         false
+    }
+    /// Visit physical extents without walking the reverse SMMU table. The
+    /// reader's continuity describes CPU backing and can survive an unmap;
+    /// cache ownership instead follows every currently mapped physical page.
+    pub fn any_physical_run(
+        &self,
+        address: u64,
+        bytes: u64,
+        mut visit: impl FnMut(u64, u64) -> bool,
+    ) -> bool {
+        let Some(end) = address
+            .checked_add(bytes)
+            .filter(|&end| end <= 1 << self.0.address_bits)
+        else {
+            return true;
+        };
+        let mut at = address;
+        let mut run: Option<(u64, u64)> = None;
+        while at < end {
+            let count = (PAGE_SIZE - (at & (PAGE_SIZE - 1))).min(end - at);
+            if let Some(physical) = self.physical_address(at) {
+                let physical = physical.get();
+                if let Some((start, bytes)) = &mut run
+                    && *start + *bytes == physical
+                {
+                    *bytes += count;
+                } else {
+                    if let Some((start, bytes)) = run.take()
+                        && visit(start, bytes)
+                    {
+                        return true;
+                    }
+                    run = Some((physical, count));
+                }
+            } else if let Some((start, bytes)) = run.take()
+                && visit(start, bytes)
+            {
+                return true;
+            }
+            at += count;
+        }
+        run.is_some_and(|(start, bytes)| visit(start, bytes))
     }
     pub fn physical_address(&self, address: u64) -> Option<crate::ArenaOffset> {
         if address >= 1 << self.0.address_bits {
@@ -1399,6 +1474,30 @@ mod tests {
     }
 
     #[test]
+    fn physical_write_history_covers_unaligned_ranges_and_aliases() {
+        let machine = Machine::new(128 * PAGE_SIZE).unwrap();
+        let (_space, input) = cpu_pages(&machine, 0x10000, 65 * PAGE_SIZE);
+        let memory = DeviceMemory::new(machine, 34);
+        let _first = memory.map(0x10000, input.clone(), true).unwrap();
+        let _alias = memory.map(0x100000, input, true).unwrap();
+        let start = memory.physical_address(0x10000).unwrap();
+        let range = |at, bytes| crate::Extent {
+            start: crate::ArenaOffset::new(at),
+            bytes,
+        };
+        let last = memory.physical_address(0x10000 + 64 * PAGE_SIZE).unwrap();
+        assert_eq!(last.get(), start.get() + 64 * PAGE_SIZE);
+        assert!(!memory.physical_may_be_gpu_written(range(start.get(), 65 * PAGE_SIZE)));
+        memory.mark_gpu_written(0x100000 + 64 * PAGE_SIZE, 1);
+        assert!(memory.physical_may_be_gpu_written(range(last.get() - 1, 2)));
+        assert!(memory.physical_may_be_gpu_written(range(start.get(), 65 * PAGE_SIZE)));
+        assert!(!memory.physical_may_be_gpu_written(range(start.get(), 64 * PAGE_SIZE)));
+        assert!(!memory.physical_may_be_gpu_written(range(last.get(), 0)));
+        memory.remember_owner_read(last.get());
+        assert!(memory.physical_may_be_gpu_written(range(last.get(), PAGE_SIZE)));
+    }
+
+    #[test]
     fn registering_an_alias_invalidates_negative_command_page_coverage() {
         let machine = Machine::new(4 * PAGE_SIZE).unwrap();
         let (_space, input) = cpu_pages(&machine, 0x10000, 2 * PAGE_SIZE);
@@ -1611,6 +1710,35 @@ mod tests {
 mod reader_tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn physical_membership_does_not_skip_mapped_tail_after_unmap() {
+        let machine = Machine::new(3 * PAGE_SIZE).unwrap();
+        let allocation = machine
+            .account(3 * PAGE_SIZE)
+            .unwrap()
+            .allocate(3 * PAGE_SIZE)
+            .unwrap();
+        let full = AllocationRange::new(allocation.pin(), 0, 3 * PAGE_SIZE).unwrap();
+        let backing = PhysicalMapping::new(std::slice::from_ref(&full)).unwrap();
+        let tail = full.slice(2 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        let expected = tail.physical_extents().next().unwrap().start.get();
+        let memory = DeviceMemory::new(machine, 34);
+        let reservation = memory.reserve(3 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        let address = reservation.address();
+        memory.track_backing(address, &backing).unwrap();
+        let _mapped = memory
+            .map(address + 2 * PAGE_SIZE, vec![tail].into(), false)
+            .unwrap();
+        let mut spans = Vec::new();
+        assert!(
+            !memory.any_physical_run(address, 3 * PAGE_SIZE, |at, bytes| {
+                spans.push((at, bytes));
+                false
+            })
+        );
+        assert_eq!(spans, vec![(expected, PAGE_SIZE)]);
+    }
 
     #[test]
     fn retracked_cpu_holes_do_not_keep_previous_backing_continuity() {

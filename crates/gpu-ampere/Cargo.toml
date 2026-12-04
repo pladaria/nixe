@@ -11,6 +11,7 @@ performance-counters = ["nixe-gpu/performance-counters"]
 nixe-gpu.workspace = true
 nixe-memory.workspace = true
 log.workspace = true
+smallvec = "1"
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 nixe-mme-jit.workspace = true

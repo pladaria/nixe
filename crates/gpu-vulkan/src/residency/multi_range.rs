@@ -134,7 +134,8 @@ impl Residency<'_> {
                 self.runtime
                     .constructing
                     .push(Resource::Buffer(range.buffer));
-                let entry = self.buffer_cache.get(range.buffer);
+                let entry = self.buffer_cache.get_mut(range.buffer);
+                entry.multi_range_alias = true;
                 sources.push(Source {
                     range,
                     native: Arc::clone(&entry.native),

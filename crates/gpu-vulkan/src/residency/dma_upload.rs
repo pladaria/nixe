@@ -377,17 +377,27 @@ impl Residency<'_> {
         // A CPU write may be reported in 64-byte groups. Keep partial stores
         // ordered with preservation of neighboring native texels.
         let mut previous = None;
-        for plane in &entry.contents.geometry {
-            let mapping = plane.mapping();
-            if previous.is_some_and(|last| Arc::ptr_eq(last, mapping)) {
-                continue;
-            }
-            for span in mapping.spans() {
-                self.caches
-                    .ordered_store_pages
-                    .mark(span.start.get(), span.bytes);
-            }
-            previous = Some(mapping);
+        let spans = entry
+            .contents
+            .geometry
+            .iter()
+            .filter_map(|plane| {
+                let mapping = plane.mapping();
+                if previous.is_some_and(|last| Arc::ptr_eq(last, mapping)) {
+                    None
+                } else {
+                    previous = Some(mapping);
+                    Some(
+                        mapping
+                            .spans()
+                            .iter()
+                            .map(|span| (span.start.get(), span.bytes)),
+                    )
+                }
+            })
+            .flatten();
+        for (address, bytes) in spans {
+            self.caches.ordered_store_pages.mark(address, bytes);
         }
         entry.dma.mixed_authority = true;
     }

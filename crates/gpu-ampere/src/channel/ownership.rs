@@ -1,12 +1,13 @@
 use crate::{BackState, FrontendHost, Registers, Result, registers::Bank};
 use std::{cell::Cell, sync::Arc};
+pub(super) static UNOWNED_MASK: [u32; 0xe00 / 32] = [0; 0xe00 / 32];
 pub(super) static UNOWNED: [u64; 0xe00] = [0; 0xe00];
 pub(super) struct Ownership {
     // Read directly by native code on this same thread. Interior mutability
     // keeps the retained raw view valid across Rust method callbacks.
     positions: Box<[Cell<u64>; 0xe00]>,
     shadows: Box<[u64; 0xe00]>,
-    owned: [u32; 0xe00 / 32],
+    owned: Box<[Cell<u32>; 0xe00 / 32]>,
     bank: Arc<Bank>,
     #[cfg(feature = "performance-counters")]
     waits: (u64, std::time::Duration),
@@ -17,7 +18,7 @@ impl Ownership {
         Self {
             positions: Box::new([const { Cell::new(0) }; 0xe00]),
             shadows: Box::new(UNOWNED),
-            owned: [0; 0xe00 / 32],
+            owned: Box::new([const { Cell::new(0) }; 0xe00 / 32]),
             bank: back.registers.words.clone(),
             #[cfg(feature = "performance-counters")]
             waits: Default::default(),
@@ -26,6 +27,14 @@ impl Ownership {
     }
     pub fn pointer(&self) -> *const u64 {
         self.positions.as_ptr().cast()
+    }
+    pub fn mask_pointer(&self) -> *const u32 {
+        self.owned.as_ptr().cast()
+    }
+    #[inline]
+    pub fn owns(&self, method: u32) -> bool {
+        let index = method as usize / 4;
+        self.owned[index / 32].get() & (1 << (index % 32)) != 0
     }
     pub fn produced(&self, method: u32) -> bool {
         self.positions[method as usize / 4].get() != 0
@@ -45,7 +54,7 @@ impl Ownership {
         for &m in writes {
             let i = m as usize / 4;
             self.positions[i].set(position);
-            self.owned[i / 32] |= 1 << (i % 32);
+            self.owned[i / 32].set(self.owned[i / 32].get() | (1 << (i % 32)));
             if track {
                 self.shadows[i] = position;
             }
@@ -64,7 +73,7 @@ impl Ownership {
             registers.set(method, self.bank.get(i));
             self.positions[i].set(0);
             if self.shadows[i] == 0 {
-                self.owned[i / 32] &= !(1 << (i % 32));
+                self.owned[i / 32].set(self.owned[i / 32].get() & !(1 << (i % 32)));
             }
         }
         Ok(())
@@ -81,7 +90,7 @@ impl Ownership {
         host: &mut impl FrontendHost,
     ) -> Result<bool> {
         let i = method as usize / 4;
-        if self.owned[i / 32] & (1 << (i % 32)) == 0 {
+        if self.owned[i / 32].get() & (1 << (i % 32)) == 0 {
             return Ok(false);
         }
         if mode == 3 && self.shadows[i] != 0 {
@@ -95,7 +104,7 @@ impl Ownership {
             self.shadows[i] = 0;
         }
         if self.shadows[i] == 0 {
-            self.owned[i / 32] &= !(1 << (i % 32));
+            self.owned[i / 32].set(self.owned[i / 32].get() & !(1 << (i % 32)));
         }
         Ok(force)
     }

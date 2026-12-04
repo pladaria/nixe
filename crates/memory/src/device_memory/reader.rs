@@ -27,6 +27,31 @@ impl DeviceMemoryReader {
             cursor: Cell::new(0),
         }
     }
+    /// Read a CPU-owned word or descriptor with one physical page lookup.
+    /// The caller holds the mapped device view and excludes pending query
+    /// producers. Other GPU-written or fragmented spans use the ordinary
+    /// owner-coherent read.
+    pub fn read_unwritten_page(&self, address: u64, output: &mut [u8]) -> bool {
+        let within = address & (PAGE_SIZE - 1);
+        if address >= 1 << self.memory.0.address_bits || output.len() as u64 > PAGE_SIZE - within {
+            return false;
+        }
+        let page = self.memory.0.tracked.entry(address).page().physical;
+        if page == 0 || self.memory.gpu_page_state((page - 1) as usize) & 1 != 0 {
+            return false;
+        }
+        let Some(source) = self.memory.machine().arena().host_address(
+            crate::ArenaOffset::new(u64::from(page - 1) * PAGE_SIZE + within),
+            output.len() as u64,
+        ) else {
+            return false;
+        };
+        // SAFETY: the caller retains the device mapping. The checked physical
+        // extent belongs to the machine, and raw copies create no guest RAM
+        // references. GPU producer ownership was checked for this exact page.
+        unsafe { self.memory.machine().copy_ram_to_host(source, output) };
+        true
+    }
     /// MemoryManager::ReadBlockImpl copies a known physically contiguous GPU
     /// page through GetPointer, without consulting ReadBlockUnsafe's t_slot.
     pub fn read_contiguous(&self, address: u64, output: &mut [u8]) -> Result<(), MemoryError> {
@@ -135,5 +160,39 @@ impl DeviceMemoryReader {
             at += count;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_page_reads_follow_physical_gpu_producer_history() {
+        let machine = crate::Machine::new(4 * PAGE_SIZE).unwrap();
+        let allocation = machine
+            .account(2 * PAGE_SIZE)
+            .unwrap()
+            .allocate(2 * PAGE_SIZE)
+            .unwrap();
+        let memory = DeviceMemory::new(machine, 32);
+        let ranges: Arc<[crate::AllocationRange]> =
+            Arc::from([crate::AllocationRange::new(allocation.pin(), 0, 2 * PAGE_SIZE).unwrap()]);
+        let base = 0x10000;
+        let alias = 0x30000;
+        let _mapping = memory.map(base, ranges.clone(), true).unwrap();
+        let _alias = memory.map(alias, ranges, true).unwrap();
+        let bytes = [1, 2, 3, 4, 5, 6, 7, 8];
+        memory
+            .write_contiguous(base, crate::WriteSource::Bytes(&bytes))
+            .unwrap();
+        let reader = memory.reader();
+        let mut observed = [0; 8];
+        assert!(reader.read_unwritten_page(alias, &mut observed));
+        assert_eq!(observed, bytes);
+        assert!(!reader.read_unwritten_page(base + PAGE_SIZE - 4, &mut observed));
+        memory.mark_gpu_written(base, 4);
+        assert!(!reader.read_unwritten_page(alias, &mut observed));
+        assert!(reader.read_unwritten_page(alias + PAGE_SIZE, &mut observed));
     }
 }

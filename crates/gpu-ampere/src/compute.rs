@@ -64,6 +64,35 @@ impl Launch {
         })
     }
 }
+/// The release layout is shared by actual scheduling and frontend writer
+/// placement. A known destination does not imply that a deferred launch
+/// has run or its semaphore has completed.
+pub(crate) struct Release {
+    pub destination: u64,
+    pub flags: u32,
+}
+impl Release {
+    pub fn bytes(&self) -> Option<u8> {
+        if self.flags & (1 << 26) != 0 || (self.flags & (1 << 19) != 0 && self.flags >> 30 != 0) {
+            return Some(4);
+        }
+        match self.flags >> 30 {
+            0 => Some(16),
+            1 => Some(4),
+            2 => Some(8),
+            _ => None,
+        }
+    }
+}
+pub(crate) const RELEASE_BASES: [usize; 3] = [24, 28, 52];
+pub(crate) fn release(word: impl Fn(usize) -> u32, base: usize) -> Option<Release> {
+    let flags = word(base + 1);
+    (flags & (1 << 23) != 0).then(|| Release {
+        destination: (u64::from(flags & 255) << 32) | u64::from(word(base)),
+        flags,
+    })
+}
+
 #[derive(Default)]
 struct State {
     dependencies: i64,
@@ -192,12 +221,12 @@ impl Scheduler {
             }
             host.barrier()?;
             // Never publish releases after a failed/unsupported dispatch.
-            for base in [24, 28, 52] {
-                let flags = qmd.words[base + 1];
-                if flags & (1 << 23) == 0 {
+            for base in RELEASE_BASES {
+                let Some(release) = release(|i| qmd.words[i], base) else {
                     continue;
-                }
-                let destination = (u64::from(flags & 255) << 32) | u64::from(qmd.words[base]);
+                };
+                let flags = release.flags;
+                let destination = release.destination;
                 let payload = u64::from(qmd.words[base + 2])
                     | if flags & (1 << 29) != 0 {
                         u64::from(qmd.words[base + 3]) << 32
@@ -233,14 +262,14 @@ impl Scheduler {
                     host.reduce_report(destination, payload as u32, 2, false)?;
                     continue;
                 }
-                let bytes = match flags >> 30 {
-                    0 => {
+                let bytes = match release.bytes() {
+                    Some(16) => {
                         let mut b = payload.to_le_bytes().to_vec();
                         b.extend_from_slice(&host.timestamp().to_le_bytes());
                         b
                     }
-                    1 => (payload as u32).to_le_bytes().to_vec(),
-                    2 => payload.to_le_bytes().to_vec(),
+                    Some(4) => (payload as u32).to_le_bytes().to_vec(),
+                    Some(8) => payload.to_le_bytes().to_vec(),
                     _ => return Err("invalid QMD release structure size".into()),
                 };
                 host.report(destination, bytes)?;

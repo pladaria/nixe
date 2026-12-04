@@ -15,7 +15,7 @@ pub use graphics::{
 };
 pub(crate) use graphics::{DeferredClear, RenderPassState, ShaderImage, attachment_read_only};
 pub(crate) use graphics::{HostDrawState, MaskedClearPipelines, NativeIndexBuffer};
-pub(crate) use state::DynamicValues;
+pub(crate) use state::{AmpereDynamicValues, DynamicValues};
 pub use state::{GraphicsParameters, HostGraphics};
 
 pub(crate) fn shader_accesses(
@@ -171,7 +171,7 @@ mod tests {
                     true,
                 );
             }
-            r.finish_buffer_write(output.buffer, offset, slice.size)?;
+            r.finish_buffer_write(output.buffer, offset, slice.size, None)?;
             let mut expected = template;
             expected[field..field + 4].copy_from_slice(&value.to_le_bytes());
             joined.extend_from_slice(&expected);
@@ -909,10 +909,10 @@ impl Residency<'_> {
             match Self::host_binding_usage(program, index) {
                 Some(HostBindingAccess::Buffer {
                     id, offset, size, ..
-                }) => self.finish_buffer_write(id, offset, size)?,
+                }) => self.finish_buffer_write(id, offset, size, None)?,
                 Some(HostBindingAccess::PointerTable(ranges)) => {
                     for range in ranges {
-                        self.finish_buffer_write(range.buffer, range.offset, range.size)?;
+                        self.finish_buffer_write(range.buffer, range.offset, range.size, None)?;
                     }
                 }
                 _ => {}

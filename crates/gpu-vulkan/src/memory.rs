@@ -584,6 +584,7 @@ mod tests {
 /// The charge follows actual native allocations through timeline retirement.
 /// The limit is a frame-GC pressure threshold; Vulkan owns allocation failure.
 /// Metadata eviction alone cannot release the native allocation charge.
+#[derive(Clone)]
 pub(crate) struct AllocationBudget {
     used: Arc<std::sync::atomic::AtomicU64>,
     pub limit: u64,

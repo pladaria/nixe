@@ -62,6 +62,10 @@ impl<H: Host> Host for Meter<'_, H> {
         result
     }
     #[cfg(target_arch = "x86_64")]
+    fn pure_bank(&self) -> *const u32 {
+        self.host.pure_bank()
+    }
+    #[cfg(target_arch = "x86_64")]
     fn ordinary_bank(&self) -> *const u32 {
         self.host.ordinary_bank()
     }

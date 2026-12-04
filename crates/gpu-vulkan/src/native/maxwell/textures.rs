@@ -6,7 +6,6 @@ use crate::residency::texture_bindings::{
     BoundDescriptor, DescriptorMapping, DescriptorSource, DescriptorTable, TextureChannel,
 };
 use crate::{VulkanError, residency::ImageViewId};
-use ash::vk;
 use nixe_gpu::nvidia::TextureDimension as Dimension;
 
 fn failed(error: impl Display) -> VulkanError {
@@ -82,36 +81,7 @@ impl super::super::NativeExecution<'_> {
         #[cfg(feature = "performance-counters")]
         self.residency.note_sampled_slot(false);
         let view = self.shader_texture_view(compute, space, slot.dimension, index, slot.depth)?;
-        if self.residency.texture_cache.bindings.has_deleted_images {
-            return Ok(None);
-        }
-        let view = if let Some(format) = slot.storage_format {
-            view.map(|view| self.residency.storage_image_view(view, format))
-                .transpose()?
-        } else {
-            view
-        };
-        if self.residency.texture_cache.bindings.has_deleted_images {
-            return Ok(None);
-        }
-        let sampler = sampler
-            .map(|index| {
-                self.resolve_shader_sampler(compute, index)?;
-                self.sampler_for_view(compute, index, view, slot.depth)
-            })
-            .transpose()?
-            .unwrap_or(vk::Sampler::null());
-        Ok(Some(crate::residency::execution::ShaderImage {
-            view_revision: view.map_or(0, |id| self.residency.texture_cache.views[id].revision),
-            view,
-            descriptor: slot.descriptor,
-            native: vk::DescriptorImageInfo::default()
-                .image_view(view.map_or(vk::ImageView::null(), |id| {
-                    self.residency.texture_cache.views[id].native.handle
-                }))
-                .image_layout(vk::ImageLayout::GENERAL)
-                .sampler(sampler),
-        }))
+        self.finish_shader_image(slot, compute, view, sampler)
     }
     pub(in crate::native) fn shader_texture_view(
         &mut self,

@@ -57,10 +57,6 @@ pub(super) struct SampleReports {
 }
 
 impl SampleReports {
-    pub(super) fn has_events(&self) -> bool {
-        !self.events.is_empty()
-    }
-
     pub(super) fn producer(
         &self,
         memory: &nixe_memory::device_memory::DeviceMemory,
@@ -144,10 +140,6 @@ fn report_pages(address: u64) -> impl Iterator<Item = u64> {
 }
 
 impl BufferCache {
-    pub(super) fn has_pending_nvn_samples(&self) -> bool {
-        !self.nvn_samples.latest.is_empty()
-    }
-
     pub(super) fn nvn_sample_producer(&self, address: u64, bytes: u64) -> Option<WorkTicket> {
         self.nvn_samples
             .producer(&self.device_memory, address, bytes)
@@ -177,6 +169,10 @@ impl BufferCache {
             self.apply_nvn_sample_events(&mut events, batch.work)?;
             debug_assert!(events.next().is_none());
         }
+        self.nvn_sample_pending.store(
+            !self.nvn_samples.latest.is_empty(),
+            std::sync::atomic::Ordering::Release,
+        );
         Ok(())
     }
 
@@ -245,6 +241,9 @@ impl Residency<'_> {
             .nvn_samples
             .events
             .push((position, Event::Reset));
+        self.caches
+            .nvn_sample_events
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn write_nvn_sample_report(
@@ -299,12 +298,27 @@ impl Residency<'_> {
                 timestamp,
                 target,
             },
-        )
+        )?;
+        self.caches
+            .nvn_sample_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.caches
+            .nvn_sample_events
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     pub(super) fn stage_nvn_samples(&mut self) -> Result<(), VulkanError> {
         let copies = self.runtime.device.take_nvn_query_copies()?;
-        let events = std::mem::take(&mut self.buffer_cache.nvn_samples.events);
+        let events = if self
+            .caches
+            .nvn_sample_events
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            std::mem::take(&mut self.buffer_cache.nvn_samples.events)
+        } else {
+            Vec::new()
+        };
         if !events.is_empty() || !copies.is_empty() {
             let work = self.runtime.device.current_work();
             let count = events
@@ -334,6 +348,13 @@ impl Residency<'_> {
         address: u64,
         bytes: u64,
     ) -> Result<bool, VulkanError> {
+        if !self
+            .caches
+            .nvn_sample_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(false);
+        }
         let Some(work) = self.buffer_cache.nvn_sample_producer(address, bytes) else {
             return Ok(false);
         };

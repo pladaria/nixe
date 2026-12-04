@@ -11,16 +11,67 @@ pub(super) struct Wait {
     latched: AtomicBool,
     thread: thread::Thread,
 }
-impl Wait {
-    pub fn ready(&self, memory: &Memory<'_>) -> Result<bool> {
-        if self.latched.load(Ordering::Acquire) {
+/// A GPU acquire suspends only its channel, first for ordered admission of
+/// the relevant prefix and then, if necessary, for a coherent memory read.
+pub(super) struct PendingWait {
+    pub wait: Arc<Wait>,
+    target: u64,
+    read: Option<PendingAccess>,
+}
+impl PendingWait {
+    pub fn new(wait: Arc<Wait>, target: u64) -> Self {
+        Self {
+            wait,
+            target,
+            read: None,
+        }
+    }
+    pub fn needs_poll(&self, progress: &super::renderer::Progress) -> bool {
+        // A CPU store to an already admitted semaphore has no dedicated
+        // notification. Admission and coherent reads each have a waker.
+        self.read.is_none() && progress.admitted(self.target)
+    }
+    pub fn ready(
+        &mut self,
+        memory: &Memory<'_>,
+        progress: &super::renderer::Progress,
+    ) -> Result<bool> {
+        if self.wait.latched.load(Ordering::Acquire) {
             return Ok(true);
         }
-        let bytes = memory.captured_read(&self.capture, vec![0; 4])?;
+        if !progress.ready_or_notify(self.target)? {
+            return Ok(false);
+        }
+        let bytes = if let Some(read) = &mut self.read {
+            let Some(result) = read.poll() else {
+                return Ok(false);
+            };
+            self.read = None;
+            match result.map_err(|e| e.to_string().into_boxed_str())? {
+                AccessResult::Read(bytes) => bytes,
+                _ => return Err("invalid semaphore memory completion".into()),
+            }
+        } else {
+            match memory
+                .machine
+                .read_captured_owned(&self.wait.capture.ranges, 0, vec![0; 4])
+                .map_err(|e| e.to_string().into_boxed_str())?
+            {
+                Access::Ready(bytes) => bytes,
+                Access::Pending(mut pending) => {
+                    pending.retain_owner(self.wait.capture.clone());
+                    let frontend = self.wait.thread.clone();
+                    pending.set_waker(Arc::new(move || frontend.unpark()));
+                    self.read = Some(pending);
+                    return Ok(false);
+                }
+            }
+        };
         Ok(self
+            .wait
             .acquire
             .matches(u32::from_le_bytes(bytes.try_into().unwrap()))
-            || self.latched.load(Ordering::Acquire))
+            || self.wait.latched.load(Ordering::Acquire))
     }
 }
 
@@ -121,6 +172,13 @@ impl Waiters {
             hits.fetch_add(1, Ordering::Relaxed);
         }
         hit
+    }
+    pub fn may_intersect(&self, mapping: &nixe_memory::PhysicalMapping) -> bool {
+        self.active()
+            && mapping
+                .spans()
+                .iter()
+                .any(|span| self.pages.any(span.start.get(), span.bytes))
     }
     pub fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
@@ -293,5 +351,72 @@ mod tests {
         assert!(waits.constant_overlap(&memory, base + PAGE_SIZE, 4, Some(physical)));
         assert!(waits.constant_overlap(&memory, base + PAGE_SIZE - 2, 4, None));
         assert!(waits.constant_overlap(&memory, base + 2 * PAGE_SIZE, 4, None));
+    }
+    #[test]
+    fn later_acquire_latches_only_the_overlapping_ordered_gpu_word() {
+        let machine = Machine::new(4 << 20).unwrap();
+        let account = machine.account(1 << 20).unwrap();
+        let device = DeviceMemory::new(machine, 32);
+        let mut space = GpuAddressSpace::new(
+            DeviceHeapMemory::new(device.clone()),
+            AddressSpaceId::new(1),
+        );
+        let base = crate::gsv::gpu::VA_START;
+        space.create_region(base, PAGE_SIZE, account).unwrap();
+        space.commit_native_pages(base, PAGE_SIZE).unwrap();
+        let space = RwLock::new(space);
+        let memory = GpuMemory::new(&space);
+        let target = Arc::new(memory.capture_mapped(base, 4).unwrap());
+        let backing =
+            nixe_memory::PhysicalMapping::new(&target.ranges.capture(0, 4).unwrap()).unwrap();
+        let waits = Waiters::new(22);
+        // The copy is already admitted when these acquires become visible.
+        assert!(!waits.may_intersect(&backing));
+        let register = |channel: u64, address: u64| {
+            let capture = Arc::new(memory.capture_mapped(address, 4).unwrap());
+            let physical = capture.ranges[0]
+                .physical_extents()
+                .next()
+                .unwrap()
+                .start
+                .get();
+            let waiter = Arc::new(Wait {
+                acquire: ampere::SemaphoreAcquire {
+                    source: Source {
+                        channel,
+                        ..Default::default()
+                    },
+                    address,
+                    value: 23,
+                    operation: 1,
+                },
+                capture,
+                physical,
+                latched: AtomicBool::new(false),
+                thread: thread::current(),
+            });
+            waits.pages.mark(physical, 4);
+            waits.slots.lock().unwrap().insert(channel, waiter.clone());
+            waits.active.store(true, Ordering::Release);
+            waiter
+        };
+        let first = register(1, base);
+        let unrelated = register(2, base + 4);
+        assert!(waits.may_intersect(&backing));
+        let footprint = Footprint::new(
+            backing,
+            nixe_gpu::physical::WriteDomain::Buffer { start: 0, bytes: 4 },
+        )
+        .unwrap();
+        let mut reads = 0;
+        waits
+            .written_gpu(&footprint, |_| {
+                reads += 1;
+                Ok(23u32.to_le_bytes().to_vec())
+            })
+            .unwrap();
+        assert_eq!(reads, 1);
+        assert!(first.latched.load(Ordering::Acquire));
+        assert!(!unrelated.latched.load(Ordering::Acquire));
     }
 }

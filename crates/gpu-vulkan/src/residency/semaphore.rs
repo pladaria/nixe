@@ -171,13 +171,13 @@ impl Residency<'_> {
         unsafe {
             self.runtime.device.dispatch.cmd_dispatch(1, 1, 1);
         }
-        self.finish_buffer_write(range.buffer, range.offset, 4)?;
+        self.finish_buffer_write(range.buffer, range.offset, 4, None)?;
         self.runtime.statistics.native_semaphore_reductions += 1;
         Ok(())
     }
 }
 
-fn reduce_word(value: u32, payload: u32, operation: u32, signed: bool) -> u32 {
+pub(super) fn reduce_word(value: u32, payload: u32, operation: u32, signed: bool) -> u32 {
     match operation {
         0 => value.wrapping_add(payload),
         1 if signed => (value as i32).min(payload as i32) as u32,

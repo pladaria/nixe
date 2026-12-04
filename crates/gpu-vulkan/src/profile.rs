@@ -21,6 +21,18 @@ const fn emulates_scaled_formats(driver: vk::DriverId) -> bool {
     driver.as_raw() == vk::DriverId::QUALCOMM_PROPRIETARY.as_raw()
 }
 
+// NVIDIA uses a vendor-packed driver release, not VK_MAKE_API_VERSION.
+const fn nvidia_driver_version(major: u32, minor: u32, secondary: u32) -> u32 {
+    (major << 22) | (minor << 14) | (secondary << 6)
+}
+fn broken_vertex_input(driver: vk::DriverId, driver_version: u32) -> bool {
+    let intel_version = (driver_version << 3) >> 3;
+    (driver == vk::DriverId::INTEL_PROPRIETARY_WINDOWS
+        && intel_version < vk::make_api_version(27, 20, 100, 0))
+        || (driver == vk::DriverId::NVIDIA_PROPRIETARY
+            && driver_version < nvidia_driver_version(580, 119, 2))
+}
+
 #[derive(Debug)]
 pub struct DeviceProfile {
     pub shader_compiler: nixe_gpu::shader_compilation::Configuration,
@@ -437,15 +449,12 @@ impl FeatureSet {
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/vulkan_common/vulkan_device.cpp#L664-L707
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/vulkan_common/vulkan_device.cpp#L1283-L1293
     fn apply_desktop_renderer_policy(&mut self, driver: vk::DriverId, driver_version: u32) {
-        // The reference compares these packed values directly. Preserve that
-        // decision, including its variant-bit masking, rather than replacing
-        // it with a comparison of decoded driver release numbers.
-        let version = (driver_version << 3) >> 3;
-        let broken_vertex_input = (driver == vk::DriverId::INTEL_PROPRIETARY_WINDOWS
-            && version < vk::make_api_version(27, 20, 100, 0))
-            || (driver == vk::DriverId::NVIDIA_PROPRIETARY
-                && version < vk::make_api_version(580, 119, 2, 0));
-        if broken_vertex_input && self.vertex_input.vertex_input_dynamic_state != 0 {
+        // Keep the driver workaround for genuinely old releases. A benchmark
+        // can still force the conservative fixed-input path on a recent driver.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/vulkan_common/vulkan_device.cpp#L1928-L1937
+        let disable_vertex_input = broken_vertex_input(driver, driver_version)
+            || std::env::var_os("NIXE_VK_DISABLE_DYNAMIC_VERTEX_INPUT").is_some_and(|v| v == "1");
+        if disable_vertex_input && self.vertex_input.vertex_input_dynamic_state != 0 {
             self.vertex_input = Default::default();
             self.chains.vertex_input = false;
             self.names
@@ -779,3 +788,27 @@ mod tests {
 }
 
 mod shader;
+
+#[cfg(test)]
+mod driver_version_tests {
+    use super::*;
+
+    #[test]
+    fn nvidia_dynamic_vertex_input_uses_vendor_version_boundaries() {
+        let driver = vk::DriverId::NVIDIA_PROPRIETARY;
+        assert!(broken_vertex_input(
+            driver,
+            nvidia_driver_version(535, 154, 5)
+        ));
+        assert!(broken_vertex_input(
+            driver,
+            nvidia_driver_version(580, 119, 1)
+        ));
+        assert!(!broken_vertex_input(
+            driver,
+            nvidia_driver_version(580, 119, 2)
+        ));
+        assert!(!broken_vertex_input(driver, 0x94ce80c0)); // 595.58.03
+        assert_eq!(nvidia_driver_version(595, 58, 3), 0x94ce80c0);
+    }
+}

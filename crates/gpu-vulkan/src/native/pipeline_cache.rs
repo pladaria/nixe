@@ -4,7 +4,7 @@
 use super::pipeline_resources::PipelineResources;
 use super::*;
 use maxwell::fixed_state::FixedPipelineState;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 pub(super) type ConfigureGraphics = fn(
     &GraphicsPipeline,
@@ -16,11 +16,7 @@ pub(super) type ConfigureGraphics = fn(
     Draw,
     u128,
 ) -> Result<(), VulkanError>;
-// Native Vulkan pipelines may be shared by distinct guest preparations. This
-// identity names the latter and survives movement of the owner vector.
-static NEXT_GRAPHICS_PIPELINE_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) struct GraphicsPipeline {
-    pub(super) identity: u64,
     pub(super) key: FixedPipelineState,
     transition_keys: Vec<FixedPipelineState>,
     transitions: Vec<usize>,
@@ -28,8 +24,7 @@ pub(super) struct GraphicsPipeline {
     pub(super) resources: PipelineResources,
     pub(super) vertex_attributes: u32,
     pub(super) configure: ConfigureGraphics,
-    pub(super) sampled_reuse: bool,
-    pub(super) textures: std::cell::RefCell<maxwell::reuse::SampledTextures>,
+    pub(super) textures: std::cell::RefCell<maxwell::sampled::SampledTextures>,
 }
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct ComputeKey {
@@ -65,7 +60,7 @@ pub(super) struct ComputePipeline {
     key: ComputeKey,
     pub(super) pipeline: NativePipeline,
     pub(super) resources: PipelineResources,
-    pub(super) textures: std::cell::RefCell<maxwell::reuse::SampledTextures>,
+    pub(super) textures: std::cell::RefCell<maxwell::sampled::SampledTextures>,
 }
 // Disk jobs move complete metadata to its owner; boxing would add an allocation
 // to every loaded graphics pipeline just to shrink this temporary message.
@@ -119,11 +114,13 @@ impl PipelineCache {
     }
     pub(super) fn load_disk_resources(
         &mut self,
-        directory: &std::path::Path,
         profile: &Arc<DeviceProfile>,
         stop: &Arc<AtomicBool>,
         service: impl FnMut(),
     ) {
+        let Some(directory) = self.compiler.disk_directory() else {
+            return;
+        };
         let mut ui = crate::cache::archive::WarmupUi::new(service);
         let started = Instant::now();
         log::info!("loading shader and pipeline cache: {}", directory.display());
@@ -411,10 +408,8 @@ impl PipelineCache {
         let resources =
             PipelineResources::new(&shader, &pipeline.layout.key, [18, 18, 18, 18, 18, 8])?;
         let configure = GraphicsPipeline::configure_func(&shader, &resources);
-        let sampled_reuse = maxwell::reuse::SampledTextures::eligible(&resources);
-        let textures = std::cell::RefCell::new(maxwell::reuse::SampledTextures::new(&resources));
+        let textures = std::cell::RefCell::new(maxwell::sampled::SampledTextures::new(&resources));
         Ok(GraphicsPipeline {
-            identity: NEXT_GRAPHICS_PIPELINE_ID.fetch_add(1, Ordering::Relaxed),
             key,
             transition_keys: Vec::new(),
             transitions: Vec::new(),
@@ -423,7 +418,6 @@ impl PipelineCache {
             vertex_attributes,
             configure,
             textures,
-            sampled_reuse,
         })
     }
     fn graphics_shader(
@@ -524,7 +518,7 @@ impl PipelineCache {
         .map_err(compilation)?;
         let resources =
             PipelineResources::new(&shader, &pipeline.layout.key, [18, 18, 18, 18, 18, 8])?;
-        let textures = std::cell::RefCell::new(maxwell::reuse::SampledTextures::new(&resources));
+        let textures = std::cell::RefCell::new(maxwell::sampled::SampledTextures::new(&resources));
         Ok(ComputePipeline {
             key,
             pipeline,

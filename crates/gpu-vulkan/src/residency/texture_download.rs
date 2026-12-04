@@ -843,7 +843,10 @@ impl TextureCache {
 
         Ok(())
     }
-    pub(crate) fn pop_async_flush(&mut self, buffers: &mut BufferCache) -> Result<(), VulkanError> {
+    pub(crate) fn pop_async_flush(
+        &mut self,
+        buffers: &mut cache_owners::BufferGuard<'_>,
+    ) -> Result<(), VulkanError> {
         if let Some(download) = self.downloads.pop_front() {
             // Completed staging is borrowed once and retained through the whole
             // prefix. Publication neither flushes nor waits for another fence.

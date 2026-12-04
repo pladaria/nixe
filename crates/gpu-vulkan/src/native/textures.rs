@@ -6,6 +6,44 @@ fn failed(error: impl std::fmt::Display) -> VulkanError {
     VulkanError::Compilation(error.to_string().into())
 }
 impl NativeExecution<'_> {
+    pub(super) fn finish_shader_image(
+        &mut self,
+        slot: &pipeline_resources::ImageSlot,
+        compute: bool,
+        view: Option<ImageViewId>,
+        sampler: Option<u32>,
+    ) -> Result<Option<crate::residency::execution::ShaderImage>, VulkanError> {
+        if self.residency.texture_cache.bindings.has_deleted_images {
+            return Ok(None);
+        }
+        let view = if let Some(format) = slot.storage_format {
+            view.map(|view| self.residency.storage_image_view(view, format))
+                .transpose()?
+        } else {
+            view
+        };
+        if self.residency.texture_cache.bindings.has_deleted_images {
+            return Ok(None);
+        }
+        let sampler = sampler
+            .map(|index| {
+                self.resolve_shader_sampler(compute, index)?;
+                self.sampler_for_view(compute, index, view, slot.depth)
+            })
+            .transpose()?
+            .unwrap_or(vk::Sampler::null());
+        Ok(Some(crate::residency::execution::ShaderImage {
+            view_revision: view.map_or(0, |id| self.residency.texture_cache.views[id].revision),
+            view,
+            descriptor: slot.descriptor,
+            native: vk::DescriptorImageInfo::default()
+                .image_view(view.map_or(vk::ImageView::null(), |id| {
+                    self.residency.texture_cache.views[id].native.handle
+                }))
+                .image_layout(vk::ImageLayout::GENERAL)
+                .sampler(sampler),
+        }))
+    }
     pub(in crate::native) fn synchronize_shader_descriptors(
         &mut self,
         compute: bool,
@@ -85,22 +123,12 @@ impl NativeExecution<'_> {
             }
             return Ok(None);
         }
-        let words4 = words[4];
-        let kind = (words4 >> 23) & 15;
-        let dimension = match kind {
-            0 => Dimension::One,
-            4 => Dimension::OneArray,
-            1 | 7 => Dimension::Two,
-            2 => Dimension::Three,
-            3 => Dimension::Cube,
-            5 => Dimension::TwoArray,
-            8 => Dimension::CubeArray,
-            _ => {
-                return Err(failed(format_args!(
-                    "unsupported TIC texture type {kind} at index {index}"
-                )));
-            }
-        };
+        let dimension = nixe_gpu::nvidia::texture_dimension(words).ok_or_else(|| {
+            failed(format_args!(
+                "unsupported TIC texture type {} at index {index}",
+                (words[4] >> 23) & 15
+            ))
+        })?;
         // Eden ImageView creates both array and non-array views for each 2D
         // or cube image. Shader dimensionality selects the view, not storage.
         // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_texture_cache.cpp#L2636-L2658

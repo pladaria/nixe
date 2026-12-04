@@ -743,7 +743,7 @@ impl ScreenRenderer {
         }
         // Host UI changed raw vertex binds; invalidate the current guest channel.
         let slot = &mut cache.device_mut().submission.slots[slot];
-        slot.geometry_owner = None;
+        slot.vertex_bindings = [None; 32];
         slot.index_binding = None;
         draw_result?;
         self.free_textures(ui);

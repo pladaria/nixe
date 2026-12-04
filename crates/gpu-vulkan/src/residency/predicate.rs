@@ -288,7 +288,7 @@ impl Residency<'_> {
             Some(update),
         )?;
         unsafe {
-            device.submission.retain_predicate(result);
+            device.submission.retain_buffer(result);
             device.dispatch.cmd_dispatch(1, 1, 1);
             device
                 .dispatch

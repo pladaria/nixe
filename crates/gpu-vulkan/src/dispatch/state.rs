@@ -37,3 +37,53 @@ impl From<&crate::cache::GraphicsState> for DynamicState {
         }
     }
 }
+
+impl DynamicState {
+    pub(crate) fn changed(self, old: Self) -> u16 {
+        let mut mask = 0;
+        for (index, changed) in [
+            self.cull != old.cull,
+            self.front_face != old.front_face,
+            self.depth_test != old.depth_test,
+            self.depth_write != old.depth_write,
+            self.depth_compare != old.depth_compare,
+            self.depth_bounds != old.depth_bounds,
+            self.stencil_test != old.stencil_test,
+            self.front != old.front,
+            self.back != old.back,
+            self.topology != old.topology,
+            self.primitive_restart != old.primitive_restart,
+            self.raster_discard != old.raster_discard,
+            self.depth_bias != old.depth_bias,
+            self.depth_clamp != old.depth_clamp,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            mask |= u16::from(changed) << index;
+        }
+        mask
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_delta_names_only_fields_that_change() {
+        let before = crate::cache::GraphicsState::color(vk::Format::R8G8B8A8_UNORM);
+        let mut after = before.clone();
+        after.cull = vk::CullModeFlags::FRONT;
+        after.depth_test = !before.depth_test;
+        after.front.compare = vk::CompareOp::NEVER;
+        after.primitive_restart = !before.primitive_restart;
+        after.depth_clamp = !before.depth_clamp;
+        let old = DynamicState::from(&before);
+        assert_eq!(old.changed(old), 0);
+        assert_eq!(
+            DynamicState::from(&after).changed(old),
+            (1 << 0) | (1 << 2) | (1 << 7) | (1 << 10) | (1 << 13)
+        );
+    }
+}

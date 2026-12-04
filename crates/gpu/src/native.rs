@@ -35,12 +35,14 @@ impl ReadSpan {
 /// Decoded byte-copy geometry. Engines select their own storage layout; the
 /// native resource owner decides whether existing GPU representations can copy it.
 /// Layout elements and rectangle columns are bytes (packed/aspect size one).
+#[derive(Clone)]
 pub struct MemoryCopySurface {
     pub address: u64,
     pub layout: crate::physical::ImageFootprint,
     pub bytes: u64,
 }
 /// Validated byte surfaces with identical rectangle width and height.
+#[derive(Clone)]
 pub struct MemoryCopy {
     pub source: MemoryCopySurface,
     pub destination: MemoryCopySurface,

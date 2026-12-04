@@ -2,15 +2,52 @@
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/buffer_cache/buffer_cache_base.h
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache_base.h
 use super::*;
+use std::{
+    cell::OnceCell,
+    ops::{Deref, DerefMut},
+    sync::{Mutex, MutexGuard},
+};
+
+/// Lock the buffer cache only when a native operation actually needs it.
+/// Combined locking follows texture -> buffer, including CPU coherence.
+pub(crate) struct BufferGuard<'a> {
+    owner: &'a Mutex<BufferCache>,
+    guard: OnceCell<MutexGuard<'a, BufferCache>>,
+}
+impl<'a> BufferGuard<'a> {
+    pub fn new(owner: &'a Mutex<BufferCache>) -> Self {
+        Self {
+            owner,
+            guard: OnceCell::new(),
+        }
+    }
+    pub fn release(&mut self) {
+        self.guard.take();
+    }
+}
+impl Deref for BufferGuard<'_> {
+    type Target = BufferCache;
+    fn deref(&self) -> &BufferCache {
+        self.guard.get_or_init(|| self.owner.lock().unwrap())
+    }
+}
+impl DerefMut for BufferGuard<'_> {
+    fn deref_mut(&mut self) -> &mut BufferCache {
+        self.guard.get_or_init(|| self.owner.lock().unwrap());
+        self.guard.get_mut().unwrap()
+    }
+}
 pub(crate) struct CacheOwners {
     pub(super) ordered_store_pages: nixe_gpu::page_filter::PageFilter,
     pub(super) query_pages: nixe_gpu::page_filter::PageFilter,
     pub(super) texture_pages: Arc<nixe_gpu::page_filter::PageFilter>,
     pub(crate) nvn_report_work: std::sync::atomic::AtomicBool,
+    pub(super) nvn_sample_pending: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) nvn_sample_events: std::sync::atomic::AtomicBool,
     uniform_sync: Arc<std::sync::atomic::AtomicU64>,
     pub(super) command_pages: Arc<command_pages::CommandPages>,
     pub(crate) shader_cache: nixe_gpu::shader_memory::ShaderCache,
-    device_memory: nixe_memory::device_memory::DeviceMemory,
+    pub(super) device_memory: nixe_memory::device_memory::DeviceMemory,
     pub(super) progress: Arc<crate::queue::progress::SubmissionProgress>,
     pub(super) timeline: Arc<crate::queue::progress::Timeline>,
     pub(crate) query_cache: std::sync::Mutex<query::QueryCache>,
@@ -20,7 +57,56 @@ pub(crate) struct CacheOwners {
     pub(crate) texture_cache: std::sync::Mutex<TextureCache>,
     gpu_invalidations: Arc<virtual_range_cache::Invalidations>,
 }
+#[derive(Clone, Copy)]
+enum FlushConsumer {
+    Cpu,
+    Command,
+}
 impl CacheOwners {
+    /// A negative history verdict requires no cache lock. For written pages,
+    /// each cache retains its actual dirty-state decision; registration
+    /// filters exclude owners that cannot have a producer in these ranges.
+    /// https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+    fn must_flush_ranges(&self, ranges: &[(u64, u64)], consumer: FlushConsumer) -> bool {
+        {
+            let buffers = self.buffer_cache.lock().unwrap();
+            let samples = matches!(consumer, FlushConsumer::Cpu)
+                && self
+                    .nvn_sample_pending
+                    .load(std::sync::atomic::Ordering::Acquire);
+            if ranges.iter().any(|&(at, size)| {
+                buffers.memory_tracker.gpu_modified(at, size)
+                    || (samples && buffers.nvn_sample_producer(at, size).is_some())
+            }) {
+                return true;
+            }
+        }
+        if ranges
+            .iter()
+            .any(|&(at, size)| self.texture_pages.any(at, size))
+        {
+            let textures = self.texture_cache.lock().unwrap();
+            if ranges
+                .iter()
+                .any(|&(at, size)| textures.region_gpu_modified(at, size))
+            {
+                return true;
+            }
+        }
+        // CPU reads resolve NVN sample reports above. Command fetches also
+        // need ordered (including not yet recorded) ordinary query reports.
+        if matches!(consumer, FlushConsumer::Command)
+            && ranges
+                .iter()
+                .any(|&(at, size)| self.query_pages.any(at, size))
+        {
+            let queries = self.query_cache.lock().unwrap();
+            return ranges
+                .iter()
+                .any(|&(at, size)| queries.must_flush_region(at, size));
+        }
+        false
+    }
     pub(crate) fn guest_memory_sync(&self) -> Arc<std::sync::atomic::AtomicU64> {
         Arc::clone(&self.uniform_sync)
     }
@@ -85,6 +171,8 @@ impl CacheOwners {
             ),
             query_pages: nixe_gpu::page_filter::PageFilter::new(device.address_bits()),
             nvn_report_work: Default::default(),
+            nvn_sample_pending: buffer_cache.nvn_sample_pending.clone(),
+            nvn_sample_events: Default::default(),
             command_pages,
             progress: Arc::clone(&progress),
             timeline,
@@ -163,28 +251,15 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
         self.unmap_memory(address, bytes);
     }
     fn must_flush_region(&self, address: u64, bytes: u64) -> bool {
-        {
-            let buffers = self.buffer_cache.lock().unwrap();
-            if buffers.memory_tracker.gpu_modified(address, bytes)
-                || buffers.nvn_sample_producer(address, bytes).is_some()
-            {
-                return true;
-            }
-        }
-        self.texture_cache
-            .lock()
-            .unwrap()
-            .region_gpu_modified(address, bytes)
+        self.device_memory.may_be_gpu_written(address, bytes)
+            && self.must_flush_ranges(&[(address, bytes)], FlushConsumer::Cpu)
     }
     fn try_on_cpu_read(&self, address: u64, bytes: u64) -> Option<nixe_memory::NativeReadArea> {
         // The graphics owner can hold this mutex while waiting for native
         // quiescence. An admitted vCPU must never block on that mutex.
+        let mut textures = self.texture_cache.try_lock().ok()?;
         let mut buffers = self.buffer_cache.try_lock().ok()?;
-        let mut area = self
-            .texture_cache
-            .try_lock()
-            .ok()?
-            .flush_area::<false>(address, bytes)?;
+        let mut area = textures.flush_area::<false>(address, bytes)?;
         if buffers.read_needs_download(area.start, area.end - area.start)
             || buffers.nvn_sample_producer(address, bytes).is_some()
         {
@@ -203,11 +278,9 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
         Some(area)
     }
     fn on_cpu_read(&self, address: u64, bytes: u64) -> nixe_memory::NativeReadArea {
+        let mut textures = self.texture_cache.lock().unwrap();
         let mut buffers = self.buffer_cache.lock().unwrap();
-        let mut area = self
-            .texture_cache
-            .lock()
-            .unwrap()
+        let mut area = textures
             .flush_area::<true>(address, bytes)
             .expect("reactive reads always resolve an area");
         area.preemptive &= !buffers.read_needs_download(area.start, area.end - area.start);
@@ -306,9 +379,9 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
 pub(crate) struct BufferCache {
     pub(super) nvn_samples: nvn_samples::SampleReports,
     pub(super) uniform_streams: uniform_stream::UniformStreams,
+    pub(super) buffer_allocations: u64,
+    pub(super) buffer_merges: u64,
     pub(super) command_pages: Arc<command_pages::CommandPages>,
-    pub(super) collect_command_copies: bool,
-    pub(super) command_copy_requests: Vec<(BufferId, u64, u64)>,
     pub(super) virtual_ranges: virtual_range_cache::VirtualRangeCache,
     pub(super) lru: budget::ResourceLru,
     pub(super) device_memory: nixe_memory::device_memory::DeviceMemory,
@@ -329,7 +402,7 @@ pub(crate) struct BufferCache {
     pub(super) read_armed_ranges: RangeSet,
     pub(super) cpu_read_ranges: RangeSet,
     pub(super) download_cpu_read_ranges: bool,
-    pub(super) device_mapping_generation: u64,
+    pub(super) nvn_sample_pending: Arc<std::sync::atomic::AtomicBool>,
     pub(super) pending_download_ranges: RangeSet,
     pub(super) download_serial: u64,
     pub(super) pending_read_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -380,9 +453,9 @@ impl BufferCache {
         Self {
             nvn_samples: Default::default(),
             uniform_streams: uniform_stream::UniformStreams::new(uniform_sync),
+            buffer_allocations: 0,
+            buffer_merges: 0,
             command_pages,
-            collect_command_copies: false,
-            command_copy_requests: Vec::new(),
             virtual_ranges: Default::default(),
             lru: Default::default(),
             device_memory: device.clone(),
@@ -399,7 +472,7 @@ impl BufferCache {
             read_armed_ranges: RangeSet::default(),
             cpu_read_ranges: RangeSet::default(),
             download_cpu_read_ranges: false,
-            device_mapping_generation: 0,
+            nvn_sample_pending: Default::default(),
             pending_download_ranges: RangeSet::default(),
             download_serial: 0,
             pending_read_count: Default::default(),
@@ -566,43 +639,25 @@ impl CacheOwners {
     /// FenceManager::PopAsyncFlushes runs after the native fence, under the
     /// actual cache locks, and consumes exactly one committed prefix per cache.
     pub(crate) fn pop_async_flushes(&self) -> Result<(), VulkanError> {
-        let mut buffers = self.buffer_cache.lock().unwrap();
         let mut textures = self.texture_cache.lock().unwrap();
+        let mut buffers = BufferGuard::new(&self.buffer_cache);
         textures.pop_async_flush(&mut buffers)?;
-        buffers.pop_async_flush()
+        buffers.pop_async_flush()?;
+        Ok(())
     }
 }
 
 impl nixe_gpu::command_memory::CommandMemory for CacheOwners {
     fn must_flush_region(&self, address: u64, bytes: u64) -> bool {
-        // Lock each owner once for the range and all its physical aliases.
-        // Never-written pages were rejected by the command reader already.
+        if !self.device_memory.may_be_gpu_written(address, bytes) {
+            return false;
+        }
+        // Lock each relevant owner once for the range and all physical aliases.
         let mut aliases = smallvec::SmallVec::<[(u64, u64); 4]>::new();
         aliases.push((address, bytes));
         self.device_memory
             .apply_device_aliases(address, bytes, |at, size| aliases.push((at, size)));
-        {
-            let cache = self.buffer_cache.lock().unwrap();
-            if aliases
-                .iter()
-                .any(|&(at, size)| cache.memory_tracker.gpu_modified(at, size))
-            {
-                return true;
-            }
-        }
-        {
-            let cache = self.texture_cache.lock().unwrap();
-            if aliases
-                .iter()
-                .any(|&(at, size)| cache.region_gpu_modified(at, size))
-            {
-                return true;
-            }
-        }
-        let cache = self.query_cache.lock().unwrap();
-        aliases
-            .iter()
-            .any(|&(at, size)| cache.must_flush_region(at, size))
+        self.must_flush_ranges(&aliases, FlushConsumer::Command)
     }
 
     fn command_tick_done(&self, tick: u64) -> Result<bool, Arc<nixe_memory::MemoryError>> {

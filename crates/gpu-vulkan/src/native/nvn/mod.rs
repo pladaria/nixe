@@ -927,9 +927,6 @@ impl NativeExecution<'_> {
             &constants.as_bytes()[..pipeline.push],
             crate::residency::execution::HostDrawState {
                 images_prepared: resolution.active,
-                geometry_owner: Some(crate::queue::GeometryOwner::StaticPipeline(
-                    pipeline.native.identity(),
-                )),
                 predicate,
                 quad_topology,
                 parameter_owner: Some(pipeline.id),

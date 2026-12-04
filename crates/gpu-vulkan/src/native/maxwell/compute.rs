@@ -30,7 +30,7 @@ impl crate::native::pipeline_cache::ComputePipeline {
         launch: &model::MaxwellResolvedComputeLaunch,
         space: &MaxwellGpuMemory,
         groups: [u32; 3],
-        memo: &mut super::reuse::SampledTextures,
+        memo: &mut super::sampled::SampledTextures,
     ) -> Result<(), crate::VulkanError> {
         use crate::VulkanError as V;
         let via_header = launch.texture_pool.is_some_and(|p| p.via_header_index);
@@ -66,11 +66,11 @@ impl crate::native::pipeline_cache::ComputePipeline {
             let address = space
                 .device_address(address)
                 .map_err(|e| V::Compilation(e.to_string().into()))?;
-            execution
-                .residency
-                .runtime
-                .buffer_bindings
-                .bind_compute_uniform(slot.slot, GuestBufferRange { address, size });
+            execution.residency.runtime.buffer_bindings.bind_uniform(
+                None,
+                slot.slot,
+                Some(GuestBufferRange { address, size }),
+            );
         }
         for slot in &self.resources.stages[5].storage {
             let descriptor = crate::native::NativeExecution::compute_constant_address(
@@ -128,13 +128,8 @@ impl crate::native::pipeline_cache::ComputePipeline {
                 .bindings
                 .has_deleted_images = false;
             self.configure_resources(execution, launch, space, groups, &mut memo)?;
-            let before = super::reuse::SampledTextures::identity(execution, space, true);
-            let eligible = self.resources.stages[5].texels.is_empty()
-                && self.resources.stages[5]
-                    .images
-                    .iter()
-                    .all(|i| i.sampler && i.storage_format.is_none());
-            let force = memo.bindings.begin(before, eligible);
+            let before = super::sampled::SampledTextures::identity(execution, space, true);
+            let force = memo.bindings.begin(before);
             let mut index = 0;
             let Some(reused) = memo.prepare_stage(
                 execution,
@@ -149,9 +144,8 @@ impl crate::native::pipeline_cache::ComputePipeline {
             else {
                 continue;
             };
-            let after = super::reuse::SampledTextures::identity(execution, space, true);
-            memo.bindings
-                .finish(before, after, reused && !force && eligible);
+            let after = super::sampled::SampledTextures::identity(execution, space, true);
+            memo.bindings.finish(before, after, reused && !force);
             execution
                 .residency
                 .update_compute_buffers(&self.resources.stages[5], space)?;

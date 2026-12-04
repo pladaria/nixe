@@ -83,7 +83,7 @@ pub trait PreparationHost {
     fn report_samples_passed(&mut self, address: u64, short: bool) -> Result<()>;
     fn barrier(&mut self) -> Result<()>;
     fn fragment_barrier(&mut self, before_depth: bool) -> Result<()>;
-    fn invalidate_texture_data(&mut self) -> Result<()>;
+    fn invalidate_caches(&mut self, wait_for_idle: bool) -> Result<()>;
     fn timestamp(&self) -> u64;
     fn stopped(&self) -> bool;
     fn blit(&mut self, source: Source, operation: &crate::blit::Blit) -> Result<()>;
@@ -346,6 +346,116 @@ impl Preparation {
             engine.grid_words[((source.method - 0x350) / 4) as usize] = None;
         }
     }
+    /// The primitive state machine is shared by scalar methods and direct
+    /// runs. Consume effects in register order; no renderer state is guessed
+    /// on the frontend.
+    fn primitive_method(&mut self, source: Source, host: &mut impl PreparationHost) -> Result<()> {
+        let m = source.method;
+        let value = source.argument;
+        self.track(m, value);
+        let engine = &mut self.engines[Class::ThreeD.index()];
+        let previous = engine.regs.get(m);
+        if m == 0x1618 && ((value >> 26) & 3 == 0 || (previous ^ value) & 0xffff != 0) {
+            engine.flush(host)?;
+        }
+        if engine.regs.set(m, value) {
+            let graphics = engine.graphics.as_mut().unwrap();
+            graphics.dirty(engine.regs.method(m).expect("primitive method").dirty());
+            if m == 0x1618 {
+                graphics.preparation_dirty |= (previous ^ value) & 0xffff != 0;
+            }
+        }
+        match m {
+            0x1618 => {
+                if engine.primitive {
+                    return Err("nested primitive BEGIN".into());
+                }
+                if value & !0x0c00ffff != 0 {
+                    return Err(format!("unsupported primitive-ID/split BEGIN {value:#x}").into());
+                }
+                engine.instance = match (value >> 26) & 3 {
+                    0 => 0,
+                    1 => engine.instance.wrapping_add(1),
+                    2 => engine.instance,
+                    _ => return Err("reserved primitive instance mode".into()),
+                };
+                engine.primitive = true;
+            }
+            0xd78 | 0x17e0 => {
+                if !engine.primitive {
+                    return Err("draw without BEGIN".into());
+                }
+                engine.count = Some(source);
+            }
+            0x1614 => {
+                if !engine.primitive {
+                    return Err("END without BEGIN".into());
+                }
+                if value > 1 {
+                    return Err("invalid primitive END argument".into());
+                }
+                engine.primitive = false;
+                engine.end(host)?;
+            }
+            _ => unreachable!("primitive method"),
+        }
+        Ok(())
+    }
+
+    pub fn primitive_run(
+        &mut self,
+        run: crate::ordered::PrimitiveRun,
+        host: &mut impl PreparationHost,
+    ) -> Result<()> {
+        let begin = Source {
+            method: 0x1618,
+            argument: run.begin,
+            ..run.count
+        };
+        let end = Source {
+            method: 0x1614,
+            argument: run.end,
+            ..run.count
+        };
+        self.primitive_method(begin, host)
+            .map_err(|e| begin.error(e))?;
+        self.primitive_method(run.count, host)
+            .map_err(|e| run.count.error(e))?;
+        self.primitive_method(end, host).map_err(|e| end.error(e))?;
+        let extra = run.iterations - 1;
+        if extra == 0 {
+            return Ok(());
+        }
+        let engine = &mut self.engines[Class::ThreeD.index()];
+        if let Some(pending) = &mut engine.pending
+            && pending.instances.checked_add(extra).is_some()
+            && engine.instance.checked_add(extra).is_some()
+        {
+            // Every subsequent BEGIN uses NEXT_INSTANCE, the topology/count
+            // and END remain equal, and no intervening effects can observe the
+            // registers. The pending draw therefore grows as one range.
+            let value = run.following_begin();
+            engine.regs.set(0x1618, value);
+            engine.instance += extra;
+            pending.instances += extra;
+            self.track(0x1618, value);
+        } else {
+            // Wrapping the hardware instance counter splits the range exactly
+            // as individual primitives would.
+            for _ in 0..extra {
+                self.primitive_method(
+                    Source {
+                        argument: run.following_begin(),
+                        ..begin
+                    },
+                    host,
+                )?;
+                self.primitive_method(run.count, host)?;
+                self.primitive_method(end, host)?;
+            }
+        }
+        Ok(())
+    }
     fn execute_value(
         &mut self,
         source: Source,
@@ -363,6 +473,9 @@ impl Preparation {
             return self.host_method(m, value, host);
         }
         let class = Class::from_id(source.class)?;
+        if class == Class::ThreeD && matches!(m, 0x1618 | 0x1614 | 0xd78 | 0x17e0) {
+            return self.primitive_method(source, host);
+        }
         if class != Class::ThreeD {
             self.flush(host)?;
         }
@@ -385,39 +498,18 @@ impl Preparation {
         if class == Class::ThreeD
             && !matches!(
                 m,
-                0x100
-                    | 0x1a2c
-                    | 0x1614
-                    | 0x1618
-                    | 0xd78
-                    | 0x17e0
-                    | 0x2410
-                    | 0x2430
-                    | 0x2450
-                    | 0x2470
-                    | 0x2490
+                0x100 | 0x1a2c | 0x2410 | 0x2430 | 0x2450 | 0x2470 | 0x2490
             )
         {
             host.flush_constants()?;
         }
-        let previous = engine.regs.get(m);
         if class == Class::ThreeD {
-            let continuing = match m {
-                0x1618 => (value >> 26) & 3 != 0 && (previous ^ value) & 0xffff == 0,
-                0x1614 | 0xd78 | 0x17e0 => true,
-                _ => false,
-            };
-            if !continuing {
-                engine.flush(host)?;
-            }
+            engine.flush(host)?;
         }
         if engine.regs.set(m, value)
             && let Some(graphics) = engine.graphics.as_mut()
         {
             graphics.dirty(info.dirty());
-            if m == 0x1618 {
-                graphics.preparation_dirty |= (previous ^ value) & 0xffff != 0;
-            }
         }
         let regs = &mut engine.regs;
         if class == Class::TwoD && m == 0x8dc {
@@ -543,7 +635,7 @@ impl Preparation {
                     if value != 0 {
                         return Err("unsupported texture-data invalidation operand".into());
                     }
-                    return host.invalidate_texture_data();
+                    return host.invalidate_caches(true);
                 }
                 0x12c8 => {
                     // This resets hierarchical Z-cull metadata, not the depth/
@@ -654,46 +746,10 @@ impl Preparation {
                     let slot = graphics.roots[engine.root_table]
                         .get_mut(engine.root_offset / 4)
                         .ok_or("root table upload overflow")?;
-                    *slot = value;
+                    if *slot != value {
+                        *slot = value;
+                    }
                     engine.root_offset += 4;
-                    return Ok(());
-                }
-                0x1618 => {
-                    if engine.primitive {
-                        return Err("nested primitive BEGIN".into());
-                    }
-                    // Instance selection is stateful across BEGIN/END pairs;
-                    // each draw consumes the current index plus the global base.
-                    // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/engines/draw_manager.cpp#L233-L246
-                    if value & !0x0c00ffff != 0 {
-                        return Err(
-                            format!("unsupported primitive-ID/split BEGIN {value:#x}").into()
-                        );
-                    }
-                    engine.instance = match (value >> 26) & 3 {
-                        0 => 0,
-                        1 => engine.instance.wrapping_add(1),
-                        2 => engine.instance,
-                        _ => return Err("reserved primitive instance mode".into()),
-                    };
-                    engine.primitive = true;
-                    return Ok(());
-                }
-                0x1614 => {
-                    if !engine.primitive {
-                        return Err("END without BEGIN".into());
-                    }
-                    if value > 1 {
-                        return Err("invalid primitive END argument".into());
-                    }
-                    engine.primitive = false;
-                    return engine.end(host);
-                }
-                0xd78 | 0x17e0 => {
-                    if !engine.primitive {
-                        return Err("draw without BEGIN".into());
-                    }
-                    engine.count = Some(source);
                     return Ok(());
                 }
                 0x1558 => return engine.condition.evaluate(regs, host),
@@ -717,7 +773,7 @@ impl Preparation {
                 // The Vulkan dependency makes image writes visible without
                 // waiting for the host queue or discarding resident images.
                 // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc797.h#L484-L485
-                host.barrier()
+                host.fragment_barrier(true)
             }
             // @SPECULATIVE: use full device visibility for the observed
             // tiled-cache barrier operand until narrower scopes are known.
@@ -732,11 +788,16 @@ impl Preparation {
             }
             0x110 | 0x13c | 0x1144 | 0x11f4 | 0x56c | 0x570 | 0xdec => host.barrier(),
             0x148 | 0x14c => Ok(()), // One ordered owner; no intra-channel interleaving.
-            0x21c | 0x1288 | 0x1330 | 0x1334 | 0x1338 | 0x1424 | 0x1428 | 0x244 if class.mme() => {
-                host.barrier()
-            }
-            0xda4 if class == Class::ThreeD => host.barrier(),
-            0x1698 if class == Class::Compute => host.barrier(),
+            0x21c | 0x1330 | 0x1334 | 0x1338 if class.mme() => host.barrier(),
+            // NO_WFI cache methods do not order every outstanding shader or
+            // query. Canonical CPU writes invalidate the actual native cache
+            // ranges, and resource access owns GPU image/buffer dependencies.
+            // @SIMPLIFICATION The guest's hardware cache tags are not
+            // emulated separately from these coherent native resources.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_3d.cpp#L444-L513
+            0x1288 | 0x1424 | 0x1428 if class.mme() => host.invalidate_caches(false),
+            0xda4 if class == Class::ThreeD => host.invalidate_caches(false),
+            0x244 | 0x1698 if class == Class::Compute => host.invalidate_caches(false),
             0x1b0 if matches!(class, Class::ThreeD | Class::Compute | Class::Inline) => {
                 if engine.upload.expected != 0 {
                     return Err("new inline upload before previous data completed".into());
@@ -907,5 +968,214 @@ pub(crate) fn validate_firmware_write(address: u32) -> Result<()> {
         Ok(())
     } else {
         Err(format!("unsupported Falcon-4 configuration address {address:#x}").into())
+    }
+}
+
+#[cfg(test)]
+mod primitive_tests {
+    use super::*;
+    use crate::ordered::PrimitiveRun;
+
+    #[derive(Default)]
+    struct Host {
+        draws: Vec<(Source, u32, u32, [u32; 4])>,
+        cache_invalidations: Vec<bool>,
+        fragment_barriers: Vec<bool>,
+        idle_barriers: usize,
+    }
+    impl PreparationHost for Host {
+        fn copy(&mut self, _: &nixe_gpu::native::MemoryCopy) -> Result<()> {
+            unreachable!()
+        }
+        fn read_into(&mut self, _: u64, _: &mut [u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn write_deferred(
+            &mut self,
+            _: u64,
+            _: &[u8],
+            _: &[(usize, crate::IndirectWord)],
+        ) -> Result<()> {
+            unreachable!()
+        }
+        fn read_indirect(&mut self, _: &crate::IndirectSnapshot) -> Result<[u32; 3]> {
+            unreachable!()
+        }
+        fn constants(&mut self, _: &Registers, _: u32, _: &[u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn flush_constants(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn report(&mut self, _: u64, _: Vec<u8>) -> Result<()> {
+            unreachable!()
+        }
+        fn reduce_report(&mut self, _: u64, _: u32, _: u32, _: bool) -> Result<()> {
+            unreachable!()
+        }
+        fn reset_samples_passed(&mut self) -> Result<()> {
+            unreachable!()
+        }
+        fn report_samples_passed(&mut self, _: u64, _: bool) -> Result<()> {
+            unreachable!()
+        }
+        fn barrier(&mut self) -> Result<()> {
+            self.idle_barriers += 1;
+            Ok(())
+        }
+        fn fragment_barrier(&mut self, before_depth: bool) -> Result<()> {
+            self.fragment_barriers.push(before_depth);
+            Ok(())
+        }
+        fn invalidate_caches(&mut self, wait_for_idle: bool) -> Result<()> {
+            self.cache_invalidations.push(wait_for_idle);
+            Ok(())
+        }
+        fn timestamp(&self) -> u64 {
+            0
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+        fn blit(&mut self, _: Source, _: &crate::blit::Blit) -> Result<()> {
+            unreachable!()
+        }
+        fn dispatch(&mut self, _: &compute::Launch, _: &Registers) -> Result<()> {
+            unreachable!()
+        }
+        fn draw(&mut self, draw: Draw, regs: &Registers, _: &mut GraphicsState) -> Result<()> {
+            self.draws.push((
+                draw.source,
+                draw.first_instance,
+                draw.instances,
+                [
+                    regs.get(0x1618),
+                    regs.get(0x1614),
+                    regs.get(0xd78),
+                    regs.get(0x17e0),
+                ],
+            ));
+            Ok(())
+        }
+        fn clear(&mut self, _: Source, _: &Registers, _: &mut GraphicsState) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn cache_invalidation_does_not_invent_an_idle_barrier() -> Result<()> {
+        let mut preparation = Preparation::new(BackState::new(false));
+        let mut scheduler = compute::Scheduler::default();
+        let mut host = Host::default();
+        for (class, method) in [
+            (Class::ThreeD, 0xda4),
+            (Class::ThreeD, 0x1288),
+            (Class::ThreeD, 0x1424),
+            (Class::ThreeD, 0x1428),
+            (Class::Compute, 0x244),
+            (Class::Compute, 0x1698),
+            (Class::Compute, 0x1288),
+            (Class::Compute, 0x1424),
+            (Class::ThreeD, 0xf74),
+            (Class::ThreeD, 0x27c),
+            (Class::ThreeD, 0x110),
+        ] {
+            preparation.execute(
+                Source {
+                    class: class as u32,
+                    method,
+                    ..Source::default()
+                },
+                &mut scheduler,
+                &mut host,
+            )?;
+        }
+        assert_eq!(
+            host.cache_invalidations,
+            [false; 8].into_iter().chain([true]).collect::<Vec<_>>()
+        );
+        assert_eq!(host.fragment_barriers, [true]);
+        assert_eq!(host.idle_barriers, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_runs_match_scalar_draws_and_registers_even_at_wrap() -> Result<()> {
+        let base = Source {
+            class: Class::ThreeD as u32,
+            offset: 12,
+            ..Source::default()
+        };
+        let run = |begin, method, argument, iterations| PrimitiveRun {
+            count: Source {
+                method,
+                argument,
+                ..base
+            },
+            begin,
+            end: 0,
+            iterations,
+        };
+        let cases = [
+            run(3 | (1 << 26), 0xd78, 8, 4),
+            run(3, 0x17e0, 24, 4),
+            run(3 | (1 << 26), 0x17e0, 24, 3),
+            run(3 | (2 << 26), 0x17e0, 12, 2),
+            run(4, 0xd78, 12, 1),
+        ];
+        let mut scalar = Preparation::new(BackState::new(false));
+        let mut compact = Preparation::new(BackState::new(false));
+        let mut scalar_host = Host::default();
+        let mut compact_host = Host::default();
+        scalar.engines[0].instance = u32::MAX - 1;
+        compact.engines[0].instance = u32::MAX - 1;
+        let mut scheduler = compute::Scheduler::default();
+        for run in cases {
+            for i in 0..run.iterations {
+                scalar.execute(
+                    Source {
+                        method: 0x1618,
+                        argument: if i == 0 {
+                            run.begin
+                        } else {
+                            run.following_begin()
+                        },
+                        ..run.count
+                    },
+                    &mut scheduler,
+                    &mut scalar_host,
+                )?;
+                scalar.execute(run.count, &mut scheduler, &mut scalar_host)?;
+                scalar.execute(
+                    Source {
+                        method: 0x1614,
+                        argument: run.end,
+                        ..run.count
+                    },
+                    &mut scheduler,
+                    &mut scalar_host,
+                )?;
+            }
+            compact.primitive_run(run, &mut compact_host)?;
+            // Check every intermediate state, not merely the final output.
+            assert_eq!(scalar.engines[0].instance, compact.engines[0].instance);
+            for m in [0x1618, 0x1614, 0xd78, 0x17e0] {
+                assert_eq!(
+                    scalar.engines[0].regs.get(m),
+                    compact.engines[0].regs.get(m)
+                );
+                assert_eq!(
+                    scalar.shadow.get((m / 4) as usize),
+                    compact.shadow.get((m / 4) as usize)
+                );
+            }
+        }
+        scalar.flush(&mut scalar_host)?;
+        compact.flush(&mut compact_host)?;
+        assert_eq!(scalar_host.draws, compact_host.draws);
+        Ok(())
     }
 }

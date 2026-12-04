@@ -641,12 +641,6 @@ impl MaxwellThreeDDepthStencilTargetState<'_> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct MaxwellThreeDRectangle {
-    pub min: u16,
-    pub max: u16,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct MaxwellThreeDClearSurface {
     depth: bool,
     stencil: bool,
@@ -791,6 +785,40 @@ impl<'a> MaxwellThreeDRenderTargetState<'a> {
     pub fn clear(&self) -> MaxwellThreeDClearState<'a> {
         MaxwellThreeDClearState {
             registers: self.registers,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum MaxwellThreeDSampleMode {
+    Samples1x1,
+    Samples2x1,
+    Samples2x2,
+    Samples4x2,
+    Samples4x2D3D,
+    Samples2x1D3D,
+    Samples4x4,
+    Coverage2x2x4,
+    Coverage2x2x12,
+    Coverage4x2x8,
+    Coverage4x2x24,
+}
+
+impl MaxwellThreeDSampleMode {
+    pub(super) const fn parse(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Samples1x1),
+            1 => Some(Self::Samples2x1),
+            2 => Some(Self::Samples2x2),
+            3 => Some(Self::Samples4x2),
+            4 => Some(Self::Samples4x2D3D),
+            5 => Some(Self::Samples2x1D3D),
+            6 => Some(Self::Samples4x4),
+            8 => Some(Self::Coverage2x2x4),
+            9 => Some(Self::Coverage2x2x12),
+            10 => Some(Self::Coverage4x2x8),
+            11 => Some(Self::Coverage4x2x24),
+            _ => None,
         }
     }
 }

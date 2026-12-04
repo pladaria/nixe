@@ -22,6 +22,42 @@ fn can_hint_read_size(stage: usize, slot: &StorageSlot, bank_bytes: u32) -> bool
             && slot.offset.is_multiple_of(16))
 }
 
+/// Native storage ranges follow the actual buffer layout and alignment.
+pub(super) fn requested_storage_range(
+    limits: &vk::PhysicalDeviceLimits,
+    target: u64,
+    declared: Option<u64>,
+    read_hint: Option<u32>,
+    written: bool,
+    layout_size: impl FnOnce(u64, u64) -> Result<u64, VulkanError>,
+) -> Result<(u64, u64, u64), VulkanError> {
+    let alignment = limits.min_storage_buffer_offset_alignment.max(1);
+    let size = match declared {
+        Some(size) => size,
+        None => {
+            let hint = read_hint.map(u64::from);
+            let mapped = layout_size(target, hint.unwrap_or(BARE_STORAGE_BYTES))?;
+            if hint == Some(mapped) {
+                let host_limit = u64::from(limits.max_storage_buffer_range).min(1 << 30);
+                mapped.min(host_limit.saturating_sub(alignment.max(nixe_memory::PAGE_SIZE)))
+            } else {
+                mapped.min(BARE_STORAGE_BYTES)
+            }
+        }
+    };
+    let aligned = target / alignment * alignment;
+    let end = target
+        .checked_add(size)
+        .ok_or_else(|| compilation("native global range overflow"))?;
+    let end = if written {
+        end
+    } else {
+        end.checked_next_multiple_of(nixe_memory::PAGE_SIZE)
+            .ok_or_else(|| compilation("native global alignment overflow"))?
+    };
+    Ok((size, aligned, end - aligned))
+}
+
 impl NativeExecution<'_> {
     pub(super) fn ampere_storage(
         &mut self,
@@ -100,37 +136,21 @@ impl NativeExecution<'_> {
             .is_some_and(|binding| binding.key == key)
         {
             let limits = &self.residency.device().profile().limits;
-            let alignment = limits.min_storage_buffer_offset_alignment;
-            let size = match declared_size {
-                Some(size) => size,
-                None => {
-                    let hint = read_hint.map(u64::from);
-                    let limit = hint.unwrap_or(BARE_STORAGE_BYTES);
-                    let mapped = memory.buffer_layout_size(target, limit).map_err(|e| {
-                        compilation(format!(
-                            "native storage stage={stage} slot={} cbuf={} offset={:#x} descriptor={descriptor:#x} target={target:#x}: {e}",
-                            slot.slot, slot.cbuf, slot.offset
-                        ))
-                    })?;
-                    if hint == Some(mapped) {
-                        // Allow the existing page and Vulkan offset alignment below.
-                        let host_limit = u64::from(limits.max_storage_buffer_range).min(1 << 30);
-                        mapped.min(host_limit.saturating_sub(alignment.max(nixe_memory::PAGE_SIZE)))
-                    } else {
-                        mapped.min(BARE_STORAGE_BYTES)
-                    }
-                }
-            };
-            let aligned = target / alignment * alignment;
-            let end = target
-                .checked_add(size)
-                .ok_or_else(|| compilation("native global range overflow"))?;
-            let end = if slot.written {
-                end
-            } else {
-                end.next_multiple_of(nixe_memory::PAGE_SIZE)
-            };
-            let mut bytes = end - aligned;
+            let (size, aligned, mut bytes) = requested_storage_range(
+                limits,
+                target,
+                declared_size,
+                read_hint,
+                slot.written,
+                |address, bytes| {
+                    memory.buffer_layout_size(address, bytes).map_err(|e| {
+                    compilation(format!(
+                        "native storage stage={stage} slot={} cbuf={} offset={:#x} descriptor={descriptor:#x} target={target:#x}: {e}",
+                        slot.slot, slot.cbuf, slot.offset
+                    ))
+                })
+                },
+            )?;
             let first = memory.buffer_range(aligned, bytes).map_err(|e| {
                 compilation(format!(
                     "native storage stage={stage} slot={}: {e}",

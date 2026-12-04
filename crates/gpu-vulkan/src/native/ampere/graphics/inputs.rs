@@ -3,6 +3,7 @@
 use super::*;
 use crate::native::ampere::reads::ReadSlot;
 
+/// Retained compilation inputs with the live read location of each observation.
 pub(super) struct Inputs {
     consistent: bool,
     words: Vec<(u8, CbufWordKey, u32, ReadSlot<4>)>,

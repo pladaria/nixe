@@ -1,10 +1,25 @@
 //! Current sampled bindings retain selections independently of input locations.
 use super::*;
-use crate::cache::DescriptorEntry;
-use crate::native::draw_reuse::TextureMiss;
 use crate::native::pipeline_resources::PipelineResources;
 use crate::native::state::ShaderConstants;
 use crate::residency::execution::ShaderImage;
+
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub(in crate::native) enum TextureMiss {
+    Cold,
+    Identity,
+    Handle,
+    Descriptor,
+    Image,
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReuseStatistics {
+    pub pipeline_hits: u64,
+    pub texture_attempts: u64,
+    pub texture_hits: u64,
+    pub texture_misses: [u64; 5],
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::native) struct SampledKey {
@@ -16,8 +31,6 @@ pub(in crate::native) struct SampledKey {
 pub(in crate::native) struct ImageBindings {
     pub images: smallvec::SmallVec<[ShaderImage; 16]>,
     slots: Vec<SampledKey>,
-    entries: Vec<DescriptorEntry>,
-    ranges: Vec<(usize, std::ops::Range<usize>)>,
     constants: Option<(ShaderConstants, [u32; 3])>,
     scope: Option<[u64; 6]>,
     pub miss: Option<TextureMiss>,
@@ -25,43 +38,22 @@ pub(in crate::native) struct ImageBindings {
 impl ImageBindings {
     pub fn new(resources: &PipelineResources) -> Self {
         let count = resources.texture_count;
-        // The descriptor ABI is immutable for a pipeline. Compute contiguous
-        // spans once; consuming a changed handle updates only its native slot.
-        let mut ranges: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
-        for (index, image) in resources
-            .stages
-            .iter()
-            .flat_map(|stage| &stage.images)
-            .enumerate()
-        {
-            if let Some((first, range)) = ranges.last_mut()
-                && *first + range.len() == image.descriptor
-            {
-                range.end += 1;
-            } else {
-                ranges.push((image.descriptor, index..index + 1));
-            }
-        }
         Self {
             images: smallvec::SmallVec::with_capacity(count),
             slots: Vec::with_capacity(count),
-            entries: Vec::with_capacity(count),
-            ranges,
             constants: None,
             scope: None,
             miss: Some(TextureMiss::Cold),
         }
     }
-    pub fn begin(&mut self, scope: [u64; 6], eligible: bool) -> bool {
+    pub fn begin(&mut self, scope: [u64; 6]) -> bool {
         let changed = self.scope != Some(scope);
         if changed {
             // Slot IDs and native handles can be recycled after retirement.
             // Equal numeric selections do not retain the former scale masks.
             self.constants = None;
         }
-        self.miss = if !eligible {
-            Some(TextureMiss::Unsupported)
-        } else if self.scope.is_none() {
+        self.miss = if self.scope.is_none() {
             Some(TextureMiss::Cold)
         } else if changed {
             Some(TextureMiss::Identity)
@@ -69,8 +61,7 @@ impl ImageBindings {
             None
         };
         self.scope = None;
-        // Storage hazards prevent full-draw reuse, but do not invalidate an
-        // unchanged descriptor selection. Native access preparation owns writes.
+        // Descriptor identity does not authorize skipping resource access.
         changed
     }
     /// Return None only when preparation invalidates views and the caller must
@@ -132,15 +123,9 @@ impl ImageBindings {
         if index == self.images.len() {
             self.images.push(image);
             self.slots.push(key);
-            self.entries.push(DescriptorEntry {
-                image: image.native,
-            });
         } else {
             if !unchanged {
                 self.images[index] = image;
-                self.entries[index] = DescriptorEntry {
-                    image: image.native,
-                };
             }
             self.slots[index] = key;
         }
@@ -168,22 +153,6 @@ impl ImageBindings {
         let constants = ShaderConstants::resources(resources, &self.images, residency);
         self.constants = Some((constants, scale));
         constants
-    }
-    pub fn write_native(
-        &self,
-        residency: &mut Residency<'_>,
-        pipeline: &NativePipeline,
-        reuse_access: bool,
-    ) -> Result<(), VulkanError> {
-        if !reuse_access {
-            for image in &self.images {
-                residency.prepare_guest_image(pipeline, image)?;
-            }
-        }
-        for (first, range) in &self.ranges {
-            residency.replay_image_descriptors(*first, &self.entries[range.clone()]);
-        }
-        Ok(())
     }
     pub fn finish(&mut self, before: [u64; 6], after: [u64; 6], reused: bool) -> bool {
         let reused = reused && before == after;

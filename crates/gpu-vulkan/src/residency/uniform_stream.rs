@@ -9,11 +9,44 @@ const SLOTS: usize = nixe_shader_recompiler::artifact::MAX_CBUFS;
 const MAX_BYTES: usize = 4096;
 const MAX_WRITES: usize = 16;
 
+/// A repeatedly changing slot is a stream, not a useful content cache.
+/// The ordered clean-range keep remains valid in either mode. Reconsider
+/// content reuse after a bounded number of dirty binds.
+/// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/uniform_stream_reuse.h
+#[derive(Default)]
+struct StreamPolicy {
+    misses: u8,
+    direct: u8,
+}
+impl StreamPolicy {
+    fn take_direct(&mut self) -> bool {
+        if self.direct == 0 {
+            return false;
+        }
+        self.direct -= 1;
+        true
+    }
+    fn observe(&mut self, same: bool) {
+        if same {
+            self.misses = 0;
+            self.direct = 0;
+        } else if self.direct == 0 {
+            self.misses += 1;
+            if self.misses == 8 {
+                self.misses = 0;
+                self.direct = 64;
+            }
+        }
+    }
+}
+
 struct Slot {
     allocation: Option<crate::queue::Slice>,
     tick: u64,
     address: u64,
     size: usize,
+    snapshot_valid: bool,
+    policy: StreamPolicy,
     bytes: [u8; MAX_BYTES],
 }
 impl Default for Slot {
@@ -23,6 +56,8 @@ impl Default for Slot {
             tick: 0,
             address: 0,
             size: 0,
+            snapshot_valid: false,
+            policy: StreamPolicy::default(),
             bytes: [0; MAX_BYTES],
         }
     }
@@ -121,7 +156,7 @@ impl UniformStreams {
         slot.source = source;
         self.host_live |= source.is_some();
     }
-    fn begin(
+    pub(super) fn begin(
         &mut self,
         context: [u64; 4],
         groups: [Option<u8>; STAGES],
@@ -177,7 +212,11 @@ impl UniformStreams {
             self.writes.push((address, end));
         }
     }
-    fn apply_writes(&mut self, device: &nixe_memory::device_memory::DeviceMemory, tick: u64) {
+    pub(super) fn apply_writes(
+        &mut self,
+        device: &nixe_memory::device_memory::DeviceMemory,
+        tick: u64,
+    ) {
         // Query publication can run on the fence worker while preparation holds
         // the buffer cache. Consume its serial before each attempted keep.
         let sync = self.sync.load(Ordering::Acquire);
@@ -296,16 +335,23 @@ impl Residency<'_> {
             return None;
         }
         let tick = self.runtime.device.current_work().tick();
-        let streams = &mut self.buffer_cache.uniform_streams;
+        let cache = &mut *self.buffer_cache;
+        let streams = &mut cache.uniform_streams;
         streams.apply_writes(&self.runtime.device_memory, tick);
         let slot = &streams.slots[STAGE * SLOTS + index];
         if streams.clean[STAGE] & (1 << index) != 0
             && slot.address == address
             && slot.size as u64 == size
             && slot.tick == tick
+            && let Some(slice) = slot.allocation
         {
             self.runtime.statistics.uniform_keeps += 1;
-            return slot.allocation;
+            self.runtime
+                .device
+                .submission
+                .staging
+                .retain_for_draw(&slice);
+            return Some(slice);
         }
         streams.forget::<STAGE>(index);
         None
@@ -335,78 +381,75 @@ impl Residency<'_> {
         &mut self,
         index: usize,
         address: u64,
-        range: BufferRange,
+        bytes: u64,
         alignment: u64,
     ) -> Result<crate::queue::Slice, VulkanError> {
-        let size = range.size as usize;
-        // Compute uniforms and larger unaligned banks retain their direct upload path.
-        if STAGE >= STAGES || size > MAX_BYTES {
-            let slice = self.runtime.device.submission.reserve_slice(
-                range.size,
-                crate::queue::staging::Usage::Upload,
-                alignment,
-            )?;
-            // SAFETY: this is a fresh upload reservation, not yet referenced by a command.
+        let size = bytes as usize;
+        let tick = self.runtime.device.current_work().tick();
+        let streams = &mut self.buffer_cache.uniform_streams;
+        let reusable = STAGE < STAGES && size <= MAX_BYTES;
+        let submission = &mut self.runtime.device.submission;
+        let stats = &mut self.runtime.statistics;
+        // Compute and large banks stream directly. Repeatedly changing banks
+        // use the same path until their content reuse policy resets.
+        if !reusable || streams.slots[STAGE * SLOTS + index].policy.take_direct() {
+            let slice =
+                submission.reserve_slice(bytes, crate::queue::staging::Usage::Upload, alignment)?;
             unsafe {
-                self.runtime
-                    .device
-                    .submission
-                    .staging
-                    .write_with(&slice, |bytes| {
-                        self.runtime
-                            .device_reader
-                            .read_block_unsafe(address, bytes)
-                            .map_err(memory_error)
-                    })?;
+                submission.staging.write_with(&slice, |target| {
+                    self.runtime
+                        .device_reader
+                        .read_block_unsafe(address, target)
+                        .map_err(memory_error)
+                })?;
             }
-            self.runtime.statistics.cpu_streamed_bytes += range.size;
+            stats.cpu_streamed_bytes += bytes;
+            if reusable {
+                let slot = &mut streams.slots[STAGE * SLOTS + index];
+                slot.allocation = Some(slice);
+                slot.tick = tick;
+                slot.address = address;
+                slot.size = size;
+                slot.snapshot_valid = false;
+                streams.clean[STAGE] |= 1 << index;
+                stats.uniform_read_bytes += bytes;
+                stats.uniform_uploads += 1;
+                stats.adaptive_uniform_uploads += 1;
+            }
+            submission.staging.retain_for_draw(&slice);
             return Ok(slice);
         }
-        let streams = &mut self.buffer_cache.uniform_streams;
-        let tick = self.runtime.device.current_work().tick();
         let slot = &mut streams.slots[STAGE * SLOTS + index];
-        let same_size = slot.size == size;
-        let current = slot.tick == tick && slot.allocation.is_some();
         let bytes = &mut streams.scratch[..size];
         self.runtime
             .device_reader
             .read_block_unsafe(address, bytes)
             .map_err(memory_error)?;
-        self.runtime.statistics.uniform_read_bytes += range.size;
-        let same_bytes = same_size && slot.bytes[..size] == *bytes;
-        let slice = if same_bytes && current {
-            self.runtime.statistics.uniform_reuses += 1;
-            slot.allocation.unwrap()
+        stats.uniform_read_bytes += size as u64;
+        let same_bytes = slot.snapshot_valid && slot.size == size && slot.bytes[..size] == *bytes;
+        slot.policy.observe(same_bytes);
+        let slice = if same_bytes
+            && slot.tick == tick
+            && let Some(slice) = slot.allocation
+        {
+            stats.uniform_reuses += 1;
+            slice
         } else {
-            let slice = self.runtime.device.submission.reserve_slice(
-                range.size,
-                crate::queue::staging::Usage::Upload,
-                alignment,
-            )?;
-            // SAFETY: only the new allocation is written; retained uploads stay immutable.
-            unsafe {
-                self.runtime
-                    .device
-                    .submission
-                    .staging
-                    .write_with(&slice, |target| {
-                        target.copy_from_slice(bytes);
-                        Ok(())
-                    })?;
-            }
-            self.runtime.statistics.cpu_streamed_bytes += range.size;
-            self.runtime.statistics.uniform_uploads += 1;
+            let slice = submission.reserve_upload_aligned(bytes, alignment)?;
+            stats.cpu_streamed_bytes += size as u64;
+            stats.uniform_uploads += 1;
             slot.allocation = Some(slice);
-            // The pool retains this allocation through the command buffer that first uses it.
-            slot.tick = self.runtime.device.current_work().tick();
+            slot.tick = tick;
             if !same_bytes {
                 slot.bytes[..size].copy_from_slice(bytes);
                 slot.size = size;
+                slot.snapshot_valid = true;
             }
             slice
         };
         slot.address = address;
         streams.clean[STAGE] |= 1 << index;
+        submission.staging.retain_for_draw(&slice);
         Ok(slice)
     }
 }
@@ -422,6 +465,25 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/support/device.rs"
         ));
+    }
+
+    #[test]
+    fn changing_uniform_slots_periodically_reconsider_content_reuse() {
+        let mut policy = StreamPolicy::default();
+        for _ in 0..7 {
+            policy.observe(false);
+            assert!(!policy.take_direct());
+        }
+        policy.observe(true);
+        for _ in 0..8 {
+            policy.observe(false);
+        }
+        for _ in 0..64 {
+            assert!(policy.take_direct());
+        }
+        assert!(!policy.take_direct());
+        policy.observe(true);
+        assert!(!policy.take_direct());
     }
 
     #[test]

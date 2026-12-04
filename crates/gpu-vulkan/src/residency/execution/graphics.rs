@@ -9,7 +9,6 @@ pub(crate) struct HostDrawState<'a> {
     pub count_samples: bool,
     pub sample_reports_on_cpu: bool,
     pub parameter_owner: Option<u64>,
-    pub geometry_owner: Option<crate::queue::GeometryOwner>,
     pub predicate: Option<&'a Arc<crate::memory::AllocatedBuffer>>,
     pub quad_topology: Option<u32>,
 }
@@ -747,8 +746,9 @@ impl Residency<'_> {
         scope: AccessScope,
         targets: &PreparedTargets,
         read_only: &impl Fn(vk::ImageAspectFlags) -> Result<bool, VulkanError>,
-    ) -> Result<vk::ImageAspectFlags, VulkanError> {
+    ) -> Result<(vk::ImageAspectFlags, bool), VulkanError> {
         let mut feedback_aspects = vk::ImageAspectFlags::empty();
+        let mut samples_target = false;
         {
             let overlaps = |a: &Attachment| {
                 let attachment = a.view.range;
@@ -762,6 +762,7 @@ impl Residency<'_> {
                                 < range.base_array_layer + range.layer_count))
             };
             for a in targets.attachments().filter(|a| overlaps(a)) {
+                samples_target = true;
                 // Load/store operations can touch adjacent depth/stencil
                 // aspects too. Both must be read-only before sharing reads.
                 if scope.writes() {
@@ -788,7 +789,7 @@ impl Residency<'_> {
                 }
             }
         }
-        Ok(feedback_aspects)
+        Ok((feedback_aspects, samples_target))
     }
     pub(crate) fn retain_target_resources(&mut self, targets: &PreparedTargets) {
         self.runtime
@@ -834,7 +835,6 @@ impl Residency<'_> {
             count_samples,
             sample_reports_on_cpu,
             parameter_owner,
-            geometry_owner,
             predicate,
             quad_topology,
         }: HostDrawState<'_>,
@@ -890,21 +890,15 @@ impl Residency<'_> {
                     .vertex_bindings
                     .iter()
                     .fold(0u32, |mask, binding| mask | (1 << binding.binding));
-                self.bind_host_geometry_buffers(
-                    geometry_owner,
-                    enabled,
-                    draw,
-                    native_index.as_ref(),
-                    |binding| {
-                        parameters
-                            .state
-                            .vertex_bindings
-                            .iter()
-                            .find(|v| v.binding == binding)
-                            .expect("enabled host vertex input")
-                            .stride
-                    },
-                )?;
+                self.bind_host_geometry_buffers(enabled, draw, native_index.as_ref(), |binding| {
+                    parameters
+                        .state
+                        .vertex_bindings
+                        .iter()
+                        .find(|v| v.binding == binding)
+                        .expect("enabled host vertex input")
+                        .stride
+                })?;
             }
             let mut descriptors = if draw.is_empty() {
                 DescriptorQueue {
@@ -1009,10 +1003,11 @@ impl Residency<'_> {
         // does; there is no second draw-owned set of descriptor/geometry slots.
         // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
         let mut feedback_aspects = vk::ImageAspectFlags::empty();
+        let mut samples_target = false;
         for (view, descriptor) in images {
             let range = self.texture_cache.views[view].native.range;
             let scope = pipeline.resources[descriptor];
-            let aspects = self.draw_feedback(
+            let (aspects, samples_attachment) = self.draw_feedback(
                 self.texture_cache.views[view].image,
                 range,
                 scope,
@@ -1020,6 +1015,7 @@ impl Residency<'_> {
                 &read_only,
             )?;
             feedback_aspects |= aspects;
+            samples_target |= samples_attachment;
         }
         // Scheduler::RequestRenderpass continues the current framebuffer even
         // when a shader writes storage resources. Guest memory barriers and
@@ -1027,7 +1023,20 @@ impl Residency<'_> {
         // Explicit host attachment loads/stores still execute once per call.
         // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_scheduler.cpp#L204-L223
         let attachment_operations = targets.attachment_operations;
+        let deferred_fragment_dependency = samples_target
+            && self
+                .runtime
+                .device
+                .submission
+                .recording
+                .is_some_and(|index| {
+                    self.runtime.device.submission.slots[index]
+                        .active_render_pass
+                        .as_ref()
+                        .is_some_and(|pass| pass.deferred_fragment_barrier)
+                });
         if attachment_operations
+            || deferred_fragment_dependency
             || !feedback_aspects.is_empty()
             || (!self.rendering_matches(targets)
                 && !self.runtime.device.deferred_clear_matches(targets))
@@ -1155,6 +1164,7 @@ impl Residency<'_> {
                 let raw = &mut device.dispatch;
                 unsafe {
                     if !empty {
+                        device.submission.fragment_shader_writes |= pipeline.shader_writes;
                         device.submission.statistics.draw_calls += 1;
                         #[cfg(feature = "execution-trace")]
                         {
@@ -1181,7 +1191,7 @@ impl Residency<'_> {
                             }
                         }
                         if let Some(buffer) = predicate {
-                            device.submission.retain_predicate(buffer);
+                            device.submission.retain_buffer(buffer);
                             raw.begin_predicate(buffer.handle);
                         }
                         {

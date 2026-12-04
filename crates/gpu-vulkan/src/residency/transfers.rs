@@ -249,18 +249,19 @@ impl Residency<'_> {
                 // Publish the GPU-written intervals through normal buffer coherency.
                 // Row and slice padding retain their previous producers.
                 if tightly_packed {
-                    self.finish_buffer_write(buffer.buffer, buffer.offset, bytes)?;
+                    self.finish_buffer_write(buffer.buffer, buffer.offset, bytes, None)?;
                 } else {
                     for slice in 0..u64::from(d) {
                         let offset = buffer.offset + slice * image_pitch;
                         if row == tight_row {
-                            self.finish_buffer_write(buffer.buffer, offset, slice_bytes)?;
+                            self.finish_buffer_write(buffer.buffer, offset, slice_bytes, None)?;
                         } else {
                             for y in 0..rows {
                                 self.finish_buffer_write(
                                     buffer.buffer,
                                     offset + y * row,
                                     tight_row,
+                                    None,
                                 )?;
                             }
                         }
@@ -381,7 +382,7 @@ impl Residency<'_> {
                 device.dispatch.cmd_fill_buffer(buffer, offset, size, value);
             }
         };
-        self.finish_buffer_write(id, offset, size)?;
+        self.finish_buffer_write(id, offset, size, None)?;
         Ok(self.runtime.device.current_work())
     }
     pub(super) fn checked_image_rect(

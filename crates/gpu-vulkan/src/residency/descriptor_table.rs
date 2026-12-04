@@ -1,9 +1,52 @@
 //! Channel-owned descriptor bytes and translations shared across pipeline users.
 use super::*;
 use texture_bindings::{
-    BoundDescriptor, DescriptorMapping, DescriptorSource, DescriptorTable, TextureChannel,
+    BoundDescriptor, DescriptorMapping, DescriptorRecord, DescriptorSource, DescriptorTable,
+    TextureChannel,
 };
 
+impl<T: BoundDescriptor> DescriptorTable<T> {
+    /// Both live reads and retained input packets publish into the same
+    /// channel-owned slot. Keep native selections for unchanged records.
+    #[inline]
+    fn observe(
+        &mut self,
+        index: u32,
+        bytes: [u8; 32],
+        relocated: bool,
+        _statistics: &mut ResidencyStatistics,
+    ) -> &mut DescriptorRecord<T> {
+        let changes = self.changes;
+        let entry = &mut self.entries[index as usize];
+        let changed = entry.revision == 0 || bytes != entry.bytes;
+        if changed {
+            #[cfg(feature = "performance-counters")]
+            {
+                _statistics.descriptor_changes += 1;
+                _statistics.descriptor_kind_changes[T::DIAGNOSTIC_INDEX] += 1;
+            }
+            entry.bytes = bytes;
+            entry.value = None;
+        } else if (relocated || entry.changes != changes)
+            && let Some(value) = &mut entry.value
+        {
+            #[cfg(feature = "performance-counters")]
+            {
+                _statistics.descriptor_selection_invalidations += 1;
+            }
+            value.invalidate_selection();
+        }
+        if changed || relocated || entry.changes != changes {
+            self.next_revision = self
+                .next_revision
+                .checked_add(1)
+                .expect("descriptor revision exhausted");
+            entry.revision = self.next_revision;
+        }
+        entry.changes = changes;
+        entry
+    }
+}
 impl Residency<'_> {
     #[cfg(feature = "performance-counters")]
     pub(crate) fn note_input_read(&mut self) {
@@ -145,35 +188,12 @@ impl Residency<'_> {
                 }
                 continue;
             }
-            let table = table(&mut self.texture_cache.bindings.channel);
-            let changes = table.changes;
-            let entry = &mut table.entries[index as usize];
-            let changed = entry.revision == 0 || bytes != entry.bytes;
-            if changed {
-                #[cfg(feature = "performance-counters")]
-                {
-                    self.runtime.statistics.descriptor_changes += 1;
-                    self.runtime.statistics.descriptor_kind_changes[T::DIAGNOSTIC_INDEX] += 1;
-                }
-                entry.bytes = bytes;
-                entry.value = None;
-            } else if (relocated || entry.changes != changes)
-                && let Some(value) = &mut entry.value
-            {
-                #[cfg(feature = "performance-counters")]
-                {
-                    self.runtime.statistics.descriptor_selection_invalidations += 1;
-                }
-                value.invalidate_selection();
-            }
-            if changed || relocated || entry.changes != changes {
-                table.next_revision = table
-                    .next_revision
-                    .checked_add(1)
-                    .expect("descriptor revision exhausted");
-                entry.revision = table.next_revision;
-            }
-            entry.changes = changes;
+            let entry = table(&mut self.texture_cache.bindings.channel).observe(
+                index,
+                bytes,
+                relocated,
+                &mut self.runtime.statistics,
+            );
             return Ok((&entry.bytes, entry.revision));
         }
     }

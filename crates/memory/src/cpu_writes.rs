@@ -4,7 +4,7 @@ use crate::{Extent, Machine, MemoryError};
 use std::cell::RefCell;
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 const EMPTY: u64 = (u32::MAX as u64) << 32;
@@ -69,6 +69,9 @@ impl Machine {
 pub(crate) struct CpuWrites {
     enabled: AtomicBool,
     cores: RwLock<Vec<Arc<CpuWriteCollector>>>,
+    // One credit for each collector with a published current block.
+    // The graphics owner need not acquire the registry lock on clean draws.
+    dirty: Arc<AtomicUsize>,
     applying: Mutex<Vec<WriteBatch>>,
     landing: Landing,
 }
@@ -129,12 +132,19 @@ impl Drop for ApplyingWrites<'_> {
 }
 pub(crate) struct CpuWriteCollector {
     current: AtomicU64,
+    dirty: Arc<AtomicUsize>,
     pub(crate) last_gpu_page: AtomicU64,
     journal: Mutex<Journal>,
 }
 impl Default for CpuWriteCollector {
     fn default() -> Self {
+        Self::new(Arc::new(AtomicUsize::new(0)))
+    }
+}
+impl CpuWriteCollector {
+    fn new(dirty: Arc<AtomicUsize>) -> Self {
         Self {
+            dirty,
             current: AtomicU64::new(EMPTY),
             last_gpu_page: AtomicU64::new(u64::MAX),
             journal: Mutex::default(),
@@ -154,6 +164,9 @@ impl Default for Journal {
     }
 }
 impl Machine {
+    pub fn has_pending_gpu_dirty_memory(&self) -> bool {
+        self.cpu_writes().dirty.load(Ordering::Acquire) != 0
+    }
     pub fn enable_cpu_write_collection(&self) -> Result<(), MemoryError> {
         self.cpu_writes()
             .enabled
@@ -165,7 +178,9 @@ impl Machine {
         self.cpu_writes().enabled.store(false, Ordering::Release);
         for core in self.cpu_writes().cores.read().unwrap().iter() {
             let mut journal = core.journal.lock().unwrap();
-            core.current.store(EMPTY, Ordering::Release);
+            if core.current.swap(EMPTY, Ordering::AcqRel) != EMPTY {
+                core.dirty.fetch_sub(1, Ordering::AcqRel);
+            }
             core.last_gpu_page.store(u64::MAX, Ordering::Release);
             journal.back.clear();
             journal.front.clear();
@@ -183,16 +198,10 @@ impl Machine {
         let owner = self.cpu_writes();
         #[cfg(feature = "performance-counters")]
         count_write(WriteCounter::Gathers, 1);
-        // A collector whose current block is empty has no queued blocks.
-        // Skip the journal locks and allocation on the common clean path.
-        // Drop the cores guard before entering the applying -> cores lock order.
-        if owner
-            .cores
-            .read()
-            .unwrap()
-            .iter()
-            .all(|core| core.current.load(Ordering::Acquire) == EMPTY)
-        {
+        // The aggregate credit is published by producers before their dirty
+        // blocks. Clean operations avoid even the shared core registry.
+        // A transient extra credit can only cause a harmless empty gather.
+        if owner.dirty.load(Ordering::Acquire) == 0 {
             #[cfg(feature = "performance-counters")]
             count_write(WriteCounter::EmptyGathers, 1);
             return Ok(());
@@ -256,7 +265,7 @@ impl CpuWrites {
         }) {
             return Arc::clone(core);
         }
-        let core = Arc::new(CpuWriteCollector::default());
+        let core = Arc::new(CpuWriteCollector::new(self.dirty.clone()));
         cores.push(Arc::clone(&core));
         core
     }
@@ -319,6 +328,11 @@ impl CpuWriteCollector {
                         break;
                     }
                 } else if current == EMPTY {
+                    // Publish the credit before the block. A consumer racing
+                    // the CAS may inspect an empty block, but cannot lose a
+                    // subsequent notification. Only successful publication
+                    // leaves a credit for gather to remove.
+                    self.dirty.fetch_add(1, Ordering::AcqRel);
                     if self
                         .current
                         .compare_exchange_weak(current, next, Ordering::Release, Ordering::Relaxed)
@@ -328,10 +342,15 @@ impl CpuWriteCollector {
                         count_write(WriteCounter::NewBlock, 1);
                         break;
                     }
+                    self.dirty.fetch_sub(1, Ordering::AcqRel);
                 } else {
                     let mut journal = self.journal.lock().unwrap();
+                    // The gatherer empties current and back only under this
+                    // lock. It may have drained the block observed above.
+                    self.dirty.fetch_add(1, Ordering::AcqRel);
                     let previous = self.current.swap(next, Ordering::AcqRel);
                     if previous != EMPTY {
+                        self.dirty.fetch_sub(1, Ordering::AcqRel);
                         journal.back.push(previous);
                     }
                     #[cfg(feature = "performance-counters")]
@@ -356,6 +375,7 @@ impl CpuWriteCollector {
             let spare = std::mem::take(&mut journal.front);
             let mut front = std::mem::replace(&mut journal.back, spare);
             if current != EMPTY {
+                self.dirty.fetch_sub(1, Ordering::AcqRel);
                 front.push(current);
             }
             front

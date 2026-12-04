@@ -80,7 +80,15 @@ custom border components/format and reduction state with enabled feature checks.
 
 ## Persistence
 
-Each title uses its sixteen-digit lowercase ID beneath `gpu.cache_directory`:
+Each title uses its sixteen-digit lowercase ID beneath `gpu.cache_directory`.
+Its active `cache-v<format>-<shader fingerprint>/` directory holds all shader and
+pipeline data. The build hashes shader translation sources, artifact encoding and
+compiler dependencies. Opening a title removes its unversioned data and obsolete
+generations and warns when deleting them. A generation in use by another process
+is eligible for cleanup on the next launch after that process exits. The game
+repopulates a new generation through normal rendering.
+
+Each generation contains these files:
 
 - `vulkan.bin` stores the pipeline keys and recorded guest environments, including
   the code and constant/descriptor observations required for translation.

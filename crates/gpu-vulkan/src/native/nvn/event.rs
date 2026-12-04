@@ -58,7 +58,7 @@ impl NativeExecution<'_> {
         };
         self.state.fences.queue(
             Some(work),
-            false,
+            FenceFlushes::None,
             Some(Box::new(move |result| {
                 result?;
                 events.publish(word, signal, value, Some(serial));

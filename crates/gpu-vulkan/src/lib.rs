@@ -1,6 +1,32 @@
 //! Independent Vulkan instance/device ownership, capability selection and memory.
 //! No wgpu objects, HAL assumptions, or guest decoder dependencies cross this crate.
 
+// Instantiate stage-specific buffer paths without runtime stage dispatch.
+macro_rules! graphics_stages {
+    ($mask:ident, |$stage:ident| $body:block) => {
+        if $mask & 1 != 0 {
+            const $stage: usize = 0;
+            $body
+        }
+        if $mask & 2 != 0 {
+            const $stage: usize = 1;
+            $body
+        }
+        if $mask & 4 != 0 {
+            const $stage: usize = 2;
+            $body
+        }
+        if $mask & 8 != 0 {
+            const $stage: usize = 3;
+            $body
+        }
+        if $mask & 16 != 0 {
+            const $stage: usize = 4;
+            $body
+        }
+    };
+}
+
 pub mod cache;
 mod device;
 mod dispatch;

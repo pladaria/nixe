@@ -7,25 +7,53 @@ use nixe_gpu::{
 };
 use std::sync::Arc;
 
-pub fn target(r: &Registers, slot: usize) -> Result<Option<ImageInfo>> {
+/// The attachment format and active slot are pipeline state. Storage
+/// geometry and GPU addresses belong to the texture owner.
+pub fn target_format(r: &Registers, slot: usize) -> Result<Option<ImageFormat>> {
     let count = r.get(0x121c) & 15;
     if count > 8 {
         return Err("color target count exceeds eight slots".into());
     }
+    let (format, address) = if slot < 8 {
+        let base = 0x800 + slot as u32 * 64;
+        let raw = r.get(base + 16);
+        if slot >= count as usize || raw == 0 {
+            return Ok(None);
+        }
+        (color_format(raw)?, r.address(base, base + 4))
+    } else {
+        match r.get(0x1538) {
+            0 => return Ok(None),
+            1 => (),
+            _ => return Err("invalid depth-target enable".into()),
+        }
+        let raw = r.get(0xfe8);
+        let format = match raw {
+            0x13 => ImageFormat::Depth16Unorm,
+            0x14 | 0x16 => ImageFormat::Depth24UnormStencil8Uint,
+            0xa => ImageFormat::Depth32Float,
+            0x19 => ImageFormat::Depth32FloatStencil8Uint,
+            _ => return Err(format!("unsupported depth-target format {raw:#x}").into()),
+        };
+        (format, r.address(0xfe0, 0xfe4))
+    };
+    Ok((address != 0).then_some(format))
+}
+
+pub fn target(r: &Registers, slot: usize) -> Result<Option<ImageInfo>> {
+    let Some(format) = target_format(r, slot)? else {
+        return Ok(None);
+    };
     let (address, width, height, third, format, memory, pitch, dimension, kind, packing) =
         if slot < 8 {
             let base = 0x800 + slot as u32 * 64;
-            let raw = r.get(base + 16);
-            if slot >= count as usize || raw == 0 {
-                return Ok(None);
-            }
             let memory = r.get(base + 20);
             (
                 r.address(base, base + 4),
                 r.get(base + 8),
                 r.get(base + 12),
                 r.get(base + 24),
-                color_format(raw)?,
+                format,
                 memory,
                 r.get(base + 28),
                 if memory & 0x10000 != 0 {
@@ -37,20 +65,7 @@ pub fn target(r: &Registers, slot: usize) -> Result<Option<ImageInfo>> {
                 ImagePacking::Native,
             )
         } else {
-            if r.get(0x1538) == 0 {
-                return Ok(None);
-            }
-            if r.get(0x1538) != 1 {
-                return Err("invalid depth-target enable".into());
-            }
             let raw = r.get(0xfe8);
-            let format = match raw {
-                0x13 => ImageFormat::Depth16Unorm,
-                0x14 | 0x16 => ImageFormat::Depth24UnormStencil8Uint,
-                0xa => ImageFormat::Depth32Float,
-                0x19 => ImageFormat::Depth32FloatStencil8Uint,
-                _ => return Err(format!("unsupported depth-target format {raw:#x}").into()),
-            };
             let third = r.get(0x1230);
             if third & !0x1ffff != 0 {
                 return Err("invalid depth-target array control".into());
@@ -76,9 +91,6 @@ pub fn target(r: &Registers, slot: usize) -> Result<Option<ImageInfo>> {
                 },
             )
         };
-    if address == 0 {
-        return Ok(None);
-    }
     let linear = memory & 0x1000 != 0;
     let bh = ((memory >> 4) & 15) as u8;
     let bd = ((memory >> 8) & 15) as u8;

@@ -5,6 +5,7 @@ use super::*;
 pub(crate) struct RenderPassState {
     targets: Arc<PreparedTargets>,
     render_pass: vk::RenderPass,
+    pub(crate) deferred_fragment_barrier: bool,
 }
 
 impl RenderPassState {
@@ -70,6 +71,7 @@ impl VulkanDevice {
         slot.active_render_pass = Some(RenderPassState {
             targets: Arc::clone(targets),
             render_pass,
+            deferred_fragment_barrier: false,
         });
         Ok(())
     }
@@ -282,7 +284,7 @@ impl Residency<'_> {
             } else {
                 self.runtime.device.request_render_pass(targets)?;
                 if let Some(buffer) = predicate {
-                    self.runtime.device.submission.retain_predicate(buffer);
+                    self.runtime.device.submission.retain_buffer(buffer);
                     self.runtime.device.dispatch.begin_predicate(buffer.handle);
                 }
                 unsafe {

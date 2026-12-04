@@ -36,6 +36,10 @@ pub(super) struct Table {
     pub valid: [u32; WORDS / 32],
     #[cfg(target_arch = "x86_64")]
     pub ordinary: [u32; WORDS / 32],
+    #[cfg(target_arch = "x86_64")]
+    pub pure: [u32; WORDS / 32],
+    #[cfg(target_arch = "x86_64")]
+    pub frontend_batch: [u32; WORDS / 32],
 }
 impl Table {
     const fn new(class: Class) -> Self {
@@ -45,6 +49,10 @@ impl Table {
             valid: [0; WORDS / 32],
             #[cfg(target_arch = "x86_64")]
             ordinary: [0; WORDS / 32],
+            #[cfg(target_arch = "x86_64")]
+            pure: [0; WORDS / 32],
+            #[cfg(target_arch = "x86_64")]
+            frontend_batch: [0; WORDS / 32],
         };
         let mut index = 0;
         while index < WORDS {
@@ -60,10 +68,19 @@ impl Table {
                 #[cfg(target_arch = "x86_64")]
                 {
                     table.valid[index / 32] |= 1 << (index % 32);
+                    if ordinary && !matches!(method, 0x114..=0x124) {
+                        table.pure[index / 32] |= 1 << (index % 32);
+                    }
                     if (ordinary && !matches!(method, 0x114..=0x124))
                         || (matches!(class, Class::ThreeD) && matches!(method, 0x2390..=0x23cc))
                     {
                         table.ordinary[index / 32] |= 1 << (index % 32);
+                    }
+                    if table.ordinary[index / 32] & (1 << (index % 32)) != 0
+                        || (matches!(class, Class::ThreeD)
+                            && matches!(method, 0x1618 | 0x1614 | 0xd78 | 0x17e0))
+                    {
+                        table.frontend_batch[index / 32] |= 1 << (index % 32);
                     }
                 }
             }
@@ -98,7 +115,13 @@ pub(super) fn table(class: Class) -> &'static Table {
 
 const fn graphics_dirty(m: u32) -> u64 {
     let mut flags = 0;
-    if matches!(m, 0x2000..=0x217c | 0x114c..=0x1158 | 0x1240..=0x125c | 0x16a4 | 0x192c) {
+    // Program addresses, shader resource options and passthrough masks
+    // invalidate the program selection, not raster/blend/vertex preparation.
+    if matches!(m, 0x2000..=0x217c | 0x1234 | 0x1240..=0x125c | 0x16a4) {
+        flags |= DirtyFlags::SHADER;
+    }
+    // Mesh topology and viewport transformation also affect raster state.
+    if matches!(m, 0x114c..=0x1158 | 0x192c) {
         flags |= DirtyFlags::SHADER | DirtyFlags::PREPARATION;
     }
     flags |= match m {
@@ -138,4 +161,30 @@ const fn graphics_dirty(m: u32) -> u64 {
         _ => 0,
     }) << DirtyFlags::TARGETS;
     flags
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod batch_tests {
+    use super::*;
+    #[test]
+    fn only_frontend_admits_direct_primitives_into_emission_batches() {
+        let table = table(Class::ThreeD);
+        for method in [0x1618, 0x1614, 0xd78, 0x17e0] {
+            let index = method / 4;
+            let bit = 1 << (index % 32);
+            assert_eq!(table.ordinary[index / 32] & bit, 0);
+            assert_ne!(table.frontend_batch[index / 32] & bit, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn sampler_binding_invalidates_the_program_selection() {
+        assert_ne!(graphics_dirty(0x1234) & DirtyFlags::SHADER, 0);
+        assert_eq!(graphics_dirty(0x1234) & DirtyFlags::PREPARATION, 0);
+    }
 }

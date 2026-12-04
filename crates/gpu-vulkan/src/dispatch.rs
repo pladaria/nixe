@@ -456,9 +456,14 @@ impl Dispatch {
             Ok(())
         });
     }
-    pub unsafe fn dynamic_state(&mut self, state: &crate::cache::GraphicsState) -> u16 {
+    pub(crate) unsafe fn dynamic_state_delta(
+        &mut self,
+        state: &crate::cache::GraphicsState,
+        previous: Option<&crate::cache::GraphicsState>,
+    ) -> u16 {
         let s = DynamicState::from(state);
-        let changed = self.dynamic_mask;
+        let changed =
+            self.dynamic_mask & previous.map_or(u16::MAX, |old| s.changed(DynamicState::from(old)));
         if changed == 0 {
             return 0;
         }
@@ -521,7 +526,9 @@ impl Dispatch {
                         (state.bias)(command, u32::from(s.depth_bias));
                     }
                 }
-                if let Some(depth_clamp) = ctx.functions.depth_clamp {
+                if changed & (1 << 13) != 0
+                    && let Some(depth_clamp) = ctx.functions.depth_clamp
+                {
                     (depth_clamp)(command, u32::from(s.depth_clamp));
                 }
             }

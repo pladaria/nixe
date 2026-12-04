@@ -21,6 +21,76 @@ mod support {
 
 struct Space(u64);
 const SPACE: Space = Space(1);
+
+#[test]
+fn flush_verdict_skips_irrelevant_owners_and_preserves_alias_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nixe_gpu::command_memory::CommandMemory;
+    use nixe_memory::device_memory::DeviceMemoryInterface;
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let alias = 0x20000;
+    let mapping = Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]);
+    let _first = memory.map(address, mapping, true)?;
+    let _alias = memory.map(
+        alias,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+        true,
+    )?;
+    let mut residency = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let caches = residency.caches.clone();
+    for written in [false, true] {
+        if written {
+            // History alone must not force an image or query cache lookup.
+            memory.mark_gpu_written(address, 4);
+        }
+        std::thread::scope(|scope| {
+            let buffers = (!written).then(|| caches.buffer_cache.lock().unwrap());
+            let textures = caches.texture_cache.lock().unwrap();
+            let queries = caches.query_cache.lock().unwrap();
+            let (reply, result) = std::sync::mpsc::channel();
+            let cache = &*caches;
+            scope.spawn(move || {
+                let cpu = DeviceMemoryInterface::must_flush_region(cache, address, 4);
+                let gpu = CommandMemory::must_flush_region(cache, alias, 4);
+                reply.send((cpu, gpu)).unwrap();
+            });
+            let answer = result.recv_timeout(std::time::Duration::from_secs(2));
+            drop((buffers, textures, queries));
+            assert_eq!(answer.unwrap(), (false, false));
+        });
+    }
+    {
+        let mut r = residency.access();
+        let range = r.device_buffer(
+            address,
+            4,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            true,
+            false,
+        )?;
+        r.write_buffer(range.buffer, range.offset, &123u32.to_le_bytes())?;
+    }
+    assert!(DeviceMemoryInterface::must_flush_region(
+        &*caches, address, 4
+    ));
+    assert!(CommandMemory::must_flush_region(&*caches, alias, 4));
+    drop(residency);
+    validation.check()?;
+    Ok(())
+}
+
 impl ImageAddressSpace for Space {
     fn image_space_id(&self) -> u64 {
         self.0
@@ -1792,4 +1862,223 @@ fn remapped_native_compressed_snapshots_retire_with_pending_reads() -> Result<()
     drop(retained);
     drop(cache);
     validation.check()
+}
+
+#[test]
+fn cpu_uploads_preserve_gpu_owned_holes() -> Result<(), Box<dyn std::error::Error>> {
+    {
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let validation = device.validation_monitor();
+        let machine = Machine::new(16 << 20)?;
+        let allocation = machine.account(4 << 20)?.allocate(4096)?;
+        let memory = DeviceMemory::new(machine, 32);
+        let address = 0x10000;
+        let _mapping = memory.map(
+            address,
+            Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+            true,
+        )?;
+        memory.write_contiguous(address, WriteSource::Bytes(&[0x11; 4096]))?;
+        let mut cache = VulkanResidency::new(
+            memory.clone(),
+            device,
+            64 << 20,
+            BufferDownloadPolicy::OnRead,
+        )?;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let range = {
+            let mut r = cache.access();
+            let range = r.device_buffer(address, 4096, usage, true, false)?;
+            r.fill_buffer(range.buffer, range.offset + 1024, 1024, 0x77777777)?;
+            range
+        };
+        // The CPU changes both sides of a GPU-owned interval on the same page.
+        memory.write_contiguous(address, WriteSource::Bytes(&[0x22; 1024]))?;
+        memory.write_contiguous(address + 2048, WriteSource::Bytes(&[0x33; 2048]))?;
+        {
+            let mut r = cache.access();
+            r.buffer_cache.write_memory(address, 1024);
+            r.buffer_cache.write_memory(address + 2048, 2048);
+        }
+
+        cache
+            .access()
+            .ensure_buffer_range(range.buffer, range.offset, 4096)?;
+
+        let bytes = cache
+            .access()
+            .read_buffer_native(range.buffer, range.offset, 4096)?;
+        assert_eq!(&bytes[..1024], &[0x22; 1024]);
+        assert_eq!(&bytes[1024..2048], &[0x77; 1024]);
+        assert_eq!(&bytes[2048..], &[0x33; 2048]);
+        let mut canonical = [0; 1024];
+        memory
+            .reader()
+            .read_block_unsafe(address + 1024, &mut canonical)?;
+        assert_eq!(canonical, [0x11; 1024]);
+        drop(cache);
+        validation.check()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn merged_native_contents_without_cpu_publication() -> Result<(), Box<dyn std::error::Error>> {
+    {
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let validation = device.validation_monitor();
+        let machine = Machine::new(16 << 20)?;
+        let page = super::buffer::CACHE_PAGE_SIZE;
+        let allocation = machine.account(4 << 20)?.allocate(2 * page)?;
+        let memory = DeviceMemory::new(machine, 32);
+        let base = 0x10000;
+        let _mapping = memory.map(
+            base,
+            Arc::from([AllocationRange::new(allocation.pin(), 0, 2 * page)?]),
+            true,
+        )?;
+        let mut cache = VulkanResidency::new(
+            memory.clone(),
+            device,
+            64 << 20,
+            BufferDownloadPolicy::OnRead,
+        )?;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let start = base + page - 16;
+        let first = [0x31; 16];
+        let second = [0x72; 16];
+        {
+            let mut r = cache.access();
+            let a = r.device_buffer(start, 16, usage, true, false)?;
+            let b = r.device_buffer(start + 16, 16, usage, true, false)?;
+            assert_ne!(a.buffer, b.buffer);
+            r.write_buffer(a.buffer, a.offset, &first)?;
+            r.write_buffer(b.buffer, b.offset, &second)?;
+        }
+        {
+            let mut r = cache.access();
+            let range = r.device_buffer(start, 32, usage, true, false)?;
+            let data = r.read_buffer_native(range.buffer, range.offset, 32)?;
+            assert_eq!(data, [first, second].concat());
+        }
+        let mut canonical = [0; 32];
+        memory.reader().read_block_unsafe(start, &mut canonical)?;
+        assert_eq!(canonical, [0; 32]);
+        drop(cache);
+        validation.check()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ordered_indirect_transfers_preserve_snapshot_and_native_destination()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nixe_gpu_ampere::{IndirectSnapshot, IndirectTransfer, IndirectWord};
+    {
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let validation = device.validation_monitor();
+        let machine = Machine::new(16 << 20)?;
+        let allocation = machine.account(4 << 20)?.allocate(4096)?;
+        let memory = DeviceMemory::new(machine, 32);
+        let address = 0x10000;
+        let _mapping = memory.map(
+            address,
+            Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+            true,
+        )?;
+        let mut cache = VulkanResidency::new(
+            memory.clone(),
+            device,
+            64 << 20,
+            BufferDownloadPolicy::OnRead,
+        )?;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let source = [11u32, 0x1234_0016, 0x5678_0021];
+        {
+            let mut r = cache.access();
+            let range = r.device_buffer(address, 32, usage, true, false)?;
+            r.write_buffer(range.buffer, range.offset, bytemuck::cast_slice(&source))?;
+        }
+        let snapshot = Arc::new(IndirectSnapshot { id: 1 });
+        let operations = [
+            (0, IndirectTransfer::Capture(snapshot.clone())),
+            (
+                4,
+                IndirectTransfer::Store(IndirectWord {
+                    snapshot: snapshot.clone(),
+                    index: 0,
+                }),
+            ),
+            (
+                16,
+                IndirectTransfer::Store(IndirectWord {
+                    snapshot: snapshot.clone(),
+                    index: 1,
+                }),
+            ),
+        ];
+        let mut packets = Vec::new();
+        for (offset, operation) in operations {
+            let mapping = PhysicalMapping::new(&[AllocationRange::new(
+                allocation.pin(),
+                offset,
+                operation.bytes(),
+            )?])?;
+            packets.push((operation, mapping));
+        }
+        let mut pool = super::indirect_pool::IndirectPool::default();
+        {
+            let mut r = cache.access();
+            for (operation, mapping) in packets {
+                pool.transfer(&mut r, &operation, &mapping)?;
+            }
+            // The second operation overwrites Y in the source. The third
+            // still consumes the original Y from the captured GPU slot.
+            assert_eq!(pool.read(&mut r, &snapshot)?, source);
+            let buffer = r.device_buffer(address, 32, usage, true, false)?;
+            let bytes = r.read_buffer_native(buffer.buffer, buffer.offset, 20)?;
+            let values = bytemuck::cast_slice::<u8, u32>(&bytes);
+            assert_eq!(&values[..3], &[source[0], source[0], source[2]]);
+            assert_eq!(values[4], source[1]);
+            let (grid, offset) = pool.grid(&r, &snapshot)?;
+            let (slice, ticket) = r
+                .runtime
+                .device
+                .submission
+                .reserve_readback_aligned(12, 4)?;
+            let dest = r.runtime.device.submission.staging_buffer(&slice).handle;
+            unsafe {
+                r.runtime.device.dispatch.cmd_copy_buffer(
+                    grid,
+                    dest,
+                    &[vk::BufferCopy::default()
+                        .src_offset(offset)
+                        .dst_offset(slice.offset)
+                        .size(12)],
+                    true,
+                );
+            }
+            crate::transfer::host_read_barrier(&mut r.runtime.device, dest, slice.offset, 12);
+            let work = r.flush()?;
+            r.device_mut()
+                .wait_for_work(work, std::time::Duration::MAX)?;
+            assert_eq!(
+                ticket.completed()?.as_ref(),
+                bytemuck::cast_slice::<u32, u8>(&[11, 22, 33])
+            );
+        }
+        let mut canonical = [0; 20];
+        memory.reader().read_block_unsafe(address, &mut canonical)?;
+        assert_eq!(canonical, [0; 20]);
+        drop(pool);
+        drop(cache);
+        validation.check()?;
+    }
+    Ok(())
 }

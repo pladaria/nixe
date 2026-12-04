@@ -112,6 +112,7 @@ pub struct PipelineCompiler {
     objects: Arc<super::NativeObjects>,
     graphics: nixe_gpu::cache_counters::CacheCounters,
     compute: nixe_gpu::cache_counters::CacheCounters,
+    directory: Option<super::directory::Directory>,
 }
 impl Drop for PipelineCompiler {
     fn drop(&mut self) {
@@ -184,7 +185,19 @@ impl PipelineCompiler {
         if device.profile().attachment_feedback_loop {
             dynamic.push(vk::DynamicState::ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT);
         }
+        let directory = config.directory.as_deref().and_then(|root| {
+            super::directory::Directory::open(root)
+                .map_err(|error| {
+                    log::warn!("GPU disk cache unavailable at {}: {error}", root.display());
+                })
+                .ok()
+        });
+        let driver = Arc::new(DriverCache::new(
+            device,
+            directory.as_ref().map(|d| d.path.as_path()),
+        )?);
         Ok(Self {
+            directory,
             progress: config.progress.clone(),
             objects: Arc::clone(&device.objects),
             pool,
@@ -196,7 +209,7 @@ impl PipelineCompiler {
             ),
             compiler: Arc::new(Compiler {
                 owner: Arc::clone(&device.owner),
-                driver: Arc::new(DriverCache::new(device, config.directory.as_deref())?),
+                driver,
                 layouts: LayoutBuilder::new(device),
                 feedback: device.profile().pipeline_creation_feedback,
                 mesh: device.profile().mesh,
@@ -223,6 +236,11 @@ impl PipelineCompiler {
                     .is_none_or(|p| p.triangle_fans),
             }),
         })
+    }
+    pub(crate) fn disk_directory(&self) -> Option<&std::path::Path> {
+        self.directory
+            .as_ref()
+            .map(|directory| directory.path.as_path())
     }
     pub(crate) fn normalize_graphics(&self, state: GraphicsState) -> GraphicsState {
         self.compiler.normalize(state)

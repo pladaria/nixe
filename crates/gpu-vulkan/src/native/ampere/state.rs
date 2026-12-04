@@ -133,11 +133,51 @@ fn blending(r: &Registers, target: u32, format: vk::Format) -> Result<BlendState
     Ok(b)
 }
 
-pub(super) fn prepare(
+/// The native fixed-state key is independent of image residency and the
+/// scheduler. Both owners use the same state construction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TargetFormats {
+    colors: [vk::Format; 8],
+    depth: vk::Format,
+    stencil: vk::Format,
+}
+impl TargetFormats {
+    pub(super) fn resident(residency: &Residency<'_>) -> Self {
+        let bank = &residency.texture_cache.bindings.channel.render_targets;
+        let colors = std::array::from_fn(|slot| {
+            bank.views[slot].map_or(vk::Format::UNDEFINED, |id| {
+                residency.texture_cache.views[id].description.format
+            })
+        });
+        let (depth, stencil) =
+            bank.views[8].map_or((vk::Format::UNDEFINED, vk::Format::UNDEFINED), |id| {
+                let view = &residency.texture_cache.views[id].description;
+                let selected = |aspect| {
+                    if view.aspects.contains(aspect) {
+                        view.format
+                    } else {
+                        vk::Format::UNDEFINED
+                    }
+                };
+                (
+                    selected(vk::ImageAspectFlags::DEPTH),
+                    selected(vk::ImageAspectFlags::STENCIL),
+                )
+            });
+        Self {
+            colors,
+            depth,
+            stencil,
+        }
+    }
+}
+
+pub(super) fn fixed(
     r: &Registers,
-    residency: &Residency<'_>,
+    formats: &TargetFormats,
+    profile: &crate::DeviceProfile,
     shading_rate: ShadingRate,
-) -> Result<(GraphicsParameters, GraphicsRuntimeState), VulkanError> {
+) -> Result<(GraphicsState, GraphicsRuntimeState), VulkanError> {
     // Reject enabled effects before drawing until their complete contracts are
     // supported. Disabled state does not require interpreting dormant operands.
     for method in [0x153c, 0x194c, 0x197c, 0x19c4, 0x1148] {
@@ -251,37 +291,22 @@ pub(super) fn prepare(
         | ((r.get(0xfc0) as u64) << 16)
         | ((r.get(0xfc4) as u64) << 32)
         | ((r.get(0xfc8) as u64) << 48);
-    let bank = &residency.texture_cache.bindings.channel.render_targets;
-    let count = bank.views[..8]
+    let count = formats
+        .colors
         .iter()
-        .rposition(Option::is_some)
+        .rposition(|&format| format != vk::Format::UNDEFINED)
         .map_or(0, |i| i + 1);
-    let mut colors = Vec::with_capacity(count);
-    for slot in 0..count {
-        let format = bank.views[slot].map_or(vk::Format::UNDEFINED, |id| {
-            residency.texture_cache.views[id].description.format
-        });
-        colors.push((format, blending(r, slot as u32, format)?));
-    }
-    state.colors = colors.into();
-    if let Some(id) = bank.views[8] {
-        let view = &residency.texture_cache.views[id];
-        let format = view.description.format;
-        if view
-            .description
-            .aspects
-            .contains(vk::ImageAspectFlags::DEPTH)
-        {
-            state.depth_format = format;
-        }
-        if view
-            .description
-            .aspects
-            .contains(vk::ImageAspectFlags::STENCIL)
-        {
-            state.stencil_format = format;
-        }
-    }
+    state.colors = (0..count)
+        .map(|slot| {
+            Ok((
+                formats.colors[slot],
+                blending(r, slot as u32, formats.colors[slot])?,
+            ))
+        })
+        .collect::<Result<Vec<_>, VulkanError>>()?
+        .into();
+    state.depth_format = formats.depth;
+    state.stencil_format = formats.stencil;
     let mut runtime = GraphicsRuntimeState {
         fragment_shading_rate_image: state.shading_rate_image,
         primitive_shading_rate_palette: shading_rate == ShadingRate::PrimitivePalette,
@@ -311,19 +336,29 @@ pub(super) fn prepare(
         }
     }
     if !mesh {
-        vertex_input(r, residency, &mut state, &mut runtime)?;
+        vertex_input(r, profile, &mut state, &mut runtime)?;
     }
+    Ok((state, runtime))
+}
+
+pub(super) fn parameters_from(
+    r: &Registers,
+    residency: &Residency<'_>,
+    state: Arc<GraphicsState>,
+    runtime: &GraphicsRuntimeState,
+) -> Result<GraphicsParameters, VulkanError> {
+    let bank = &residency.texture_cache.bindings.channel.render_targets;
     let extent = vk::Extent2D {
         width: bank.size[0],
         height: bank.size[1],
     };
     let mut params = GraphicsParameters::new(state, extent);
-    update_dynamic(r, residency, &mut params, &runtime)?;
+    update_dynamic(r, residency, &mut params, runtime)?;
     params.vertex_input.validate(residency.device().profile())?;
     params
         .blending
         .validate(residency.device().profile(), &params.state)?;
-    Ok((params, runtime))
+    Ok(params)
 }
 
 pub(super) fn update_dynamic(
@@ -455,7 +490,7 @@ pub(super) fn update_dynamic(
 
 fn vertex_input(
     r: &Registers,
-    residency: &Residency<'_>,
+    profile: &crate::DeviceProfile,
     state: &mut GraphicsState,
     runtime: &mut GraphicsRuntimeState,
 ) -> Result<(), VulkanError> {
@@ -481,16 +516,14 @@ fn vertex_input(
         runtime.vertex_input_types[location as usize] = match attr.kind() {
             3 => AttributeType::SignedInt,
             4 => AttributeType::UnsignedInt,
-            5 if residency.device().profile().emulate_scaled_formats => {
-                AttributeType::UnsignedScaled
-            }
-            6 if residency.device().profile().emulate_scaled_formats => AttributeType::SignedScaled,
+            5 if profile.emulate_scaled_formats => AttributeType::UnsignedScaled,
+            6 if profile.emulate_scaled_formats => AttributeType::SignedScaled,
             _ => AttributeType::Float,
         };
         attributes.push(VertexAttribute {
             location,
             binding,
-            format: attr.format(residency.device().profile(), location)?,
+            format: attr.format(profile, location)?,
             offset: attr.offset(),
         });
         if used & (1 << binding) == 0 {
@@ -529,7 +562,12 @@ pub(super) fn update_vertex_input(
     params: &mut GraphicsParameters,
     runtime: &mut GraphicsRuntimeState,
 ) -> Result<(), VulkanError> {
-    vertex_input(r, residency, &mut params.state, runtime)?;
+    vertex_input(
+        r,
+        residency.device().profile(),
+        Arc::make_mut(&mut params.state),
+        runtime,
+    )?;
     params.vertex_input = crate::native::VertexInput::host(&params.state);
     params.vertex_input.validate(residency.device().profile())
 }

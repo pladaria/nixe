@@ -280,6 +280,7 @@ impl BufferCache {
         id: BufferId,
         offset: u64,
         bytes: u64,
+        copies: Option<&mut super::command_pages::CommandCopyRequests>,
     ) -> Result<(), VulkanError> {
         let address = self.buffers[id]
             .device_address
@@ -296,7 +297,7 @@ impl BufferCache {
         );
         self.note_uniform_gpu_write(address, bytes);
         self.memory_tracker.gpu_write(address, bytes);
-        self.note_command_write(id, address, bytes);
+        self.note_command_write(id, address, bytes, copies);
         self.outdate_downloads(address, bytes);
         self.gpu_modified_ranges.insert(address, bytes);
         self.queue_fence_download(address, bytes)?;

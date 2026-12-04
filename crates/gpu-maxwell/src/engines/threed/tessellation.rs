@@ -84,14 +84,9 @@ pub fn patch_state(
             .map(|i| bindings.pipeline(i))
             .any(|p| p.enabled().value() == Some(&true) && p.stage().value() == Some(&stage))
     };
-    let size = state
-        .vertex_input()
-        .primitive()
-        .patch_size()
-        .value()
-        .copied()
-        .ok_or(Error::IncompleteDraw("SET_PATCH"))?;
-    if size.control_points() == 0 {
+    let size = u8::try_from(state.register_words()[0x0dcc / 4])
+        .map_err(|_| Error::IncompleteDraw("SET_PATCH"))?;
+    if size == 0 {
         return Err(Error::InvalidPatchSize(size));
     }
     let register = bindings.tessellation_mode();
@@ -131,7 +126,7 @@ pub fn patch_state(
     };
     Ok(Some(TessellationState {
         mode,
-        input_control_points: size.control_points(),
+        input_control_points: size,
         control,
     }))
 }

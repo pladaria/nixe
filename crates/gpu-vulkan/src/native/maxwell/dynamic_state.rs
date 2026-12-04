@@ -16,6 +16,7 @@ pub(crate) struct DynamicState {
 pub(crate) struct CommandState {
     pub(crate) nvn: Option<(u64, crate::residency::execution::DynamicValues)>,
     pub(crate) parameters_id: Option<u64>,
+    pub(crate) ampere: Option<Box<crate::residency::execution::AmpereDynamicValues>>,
     rescaled: bool,
     initialized: bool,
     topology: Option<u32>,
@@ -29,6 +30,7 @@ impl CommandState {
     pub(crate) fn invalidate(&mut self) {
         self.nvn = None;
         self.parameters_id = None;
+        self.ampere = None;
         self.topology = None;
         self.stencil_reset = true;
     }
@@ -53,6 +55,7 @@ pub(in crate::native) fn record(
     let command = &mut device.submission.slots[index].graphics_state;
     command.nvn = None;
     command.parameters_id = None;
+    command.ampere = None;
     let first = !command.initialized;
     let topology_changed = first || command.topology != Some(draw.topology);
     let vertex_buffers = if device.profile.dynamic_state.vertex_input {

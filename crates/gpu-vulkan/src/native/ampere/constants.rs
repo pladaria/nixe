@@ -1,105 +1,16 @@
-//! Selected constant destinations retain translations and descriptor-pool exclusions.
+//! Selected constant destinations retain translations; outstanding descriptor reads are guarded in the ordered lane.
 //! Stores change canonical RAM immediately; adjacent cache invalidations are merged
 //! until the next consuming operation or synchronization boundary.
 //! https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/video_core/engines/maxwell_3d.cpp
 use super::*;
 
-#[derive(Default)]
-pub(super) struct Binding {
-    identity: Option<[u64; 5]>,
-    pools: Option<[u64; 7]>,
-    pool_spans: nixe_memory::RangeSet,
-    location: Option<(u64, u64)>,
-}
-impl Binding {
-    fn resolve(
-        &mut self,
-        r: &Registers,
-        device_memory: &nixe_memory::device_memory::DeviceMemory,
-        memory: &mut impl RenderMemory,
-    ) -> Result<Option<(u64, u64)>, VulkanError> {
-        if r.get(0x1234) > 1 {
-            self.identity = None;
-            return Ok(None);
-        }
-        let address = r.address(0x2384, 0x2388);
-        let size = u64::from(r.get(0x2380));
-        let pool_key = [
-            memory.image_space_id(),
-            memory.mapping_generation(),
-            device_memory.generation(),
-            r.address(0x1574, 0x1578),
-            (u64::from(r.get(0x157c)) + 1) * 32,
-            r.address(0x155c, 0x1560),
-            (u64::from(if textures::graphics_linked(r)? {
-                r.get(0x157c)
-            } else {
-                r.get(0x1564)
-            }) + 1)
-                * 32,
-        ];
-        if self.pools != Some(pool_key) {
-            self.pool_spans.clear();
-            for (base, size) in [(pool_key[3], pool_key[4]), (pool_key[5], pool_key[6])] {
-                if base == 0 {
-                    continue;
-                }
-                let Ok(ranges) = memory.image_mapped_ranges(base, size) else {
-                    self.identity = None;
-                    self.pools = None;
-                    return Ok(None);
-                };
-                for range in ranges {
-                    let device = range.device;
-                    let count = range.size;
-                    let mut offset = 0;
-                    while offset < count {
-                        let at = device + offset;
-                        let bytes = (count - offset).min(4096 - (at & 4095));
-                        if let Some(physical) = device_memory.physical_address(at) {
-                            self.pool_spans.insert(physical.get(), bytes);
-                        }
-                        offset += bytes;
-                    }
-                }
-            }
-            self.pools = Some(pool_key);
-            self.identity = None;
-        }
-        let identity = [address, size, pool_key[0], pool_key[1], pool_key[2]];
-        if self.identity != Some(identity) {
-            self.location = None;
-            if address != 0
-                && size != 0
-                && address.checked_add(size).is_some_and(|end| {
-                    [(pool_key[3], pool_key[4]), (pool_key[5], pool_key[6])]
-                        .into_iter()
-                        .all(|(base, bytes)| {
-                            base == 0 || end <= base || address >= base.saturating_add(bytes)
-                        })
-                })
-                && let Some((device, _)) = memory
-                    .read_span(address, size)
-                    .map_err(compilation)?
-                    .and_then(|span| span.at(address, size))
-                && let Some(physical) = device_memory.physical_address(device)
-                && !self.pool_spans.intersects(physical.get(), size)
-            {
-                self.location = Some((device, physical.get()));
-            }
-            // Lazy commitment can change both generations; resolve the exclusions
-            // again on the next use rather than retaining an old mapping identity.
-            self.identity = Some(identity);
-        }
-        Ok(self.location)
-    }
-}
+pub(super) use model::ConstantBinding as Binding;
 
 impl NativeGpuExecution {
     pub(super) fn write_ampere_constants(
         &mut self,
         source: model::Source,
-        r: &Registers,
+        target: model::ConstantTarget,
         offset: u32,
         bytes: &[u8],
         memory: &mut impl RenderMemory,
@@ -108,13 +19,15 @@ impl NativeGpuExecution {
             nixe_gpu::OwnerMemory::invalidate_gpu_cache(self).map_err(VulkanError::Memory)?;
         }
         let device_memory = self.residency.device_memory();
-        let binding = self
+        let location = self
             .state
             .ampere
             .constants
             .entry(source.channel)
-            .or_default();
-        if let Some((device, physical)) = binding.resolve(r, device_memory, memory)? {
+            .or_default()
+            .resolve(target, device_memory, memory)
+            .map_err(compilation)?;
+        if let Some((device, physical)) = location {
             let address = device
                 .checked_add(u64::from(offset))
                 .ok_or_else(|| compilation("constant address overflow"))?;
@@ -151,10 +64,9 @@ impl NativeGpuExecution {
                 .write_constant_regions(&self.state.ampere.constant_writes)?;
             let mut residency = self.residency.access();
             self.state.ampere.constant_writes.clear();
-            // Descriptor pools and fragmented destinations retain exact coherent
-            // writes. They cannot inherit the selected data-buffer contract.
-            let address = r
-                .address(0x2384, 0x2388)
+            // Fragmented destinations retain exact coherent writes.
+            let address = target
+                .address
                 .checked_add(u64::from(offset))
                 .ok_or_else(|| compilation("constant address overflow"))?;
             let capture = memory

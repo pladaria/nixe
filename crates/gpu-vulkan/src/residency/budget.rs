@@ -91,7 +91,12 @@ impl ResourceLru {
             self.tail = links.previous;
         }
     }
-    fn touch<T: CachedEntry>(&mut self, pool: &mut SlotVector<T>, id: SlotId, epoch: u64) {
+    pub(super) fn touch<T: CachedEntry>(
+        &mut self,
+        pool: &mut SlotVector<T>,
+        id: SlotId,
+        epoch: u64,
+    ) {
         let contents = pool[id].contents();
         if contents.lru.is_some() && contents.touched == epoch {
             return;

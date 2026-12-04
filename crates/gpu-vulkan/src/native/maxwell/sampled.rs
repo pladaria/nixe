@@ -1,8 +1,7 @@
-//! Persistent sampled slots and the last resolved draw for the current pipeline.
+//! Live Maxwell texture handles and descriptor selections.
 use super::handles::HandleBuffers;
 use super::*;
 use crate::VulkanError;
-pub(in crate::native) use crate::native::draw_reuse::{DrawMiss, DrawScope, TextureMiss};
 use crate::native::sampled::{ImageBindings, SampledKey};
 use crate::native::{
     NativeExecution,
@@ -19,15 +18,6 @@ impl SampledTextures {
             bindings: ImageBindings::new(resources),
             computed_handles: vec![0; resources.computed_handle_count],
         }
-    }
-    pub fn eligible(resources: &PipelineResources) -> bool {
-        resources.stages[..5].iter().all(|stage| {
-            stage.texels.is_empty()
-                && stage
-                    .images
-                    .iter()
-                    .all(|image| image.sampler && image.storage_format.is_none())
-        })
     }
     pub fn identity(
         execution: &NativeExecution<'_>,
@@ -114,8 +104,8 @@ impl SampledTextures {
         via_header: bool,
     ) -> Result<bool, VulkanError> {
         let before = Self::identity(execution, space, false);
-        let force = self.bindings.begin(before, Self::eligible(resources));
-        let mut reused = !force && Self::eligible(resources);
+        let force = self.bindings.begin(before);
+        let mut reused = !force;
         let mut index = 0;
         for (stage, group) in resources.stages[..5].iter().zip(groups) {
             if stage.images.is_empty() {
@@ -142,79 +132,5 @@ impl SampledTextures {
         debug_assert_eq!(index, self.bindings.images.len());
         let after = Self::identity(execution, space, false);
         Ok(self.bindings.finish(before, after, reused))
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(in crate::native) struct ResolvedDraw {
-    pipeline: u64,
-    scope: DrawScope,
-    topology: u32,
-    indexed: bool,
-}
-impl ResolvedDraw {
-    pub fn capture(
-        execution: &NativeExecution<'_>,
-        pipeline: &crate::native::pipeline_cache::GraphicsPipeline,
-        draw: &MaxwellThreeDDrawState,
-        space: &MaxwellGpuMemory,
-    ) -> Self {
-        Self {
-            pipeline: pipeline.identity,
-            scope: DrawScope::capture(
-                execution,
-                [
-                    space.id().get(),
-                    space.mapping_generation().get(),
-                    space.device_memory().device().generation(),
-                ],
-            ),
-            topology: draw.topology,
-            indexed: draw.indexed,
-        }
-    }
-    pub fn validate(
-        &self,
-        execution: &NativeExecution<'_>,
-        pipeline: &crate::native::pipeline_cache::GraphicsPipeline,
-        state: &MaxwellThreeDState,
-        draw: &MaxwellThreeDDrawState,
-        space: &MaxwellGpuMemory,
-    ) -> Result<(), DrawMiss> {
-        if self.topology != draw.topology || self.indexed != draw.indexed {
-            return Err(DrawMiss::Kind);
-        }
-        // Pipeline selection already compared all attribute type classes. The
-        // dynamic input consumer must still emit changed formats and offsets.
-        // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L530-L538
-        let light = GraphicsDirty::BUFFERS
-            | GraphicsDirty::VERTEX_BUFFER_ADDRESSES
-            | if pipeline.key.dynamic_vertex_input() {
-                GraphicsDirty::VERTEX_ATTRIBUTES
-            } else {
-                0
-            };
-        if self.pipeline != pipeline.identity
-            || state.graphics_dirty().is_dirty(GraphicsDirty::ALL & !light)
-        {
-            return Err(DrawMiss::State);
-        }
-        self.validate_runtime(execution, pipeline.pipeline.identity(), space)
-    }
-    pub fn validate_runtime(
-        &self,
-        execution: &NativeExecution<'_>,
-        pipeline: usize,
-        space: &MaxwellGpuMemory,
-    ) -> Result<(), DrawMiss> {
-        self.scope.validate(
-            execution,
-            pipeline,
-            [
-                space.id().get(),
-                space.mapping_generation().get(),
-                space.device_memory().device().generation(),
-            ],
-        )
     }
 }

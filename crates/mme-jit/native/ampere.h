@@ -35,6 +35,12 @@ struct AmpereInvocation {
   uint64_t queued[32];
   uint32_t queued_count, saved_output;
   uint64_t queued_total, batch_calls;
+  const uint32_t *pure_bank;
+  uint64_t deferred_state_reads;
+  uint32_t *native_shadow;
+  const uint32_t *native_owned;
+  uint32_t native_queue, native_skipped;
+  uint64_t native_words;
 };
 static_assert(sizeof(AmpereAlu) == 6);
 static_assert(sizeof(AmpereInstruction) == 22);
@@ -43,9 +49,11 @@ static_assert(offsetof(AmpereInvocation, start) == 216);
 static_assert(offsetof(AmpereInvocation, owned) == 232);
 static_assert(offsetof(AmpereInvocation, flush_batch) == 256);
 static_assert(offsetof(AmpereInvocation, queued) == 272);
-static_assert(sizeof(AmpereInvocation) == 552);
+static_assert(offsetof(AmpereInvocation, pure_bank) == 552);
+static_assert(offsetof(AmpereInvocation, native_shadow) == 568);
+static_assert(sizeof(AmpereInvocation) == 600);
 using AmpereProgram = uint32_t (*)(AmpereInvocation *);
 extern "C" bool nixe_ampere_mme_compile(void *, const AmpereInstruction *,
-                                        const uint8_t *, size_t, bool,
+                                        const uint8_t *, size_t, bool, bool,
                                         AmpereProgram *, size_t *,
                                         NixeMmeCompileError *) noexcept;

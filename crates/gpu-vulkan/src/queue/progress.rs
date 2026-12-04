@@ -5,7 +5,46 @@ use std::sync::{
     Arc, Condvar, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// One warning per wait, measured only after Vulkan has returned a native timeout.
+#[derive(Default)]
+pub(crate) struct TimelineStall {
+    sample: Option<(u64, Instant)>,
+    reported: bool,
+}
+impl TimelineStall {
+    fn elapsed(&mut self, completed: u64, now: Instant) -> Option<Duration> {
+        let sample = self.sample.get_or_insert((completed, now));
+        if completed != sample.0 {
+            *sample = (completed, now);
+        }
+        let elapsed = now.duration_since(sample.1);
+        if elapsed < Duration::from_secs(2) || self.reported {
+            return None;
+        }
+        self.reported = true;
+        Some(elapsed)
+    }
+
+    #[track_caller]
+    pub(crate) fn timed_out(&mut self, progress: &SubmissionProgress, target: u64, waiter: &str) {
+        if self.reported {
+            return;
+        }
+        let completed = progress.completed();
+        if completed < target
+            && let Some(elapsed) = self.elapsed(completed, Instant::now())
+        {
+            log::warn!(
+                "Vulkan timeline has not advanced for {elapsed:?}: completed={completed} target={target} submitted={} scheduled={} waiter={waiter} at {}",
+                progress.submitted(),
+                progress.scheduled(),
+                std::panic::Location::caller()
+            );
+        }
+    }
+}
 
 /// Shared ownership keeps pending completion queries valid through queue teardown.
 pub(crate) struct Timeline {
@@ -55,6 +94,7 @@ impl Timeline {
     pub fn wait(&self, progress: &SubmissionProgress, tick: u64) -> Result<(), VulkanError> {
         #[cfg(feature = "performance-counters")]
         let _trace = WaitTrace::new(tick);
+        let mut stall = TimelineStall::default();
         while !self.is_done(progress, tick)? {
             if progress.cancelled() {
                 return Err(VulkanError::QueueStopped);
@@ -72,7 +112,7 @@ impl Timeline {
                 .values(&values);
             match unsafe { self.owner.device.wait_semaphores(&info, 10_000_000) } {
                 Ok(()) => progress.observe_completed(tick),
-                Err(vk::Result::TIMEOUT) => {}
+                Err(vk::Result::TIMEOUT) => stall.timed_out(progress, tick, "GPU readback"),
                 Err(result) => {
                     progress.fail(
                         tick,
@@ -347,6 +387,21 @@ impl Drop for WaitTrace {
 mod tests {
     use super::*;
     use std::{thread, time::Duration};
+
+    #[test]
+    fn stall_warning_requires_sustained_inactivity_and_fires_once() {
+        let mut stall = TimelineStall::default();
+        let start = Instant::now();
+        let seconds = Duration::from_secs;
+        assert_eq!(stall.elapsed(110, start), None);
+        assert_eq!(stall.elapsed(110, start + seconds(1)), None);
+        assert_eq!(stall.elapsed(111, start + seconds(2)), None);
+        assert_eq!(stall.elapsed(111, start + seconds(3)), None);
+        assert_eq!(stall.elapsed(111, start + seconds(4)), Some(seconds(2)));
+        assert_eq!(stall.elapsed(111, start + seconds(5)), None);
+        assert_eq!(stall.elapsed(112, start + seconds(6)), None);
+        assert_eq!(stall.elapsed(112, start + seconds(9)), None);
+    }
 
     #[test]
     fn failure_wakes_all_submission_waiters_without_hiding_prior_success() {

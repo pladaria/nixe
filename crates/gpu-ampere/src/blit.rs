@@ -7,6 +7,7 @@ use nixe_gpu::{
 };
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct Blit {
     pub images: [ImageInfo; 2],
     pub destination: ScissorRect,

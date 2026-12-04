@@ -262,7 +262,12 @@ impl Cache {
         let used = self
             .pipelines
             .values()
-            .map(|pipelines| pipelines.iter().filter(|p| p.used.get()).count())
+            .map(|pipelines| {
+                pipelines
+                    .iter()
+                    .filter(|p| p.used.load(Ordering::Relaxed))
+                    .count()
+            })
             .sum::<usize>();
         if used == 0 {
             return;
@@ -270,7 +275,7 @@ impl Cache {
         let keys = self
             .pipelines
             .iter()
-            .filter(|(_, pipelines)| pipelines.iter().any(|p| p.used.get()))
+            .filter(|(_, pipelines)| pipelines.iter().any(|p| p.used.load(Ordering::Relaxed)))
             .map(|(key, _)| key.encode(profile));
         if let Err(e) = self.recent_pipelines.save(keys) {
             log::warn!("native graphics pipeline usage save: {e}");
@@ -312,7 +317,7 @@ impl Cache {
                     .pipelines
                     .entry(key.clone())
                     .or_default()
-                    .push(Rc::from(pipeline)),
+                    .push(Arc::from(pipeline)),
                 Ok(Loaded::Compute(..)) => unreachable!("deferred graphics recipe"),
                 Err(e) => log::warn!("deferred native graphics pipeline: {e}"),
             }
@@ -406,7 +411,7 @@ impl Cache {
                     self.pipelines
                         .entry(*key)
                         .or_default()
-                        .push(Rc::from(pipeline));
+                        .push(Arc::from(pipeline));
                     loaded += 1;
                 }
                 Ok(Loaded::Compute(hash, pipeline)) => {
@@ -414,7 +419,7 @@ impl Cache {
                         .pipelines
                         .entry((hash, scale[0], scale[1]))
                         .or_default()
-                        .push(Rc::from(pipeline));
+                        .push(Arc::from(pipeline));
                     loaded += 1;
                 }
                 Err(error) => log::warn!("cached native pipeline construction: {error}"),

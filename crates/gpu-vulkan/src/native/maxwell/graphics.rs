@@ -216,11 +216,11 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
     ) -> Result<(), VulkanError> {
         let resources = &self.resources.stages[STAGE];
         for uniform in &resources.uniforms {
-            execution.residency.graphics_uniform(
-                group.ok_or(VulkanError::InvalidResource(
+            execution.residency.update_uniform(
+                Some(group.ok_or(VulkanError::InvalidResource(
                     "active uniform stage has no constant-buffer group",
-                ))?,
-                uniform.slot as u8,
+                ))?),
+                uniform.slot,
             )?;
         }
         if STORAGE {
@@ -239,9 +239,8 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
         state: &MaxwellThreeDState,
         space: &MaxwellGpuMemory,
         groups: [Option<u8>; 5],
-        memo: &mut super::reuse::SampledTextures,
-        delta: bool,
-    ) -> Result<bool, crate::VulkanError> {
+        memo: &mut super::sampled::SampledTextures,
+    ) -> Result<(), crate::VulkanError> {
         // Observe deletions made by this resource pass. Earlier attachment
         // invalidations are already represented by its own mask and table epochs.
         execution
@@ -309,25 +308,13 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
         });
         let reused =
             memo.prepare_graphics(execution, space, state, &self.resources, groups, via_header)?;
-        if self.sampled_reuse {
-            execution.state.statistics.reuse.texture_attempts += 1;
-            if reused {
-                execution.state.statistics.reuse.texture_hits += 1;
-            } else if let Some(reason) = memo.bindings.miss {
-                execution.state.statistics.reuse.texture_misses[reason as usize] += 1;
-            }
-        } else {
-            execution.state.statistics.reuse.texture_misses
-                [super::reuse::TextureMiss::Unsupported as usize] += 1;
+        execution.state.statistics.reuse.texture_attempts += 1;
+        if reused {
+            execution.state.statistics.reuse.texture_hits += 1;
+        } else if let Some(reason) = memo.bindings.miss {
+            execution.state.statistics.reuse.texture_misses[reason as usize] += 1;
         }
-        let delta = if delta && !reused {
-            execution.state.statistics.reuse.draw_misses
-                [super::reuse::DrawMiss::Texture as usize] += 1;
-            false
-        } else {
-            delta
-        };
-        Ok(delta)
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     fn configure_impl<const STAGES: u8, const STORAGE: bool>(
@@ -340,41 +327,15 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
         arguments: Draw,
         dirty: u128,
     ) -> Result<(), VulkanError> {
-        use super::reuse::{DrawMiss, ResolvedDraw};
-        let eligible = self.sampled_reuse
-            && !matches!(arguments, Draw::Indirect { .. })
-            && !matches!(draw.topology, 7 | 8 | 14)
-            && draw.inline_indices().is_none();
-        let previous = execution.state.last_draw.take();
-        let candidate = if eligible {
-            execution.state.statistics.reuse.eligible_draws += 1;
-            previous
-                .ok_or(DrawMiss::Cold)
-                .and_then(|p| p.validate(execution, self, registers, draw, space))
-        } else {
-            Err(DrawMiss::Kind)
-        };
-        let mut delta = match candidate {
-            Ok(()) => true,
-            Err(reason) => {
-                execution.state.statistics.reuse.draw_misses[reason as usize] += 1;
-                false
-            }
-        };
         let mut memo = self.textures.borrow_mut();
         loop {
             let pipeline = &self.pipeline;
             let vertex_attributes = self.vertex_attributes;
             loop {
-                if !delta {
-                    execution.resolve_render_targets(registers, space)?;
-                }
-                delta = self.configure_resources::<STAGES, STORAGE>(
-                    execution, registers, space, groups, &mut memo, delta,
+                execution.resolve_render_targets(registers, space)?;
+                self.configure_resources::<STAGES, STORAGE>(
+                    execution, registers, space, groups, &mut memo,
                 )?;
-                if !delta {
-                    execution.resolve_render_targets(registers, space)?;
-                }
                 if !execution
                     .residency
                     .texture_cache
@@ -413,18 +374,13 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                 arguments,
                 draw.inline_indices(),
             )?;
-            let channel = execution
-                .state
-                .current_context
-                .expect("selected guest channel");
             let enabled = execution
                 .residency
                 .runtime
                 .buffer_bindings
                 .channel
                 .enabled_vertex_buffers;
-            execution.residency.bind_host_geometry_buffers(
-                Some(crate::queue::GeometryOwner::Channel(channel)),
+            let mut buffers = execution.residency.prepare_host_geometry_buffers(
                 enabled,
                 arguments,
                 native_index.as_ref(),
@@ -463,28 +419,12 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                     }
                 }
             }
-            // Any coherent input or buffer preparation can submit work or
-            // retire selections. Validate reuse after all those consumers.
-            if delta
-                && let Err(reason) =
-                    previous
-                        .unwrap()
-                        .validate_runtime(execution, self.pipeline.identity(), space)
-            {
-                execution.state.statistics.reuse.draw_misses[reason as usize] += 1;
-                delta = false;
-                execution.resolve_render_targets(registers, space)?;
-            }
             if execution
                 .residency
                 .texture_cache
                 .bindings
                 .has_deleted_images
             {
-                if delta {
-                    execution.state.statistics.reuse.draw_misses[DrawMiss::Content as usize] += 1;
-                }
-                delta = false;
                 continue;
             }
             let images = &memo.bindings.images;
@@ -495,36 +435,18 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                     update: None,
                 }
             } else {
-                execution.residency.begin_guest_descriptors(pipeline)?;
-                if STORAGE {
-                    graphics_stages!(STAGES, |STAGE| {
-                        execution
-                            .residency
-                            .import_guest_stage_storage::<STAGE>(&self.resources.stages[STAGE])?;
-                    });
-                }
-                execution.residency.begin_graphics_uniforms(
+                execution.residency.configure_graphics_buffers::<STORAGE>(
+                    pipeline,
+                    &self.resources,
+                    groups,
+                    STAGES,
                     space.id().get(),
                     space.mapping_generation().get(),
-                    groups,
-                );
-                let mut image_index = 0;
-                graphics_stages!(STAGES, |STAGE| {
-                    let resources = &self.resources.stages[STAGE];
-                    let end = image_index + resources.images.len();
-                    execution
-                        .residency
-                        .configure_guest_buffers::<STAGE, STORAGE>(
-                            pipeline,
-                            resources,
-                            groups[STAGE],
-                        )?;
-
-                    image_index = end;
-                });
-                debug_assert_eq!(image_index, images.len());
-                memo.bindings
-                    .write_native(&mut execution.residency, pipeline, delta)?;
+                    &mut buffers,
+                )?;
+                execution
+                    .residency
+                    .configure_guest_images(pipeline, images)?;
                 execution.residency.guest_descriptor_update()
             };
             execution.update_render_targets(registers, space, false)?;
@@ -534,10 +456,6 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                 .bindings
                 .has_deleted_images
             {
-                if delta {
-                    execution.state.statistics.reuse.draw_misses[DrawMiss::Content as usize] += 1;
-                }
-                delta = false;
                 continue;
             }
             let targets = execution.residency.current_framebuffer()?;
@@ -554,14 +472,8 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                 images,
                 descriptors,
                 constants,
+                &buffers,
             )?;
-            if delta {
-                execution.state.statistics.reuse.draw_hits += 1;
-            }
-            if eligible {
-                execution.state.last_draw =
-                    Some(ResolvedDraw::capture(execution, self, draw, space));
-            }
             return Ok(());
         }
     }
@@ -599,10 +511,11 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
         images: &[crate::residency::execution::ShaderImage],
         descriptors: crate::residency::execution::DescriptorQueue,
         constants: state::ShaderConstants,
+        buffers: &crate::residency::draw_bindings::DrawBuffers,
     ) -> Result<(), VulkanError> {
         let pipeline = &self.pipeline;
         let push = state::ShaderConstants::graphics(&self.resources, registers, constants)?;
-        execution.residency.record_draw_inner(
+        let buffer_work = execution.residency.record_draw_inner(
             pipeline,
             targets,
             images
@@ -628,6 +541,7 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                 })
             },
             |residency| {
+                buffers.play(&mut residency.runtime.device);
                 super::dynamic_state::record(
                     residency,
                     &mut execution.state.dynamic,
@@ -638,10 +552,11 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                 )
             },
         )?;
+        execution.residency.finish_guest_uniforms(buffer_work);
         if !draw.is_empty() {
             execution
                 .residency
-                .finish_guest_writes(pipeline, &self.resources)?;
+                .finish_guest_writes(pipeline, &self.resources, None)?;
         }
         execution.state.statistics.draws += 1;
         Ok(())

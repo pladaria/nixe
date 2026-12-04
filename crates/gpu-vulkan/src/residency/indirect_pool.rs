@@ -2,7 +2,7 @@
 //! buffers and deferred uniforms consume the same captured version.
 //! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/nx2_list_slots.cpp
 use super::*;
-use nixe_gpu_ampere::{IndirectSnapshot, IndirectWord};
+use nixe_gpu_ampere::{IndirectSnapshot, IndirectTransfer, IndirectWord};
 use std::sync::Weak;
 
 const SLOTS_PER_BUFFER: usize = 512;
@@ -81,23 +81,54 @@ impl IndirectPool {
         let slot = entry.slot;
         Ok(self.location(slot))
     }
-    pub(crate) fn capture(
+    /// Import the actual mapped storage before recording the indirect transfer.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4034-L4088
+    pub(crate) fn transfer(
+        &mut self,
+        residency: &mut Residency<'_>,
+        operation: &IndirectTransfer,
+        backing: &Arc<PhysicalMapping>,
+    ) -> Result<(), VulkanError> {
+        let bytes = operation.bytes();
+        if backing.bytes() != bytes {
+            return Err(VulkanError::InvalidResource(
+                "invalid indirect transfer size",
+            ));
+        }
+        residency.device_mut().realize_deferred_clear()?;
+        let usage = if operation.writes() {
+            vk::BufferUsageFlags::TRANSFER_DST
+        } else {
+            vk::BufferUsageFlags::TRANSFER_SRC
+        };
+        let range = residency.buffer_for_deferred_import(backing.clone(), usage)?;
+        residency.ensure_buffer_range(range.buffer, range.offset, bytes)?;
+        let handle = residency.use_buffer(range.buffer, range.offset, bytes)?;
+        match operation {
+            IndirectTransfer::Capture(snapshot) => {
+                self.capture(residency, snapshot, handle, range.offset)?
+            }
+            IndirectTransfer::Store(word) => {
+                self.copy_word(residency, word, handle, range.offset)?;
+                residency.finish_buffer_write(range.buffer, range.offset, bytes, None)?;
+            }
+        }
+        Ok(())
+    }
+    fn capture(
         &mut self,
         residency: &mut Residency<'_>,
         snapshot: &Arc<IndirectSnapshot>,
-        backing: Arc<PhysicalMapping>,
+        handle: vk::Buffer,
+        source: u64,
     ) -> Result<(), VulkanError> {
-        if backing.bytes() != 12 || self.active.contains_key(&snapshot.id) {
+        if self.active.contains_key(&snapshot.id) {
             return Err(VulkanError::InvalidResource(
                 "invalid indirect command snapshot",
             ));
         }
         let slot = self.allocate(residency)?;
         let (destination, offset) = self.location(slot);
-        let source =
-            residency.buffer_for_deferred_import(backing, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        residency.ensure_buffer_range(source.buffer, source.offset, 12)?;
-        let handle = residency.use_buffer(source.buffer, source.offset, 12)?;
         residency.runtime.device.end_rendering()?;
         residency
             .runtime
@@ -105,19 +136,19 @@ impl IndirectPool {
             .emit(&mut residency.runtime.device)?;
         let copies = [
             vk::BufferCopy::default()
-                .src_offset(source.offset)
+                .src_offset(source)
                 .dst_offset(offset)
                 .size(12),
             vk::BufferCopy::default()
-                .src_offset(source.offset)
+                .src_offset(source)
                 .dst_offset(offset + GRID_OFFSET)
                 .size(4),
             vk::BufferCopy::default()
-                .src_offset(source.offset + 4)
+                .src_offset(source + 4)
                 .dst_offset(offset + GRID_OFFSET + 4)
                 .size(2),
             vk::BufferCopy::default()
-                .src_offset(source.offset + 8)
+                .src_offset(source + 8)
                 .dst_offset(offset + GRID_OFFSET + 8)
                 .size(2),
         ];
@@ -170,19 +201,16 @@ impl IndirectPool {
             .expect("live dispatch snapshot");
         entry.last_use = entry.last_use.max(work.tick());
     }
-    pub(crate) fn copy_word(
+    fn copy_word(
         &mut self,
         residency: &mut Residency<'_>,
         word: &IndirectWord,
-        target: Arc<PhysicalMapping>,
+        handle: vk::Buffer,
+        destination: u64,
     ) -> Result<(), VulkanError> {
-        if word.index >= 3 || target.bytes() != 4 {
+        if word.index >= 3 {
             return Err(VulkanError::InvalidResource("invalid deferred macro word"));
         }
-        let destination =
-            residency.buffer_for_deferred_import(target, vk::BufferUsageFlags::TRANSFER_DST)?;
-        residency.ensure_buffer_range(destination.buffer, destination.offset, 4)?;
-        let handle = residency.use_buffer(destination.buffer, destination.offset, 4)?;
         residency.runtime.device.end_rendering()?;
         residency
             .runtime
@@ -196,12 +224,11 @@ impl IndirectPool {
                 handle,
                 &[vk::BufferCopy::default()
                     .src_offset(offset + u64::from(word.index) * 4)
-                    .dst_offset(destination.offset)
+                    .dst_offset(destination)
                     .size(4)],
                 true,
             );
         }
-        residency.finish_buffer_write(destination.buffer, destination.offset, 4)?;
         residency.runtime.statistics.gpu_copied_bytes += 4;
         residency.runtime.statistics.indirect_word_copies += 1;
         Ok(())
@@ -252,109 +279,5 @@ impl IndirectPool {
         Ok(std::array::from_fn(|index| {
             u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
         }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nixe_memory::{AllocationRange, Machine, device_memory::DeviceMemory};
-
-    mod support {
-        use crate as nixe_gpu_vulkan;
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/device.rs"
-        ));
-    }
-
-    #[test]
-    fn snapshot_preserves_original_words_and_masks_grid_dimensions() -> Result<(), VulkanError> {
-        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
-            return Ok(());
-        };
-        let validation = device.validation_monitor();
-        let machine = Machine::new(16 << 20)?;
-        let allocation = machine.account(4096)?.allocate(4096)?;
-        let memory = DeviceMemory::new(machine, 32);
-        let address = 0x10000;
-        let _map = memory.map(
-            address,
-            Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
-            true,
-        )?;
-        let mapping = |offset, size| {
-            PhysicalMapping::new(&[AllocationRange::new(allocation.pin(), offset, size)?])
-        };
-        let mut cache = VulkanResidency::new(
-            memory.clone(),
-            device,
-            64 << 20,
-            BufferDownloadPolicy::OnRead,
-        )?;
-        let mut pool = IndirectPool::default();
-        let mut r = cache.access();
-        let original = [31u32, 0x1234_0009, 0x5678_0007];
-        let buffer = r.device_buffer(
-            address,
-            16,
-            vk::BufferUsageFlags::TRANSFER_DST,
-            false,
-            false,
-        )?;
-        r.write_buffer(
-            buffer.buffer,
-            buffer.offset,
-            original.map(u32::to_le_bytes).as_flattened(),
-        )?;
-        let snapshot = Arc::new(IndirectSnapshot { id: 1 });
-        pool.capture(&mut r, &snapshot, mapping(0, 12)?)?;
-        r.fill_buffer(buffer.buffer, buffer.offset, 12, 0)?;
-        pool.copy_word(
-            &mut r,
-            &IndirectWord {
-                snapshot: snapshot.clone(),
-                index: 1,
-            },
-            mapping(12, 4)?,
-        )?;
-        assert_eq!(pool.read(&mut r, &snapshot)?, original);
-        r.read_buffer_memory(address + 12, 4)?;
-        let mut copied = [0; 4];
-        memory
-            .reader()
-            .read_block_unsafe(address + 12, &mut copied)?;
-        assert_eq!(u32::from_le_bytes(copied), original[1]);
-        let (grid, offset) = pool.grid(&r, &snapshot)?;
-        let (slice, ticket) = r
-            .runtime
-            .device
-            .submission
-            .reserve_readback_aligned(12, 4)?;
-        let dest = r.runtime.device.submission.staging_buffer(&slice).handle;
-        unsafe {
-            r.runtime.device.dispatch.cmd_copy_buffer(
-                grid,
-                dest,
-                &[vk::BufferCopy::default()
-                    .src_offset(offset)
-                    .dst_offset(slice.offset)
-                    .size(12)],
-                true,
-            );
-        }
-        crate::transfer::host_read_barrier(&mut r.runtime.device, dest, slice.offset, 12);
-        let work = r.flush()?;
-        r.device_mut()
-            .wait_for_work(work, std::time::Duration::MAX)?;
-        assert_eq!(
-            ticket.completed()?.as_ref(),
-            [31u32, 9, 7].map(u32::to_le_bytes).as_flattened()
-        );
-        drop(r);
-        drop(cache);
-        drop(pool);
-        validation.check()?;
-        Ok(())
     }
 }

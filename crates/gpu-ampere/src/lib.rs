@@ -1,8 +1,11 @@
 //! Ampere command processors. This crate owns the native method and MME ISAs;
 //! it neither interprets Horizon requests nor translates methods into Maxwell.
+use std::sync::Arc;
 pub mod blit;
 mod channel;
 pub mod compute;
+mod constant_target;
+pub use constant_target::{ConstantBinding, ConstantTarget};
 mod dma;
 mod engines;
 mod mme;
@@ -22,7 +25,7 @@ pub use writes::MemoryWrites;
 
 pub type Result<T> = std::result::Result<T, Box<str>>;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct IndirectSnapshot {
     pub id: u64,
 }
@@ -40,6 +43,22 @@ pub struct IndirectWord {
     pub index: u8,
 }
 
+#[derive(Clone, Debug)]
+pub enum IndirectTransfer {
+    Capture(Arc<IndirectSnapshot>),
+    Store(IndirectWord),
+}
+impl IndirectTransfer {
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Self::Capture(_) => 12,
+            Self::Store(_) => 4,
+        }
+    }
+    pub fn writes(&self) -> bool {
+        matches!(self, Self::Store(_))
+    }
+}
 /// The source is carried through macro expansion and the ordered-method ring.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Source {
@@ -66,24 +85,18 @@ impl Source {
 pub trait Rasterizer: nixe_gpu::GpuExecution {
     fn command_memory(&self) -> std::sync::Arc<dyn nixe_gpu::command_memory::CommandMemory>;
     fn supports_indirect_grid(&self) -> bool;
-    fn capture_indirect(
+    fn transfer_indirect(
         &mut self,
         source: Source,
-        snapshot: &std::sync::Arc<IndirectSnapshot>,
-        capture: &nixe_memory::CapturedMemory,
+        operation: &IndirectTransfer,
+        backing: &Arc<nixe_memory::PhysicalMapping>,
     ) -> Result<()>;
     fn read_indirect(&mut self, snapshot: &IndirectSnapshot) -> Result<[u32; 3]>;
-    fn write_indirect_word(
-        &mut self,
-        source: Source,
-        word: &IndirectWord,
-        capture: &nixe_memory::CapturedMemory,
-    ) -> Result<()>;
     fn service_host_requests(&mut self) -> Result<()>;
     fn write_constants(
         &mut self,
         source: Source,
-        registers: &Registers,
+        target: ConstantTarget,
         offset: u32,
         bytes: &[u8],
         memory: &mut impl RenderMemory,
@@ -177,6 +190,7 @@ pub unsafe trait RenderMemory: nixe_gpu::native::ImageAddressSpace {
     /// before reuse and resolve device coherence before dereferencing it.
     fn read_span(&mut self, address: u64, bytes: u64)
     -> Result<Option<nixe_gpu::native::ReadSpan>>;
+    fn identity(&self) -> [u64; 3];
     /// Same-layout virtual extent, including reserved native backing. Physical
     /// fragmentation is resolved separately when the resource is consumed.
     fn buffer_layout_size(&self, address: u64, limit: u64) -> Result<u64>;

@@ -16,7 +16,7 @@ mod handles;
 pub(in crate::native) mod identity;
 pub(crate) mod image;
 pub(in crate::native) mod registers;
-pub(super) mod reuse;
+pub(super) mod sampled;
 mod targets;
 pub(in crate::native) mod textures;
 pub(in crate::native) mod vertex_input;
@@ -98,17 +98,12 @@ impl MaxwellVulkanRasterizer {
             channels: Default::default(),
         }
     }
-    pub fn load_disk_resources(
-        &mut self,
-        directory: &std::path::Path,
-        stop: &Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        self.pipelines
-            .load_disk_resources(directory, &self.profile, stop, || {
-                if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
-                    renderer.service_warmup_ui();
-                }
-            });
+    pub fn load_disk_resources(&mut self, stop: &Arc<std::sync::atomic::AtomicBool>) {
+        self.pipelines.load_disk_resources(&self.profile, stop, || {
+            if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
+                renderer.service_warmup_ui();
+            }
+        });
     }
     fn conversion_image(
         &mut self,
@@ -346,7 +341,7 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
             .residency
             .runtime
             .buffer_bindings
-            .bind_graphics_uniform(group, slot, source);
+            .bind_uniform(Some(group), slot as usize, source);
         Ok(())
     }
     fn close_channel(&mut self, channel: model::MaxwellChannelId) {

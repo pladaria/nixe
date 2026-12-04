@@ -334,7 +334,11 @@ impl Residency<'_> {
     ) -> Result<(), VulkanError> {
         self.runtime.constructing.push(Resource::Image(id));
         let result = (|| {
-            if self.buffer_cache.has_pending_nvn_samples() {
+            if self
+                .caches
+                .nvn_sample_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 let maps = self.texture_cache.get(id).maps.clone();
                 for &(address, bytes) in &maps {
                     self.resolve_nvn_sample_access(address, bytes)?;

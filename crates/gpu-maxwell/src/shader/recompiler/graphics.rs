@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    MaxwellThreeDFixedFunctionRegister as R, MaxwellThreeDFixedFunctionValue as V,
-    MaxwellThreeDSamplerBindingMode, MaxwellThreeDState, MaxwellThreeDViewportScaleOffsetEnable,
-};
+use crate::{MaxwellThreeDSamplerBindingMode, MaxwellThreeDState};
 
 /// Shader selection facts, without capturing unused constant-buffer bindings.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -121,17 +118,10 @@ fn texture_pool(state: &MaxwellThreeDState) -> Option<TexturePool> {
         })
 }
 fn viewport_transform(state: &MaxwellThreeDState) -> Option<u32> {
-    match state
-        .fixed_function()
-        .register(R::ViewportScaleOffsetEnable)
-        .value()
-    {
-        Some(V::ViewportScaleOffsetEnable(value)) => Some(u32::from(
-            *value == MaxwellThreeDViewportScaleOffsetEnable::Enabled,
-        )),
-        _ => None,
-    }
+    let raw = state.register_words()[0x192c / 4];
+    (raw <= 1).then_some(raw)
 }
+
 fn constant_buffer(
     state: &MaxwellThreeDState,
     group: Option<u8>,

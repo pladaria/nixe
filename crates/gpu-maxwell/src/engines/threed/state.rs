@@ -1,4 +1,4 @@
-//! Typed, source-preserving `MAXWELL_B` register state.
+//! Canonical `MAXWELL_B` register state.
 //!
 //! Register writes remain separate from their later draw-time interpretation.
 //! The live and shadow banks share initialized class state. Typed views decode
@@ -8,18 +8,36 @@ use nixe_gpu::GpuMethodId;
 
 use crate::MaxwellMethodSource;
 
-use super::output::{
-    BLEND_SEPARATE_ALPHA_BASE, BLEND_SEPARATE_ALPHA_RESET, BLEND_TARGET_STRIDE,
-    VIEWPORT_CLIP_MAX_Z_RESET, VIEWPORT_CLIP_MIN_Z_RESET,
-};
+pub(super) const BLEND_SEPARATE_ALPHA_BASE: u32 = 0x1e00;
+pub(super) const BLEND_TARGET_STRIDE: u32 = 0x20;
+/// Initial channel context, not a draw-time fallback. NVIDIA's GM20B method
+/// initialization (shared with GM200) sets the common selector (0x133c) and
+/// all eight per-target B197 selectors (0x1e00 + i*0x20) to one.
+/// The installed table's SHA-256 is
+/// 6372e2f6f547d7bd086beb066ce46ac379795f95c38eeeedd9e13c7b32515b24.
+/// No firmware bytes are embedded here. Nouveau's public Maxwell context table
+/// independently documents the same eight writes:
+/// https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgm107.c#L360-L366
+/// GM20B table provenance and address/class decoding:
+/// https://gitlab.com/kernel-firmware/linux-firmware/-/blob/main/WHENCE
+/// https://github.com/torvalds/linux/blob/v6.18/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk20a.c#L110-L149
+/// Encoding:
+/// https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L3309-L3312
+pub(super) const BLEND_SEPARATE_ALPHA_RESET: u32 = 1;
+
+/// Initial channel depth-clip interval for each of the sixteen viewports.
+/// GM200's public method initialization writes 0x0c08 + i*0x10 = 0 and
+/// 0x0c0c + i*0x10 = 0x3f800000. The table hash and decoding references above
+/// apply to these entries too; no firmware contents are embedded here.
+/// https://github.com/yuzu-emu-mirror/yuzu-mainline/blob/310c1f50beb77fc5c6f9075029973161d4e51a4a/src/video_core/engines/maxwell_3d.cpp#L51-L57
+pub(super) const VIEWPORT_CLIP_MIN_Z_RESET: u32 = 0;
+pub(super) const VIEWPORT_CLIP_MAX_Z_RESET: u32 = 0x3f80_0000;
 
 use super::{
-    MAXWELL_COLOR_TARGET_COUNT, MAXWELL_PIPELINE_SHADER_COUNT, MaxwellThreeDColorReductionState,
-    MaxwellThreeDCoverageState, MaxwellThreeDFixedFunctionState, MaxwellThreeDInlineToMemoryState,
-    MaxwellThreeDInlineToMemoryStateWrite, MaxwellThreeDLineState, MaxwellThreeDRenderEnableState,
+    MAXWELL_COLOR_TARGET_COUNT, MAXWELL_PIPELINE_SHADER_COUNT, MaxwellThreeDInlineToMemoryState,
+    MaxwellThreeDInlineToMemoryStateWrite, MaxwellThreeDRenderEnableState,
     MaxwellThreeDRenderTargetState, MaxwellThreeDReportSemaphoreState,
-    MaxwellThreeDShaderBindingState, MaxwellThreeDShaderExecutionState,
-    MaxwellThreeDVertexInputState,
+    MaxwellThreeDShaderBindingState,
     render_targets::{
         MAXWELL_THREE_D_COLOR_COMPRESSION_BASE_METHOD, MAXWELL_THREE_D_COLOR_COMPRESSION_RESET,
         MAXWELL_THREE_D_COLOR_COMPRESSION_STRIDE, MAXWELL_THREE_D_COLOR_TARGET_BASE_METHOD,
@@ -28,8 +46,6 @@ use super::{
         MAXWELL_THREE_D_DEPTH_TARGET_LAYER_RESET,
     },
 };
-
-pub const MAXWELL_POLYGON_STIPPLE_PATTERN_WORD_COUNT: usize = 32;
 
 /// Byte-addressed polygon-mode registers read by the Switch graphics macros.
 pub(super) const MAXWELL_THREE_D_FRONT_POLYGON_MODE_METHOD: u32 = 0x0dac;
@@ -40,7 +56,7 @@ pub(super) const MAXWELL_THREE_D_PIPELINE_SHADER_STRIDE: u32 = 0x40;
 
 /// Initial GM20B/GM200 channel context selects filled polygons. NVIDIA's
 /// public method initialization writes 0x1b02 to both 0x0dac and 0x0db0.
-/// Table hash and class/address decoding are documented in output.rs beside
+/// Table hash and class/address decoding are documented above beside
 /// BLEND_SEPARATE_ALPHA_RESET. This is the initialized context presented to
 /// applications, rather than the register file before firmware initialization.
 /// https://gitlab.com/kernel-firmware/linux-firmware/-/blob/main/WHENCE
@@ -100,7 +116,7 @@ pub(super) const fn verified_raw_register_reset(method: GpuMethodId) -> Option<u
             Some(BLEND_SEPARATE_ALPHA_RESET)
         }
         // The common selector is initialized alongside the per-target ones.
-        // Firmware table provenance and hash are documented in output.rs.
+        // Firmware table provenance and hash are documented with BLEND_SEPARATE_ALPHA_RESET.
         0x133c => Some(BLEND_SEPARATE_ALPHA_RESET),
         // The same pinned GM20B table writes (0x04d7b197, 0) at byte 0x2780:
         // SET_SINGLE_ROP_CONTROL starts with independent target enables.
@@ -170,7 +186,8 @@ pub(super) const fn verified_raw_register_reset(method: GpuMethodId) -> Option<u
         0x1a00 => Some(0x1111),
         raw @ 0x1360..=0x137c if raw.is_multiple_of(4) => Some(0),
         raw if raw >= 0x1a04 && raw <= 0x1a1c && raw.is_multiple_of(4) => Some(0),
-        // Typed line-state defaults and sources live in line.rs.
+        // Default polygon clip edges and line stipple enable.
+        // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L1261-L1264
         0x0f8c | 0x166c => Some(0),
         MAXWELL_THREE_D_FRONT_POLYGON_MODE_METHOD | MAXWELL_THREE_D_BACK_POLYGON_MODE_METHOD => {
             Some(MAXWELL_THREE_D_POLYGON_MODE_RESET)
@@ -360,482 +377,11 @@ impl MaxwellThreeDRawRegisterFile {
     }
 }
 
-/// Exact IEEE-754 bits written to `SET_POINT_SIZE`.
-///
-/// Draw-time validation deliberately happens in the later semantic snapshot;
-/// preserving the register bits here does not claim that every bit pattern is
-/// a usable rasterizer point size.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(transparent)]
-pub struct MaxwellThreeDPointSize(u32);
-
-impl MaxwellThreeDPointSize {
-    #[must_use]
-    pub const fn from_bits(bits: u32) -> Self {
-        Self(bits)
-    }
-
-    #[must_use]
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-}
-
-/// Selects a shader-output slot as the source of rasterized point size.
-///
-/// NVIDIA publishes the enable bit and eight-bit slot in the pinned
-/// `MAXWELL_B` class header:
-/// <https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L3340-L3344>
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct MaxwellThreeDAttributePointSize {
-    enabled: bool,
-    slot: u8,
-}
-
-impl MaxwellThreeDAttributePointSize {
-    pub(super) const fn parse(raw: u32) -> Option<Self> {
-        if raw & !0x0ff1 == 0 {
-            Some(Self {
-                enabled: raw & 1 != 0,
-                slot: ((raw >> 4) & 0xff) as u8,
-            })
-        } else {
-            None
-        }
-    }
-
-    #[must_use]
-    pub const fn enabled(self) -> bool {
-        self.enabled
-    }
-
-    #[must_use]
-    pub const fn slot(self) -> u8 {
-        self.slot
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u32 {
-        self.enabled as u32 | ((self.slot as u32) << 4)
-    }
-}
-
-/// Source component selected for generated point-sprite R coordinates.
-///
-/// The encodings and fields below come from NVIDIA's pinned public
-/// `MAXWELL_B` class header.
-/// <https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L2957-L2994>
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u32)]
-pub enum MaxwellThreeDPointSpriteRMode {
-    Zero = 0,
-    FromR = 1,
-    FromS = 2,
-}
-
-impl MaxwellThreeDPointSpriteRMode {
-    const fn parse(raw: u32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Zero),
-            1 => Some(Self::FromR),
-            2 => Some(Self::FromS),
-            _ => None,
-        }
-    }
-}
-
-/// Vertical origin used when point-sprite texture coordinates are generated.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u32)]
-pub enum MaxwellThreeDPointSpriteOrigin {
-    Bottom = 0,
-    Top = 1,
-}
-
-/// Typed `SET_POINT_SPRITE_SELECT` texture-coordinate selection.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct MaxwellThreeDPointSpriteSelect {
-    r_mode: MaxwellThreeDPointSpriteRMode,
-    origin: MaxwellThreeDPointSpriteOrigin,
-    generated_texture_mask: u16,
-}
-
-impl MaxwellThreeDPointSpriteSelect {
-    pub(super) const fn parse(raw: u32) -> Option<Self> {
-        let Some(r_mode) = MaxwellThreeDPointSpriteRMode::parse(raw & 3) else {
-            return None;
-        };
-        Some(Self {
-            r_mode,
-            origin: if raw & 4 == 0 {
-                MaxwellThreeDPointSpriteOrigin::Bottom
-            } else {
-                MaxwellThreeDPointSpriteOrigin::Top
-            },
-            generated_texture_mask: ((raw >> 3) & 0x03ff) as u16,
-        })
-    }
-
-    #[must_use]
-    pub const fn r_mode(self) -> MaxwellThreeDPointSpriteRMode {
-        self.r_mode
-    }
-
-    #[must_use]
-    pub const fn origin(self) -> MaxwellThreeDPointSpriteOrigin {
-        self.origin
-    }
-
-    #[must_use]
-    pub const fn generated_texture_mask(self) -> u16 {
-        self.generated_texture_mask
-    }
-
-    #[must_use]
-    pub const fn generates_texture(self, texture: u8) -> bool {
-        texture < 10 && self.generated_texture_mask & (1 << texture) != 0
-    }
-
-    #[must_use]
-    pub const fn affects_point_coordinates(self) -> bool {
-        self.generated_texture_mask != 0
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u32 {
-        self.r_mode as u32
-            | ((self.origin as u32) << 2)
-            | ((self.generated_texture_mask as u32) << 3)
-    }
-}
-
-/// Pixel-center convention selected for rasterized point primitives.
-///
-/// <https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L3097-L3100>
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u32)]
-pub enum MaxwellThreeDPointCenterMode {
-    OpenGl = 0,
-    Direct3D = 1,
-}
-
-/// Current polygon edge flag programmed by `SET_EDGE_FLAG`.
-///
-/// NVIDIA defines this as a strict boolean in its pinned public `MAXWELL_B`
-/// class header. A disabled flag can suppress polygon boundary rasterization
-/// in non-fill polygon modes; an enabled flag is the neutral all-edges case.
-/// <https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L2927-L2930>
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u32)]
-pub enum MaxwellThreeDEdgeFlag {
-    Disabled = 0,
-    Enabled = 1,
-}
-
-impl MaxwellThreeDEdgeFlag {
-    pub(super) const fn parse(raw: u32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Disabled),
-            1 => Some(Self::Enabled),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u32 {
-        self as u32
-    }
-}
-
-impl MaxwellThreeDPointCenterMode {
-    pub(super) const fn parse(raw: u32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::OpenGl),
-            1 => Some(Self::Direct3D),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u32 {
-        self as u32
-    }
-}
-
-/// Opaque eight-bit value written to `SET_ALPHA_FRACTION`.
-///
-/// NVIDIA publishes the register field width but not its numerical
-/// interpretation, so the frontend retains the encoded byte without assuming
-/// a scale or transfer function.
-///
-/// <https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L578-L579>
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(transparent)]
-pub struct MaxwellThreeDAlphaFraction(u8);
-
-impl MaxwellThreeDAlphaFraction {
-    #[must_use]
-    pub const fn new(raw: u8) -> Self {
-        Self(raw)
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u8 {
-        self.0
-    }
-}
-
-/// Raster work-domain selection programmed by `SET_RASTER_BOUNDING_BOX`.
-///
-/// NVIDIA defines both mode encodings in its pinned public `MAXWELL_B` class
-/// header. This controls how the guest GPU bounds internal raster work; it
-/// does not clip primitives or change the API-visible viewport.
-/// <https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L337-L341>
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u32)]
-pub enum MaxwellThreeDRasterBoundingBoxMode {
-    BoundingBox = 0,
-    FullViewport = 1,
-}
-
-/// Typed `SET_RASTER_BOUNDING_BOX` mode and eight-bit padding field.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct MaxwellThreeDRasterBoundingBox {
-    mode: MaxwellThreeDRasterBoundingBoxMode,
-    pad: u8,
-}
-
-impl MaxwellThreeDRasterBoundingBox {
-    #[must_use]
-    pub const fn new(mode: MaxwellThreeDRasterBoundingBoxMode, pad: u8) -> Self {
-        Self { mode, pad }
-    }
-
-    pub(super) const fn parse(raw: u32) -> Self {
-        Self::new(
-            if raw & 1 == 0 {
-                MaxwellThreeDRasterBoundingBoxMode::BoundingBox
-            } else {
-                MaxwellThreeDRasterBoundingBoxMode::FullViewport
-            },
-            ((raw >> 4) & 0xff) as u8,
-        )
-    }
-
-    #[must_use]
-    pub const fn mode(self) -> MaxwellThreeDRasterBoundingBoxMode {
-        self.mode
-    }
-
-    #[must_use]
-    pub const fn pad(self) -> u8 {
-        self.pad
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u32 {
-        self.mode as u32 | ((self.pad as u32) << 4)
-    }
-}
-
-/// Selects the specialized triangle-based fill path.
-///
-/// NVIDIA publishes all three encodings in its pinned public `MAXWELL_B`
-/// class header. The frontend retains the selection without pretending that
-/// the neutral backend can reproduce either effective mode.
-/// <https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L1822-L1826>
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u32)]
-pub enum MaxwellThreeDFillViaTriangleMode {
-    Disabled = 0,
-    FillAll = 1,
-    FillBoundingBox = 2,
-}
-
-impl MaxwellThreeDFillViaTriangleMode {
-    pub(super) const fn parse(raw: u32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Disabled),
-            1 => Some(Self::FillAll),
-            2 => Some(Self::FillBoundingBox),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u32 {
-        self as u32
-    }
-}
-
-/// Enables conservative rasterization for covered primitives.
-///
-/// <https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L1837-L1840>
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u32)]
-pub enum MaxwellThreeDConservativeRasterEnable {
-    Disabled = 0,
-    Enabled = 1,
-}
-
-impl MaxwellThreeDConservativeRasterEnable {
-    pub(super) const fn parse(raw: u32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Disabled),
-            1 => Some(Self::Enabled),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u32 {
-        self as u32
-    }
-}
-
-/// Direct read-only interpretation of the authoritative raster registers.
-#[derive(Clone, Copy)]
-pub struct MaxwellThreeDRasterState<'a> {
-    registers: &'a MaxwellThreeDRawRegisterFile,
-}
-impl MaxwellThreeDRasterState<'_> {
-    pub fn point_size(&self) -> MaxwellThreeDRegister<MaxwellThreeDPointSize> {
-        self.registers
-            .read(0x1518, |raw| Some(MaxwellThreeDPointSize::from_bits(raw)))
-    }
-    pub fn attribute_point_size(&self) -> MaxwellThreeDRegister<MaxwellThreeDAttributePointSize> {
-        self.registers
-            .read(0x1910, MaxwellThreeDAttributePointSize::parse)
-    }
-    pub fn point_sprite_enable(&self) -> MaxwellThreeDRegister<bool> {
-        self.registers
-            .read(0x1520, |raw| (raw <= 1).then_some(raw != 0))
-    }
-    pub fn anti_aliased_point_enable(&self) -> MaxwellThreeDRegister<bool> {
-        self.registers
-            .read(0x1658, |raw| (raw <= 1).then_some(raw != 0))
-    }
-    pub fn point_sprite_select(&self) -> MaxwellThreeDRegister<MaxwellThreeDPointSpriteSelect> {
-        self.registers
-            .read(0x1604, MaxwellThreeDPointSpriteSelect::parse)
-    }
-    pub fn point_center_mode(&self) -> MaxwellThreeDRegister<MaxwellThreeDPointCenterMode> {
-        self.registers
-            .read(0x165c, MaxwellThreeDPointCenterMode::parse)
-    }
-    pub fn edge_flag(&self) -> MaxwellThreeDRegister<MaxwellThreeDEdgeFlag> {
-        self.registers.read(0x15e4, MaxwellThreeDEdgeFlag::parse)
-    }
-    pub fn alpha_fraction(&self) -> MaxwellThreeDRegister<MaxwellThreeDAlphaFraction> {
-        self.registers.read(0x074c, |raw| {
-            (raw <= 255).then_some(MaxwellThreeDAlphaFraction::new(raw as u8))
-        })
-    }
-    pub fn bounding_box(&self) -> MaxwellThreeDRegister<MaxwellThreeDRasterBoundingBox> {
-        self.registers.read(0x02ec, |raw| {
-            (raw & !0xff1 == 0).then_some(MaxwellThreeDRasterBoundingBox::parse(raw))
-        })
-    }
-    pub fn fill_via_triangle(&self) -> MaxwellThreeDRegister<MaxwellThreeDFillViaTriangleMode> {
-        self.registers
-            .read(0x113c, MaxwellThreeDFillViaTriangleMode::parse)
-    }
-    pub fn conservative_raster(
-        &self,
-    ) -> MaxwellThreeDRegister<MaxwellThreeDConservativeRasterEnable> {
-        self.registers
-            .read(0x1148, MaxwellThreeDConservativeRasterEnable::parse)
-    }
-    pub fn polygon_smooth_enable(&self) -> MaxwellThreeDRegister<bool> {
-        self.registers
-            .read(0x0db4, |raw| (raw <= 1).then_some(raw != 0))
-    }
-    pub fn polygon_stipple_enable(&self) -> MaxwellThreeDRegister<bool> {
-        self.registers
-            .read(0x168c, |raw| (raw <= 1).then_some(raw != 0))
-    }
-    pub fn polygon_stipple_word(&self, index: usize) -> MaxwellThreeDRegister<u32> {
-        assert!(index < MAXWELL_POLYGON_STIPPLE_PATTERN_WORD_COUNT);
-        self.registers.read(0x1700 + index as u32 * 4, Some)
-    }
-}
-
-/// Clip-space Z range selected before viewport transformation.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u32)]
-pub enum MaxwellThreeDViewportZClipRange {
-    NegativeWToPositiveW = 0,
-    ZeroToPositiveW = 1,
-}
-
-/// Pixel-center convention applied by viewport rasterization.
-///
-/// NVIDIA publishes both encodings in its pinned public `MAXWELL_B` class
-/// header. Half-integer centers match the neutral pipeline convention;
-/// integer centers require an explicit lowering path.
-/// <https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L3362-L3365>
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[repr(u32)]
-pub enum MaxwellThreeDViewportPixelCenter {
-    HalfIntegers = 0,
-    Integers = 1,
-}
-
-impl MaxwellThreeDViewportPixelCenter {
-    pub(super) const fn parse(raw: u32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::HalfIntegers),
-            1 => Some(Self::Integers),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u32 {
-        self as u32
-    }
-}
-
-impl MaxwellThreeDViewportZClipRange {
-    pub(super) const fn parse(raw: u32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::NegativeWToPositiveW),
-            1 => Some(Self::ZeroToPositiveW),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u32 {
-        self as u32
-    }
-}
-
-/// Raw viewport registers whose complete combinations are validated later.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MaxwellThreeDViewportState<'a> {
-    pub(super) registers: &'a MaxwellThreeDRawRegisterFile,
-}
-impl MaxwellThreeDViewportState<'_> {
-    #[must_use]
-    pub fn z_clip_range(&self) -> MaxwellThreeDRegister<MaxwellThreeDViewportZClipRange> {
-        self.registers
-            .read(0x0d7c, MaxwellThreeDViewportZClipRange::parse)
-    }
-    #[must_use]
-    pub fn pixel_center(&self) -> MaxwellThreeDRegister<MaxwellThreeDViewportPixelCenter> {
-        self.registers
-            .read(0x1924, MaxwellThreeDViewportPixelCenter::parse)
-    }
-}
-
-/// Authoritative class registers, renderer dirty domains and operational state.
-/// Consumers interpret only the fields required by the operation they execute.
+/// Canonical engine state consumed directly by native graphics preparation.
 #[derive(Clone, Debug)]
 pub struct MaxwellThreeDState {
     pub(super) registers: MaxwellThreeDRawRegisterFile,
     graphics_dirty: nixe_gpu::native::GraphicsDirty,
-    primitive_sequence: super::vertex::MaxwellThreeDPrimitiveSequence,
     shader_resources: super::bindings::MaxwellThreeDShaderResources,
     inline_transfer: Option<super::inline_to_memory::PendingTransfer>,
 }
@@ -846,7 +392,6 @@ impl Default for MaxwellThreeDState {
         Self {
             registers,
             graphics_dirty: Default::default(),
-            primitive_sequence: Default::default(),
             shader_resources: Default::default(),
             inline_transfer: Default::default(),
         }
@@ -886,13 +431,7 @@ impl MaxwellThreeDEngineState {
         source: MaxwellMethodSource,
         words: impl ExactSizeIterator<Item = u32>,
     ) -> Result<(), super::MaxwellEngineDispatchError> {
-        if self
-            .operation
-            .vertex_input()
-            .primitive()
-            .active_begin()
-            .is_none()
-        {
+        if !self.draw.primitive_open {
             return Err(super::invalid_encoding(
                 source,
                 "INLINE_INDEX",
@@ -936,14 +475,7 @@ impl MaxwellThreeDEngineState {
     }
 
     pub(super) fn publish_inline_indices(&mut self) -> u32 {
-        if self
-            .operation
-            .vertex_input()
-            .primitive()
-            .restart_enabled()
-            .value()
-            == Some(&true)
-        {
+        if self.operation.register_words()[0x1644 / 4] == 1 {
             let restart = self.operation.register_words()[0x1648 / 4];
             for word in self.draw.inline_indices.chunks_exact_mut(4) {
                 if u32::from_le_bytes(word.try_into().unwrap()) == restart {
@@ -1017,21 +549,6 @@ impl MaxwellThreeDState {
         }
     }
 
-    #[must_use]
-    pub fn fixed_function(&self) -> MaxwellThreeDFixedFunctionState<'_> {
-        MaxwellThreeDFixedFunctionState {
-            registers: &self.registers,
-        }
-    }
-
-    #[must_use]
-    pub fn vertex_input(&self) -> MaxwellThreeDVertexInputState<'_> {
-        MaxwellThreeDVertexInputState {
-            registers: &self.registers,
-            sequence: &self.primitive_sequence,
-        }
-    }
-
     pub fn shader_bindings(&self) -> MaxwellThreeDShaderBindingState<'_> {
         MaxwellThreeDShaderBindingState {
             registers: &self.registers,
@@ -1040,50 +557,8 @@ impl MaxwellThreeDState {
     }
 
     #[must_use]
-    pub fn raster(&self) -> MaxwellThreeDRasterState<'_> {
-        MaxwellThreeDRasterState {
-            registers: &self.registers,
-        }
-    }
-
-    #[must_use]
-    pub fn viewport(&self) -> MaxwellThreeDViewportState<'_> {
-        MaxwellThreeDViewportState {
-            registers: &self.registers,
-        }
-    }
-
-    #[must_use]
     pub fn render_enable(&self) -> MaxwellThreeDRenderEnableState<'_> {
         MaxwellThreeDRenderEnableState {
-            registers: &self.registers,
-        }
-    }
-
-    #[must_use]
-    pub fn shader_execution(&self) -> MaxwellThreeDShaderExecutionState<'_> {
-        MaxwellThreeDShaderExecutionState {
-            registers: &self.registers,
-        }
-    }
-
-    #[must_use]
-    pub fn color_reduction(&self) -> MaxwellThreeDColorReductionState<'_> {
-        MaxwellThreeDColorReductionState {
-            registers: &self.registers,
-        }
-    }
-
-    #[must_use]
-    pub fn coverage(&self) -> MaxwellThreeDCoverageState<'_> {
-        MaxwellThreeDCoverageState {
-            registers: &self.registers,
-        }
-    }
-
-    #[must_use]
-    pub fn line(&self) -> MaxwellThreeDLineState<'_> {
-        MaxwellThreeDLineState {
             registers: &self.registers,
         }
     }
@@ -1126,12 +601,6 @@ impl MaxwellThreeDState {
 }
 
 impl MaxwellThreeDEngineState {
-    pub(super) fn begin_primitive(&mut self, raw: u32, value: super::MaxwellThreeDBegin) {
-        self.operation.primitive_sequence.begin(raw, value);
-    }
-    pub(super) fn end_primitive(&mut self, raw: u32) {
-        self.operation.primitive_sequence.end(raw, raw != 0);
-    }
     pub(super) fn bind_constant_buffer(
         &mut self,
         group: u8,
@@ -1170,30 +639,20 @@ impl MaxwellThreeDEngineState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::MaxwellThreeDEngineState;
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MaxwellThreeDUnresolvedAddress {
+    upper: u8,
+    lower: u32,
+}
 
-    #[test]
-    fn viewport_depth_reset_is_shared_by_typed_live_state_and_mme_shadow_reads() {
-        let frontend = MaxwellThreeDEngineState::default();
-        for index in 0..16 {
-            let viewport = frontend.operation_state().fixed_function().viewport(index);
-            for (offset, register, expected) in [
-                (8, viewport.clip_min_z(), 0),
-                (12, viewport.clip_max_z(), 1.0_f32.to_bits()),
-            ] {
-                assert_eq!(register.raw(), Some(expected));
-                assert_eq!(register.value().map(|value| value.get()), Some(expected));
+impl MaxwellThreeDUnresolvedAddress {
+    #[must_use]
+    pub const fn new(upper: u8, lower: u32) -> Self {
+        Self { upper, lower }
+    }
 
-                assert_eq!(
-                    super::verified_raw_register_reset(nixe_gpu::GpuMethodId(
-                        0x0c00 + index as u32 * 16 + offset
-                    )),
-                    Some(expected)
-                );
-            }
-            assert!((0..3).all(|axis| viewport.scale(axis).raw() == Some(0)));
-        }
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        (self.upper as u64) << 32 | self.lower as u64
     }
 }

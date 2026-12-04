@@ -90,9 +90,10 @@ pub(crate) trait Host {
     /// state and other effects retain the invocation's stable backing pointers.
     fn emit(&mut self, method: u32, value: u32) -> Result<Emission>;
     fn dma(&mut self, method: u32, dram: &mut [u32], fifo: &mut Fifo<'_>) -> Result<()>;
-    /// Native emission arenas contain only statically admitted ordinary
-    /// methods. Replay all effects in source order before a register read,
-    /// DMA, effectful method or invocation completion.
+    /// The host's admission bitmap selects effects that can share the native
+    /// emission arena. Replay in source order before a register read, DMA,
+    /// a non-batchable effect or invocation completion. The frontend admits
+    /// direct primitive effects; backend macros retain ordinary writes only.
     #[cfg(target_arch = "x86_64")]
     fn emit_batch(&mut self, words: &[u64]) -> Result<()> {
         for &word in words {
@@ -100,10 +101,10 @@ pub(crate) trait Host {
             let method = word as u16 as u32;
             if self
                 .emit(method, (word >> 32) as u32)
-                .map_err(|error| format!("MME ordinary output pc={pc:#x}: {error}"))?
+                .map_err(|error| format!("MME batched output pc={pc:#x}: {error}"))?
                 != Emission::Complete
             {
-                return Err("ordinary MME batch contains a DMA effect".into());
+                return Err("MME emission batch contains a DMA effect".into());
             }
         }
         Ok(())
@@ -112,6 +113,24 @@ pub(crate) trait Host {
     fn ordinary_bank(&self) -> *const u32 {
         static NONE: [u32; 0xe00 / 32] = [0; 0xe00 / 32];
         NONE.as_ptr()
+    }
+    /// Ordinary register assignments have no implicit effect on another
+    /// method. Native STATE may inspect/forward that queued prefix without
+    /// invoking the Rust host. Effectful methods remain full barriers.
+    #[cfg(target_arch = "x86_64")]
+    fn pure_bank(&self) -> *const u32 {
+        static NONE: [u32; 0xe00 / 32] = [0; 0xe00 / 32];
+        NONE.as_ptr()
+    }
+    /// Optional frontend-only pure register admission. Native execution
+    /// may update the single-owner live/shadow banks until its next callback.
+    #[cfg(target_arch = "x86_64")]
+    fn native_admission(&mut self) -> (*mut u32, *const u32) {
+        (std::ptr::null_mut(), std::ptr::null())
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn emit_admitted(&mut self, _words: &[u64]) -> Result<()> {
+        Err("unexpected native register admission".into())
     }
     fn stopped(&self) -> bool;
     /// Stable shared cell storage for the entire invocation. Methods may update
@@ -156,6 +175,8 @@ impl Entry {
 pub(crate) struct Mme {
     context: Context,
     proofs: Vec<Option<Proof>>,
+    draw_macros_with_state: u64,
+    draw_macros: u64,
     entries: [Entry; 256],
     upload_word: usize,
     bind: usize,
@@ -210,6 +231,8 @@ impl Mme {
                 mme_jit,
             ),
             proofs: Vec::new(),
+            draw_macros: 0,
+            draw_macros_with_state: 0,
             entries: [Entry::Unbound; 256],
             upload_word: 0,
             bind: 0,
@@ -316,7 +339,9 @@ impl Mme {
                 installed: false,
             }
         });
-        let entry = if proof.effects.eligible {
+        let entry = if proof.effects.eligible
+            || (proof.effects.draw_program && proof.effects.parameter_only)
+        {
             Entry::Back(start)
         } else {
             Entry::Front(start)
@@ -373,7 +398,11 @@ impl Mme {
         {
             self.context.statistics.scheduled_calls += 1;
         }
-        let install = if proof.effects.eligible && !proof.installed {
+        self.draw_macros += u64::from(proof.effects.draw_program);
+        self.draw_macros_with_state +=
+            u64::from(proof.effects.draw_program && !proof.effects.parameter_only);
+        let install = if (proof.effects.eligible || proof.effects.draw_program) && !proof.installed
+        {
             proof.installed = true;
             Some(MacroProgram {
                 code: self.context.code.clone(),
@@ -386,6 +415,16 @@ impl Mme {
         (&proof.effects, install)
     }
 }
+impl Drop for Mme {
+    fn drop(&mut self) {
+        log::info!(
+            "Ampere preparation-owned draw macros: {} (with STATE={})",
+            self.draw_macros,
+            self.draw_macros_with_state
+        );
+    }
+}
+
 impl Context {
     pub(crate) fn execute_start(
         &mut self,

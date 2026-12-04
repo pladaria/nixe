@@ -113,12 +113,32 @@ impl Registers {
     pub(crate) fn mme_ordinary(&self) -> *const u32 {
         self.metadata.ordinary.as_ptr()
     }
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn mme_pure(&self) -> *const u32 {
+        self.metadata.pure.as_ptr()
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn mme_frontend_batch(&self) -> *const u32 {
+        self.metadata.frontend_batch.as_ptr()
+    }
     #[inline]
     pub(crate) fn method(&self, method: u32) -> Option<metadata::Method> {
         self.metadata.method(method)
     }
     pub fn get(&self, method: u32) -> u32 {
         self.words.get((method / 4) as usize)
+    }
+    /// The frontend's admitted native graphics words have neither packed
+    /// DMA aliases nor an asynchronous renderer delta bank.
+    #[inline]
+    pub(crate) fn set_frontend_word(&mut self, method: u32, value: u32) -> bool {
+        debug_assert!(self.class == Class::ThreeD);
+        let index = (method / 4) as usize;
+        if self.words.get(index) == value {
+            return false;
+        }
+        self.words.set(index, value);
+        true
     }
     pub(crate) fn set(&mut self, method: u32, value: u32) -> bool {
         // Packed and full-width DMA origins name the same coordinates.

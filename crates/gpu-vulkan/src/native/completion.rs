@@ -1,15 +1,20 @@
 //! Eden's asynchronous FenceManager: wait, publish caches, then run CPU actions.
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/fence_manager.h
 use super::*;
-use crate::queue::progress::{NativeFailure, SubmissionProgress};
+use crate::queue::progress::{NativeFailure, SubmissionProgress, TimelineStall};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FenceFlushes {
+    None,
+    All,
+}
 struct Fence {
     work: Option<WorkTicket>,
-    flushes: bool,
+    flushes: FenceFlushes,
     operations: Vec<nixe_gpu::FenceAction>,
 }
 #[derive(Default)]
@@ -123,6 +128,7 @@ impl FenceManager {
                     };
                     let result = (|| {
                         if let Some(work) = fence.work {
+                            let mut stall = TimelineStall::default();
                             loop {
                                 if queue.stopping.load(Ordering::Acquire) {
                                     return Err(failure("GPU fencing thread stopped"));
@@ -177,7 +183,9 @@ impl FenceManager {
                                         pending.observe_completed(work.tick());
                                         break;
                                     }
-                                    Err(vk::Result::TIMEOUT) => {}
+                                    Err(vk::Result::TIMEOUT) => {
+                                        stall.timed_out(&pending, work.tick(), "GPU fence");
+                                    }
                                     Err(result) => {
                                         pending.fail(
                                             work.tick(),
@@ -201,7 +209,7 @@ impl FenceManager {
                                 .map_err(failure)?;
                             buffers.publish_nvn_timestamps(&pending).map_err(failure)?;
                         }
-                        if fence.flushes {
+                        if fence.flushes != FenceFlushes::None {
                             caches.pop_async_flushes().map_err(failure)?;
                         }
                         Ok(())
@@ -269,7 +277,7 @@ impl FenceManager {
     pub fn queue(
         &mut self,
         work: Option<WorkTicket>,
-        flushes: bool,
+        flushes: FenceFlushes,
         action: Option<nixe_gpu::FenceAction>,
     ) -> Result<(), VulkanError> {
         let mut state = self.shared.queue.lock().unwrap();
@@ -283,7 +291,7 @@ impl FenceManager {
             self.uncommitted_operations.push(action);
         }
         if let Some(ticket) = work
-            && (flushes || !self.uncommitted_operations.is_empty())
+            && (flushes != FenceFlushes::None || !self.uncommitted_operations.is_empty())
         {
             self.last_ordered_tick = self.last_ordered_tick.max(ticket.tick());
         }

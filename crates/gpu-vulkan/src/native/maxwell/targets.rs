@@ -2,7 +2,6 @@
 //! native slots. There are no frontend resolved-resource roles or view lists.
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L462-L536
 use super::*;
-use crate::residency::Resource;
 use ash::vk;
 impl crate::native::NativeExecution<'_> {
     pub(super) fn clear_current(
@@ -155,91 +154,42 @@ impl crate::native::NativeExecution<'_> {
         state: &MaxwellThreeDState,
         space: &MaxwellGpuMemory,
     ) -> Result<(), crate::VulkanError> {
-        if self.residency.texture_cache.bindings.channel.address_space != Some(space.id().get()) {
-            let bank = &mut self.residency.texture_cache.bindings.channel;
-            bank.address_space = Some(space.id().get());
-            bank.invalidated_targets = 0x1ff;
-        }
+        let force = state
+            .graphics_dirty()
+            .take(GraphicsDirty::RENDER_TARGET_CONTROL)
+            != 0;
+        let dirty = (state.graphics_dirty().take(GraphicsDirty::TARGETS)
+            >> GraphicsDirty::COLOR_SHIFT) as u16
+            | if force { 0x1ff } else { 0 };
         let retained = self.residency.runtime.constructing.len();
-        let result: Result<(), crate::VulkanError> = (|| {
-            loop {
-                let bank = &mut self.residency.texture_cache.bindings.channel;
-                // Resolve attachment selections when render-target control is
-                // consumed, keeping register writes independent of texture state.
-                // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L375-L419
-                let force = state
-                    .graphics_dirty()
-                    .take(GraphicsDirty::RENDER_TARGET_CONTROL)
-                    != 0;
-                let dirty = (state.graphics_dirty().take(GraphicsDirty::TARGETS)
-                    >> GraphicsDirty::COLOR_SHIFT)
-                    | u128::from(std::mem::take(&mut bank.invalidated_targets))
-                    | if force { 0x1ff } else { 0 };
-                if dirty == 0 {
-                    break;
-                }
-                let mut slots = dirty;
-                while slots != 0 {
-                    let slot = slots.trailing_zeros() as usize;
-                    slots &= slots - 1;
-                    let role = if slot == 8 {
-                        MaxwellThreeDResourceRole::DepthStencilTarget
-                    } else {
-                        MaxwellThreeDResourceRole::ColorTarget(slot as u8)
-                    };
-                    let r = state.register_words();
-                    let active = if slot == 8 {
-                        r[0x1538 / 4] != 0 && (r[0x0fe0 / 4] != 0 || r[0x0fe4 / 4] != 0)
-                    } else {
-                        slot < (r[0x121c / 4] & 15) as usize
-                            && r[0x0810 / 4 + slot * 0x10] != 0
-                            && (r[0x0800 / 4 + slot * 0x10] != 0
-                                || r[0x0804 / 4 + slot * 0x10] != 0)
-                    };
-                    let info = if active {
-                        render_target_info(state, role)
-                            .map_err(|e| crate::VulkanError::Compilation(e.to_string().into()))?
-                    } else {
-                        None
-                    };
-                    let image = info
-                        .map(|info| self.render_target_view(info, role, space))
-                        .transpose()?;
-                    self.residency.bind_render_target(slot, image);
-                }
-                for id in self
-                    .residency
-                    .texture_cache
-                    .bindings
-                    .channel
-                    .render_targets
-                    .views
-                    .iter()
-                    .copied()
-                    .flatten()
-                {
-                    self.residency.runtime.constructing.push(Resource::Image(
-                        self.residency.texture_cache.views[id].image,
-                    ));
-                }
-                self.residency.rescale_render_targets()?;
-            }
-            Ok(())
-        })();
+        let result = self.resolve_target_slots(space.id().get(), dirty, |execution, slot| {
+            let role = if slot == 8 {
+                MaxwellThreeDResourceRole::DepthStencilTarget
+            } else {
+                MaxwellThreeDResourceRole::ColorTarget(slot as u8)
+            };
+            let r = state.register_words();
+            let active = if slot == 8 {
+                r[0x1538 / 4] != 0 && (r[0x0fe0 / 4] != 0 || r[0x0fe4 / 4] != 0)
+            } else {
+                slot < (r[0x121c / 4] & 15) as usize
+                    && r[0x0810 / 4 + slot * 0x10] != 0
+                    && (r[0x0800 / 4 + slot * 0x10] != 0 || r[0x0804 / 4 + slot * 0x10] != 0)
+            };
+            let info = if active {
+                render_target_info(state, role)
+                    .map_err(|e| crate::VulkanError::Compilation(e.to_string().into()))?
+            } else {
+                None
+            };
+            info.map(|info| execution.render_target_view(info, role, space))
+                .transpose()
+        });
         self.residency.runtime.constructing.truncate(retained);
         result?;
         if state.graphics_dirty().take(GraphicsDirty::FRAMEBUFFER) != 0 {
             let r = state.register_words();
-            let [width, height] = registers::surface_extent(r);
-            let size = [width, height];
-            let draw_buffers = std::array::from_fn(|i| ((r[0x121c / 4] >> (4 + 3 * i)) & 7) as u8);
-            let bank = &mut self.residency.texture_cache.bindings.channel;
-            if bank.render_targets.size != size || bank.render_targets.draw_buffers != draw_buffers
-            {
-                bank.render_targets.size = size;
-                bank.render_targets.draw_buffers = draw_buffers;
-                bank.render_targets_changed();
-            }
+            self.configure_target_slots(registers::surface_extent(r), r[0x121c / 4]);
         }
         Ok(())
     }
@@ -257,21 +207,7 @@ impl crate::native::NativeExecution<'_> {
         let result: Result<(), crate::VulkanError> = (|| {
             loop {
                 self.resolve_render_targets(state, space)?;
-                let bank = &self.residency.texture_cache.bindings.channel;
-                let views = bank.render_targets.views;
-                let mut size = bank.render_targets.size;
-                let images = views.map(|view| {
-                    view.map(|view| {
-                        let entry = &self.residency.texture_cache.views[view];
-                        size[0] = size[0].min(entry.description.size.width);
-                        size[1] = size[1].min(entry.description.size.height);
-                        entry.image
-                    })
-                });
-                self.residency
-                    .runtime
-                    .constructing
-                    .extend(images.into_iter().flatten().map(Resource::Image));
+                let (images, size) = self.retain_bound_targets();
                 let clear = if is_clear {
                     Some(
                         *state
@@ -304,35 +240,17 @@ impl crate::native::NativeExecution<'_> {
                 } else {
                     vk::Rect2D::default()
                 };
-                for (slot, image) in images.into_iter().enumerate() {
-                    let Some(image) = image else {
-                        continue;
-                    };
-                    let aspects = clear.map_or(vk::ImageAspectFlags::empty(), |clear| {
-                        if slot < 8 {
-                            if slot == clear.color_target() as usize && clear.color_mask() == 15 {
-                                vk::ImageAspectFlags::COLOR
-                            } else {
-                                vk::ImageAspectFlags::empty()
-                            }
-                        } else {
-                            let mut aspects = vk::ImageAspectFlags::empty();
-                            if clear.depth() {
-                                aspects |= vk::ImageAspectFlags::DEPTH;
-                            }
-                            if clear.stencil() {
-                                aspects |= vk::ImageAspectFlags::STENCIL;
-                            }
-                            aspects
-                        }
-                    });
-                    let plane = self.residency.texture_cache.get(image).planes[0];
-                    let invalidate = !aspects.is_empty()
-                        && self
-                            .residency
-                            .is_full_image_clear(image, plane, rect, aspects);
-                    self.residency.prepare_image(image, true, invalidate)?;
-                }
+                let mut depth_stencil = vk::ImageAspectFlags::empty();
+                let color = clear.and_then(|clear| {
+                    if clear.depth() {
+                        depth_stencil |= vk::ImageAspectFlags::DEPTH;
+                    }
+                    if clear.stencil() {
+                        depth_stencil |= vk::ImageAspectFlags::STENCIL;
+                    }
+                    (clear.color_mask() == 15).then_some(clear.color_target() as usize)
+                });
+                self.prepare_target_writes(images, rect, color, depth_stencil)?;
                 if self
                     .residency
                     .texture_cache

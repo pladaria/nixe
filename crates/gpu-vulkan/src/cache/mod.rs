@@ -15,6 +15,7 @@ pub(crate) use shader::GuestStageMetadata;
 pub use shader::{CompiledStage, ShaderArtifact};
 mod layout;
 pub use layout::{LayoutBinding, LayoutKey, PipelineLayout};
+mod directory;
 mod driver;
 mod objects;
 pub use objects::NativeObject;

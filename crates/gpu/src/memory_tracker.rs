@@ -217,6 +217,21 @@ impl MemoryTracker {
             },
         );
     }
+    /// Inspect the actual dirty pages without consuming protection ownership.
+    /// The buffer command arena first reserves storage for these page spans.
+    pub fn pending_uploads(&self, address: u64, size: u64) -> Vec<(u64, u64)> {
+        let mut ranges = Vec::new();
+        word_masks(address, size, |word, mask| {
+            visit_bits(self.cpu_word(word) & mask, |page, count| {
+                push_range(
+                    &mut ranges,
+                    (word as u64 * 64 + u64::from(page)) << PAGE_BITS,
+                    u64::from(count) << PAGE_BITS,
+                );
+            });
+        });
+        ranges
+    }
     pub fn take_uploads(&mut self, address: u64, size: u64) -> Vec<(u64, u64)> {
         let mut ranges = Vec::new();
         let mut tracked_ranges = Vec::new();
@@ -358,6 +373,7 @@ mod tests {
                         push_range(&mut uploads, index as u64 * PAGE, PAGE);
                     }
                 }
+                assert_eq!(tracker.pending_uploads(start, size), uploads);
                 assert_eq!(tracker.take_uploads(start, size), uploads);
                 dirty[pages].fill(false);
             }

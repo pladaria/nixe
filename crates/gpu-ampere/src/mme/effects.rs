@@ -35,9 +35,23 @@ pub(crate) struct Effects {
     pub writes: Vec<u32>,
     pub eligible: bool,
     pub data_ram: bool,
+    pub parameter_only: bool,
+    pub draw_program: bool,
     write_set: Box<[u32; 0xe00 / 32]>,
 }
 impl Effects {
+    pub fn memory_writes(&self) -> crate::MemoryWrites {
+        // Back-only code has proven method destinations. Neither binding nor
+        // ordinary state effects can write an arbitrary guest address.
+        if self.draw_program {
+            crate::MemoryWrites::Draw
+        } else {
+            // DMA reads, conditional rendering and cache maintenance may
+            // materialize existing cached writes, not issue direct RAM writes.
+            crate::MemoryWrites::Cache
+        }
+    }
+
     pub fn contains(&self, method: u32) -> bool {
         method & 3 == 0
             && method < 0x3800
@@ -122,6 +136,7 @@ pub(super) fn analyze(code: &Code, start: u32) -> Effects {
     );
     let mut known = true;
     let mut data_ram = false;
+    let mut register_read = false;
     let mut writes = std::collections::BTreeSet::new();
     while let Some(index) = graph.work.pop() {
         graph.queued[index] = false;
@@ -217,7 +232,10 @@ pub(super) fn analyze(code: &Code, start: u32) -> Effects {
                             .then(|| (x & !(mask << dest)) | (((y >> (imm & 31)) & mask) << dest))
                     }),
                     17..=21 => both.map(|(x, y)| if cmp(x, y) { u32::MAX } else { 0 }),
-                    22 => None,
+                    22 => {
+                        register_read = true;
+                        None
+                    }
                     23 => {
                         if imm < 2 {
                             known = false;
@@ -361,6 +379,18 @@ pub(super) fn analyze(code: &Code, start: u32) -> Effects {
     }
     let eligible =
         known && !data_ram && writes.contains(&0x560) && writes.iter().all(|&m| back_writable(m));
+    let parameter_only = !data_ram && !register_read;
+    // Draw programs own only ordinary graphics state and the primitive
+    // machine. Frontend memory-writer address registers, DMA, constant
+    // offsets and shadow-control changes never leave frontend ownership.
+    let draw_program = known
+        && !data_ram
+        && writes.iter().any(|&m| matches!(m, 0xd78 | 0x17e0))
+        && writes.iter().all(|&m| {
+            matches!(m, 0x1618 | 0x1614 | 0xd78 | 0x17e0)
+                || (back_writable(m)
+                    && registers::describe(Class::ThreeD, m).is_some_and(|(_, ordinary)| ordinary))
+        });
     let mut write_set = Box::new([0; 0xe00 / 32]);
     for &method in &writes {
         if method < 0x3800 {
@@ -371,6 +401,8 @@ pub(super) fn analyze(code: &Code, start: u32) -> Effects {
         writes: writes.into_iter().collect(),
         eligible,
         data_ram,
+        parameter_only,
+        draw_program,
         write_set,
     }
 }

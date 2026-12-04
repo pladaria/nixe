@@ -16,6 +16,26 @@ pub(crate) struct Query {
     gpu_rewritten: AtomicBool,
 }
 impl Query {
+    fn new(
+        machine: Machine,
+        address: u64,
+        target: Vec<nixe_memory::AllocationRange>,
+        bytes: Arc<[u8]>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            address,
+            machine,
+            target,
+            bytes,
+            invalidated: AtomicBool::new(false),
+            rewritten: AtomicBool::new(false),
+            gpu_rewritten: AtomicBool::new(false),
+        })
+    }
+    fn sync_value(&self) -> Option<&[u8]> {
+        (!self.invalidated.load(Ordering::Relaxed) && !self.rewritten.load(Ordering::Relaxed))
+            .then(|| self.value())
+    }
     pub(super) fn outdate(&self, address: u64, bytes: u64) {
         if self.address < address + bytes && address < self.address + self.bytes.len() as u64 {
             self.gpu_rewritten.store(true, Ordering::Relaxed);
@@ -84,6 +104,12 @@ impl QueryCache {
             pending_sync: Vec::new(),
             canonical_readback_bytes: 0,
         }
+    }
+    fn activate(&mut self, query: Arc<Query>) {
+        if let Some(previous) = self.cached.insert(query.address, query.clone()) {
+            previous.rewritten.store(true, Ordering::Relaxed);
+        }
+        self.pending_sync.push(query);
     }
     pub(super) fn invalidate_region(&mut self, address: u64, bytes: u64) {
         let end = address.saturating_add(bytes);
@@ -174,61 +200,44 @@ impl QueryCache {
         Ok(())
     }
 }
-impl Residency<'_> {
-    pub(crate) fn report_query(
-        &mut self,
-        target: Vec<nixe_memory::AllocationRange>,
-        bytes: Arc<[u8]>,
-    ) -> Result<nixe_gpu::FenceAction, VulkanError> {
-        self.caches.sync_guest_memory();
-        if !matches!(bytes.len(), 4 | 8 | 16) {
+impl cache_owners::CacheOwners {
+    pub(crate) fn query_address(
+        &self,
+        target: &[nixe_memory::AllocationRange],
+        bytes: usize,
+    ) -> Result<Option<u64>, VulkanError> {
+        if !matches!(bytes, 4 | 8 | 16) {
             return Err(VulkanError::InvalidResource(
                 "report requires four, eight or sixteen bytes",
             ));
         }
-        let mapping = PhysicalMapping::new(&target)?;
-        if mapping.bytes() != bytes.len() as u64 {
+        let mapping = PhysicalMapping::new(target)?;
+        if mapping.bytes() != bytes as u64 {
             return Err(VulkanError::InvalidResource(
                 "query payload differs from retained destination",
             ));
         }
-        let address = self
-            .runtime
+        Ok(self
             .device_memory
-            .find_address(&mapping, 0..mapping.bytes())?
-            .ok_or(VulkanError::InvalidResource(
-                "query destination has no device address",
-            ))?;
-        self.resolve_nvn_sample_access(address, bytes.len() as u64)?;
-        self.runtime
-            .device_memory
-            .mark_gpu_written(address, bytes.len() as u64);
-        self.caches.command_pages.draw_write(
-            &self.runtime.device_memory,
-            address,
-            bytes.len() as u64,
-            false,
-        );
-        let query = Arc::new(Query {
-            address,
-            machine: self.runtime.memory.clone(),
-            target,
-            bytes,
-            invalidated: AtomicBool::new(false),
-            rewritten: AtomicBool::new(false),
-            gpu_rewritten: AtomicBool::new(false),
-        });
-        let report_noted = self.buffer_cache.note_report_pending(address, &query);
-        let caches = Arc::clone(self.caches);
-        caches.query_pages.mark(address, query.bytes.len() as u64);
-        {
-            let mut cache = caches.query_cache.lock().unwrap();
-            if let Some(previous) = cache.cached.insert(address, Arc::clone(&query)) {
-                previous.rewritten.store(true, Ordering::Relaxed);
-            }
-            cache.pending_sync.push(Arc::clone(&query));
-        }
-        Ok(Box::new(move |result| {
+            .find_address(&mapping, 0..mapping.bytes())?)
+    }
+
+    fn mark_query(&self, query: &Query) {
+        let address = query.address;
+        let bytes = query.bytes.len() as u64;
+        self.device_memory.mark_gpu_written(address, bytes);
+        self.command_pages
+            .draw_write(&self.device_memory, address, bytes, false);
+        self.query_pages.mark(address, bytes);
+    }
+
+    fn report_action(
+        self: &Arc<Self>,
+        query: Arc<Query>,
+        report_noted: bool,
+    ) -> nixe_gpu::FenceAction {
+        let caches = self.clone();
+        Box::new(move |result| {
             // A report must land after overlapping reactive copies. The wait
             // uses only the shared timeline, with no cache lock held.
             // https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/query_cache/query_cache.h#L684-L694
@@ -262,16 +271,36 @@ impl Residency<'_> {
                     .retain(|pending| !Arc::ptr_eq(pending, &query));
             }
             result
-        }))
+        })
+    }
+}
+impl Residency<'_> {
+    pub(crate) fn report_query(
+        &mut self,
+        target: Vec<nixe_memory::AllocationRange>,
+        bytes: Arc<[u8]>,
+    ) -> Result<nixe_gpu::FenceAction, VulkanError> {
+        let address = self.caches.query_address(&target, bytes.len())?.ok_or(
+            VulkanError::InvalidResource("query destination has no device address"),
+        )?;
+        self.caches.sync_guest_memory();
+        self.resolve_nvn_sample_access(address, bytes.len() as u64)?;
+        let query = Query::new(self.runtime.memory.clone(), address, target, bytes);
+        self.caches.mark_query(&query);
+        let report_noted = self.buffer_cache.note_report_pending(address, &query);
+        self.caches
+            .query_cache
+            .lock()
+            .unwrap()
+            .activate(query.clone());
+        Ok(self.caches.report_action(query, report_noted))
     }
     pub(super) fn sync_query_values(&mut self) -> Result<(), VulkanError> {
         let pending = std::mem::take(&mut self.caches.query_cache.lock().unwrap().pending_sync);
         for query in pending {
-            if query.invalidated.load(Ordering::Relaxed) || query.rewritten.load(Ordering::Relaxed)
-            {
+            let Some(value) = query.sync_value() else {
                 continue;
-            }
-            let value = query.value();
+            };
             let range = self.device_buffer(
                 query.address,
                 value.len() as u64,

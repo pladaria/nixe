@@ -439,6 +439,10 @@ impl<T> Receiver<T> {
             self.release(false);
         }
     }
+    /// End position of the record most recently consumed by the decode owner.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
     pub fn try_recv(&mut self) -> Option<Read<'_, T>> {
         if !self.ready() {
             return None;

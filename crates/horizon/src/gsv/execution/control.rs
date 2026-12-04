@@ -25,7 +25,7 @@ pub(super) struct Endpoint {
     inbox: Mutex<Inbox>,
     presenter: Option<nixe_video::FrameMailbox>,
     frame_sequence: std::sync::atomic::AtomicU64,
-    pub requested: AtomicBool,
+    requested: std::sync::atomic::AtomicU8,
     submit: AtomicBool,
     thread: std::sync::OnceLock<thread::Thread>,
     nvn_budget: Arc<AtomicUsize>,
@@ -42,11 +42,22 @@ impl Endpoint {
             ..Self::default()
         }
     }
-    pub fn wake(&self) {
-        self.requested.store(true, Ordering::Release);
+    const HOST: u8 = 1;
+
+    fn request(&self, reason: u8) {
+        self.requested.fetch_or(reason, Ordering::Release);
         if let Some(thread) = self.thread.get() {
             thread.unpark();
         }
+    }
+    pub fn wake(&self) {
+        self.request(Self::HOST);
+    }
+    pub fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire) != 0
+    }
+    pub fn take_request(&self) -> bool {
+        self.requested.swap(0, Ordering::AcqRel) != 0
     }
     fn send(&self, request: Request) {
         let mut inbox = self.inbox.lock().unwrap();
@@ -118,8 +129,12 @@ impl Endpoint {
         }
         self.wake();
     }
-    pub fn bind<E: ampere::Rasterizer>(self: &Arc<Self>, renderer: &mut E) -> Result<()> {
-        let _ = self.thread.set(thread::current());
+    pub fn bind<E: ampere::Rasterizer>(
+        self: &Arc<Self>,
+        renderer: &mut E,
+        producer: thread::Thread,
+    ) -> Result<()> {
+        let _ = self.thread.set(producer);
         let wake = self.clone();
         let submit = self.clone();
         renderer
@@ -136,7 +151,6 @@ impl Endpoint {
         &self,
         renderer: &mut E,
     ) -> Result<()> {
-        self.requested.store(false, Ordering::Release);
         loop {
             let Some(request) = self.inbox.lock().unwrap().requests.pop_front() else {
                 break;

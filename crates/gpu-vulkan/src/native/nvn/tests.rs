@@ -572,6 +572,83 @@ fn counter_comparison_snapshots_device_writes_in_queue_order()
 }
 
 #[test]
+fn fragment_barrier_defers_attachment_publication_until_pass_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(device) = support::device_for_test(ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+        true,
+    )?;
+    let mut gpu = NativeGpuExecution::new(
+        memory.clone(),
+        device,
+        CacheConfiguration::default(),
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let target = Texture {
+        address,
+        width: 8,
+        height: 4,
+        depth: 1,
+        stride: 32,
+        flags: 0x10,
+        format: 0x25,
+        levels: 1,
+        target: 1,
+        samples: 1,
+        swizzle: [2, 3, 4, 5],
+        ..Default::default()
+    };
+    {
+        let mut native = gpu.execution();
+        native.issue_nvn(
+            1,
+            Operation::Clear {
+                target,
+                color: [1., 0., 0., 1.],
+                scissor: [0, 0, 8, 4],
+                mask: 15,
+            },
+            &mut selections::Queue::default(),
+        )?;
+        native.residency.order_fragments(false)?;
+        let submission = &native.residency.device().submission;
+        let pass = submission.slots[submission.recording.unwrap()]
+            .active_render_pass
+            .as_ref()
+            .expect("attachment-only pass remains open");
+        assert!(pass.deferred_fragment_barrier);
+        native.residency.order_device()?;
+        let submission = &native.residency.device().submission;
+        assert!(
+            submission.slots[submission.recording.unwrap()]
+                .active_render_pass
+                .is_none()
+        );
+        native.residency.flush_read_span(address, 128)?;
+    }
+    let mut pixels = [0; 128];
+    memory.reader().read_block_unsafe(address, &mut pixels)?;
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .all(|pixel| pixel == [255, 0, 0, 255])
+    );
+    drop(gpu);
+    validation.check()?;
+    Ok(())
+}
+
+#[test]
 fn early_nvn_prefix_keeps_pending_publication_on_its_original_batch()
 -> Result<(), Box<dyn std::error::Error>> {
     use nixe_gpu::GpuPresentation;
@@ -647,7 +724,7 @@ fn early_nvn_prefix_keeps_pending_publication_on_its_original_batch()
     let (send, done) = std::sync::mpsc::channel();
     gpu.state.fences.queue(
         Some(pending),
-        false,
+        FenceFlushes::None,
         Some(Box::new(move |result| {
             let _ = send.send(result.is_ok());
             result

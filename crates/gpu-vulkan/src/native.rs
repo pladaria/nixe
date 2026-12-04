@@ -6,33 +6,8 @@ use ash::vk;
 use nixe_gpu::{BackendRuntimeError, FrontendSubmissionId, GpuExecution, ResidentImage, native::*};
 use rustc_hash::FxHashMap as HashMap;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
-// Instantiate stage-specific buffer paths without runtime stage dispatch.
-macro_rules! graphics_stages {
-    ($mask:ident, |$stage:ident| $body:block) => {
-        if $mask & 1 != 0 {
-            const $stage: usize = 0;
-            $body
-        }
-        if $mask & 2 != 0 {
-            const $stage: usize = 1;
-            $body
-        }
-        if $mask & 4 != 0 {
-            const $stage: usize = 2;
-            $body
-        }
-        if $mask & 8 != 0 {
-            const $stage: usize = 3;
-            $body
-        }
-        if $mask & 16 != 0 {
-            const $stage: usize = 4;
-            $body
-        }
-    };
-}
 mod completion;
-mod draw_reuse;
+use completion::FenceFlushes;
 mod nvn;
 mod pipeline_cache;
 pub(crate) mod pipeline_resources;
@@ -60,8 +35,12 @@ pub struct NativeExecutionStatistics {
     pub dispatches: u64,
     pub dynamic_state_refreshes: u64,
     pub ampere_direct_constant_writes: u64,
+    pub ampere_raster_preparations: u64,
+    pub ampere_shader_only_refreshes: u64,
+    pub ampere_recent_program_lookups: u64,
+    pub ampere_recent_program_hits: u64,
     pub ampere_coherent_constant_writes: u64,
-    pub reuse: draw_reuse::ReuseStatistics,
+    pub reuse: sampled::ReuseStatistics,
 }
 pub struct NativeGpuExecution {
     // The fencing thread joins before the native timeline is destroyed.
@@ -98,7 +77,6 @@ struct NativeState {
     video_pipelines: HashMap<vk::Format, NativePipeline>,
     video_inputs: Option<crate::residency::Nv12Inputs>,
     draw_counter: u32,
-    last_draw: Option<maxwell::reuse::ResolvedDraw>,
     pub statistics: NativeExecutionStatistics,
 }
 fn runtime(error: VulkanError) -> BackendRuntimeError {
@@ -190,7 +168,6 @@ impl NativeGpuExecution {
                 video_pipelines: HashMap::default(),
                 video_inputs: None,
                 draw_counter: 0,
-                last_draw: None,
                 statistics: Default::default(),
             },
             compiler: pipelines,
@@ -234,8 +211,8 @@ impl NativeGpuExecution {
             return Ok(None);
         }
         self.residency.access().change_resolution(resolution)?;
+        self.state.ampere.change_resolution();
         self.state.nvn.change_resolution();
-        self.state.last_draw = None;
         log::info!(
             "render resolution scale changed to {}x",
             resolution.up_factor
@@ -435,13 +412,14 @@ impl NativeGpuExecution {
         let mut residency = self.residency.access();
         residency.commit_texture_downloads()?;
         residency.commit_buffer_downloads()?;
+        let flushes = FenceFlushes::All;
         let work = residency.visibility_work();
         if work.is_some_and(|work| work.tick() > residency.device().scheduled_tick())
             && !residency.device_mut().submission.defer_flush()
         {
             residency.flush()?;
         }
-        self.state.fences.queue(work, true, action)?;
+        self.state.fences.queue(work, flushes, action)?;
         drop(residency);
         // SignalFence queues its committed prefix before InvalidateGPUCache.
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self).map_err(VulkanError::Memory)?;
@@ -530,7 +508,6 @@ impl NativeExecution<'_> {
     #[cfg_attr(feature = "execution-trace", track_caller)]
     fn flush(&mut self) -> Result<WorkTicket, BackendRuntimeError> {
         self.state.draw_counter = 0;
-        self.state.last_draw = None;
         self.residency.flush().map_err(runtime)
     }
 
@@ -552,7 +529,7 @@ impl NativeExecution<'_> {
         let work = self.flush()?;
         self.state
             .fences
-            .queue(Some(work), false, action)
+            .queue(Some(work), FenceFlushes::None, action)
             .map_err(runtime)
     }
     fn flush_region(&mut self, address: u64, bytes: u64) -> Result<(), BackendRuntimeError> {
@@ -635,7 +612,6 @@ impl NativeExecution<'_> {
             .invalidate_device_mappings()
             .map_err(runtime)?;
         self.state.draw_counter = 0;
-        self.state.last_draw = None;
         #[cfg(feature = "performance-counters")]
         {
             let queue = &self.residency.device().submission;
@@ -717,32 +693,19 @@ impl NativeExecution<'_> {
                 .draw_sample_frame += 1;
         }
         let reuse = self.state.statistics.reuse;
-        nixe_gpu::trace::event(
-            "frame_reuse",
-            reuse.eligible_draws,
-            reuse.draw_hits,
-            reuse.pipeline_hits,
-        );
+        nixe_gpu::trace::event("frame_pipeline_reuse", reuse.pipeline_hits, 0, 0);
         nixe_gpu::trace::event(
             "frame_texture_reuse",
             reuse.texture_attempts,
             reuse.texture_hits,
             reuse.texture_attempts - reuse.texture_hits,
         );
-        for (index, reasons) in reuse.draw_misses.chunks_exact(3).enumerate() {
-            nixe_gpu::trace::event(
-                ["frame_draw_miss0", "frame_draw_miss1", "frame_draw_miss2"][index],
-                reasons[0],
-                reasons[1],
-                reasons[2],
-            );
-        }
-        for (index, reasons) in reuse.texture_misses.chunks_exact(3).enumerate() {
+        for (index, reasons) in reuse.texture_misses.chunks(3).enumerate() {
             nixe_gpu::trace::event(
                 ["frame_texture_miss0", "frame_texture_miss1"][index],
                 reasons[0],
                 reasons[1],
-                reasons[2],
+                reasons.get(2).copied().unwrap_or(0),
             );
         }
         nixe_gpu::trace::event(
@@ -1103,7 +1066,15 @@ impl nixe_gpu::GpuPresentation for NativeGpuExecution {
         if action.is_some() {
             n.state
                 .fences
-                .queue(Some(work), flush_for_cpu, action)
+                .queue(
+                    Some(work),
+                    if flush_for_cpu {
+                        FenceFlushes::All
+                    } else {
+                        FenceFlushes::None
+                    },
+                    action,
+                )
                 .map_err(runtime)?;
         }
         drop(n);
@@ -1123,7 +1094,7 @@ impl nixe_gpu::GpuPresentation for NativeGpuExecution {
         let work = queue.ticket(queue.scheduled);
         self.state
             .fences
-            .queue(Some(work), false, Some(action))
+            .queue(Some(work), FenceFlushes::None, Some(action))
             .map_err(runtime)
     }
     type Conversion = NativeNv12Conversion;

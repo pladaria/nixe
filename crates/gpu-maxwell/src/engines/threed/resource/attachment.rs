@@ -171,14 +171,7 @@ pub fn render_target_info(
         }
         _ => return Err(MaxwellThreeDResourceError::IncompleteState { role }),
     };
-    let sample_mode = state
-        .fixed_function()
-        .register(MaxwellThreeDFixedFunctionRegister::SampleMode)
-        .value()
-        .and_then(|value| match value {
-            MaxwellThreeDFixedFunctionValue::SampleMode(mode) => Some(*mode),
-            _ => None,
-        });
+    let sample_mode = MaxwellThreeDSampleMode::parse(state.register_words()[0x15d0 / 4]);
     let row_pitch_bytes = match (role, layout) {
         (
             MaxwellThreeDResourceRole::ColorTarget(index),
