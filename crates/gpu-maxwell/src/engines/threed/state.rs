@@ -34,10 +34,8 @@ pub(super) const VIEWPORT_CLIP_MIN_Z_RESET: u32 = 0;
 pub(super) const VIEWPORT_CLIP_MAX_Z_RESET: u32 = 0x3f80_0000;
 
 use super::{
-    MAXWELL_COLOR_TARGET_COUNT, MAXWELL_PIPELINE_SHADER_COUNT, MaxwellThreeDInlineToMemoryState,
-    MaxwellThreeDInlineToMemoryStateWrite, MaxwellThreeDRenderEnableState,
-    MaxwellThreeDRenderTargetState, MaxwellThreeDReportSemaphoreState,
-    MaxwellThreeDShaderBindingState,
+    MAXWELL_COLOR_TARGET_COUNT, MAXWELL_PIPELINE_SHADER_COUNT, MaxwellThreeDRenderEnableState,
+    MaxwellThreeDRenderTargetState, MaxwellThreeDShaderBindingState,
     render_targets::{
         MAXWELL_THREE_D_COLOR_COMPRESSION_BASE_METHOD, MAXWELL_THREE_D_COLOR_COMPRESSION_RESET,
         MAXWELL_THREE_D_COLOR_COMPRESSION_STRIDE, MAXWELL_THREE_D_COLOR_TARGET_BASE_METHOD,
@@ -383,7 +381,7 @@ pub struct MaxwellThreeDState {
     pub(super) registers: MaxwellThreeDRawRegisterFile,
     graphics_dirty: nixe_gpu::native::GraphicsDirty,
     shader_resources: super::bindings::MaxwellThreeDShaderResources,
-    inline_transfer: Option<super::inline_to_memory::PendingTransfer>,
+    pub(super) inline_transfer: Option<super::super::inline_to_memory::PendingTransfer>,
 }
 
 impl Default for MaxwellThreeDState {
@@ -411,7 +409,7 @@ pub enum GeneratedPrimitive {
 pub struct MaxwellThreeDEngineState {
     pub(super) draw: super::draw::MaxwellThreeDDrawState,
     pub(crate) pending_notification: Option<(u64, MaxwellMethodSource)>,
-    operation: MaxwellThreeDState,
+    pub(super) operation: MaxwellThreeDState,
 }
 
 impl MaxwellThreeDEngineState {
@@ -563,21 +561,6 @@ impl MaxwellThreeDState {
         }
     }
 
-    #[must_use]
-    pub fn report_semaphore(&self) -> MaxwellThreeDReportSemaphoreState<'_> {
-        MaxwellThreeDReportSemaphoreState {
-            registers: &self.registers,
-        }
-    }
-
-    #[must_use]
-    pub fn inline_to_memory(&self) -> MaxwellThreeDInlineToMemoryState<'_> {
-        MaxwellThreeDInlineToMemoryState {
-            registers: &self.registers,
-            pending: &self.inline_transfer,
-        }
-    }
-
     /// Patches consume the tessellator's output primitive, not their input topology.
     pub fn generated_primitive(&self, topology: u32) -> Option<GeneratedPrimitive> {
         use GeneratedPrimitive as Output;
@@ -609,33 +592,6 @@ impl MaxwellThreeDEngineState {
     ) {
         self.operation.shader_resources.groups[group as usize].constant_buffers[slot as usize] =
             binding;
-    }
-    pub(super) fn apply_inline(&mut self, write: MaxwellThreeDInlineToMemoryStateWrite) {
-        match write {
-            MaxwellThreeDInlineToMemoryStateWrite::Launch {
-                address,
-                byte_length,
-                ..
-            } => {
-                self.operation.inline_transfer =
-                    (byte_length != 0).then_some(super::inline_to_memory::PendingTransfer {
-                        address,
-                        byte_length,
-                        next_offset: 0,
-                    });
-            }
-            MaxwellThreeDInlineToMemoryStateWrite::Data { next_offset, .. } => {
-                let pending = self
-                    .operation
-                    .inline_transfer
-                    .as_mut()
-                    .expect("validated inline transfer");
-                pending.next_offset = next_offset;
-                if next_offset >= pending.byte_length {
-                    self.operation.inline_transfer = None;
-                }
-            }
-        }
     }
 }
 

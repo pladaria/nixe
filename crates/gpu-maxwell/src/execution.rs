@@ -3,12 +3,9 @@ mod lowerer;
 mod methods;
 mod unavailable;
 use crate::{
-    MaxwellComputeSynchronizationPlan, MaxwellGpuAccessError, MaxwellGpuMemory,
-    MaxwellHostSynchronizationKind, MaxwellLoweringError, MaxwellMemoryCopyError,
-    MaxwellMemoryCopyOperation, MaxwellMethodSource, MaxwellResolvedRange,
+    MaxwellGpuAccessError, MaxwellGpuMemory, MaxwellHostSynchronizationKind, MaxwellLoweringError,
+    MaxwellMemoryCopyError, MaxwellMemoryCopyOperation, MaxwellMethodSource, MaxwellResolvedRange,
     MaxwellThreeDResourceError, MaxwellThreeDSynchronizationError,
-    MaxwellThreeDSynchronizationPlan, lower_maxwell_compute_synchronization,
-    lower_maxwell_three_d_synchronization,
 };
 pub use lowerer::MaxwellFrontend;
 use nixe_gpu::native::NativeNv12Conversion;
@@ -247,15 +244,6 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'a, L, H> {
             .write_inline_words(address, words, byte_count, self.host)
             .map_err(|error| MaxwellSubmissionExecutionError::InlineAddress { source, error })
     }
-    fn push_inline_write(
-        &mut self,
-        base: u64,
-        offset: u32,
-        value: u32,
-        source: MaxwellMethodSource,
-    ) -> Result<(), MaxwellSubmissionExecutionError> {
-        self.write(base, offset, &value.to_le_bytes(), source)
-    }
     fn write(
         &mut self,
         base: u64,
@@ -451,35 +439,6 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'a, L, H> {
 fn canonical(error: MaxwellCanonicalExecutionError) -> MaxwellSubmissionExecutionError {
     MaxwellSubmissionExecutionError::Canonical(Box::new(error))
 }
-fn three_d_synchronization_operation(
-    plan: MaxwellThreeDSynchronizationPlan,
-) -> Option<CacheMaintenanceOperation> {
-    let maintenance = match plan {
-        MaxwellThreeDSynchronizationPlan::InvalidateShaderCaches { maintenance, .. }
-        | MaxwellThreeDSynchronizationPlan::InvalidateShaderCachesNoWfi { maintenance, .. }
-        | MaxwellThreeDSynchronizationPlan::InvalidateTextureCacheNoWfi { maintenance, .. }
-        | MaxwellThreeDSynchronizationPlan::InvalidateTextureCache { maintenance, .. }
-        | MaxwellThreeDSynchronizationPlan::TiledCacheFlush { maintenance, .. } => maintenance,
-        MaxwellThreeDSynchronizationPlan::PixelShaderBarrier { .. }
-        | MaxwellThreeDSynchronizationPlan::TiledCacheBarrier
-        | MaxwellThreeDSynchronizationPlan::FlushPendingWrites { .. } => {
-            // The neutral ordered-write boundary also covers fragment outputs.
-            // Conservatively expose writes for both SYSMEMBAR modes: backends
-            // own coherent device storage and materialize CPU reads on demand.
-            // This is GPU ordering, not a CPU wait or a syncpoint completion;
-            // in particular a fragment barrier does not drain unrelated stages.
-            // Tile-local ordering is satisfied by this stronger whole-pass
-            // boundary: host backends do not replay draws per Maxwell tile.
-            CacheMaintenanceOperation::FlushDirtyDeviceWrites
-        }
-        MaxwellThreeDSynchronizationPlan::DecompressUncompressedSurface { .. }
-        | MaxwellThreeDSynchronizationPlan::WaitForIdle { .. }
-        | MaxwellThreeDSynchronizationPlan::IncrementSyncpoint { .. }
-        | MaxwellThreeDSynchronizationPlan::ReportSemaphoreWrite(_) => return None,
-    };
-    Some(maintenance)
-}
-
 fn memory_copy_segments(
     range: &MaxwellResolvedRange,
     offset: usize,

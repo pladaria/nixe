@@ -2,13 +2,8 @@
 
 use nixe_gpu::GpuMethodId;
 
-use super::{
-    CLASS, MaxwellComputeBindlessTextureConstantBufferSlot, MaxwellComputeCwdRefCounterIndex,
-    MaxwellComputeCwdRefCounterValue, MaxwellComputeInlineToMemoryLaunch,
-    MaxwellComputeInlineToMemoryPendingTransfer, MaxwellComputeInlineToMemoryUpload,
-    MaxwellComputeOperationTrigger, MaxwellComputeShaderCacheInvalidation, MaxwellComputeSmCount,
-    MaxwellComputeSpaVersion, MaxwellComputeState, MaxwellComputeStateWrite,
-};
+use super::super::inline_to_memory::{MaxwellInlineToMemoryUpload, PendingTransfer, consume};
+use super::{CLASS, MaxwellComputeState, MaxwellShaderCacheInvalidation};
 use crate::MaxwellMethodSource;
 use crate::engines::{MaxwellEngineDispatchError, MaxwellEngineMethodMetadata};
 
@@ -16,35 +11,10 @@ const CLASS_NAME: &str = "MAXWELL_COMPUTE_B";
 
 #[derive(Clone, Copy)]
 enum MethodAction {
-    AddressUpper,
-    AddressLower,
-    NonThrottledSizeUpper,
-    NonThrottledSizeLower,
-    NonThrottledMaxSmCount,
-    ThrottledSizeUpper,
-    ThrottledSizeLower,
-    ThrottledMaxSmCount,
-    LocalWindowBase,
-    SharedWindowBase,
-    InlineToMemoryLineLength,
-    InlineToMemoryLineCount,
-    InlineToMemoryAddressUpper,
-    InlineToMemoryAddressLower,
+    Store,
     InlineToMemoryLaunch,
     InlineToMemoryData,
-    ProgramRegionAddressUpper,
-    ProgramRegionAddressLower,
-    SpaVersion,
-    ShaderExceptionsEnable,
-    QmdAddress,
     SendSignalingPcas,
-    TextureHeaderAddressUpper,
-    TextureHeaderAddressLower,
-    TextureHeaderMaximumIndex,
-    SamplerAddressUpper,
-    SamplerAddressLower,
-    SamplerMaximumIndex,
-    BindlessTextureConstantBufferSlot,
     CwdReferenceCounter,
     WaitForIdle,
     InvalidateShaderCaches,
@@ -96,75 +66,38 @@ macro_rules! methods {
 methods!(
     WAIT_FOR_IDLE => (0x0110, "WAIT_FOR_IDLE", u32::MAX, MethodAction::WaitForIdle),
     INVALIDATE_SHADER_CACHES => (0x021c, "INVALIDATE_SHADER_CACHES", 0x0000_1017, MethodAction::InvalidateShaderCaches),
-    LINE_LENGTH_IN => (0x0180, "LINE_LENGTH_IN", u32::MAX, MethodAction::InlineToMemoryLineLength),
-    LINE_COUNT => (0x0184, "LINE_COUNT", u32::MAX, MethodAction::InlineToMemoryLineCount),
-    OFFSET_OUT_UPPER => (0x0188, "OFFSET_OUT_UPPER", 0x0000_00ff, MethodAction::InlineToMemoryAddressUpper),
-    OFFSET_OUT => (0x018c, "OFFSET_OUT", u32::MAX, MethodAction::InlineToMemoryAddressLower),
+    LINE_LENGTH_IN => (0x0180, "LINE_LENGTH_IN", u32::MAX, MethodAction::Store),
+    LINE_COUNT => (0x0184, "LINE_COUNT", u32::MAX, MethodAction::Store),
+    OFFSET_OUT_UPPER => (0x0188, "OFFSET_OUT_UPPER", 0x0000_00ff, MethodAction::Store),
+    OFFSET_OUT => (0x018c, "OFFSET_OUT", u32::MAX, MethodAction::Store),
     LAUNCH_DMA => (0x01b0, "LAUNCH_DMA", 0x0000_f37f, MethodAction::InlineToMemoryLaunch),
     LOAD_INLINE_DATA => (0x01b4, "LOAD_INLINE_DATA", u32::MAX, MethodAction::InlineToMemoryData),
-    SET_SHADER_SHARED_MEMORY_WINDOW => (0x0214, "SET_SHADER_SHARED_MEMORY_WINDOW", u32::MAX, MethodAction::SharedWindowBase),
-    SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A => (0x02e4, "SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A", 0x0000_00ff, MethodAction::NonThrottledSizeUpper),
-    SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B => (0x02e8, "SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B", u32::MAX, MethodAction::NonThrottledSizeLower),
-    SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C => (0x02ec, "SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C", 0x0000_01ff, MethodAction::NonThrottledMaxSmCount),
-    SET_SHADER_LOCAL_MEMORY_THROTTLED_A => (0x02f0, "SET_SHADER_LOCAL_MEMORY_THROTTLED_A", 0x0000_00ff, MethodAction::ThrottledSizeUpper),
-    SET_SHADER_LOCAL_MEMORY_THROTTLED_B => (0x02f4, "SET_SHADER_LOCAL_MEMORY_THROTTLED_B", u32::MAX, MethodAction::ThrottledSizeLower),
-    SET_SHADER_LOCAL_MEMORY_THROTTLED_C => (0x02f8, "SET_SHADER_LOCAL_MEMORY_THROTTLED_C", 0x0000_01ff, MethodAction::ThrottledMaxSmCount),
-    SET_SHADER_LOCAL_MEMORY_WINDOW => (0x077c, "SET_SHADER_LOCAL_MEMORY_WINDOW", u32::MAX, MethodAction::LocalWindowBase),
-    SET_SHADER_LOCAL_MEMORY_A => (0x0790, "SET_SHADER_LOCAL_MEMORY_A", 0x0000_00ff, MethodAction::AddressUpper),
-    SET_SHADER_LOCAL_MEMORY_B => (0x0794, "SET_SHADER_LOCAL_MEMORY_B", u32::MAX, MethodAction::AddressLower),
-    SET_SPA_VERSION => (0x0310, "SET_SPA_VERSION", 0x0000_ffff, MethodAction::SpaVersion),
-    SET_SHADER_EXCEPTIONS => (0x1528, "SET_SHADER_EXCEPTIONS", 0x0000_0001, MethodAction::ShaderExceptionsEnable),
-    SEND_PCAS_A => (0x02b4, "SEND_PCAS_A", u32::MAX, MethodAction::QmdAddress),
+    SET_SHADER_SHARED_MEMORY_WINDOW => (0x0214, "SET_SHADER_SHARED_MEMORY_WINDOW", u32::MAX, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A => (0x02e4, "SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A", 0x0000_00ff, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B => (0x02e8, "SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B", u32::MAX, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C => (0x02ec, "SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C", 0x0000_01ff, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_THROTTLED_A => (0x02f0, "SET_SHADER_LOCAL_MEMORY_THROTTLED_A", 0x0000_00ff, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_THROTTLED_B => (0x02f4, "SET_SHADER_LOCAL_MEMORY_THROTTLED_B", u32::MAX, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_THROTTLED_C => (0x02f8, "SET_SHADER_LOCAL_MEMORY_THROTTLED_C", 0x0000_01ff, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_WINDOW => (0x077c, "SET_SHADER_LOCAL_MEMORY_WINDOW", u32::MAX, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_A => (0x0790, "SET_SHADER_LOCAL_MEMORY_A", 0x0000_00ff, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_B => (0x0794, "SET_SHADER_LOCAL_MEMORY_B", u32::MAX, MethodAction::Store),
+    SET_SPA_VERSION => (0x0310, "SET_SPA_VERSION", 0x0000_ffff, MethodAction::Store),
+    SET_SHADER_EXCEPTIONS => (0x1528, "SET_SHADER_EXCEPTIONS", 0x0000_0001, MethodAction::Store),
+    SEND_PCAS_A => (0x02b4, "SEND_PCAS_A", u32::MAX, MethodAction::Store),
     SEND_SIGNALING_PCAS_B => (0x02bc, "SEND_SIGNALING_PCAS_B", 0x0000_0003, MethodAction::SendSignalingPcas),
-    SET_PROGRAM_REGION_A => (0x1608, "SET_PROGRAM_REGION_A", 0x0000_00ff, MethodAction::ProgramRegionAddressUpper),
-    SET_PROGRAM_REGION_B => (0x160c, "SET_PROGRAM_REGION_B", u32::MAX, MethodAction::ProgramRegionAddressLower),
+    SET_PROGRAM_REGION_A => (0x1608, "SET_PROGRAM_REGION_A", 0x0000_00ff, MethodAction::Store),
+    SET_PROGRAM_REGION_B => (0x160c, "SET_PROGRAM_REGION_B", u32::MAX, MethodAction::Store),
     INVALIDATE_SHADER_CACHES_NO_WFI => (0x1698, "INVALIDATE_SHADER_CACHES_NO_WFI", 0x0000_1011, MethodAction::InvalidateShaderCachesNoWfi),
-    SET_TEX_SAMPLER_POOL_A => (0x155c, "SET_TEX_SAMPLER_POOL_A", 0x0000_00ff, MethodAction::SamplerAddressUpper),
-    SET_TEX_SAMPLER_POOL_B => (0x1560, "SET_TEX_SAMPLER_POOL_B", u32::MAX, MethodAction::SamplerAddressLower),
-    SET_TEX_SAMPLER_POOL_C => (0x1564, "SET_TEX_SAMPLER_POOL_C", 0x000f_ffff, MethodAction::SamplerMaximumIndex),
-    SET_TEX_HEADER_POOL_A => (0x1574, "SET_TEX_HEADER_POOL_A", 0x0000_00ff, MethodAction::TextureHeaderAddressUpper),
-    SET_TEX_HEADER_POOL_B => (0x1578, "SET_TEX_HEADER_POOL_B", u32::MAX, MethodAction::TextureHeaderAddressLower),
-    SET_TEX_HEADER_POOL_C => (0x157c, "SET_TEX_HEADER_POOL_C", 0x003f_ffff, MethodAction::TextureHeaderMaximumIndex),
-    SET_BINDLESS_TEXTURE => (0x2608, "SET_BINDLESS_TEXTURE", 0x0000_0007, MethodAction::BindlessTextureConstantBufferSlot),
+    SET_TEX_SAMPLER_POOL_A => (0x155c, "SET_TEX_SAMPLER_POOL_A", 0x0000_00ff, MethodAction::Store),
+    SET_TEX_SAMPLER_POOL_B => (0x1560, "SET_TEX_SAMPLER_POOL_B", u32::MAX, MethodAction::Store),
+    SET_TEX_SAMPLER_POOL_C => (0x1564, "SET_TEX_SAMPLER_POOL_C", 0x000f_ffff, MethodAction::Store),
+    SET_TEX_HEADER_POOL_A => (0x1574, "SET_TEX_HEADER_POOL_A", 0x0000_00ff, MethodAction::Store),
+    SET_TEX_HEADER_POOL_B => (0x1578, "SET_TEX_HEADER_POOL_B", u32::MAX, MethodAction::Store),
+    SET_TEX_HEADER_POOL_C => (0x157c, "SET_TEX_HEADER_POOL_C", 0x003f_ffff, MethodAction::Store),
+    SET_BINDLESS_TEXTURE => (0x2608, "SET_BINDLESS_TEXTURE", 0x0000_0007, MethodAction::Store),
     SET_CWD_REF_COUNTER => (0x0248, "SET_CWD_REF_COUNTER", 0x00ff_ff3f, MethodAction::CwdReferenceCounter),
 );
-
-fn process_data(
-    source: MaxwellMethodSource,
-    candidate: &mut MaxwellComputeState,
-) -> Result<MaxwellComputeInlineToMemoryUpload, MaxwellEngineDispatchError> {
-    let raw = source.argument();
-    let pending = candidate.inline_to_memory().pending().ok_or_else(|| {
-        invalid_encoding(
-            source,
-            "LOAD_INLINE_DATA",
-            "inline data requires an armed LAUNCH_DMA transfer",
-        )
-    })?;
-    let next_offset = pending.next_offset().checked_add(4).ok_or_else(|| {
-        invalid_encoding(source, "LOAD_INLINE_DATA", "inline upload cursor overflows")
-    })?;
-    if next_offset > pending.byte_length() {
-        return Err(invalid_encoding(
-            source,
-            "LOAD_INLINE_DATA",
-            "inline data exceeds the armed transfer length",
-        ));
-    }
-    let write = MaxwellComputeStateWrite::InlineToMemoryData {
-        value: raw,
-        next_offset,
-        source,
-    };
-    let upload = MaxwellComputeInlineToMemoryUpload::new(
-        pending.address(),
-        pending.next_offset(),
-        raw,
-        source,
-    );
-    candidate.apply(write);
-    Ok(upload)
-}
 
 pub(in crate::engines) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
     source: MaxwellMethodSource,
@@ -183,135 +116,70 @@ pub(in crate::engines) fn call_method<L: crate::MaxwellFrontend, H: crate::Maxwe
     }
 
     let raw = source.argument();
-    if matches!(declaration.action, MethodAction::SendSignalingPcas) {
-        if raw & 2 == 0 {
-            return Err((invalid_encoding(
-                source,
-                declaration.metadata.method_name(),
-                "PCAS without SCHEDULE is not implemented",
-            ))
-            .into());
+    match declaration.action {
+        MethodAction::Store => candidate.write(source.method().0, raw),
+        MethodAction::CwdReferenceCounter => candidate.write_counter(raw),
+        MethodAction::SendSignalingPcas => {
+            if raw & 2 == 0 {
+                return Err(invalid_encoding(
+                    source,
+                    declaration.metadata.method_name(),
+                    "PCAS without SCHEDULE is not implemented",
+                )
+                .into());
+            }
+            let address = candidate.word(0x02b4).ok_or_else(|| {
+                invalid_encoding(
+                    source,
+                    declaration.metadata.method_name(),
+                    "SCHEDULE requires SEND_PCAS_A",
+                )
+            })?;
+            execution.launch(source, u64::from(address) << 8, candidate)?;
         }
-        let address = *candidate.qmd_address().value().ok_or_else(|| {
-            invalid_encoding(
-                source,
-                declaration.metadata.method_name(),
-                "SCHEDULE requires SEND_PCAS_A",
-            )
-        })?;
-        return Ok(execution.launch(
-            super::MaxwellComputeLaunch::new(address, raw & 1 != 0, source),
-            candidate,
-        )?);
-    }
-    let trigger = match declaration.action {
-        MethodAction::WaitForIdle => {
-            Some(MaxwellComputeOperationTrigger::WaitForIdle { value: raw, source })
-        }
+        MethodAction::WaitForIdle => execution.compute_synchronization(source, true, None)?,
         MethodAction::InvalidateShaderCaches | MethodAction::InvalidateShaderCachesNoWfi => {
-            // clb1c0.h defines LOCKS/FLUSH_DATA only for the WFI variant.
-            // Neither can be represented by read-cache invalidation alone.
+            // The WFI variant's lock and data-flush requests have no read-cache equivalent.
             if raw & 2 != 0 {
-                return Err((invalid_encoding(
+                return Err(invalid_encoding(
                     source,
                     declaration.metadata.method_name(),
                     "shader cache lock invalidation is not implemented",
-                ))
+                )
                 .into());
             }
             if raw & 4 != 0 {
-                return Err((invalid_encoding(
+                return Err(invalid_encoding(
                     source,
                     declaration.metadata.method_name(),
                     "shader data cache flush is not implemented",
-                ))
+                )
                 .into());
             }
-            let caches = MaxwellComputeShaderCacheInvalidation::new(
+            let caches = MaxwellShaderCacheInvalidation::new(
                 raw & 1 != 0,
                 raw & 0x10 != 0,
                 raw & 0x1000 != 0,
             );
-            Some(
-                if matches!(declaration.action, MethodAction::InvalidateShaderCaches) {
-                    MaxwellComputeOperationTrigger::InvalidateShaderCaches { caches, source }
-                } else {
-                    MaxwellComputeOperationTrigger::InvalidateShaderCachesNoWfi { caches, source }
-                },
-            )
-        }
-        _ => None,
-    };
-    if let Some(trigger) = trigger {
-        execution.compute_synchronization(trigger)?;
-        return Ok(());
-    }
-    if matches!(declaration.action, MethodAction::InlineToMemoryData) {
-        let upload = process_data(source, candidate)?;
-        execution.compute_inline(upload, None)?;
-        return Ok(());
-    }
-    let write = match declaration.action {
-        MethodAction::AddressUpper => MaxwellComputeStateWrite::AddressUpper {
-            value: raw as u8,
-            source,
-        },
-        MethodAction::AddressLower => MaxwellComputeStateWrite::AddressLower { value: raw, source },
-        MethodAction::NonThrottledSizeUpper => MaxwellComputeStateWrite::NonThrottledSizeUpper {
-            value: raw as u8,
-            source,
-        },
-        MethodAction::NonThrottledSizeLower => {
-            MaxwellComputeStateWrite::NonThrottledSizeLower { value: raw, source }
-        }
-        MethodAction::NonThrottledMaxSmCount => MaxwellComputeStateWrite::NonThrottledMaxSmCount {
-            value: MaxwellComputeSmCount::parse(raw)
-                .ok_or_else(|| invalid_value(source, declaration))?,
-            source,
-        },
-        MethodAction::ThrottledSizeUpper => MaxwellComputeStateWrite::ThrottledSizeUpper {
-            value: raw as u8,
-            source,
-        },
-        MethodAction::ThrottledSizeLower => {
-            MaxwellComputeStateWrite::ThrottledSizeLower { value: raw, source }
-        }
-        MethodAction::ThrottledMaxSmCount => MaxwellComputeStateWrite::ThrottledMaxSmCount {
-            value: MaxwellComputeSmCount::parse(raw)
-                .ok_or_else(|| invalid_value(source, declaration))?,
-            source,
-        },
-        MethodAction::LocalWindowBase => {
-            MaxwellComputeStateWrite::LocalWindowBase { value: raw, source }
-        }
-        MethodAction::SharedWindowBase => {
-            MaxwellComputeStateWrite::SharedWindowBase { value: raw, source }
-        }
-        MethodAction::InlineToMemoryLineLength => {
-            MaxwellComputeStateWrite::InlineToMemoryLineLength { value: raw, source }
-        }
-        MethodAction::InlineToMemoryLineCount => {
-            MaxwellComputeStateWrite::InlineToMemoryLineCount { value: raw, source }
-        }
-        MethodAction::InlineToMemoryAddressUpper => {
-            MaxwellComputeStateWrite::InlineToMemoryAddressUpper {
-                value: raw as u8,
+            execution.compute_synchronization(
                 source,
-            }
+                matches!(declaration.action, MethodAction::InvalidateShaderCaches),
+                Some(caches),
+            )?;
         }
-        MethodAction::InlineToMemoryAddressLower => {
-            MaxwellComputeStateWrite::InlineToMemoryAddressLower { value: raw, source }
+        MethodAction::InlineToMemoryData => {
+            let (upload, _) = consume(&mut candidate.pending, source, 1)
+                .map_err(|e| invalid_encoding(source, "LOAD_INLINE_DATA", e))?;
+            candidate.write(source.method().0, raw);
+            execution.inline_to_memory(upload, None)?;
         }
         MethodAction::InlineToMemoryLaunch => {
-            let launch = MaxwellComputeInlineToMemoryLaunch::parse_pitch(raw).ok_or_else(|| {
-                invalid_encoding(
-                    source,
-                    declaration.metadata.method_name(),
-                    "only pitch uploads with flush-disabled or flush-only completion and no reduction, interrupt or semaphore configuration are implemented",
-                )
-            })?;
-            let inline = candidate.inline_to_memory();
-            if inline.pending().is_some() {
+            // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/compute/clb1c0.h#L129-L165
+            if raw & !0x51 != 0 || raw & 1 == 0 {
+                return Err(invalid_encoding(source, declaration.metadata.method_name(),
+                    "only pitch uploads with flush-disabled or flush-only completion and no reduction, interrupt or semaphore configuration are implemented").into());
+            }
+            if candidate.pending.is_some() {
                 return Err((invalid_encoding(
                     source,
                     declaration.metadata.method_name(),
@@ -319,21 +187,21 @@ pub(in crate::engines) fn call_method<L: crate::MaxwellFrontend, H: crate::Maxwe
                 ))
                 .into());
             }
-            let address = inline.address().ok_or_else(|| {
+            let address = candidate.address(0x0188, 0x018c).ok_or_else(|| {
                 invalid_encoding(
                     source,
                     declaration.metadata.method_name(),
                     "launch requires a complete destination address",
                 )
             })?;
-            let line_length = *inline.line_length().value().ok_or_else(|| {
+            let line_length = candidate.word(0x0180).ok_or_else(|| {
                 invalid_encoding(
                     source,
                     declaration.metadata.method_name(),
                     "launch requires LINE_LENGTH_IN",
                 )
             })?;
-            let line_count = *inline.line_count().value().ok_or_else(|| {
+            let line_count = candidate.word(0x0184).ok_or_else(|| {
                 invalid_encoding(
                     source,
                     declaration.metadata.method_name(),
@@ -357,7 +225,6 @@ pub(in crate::engines) fn call_method<L: crate::MaxwellFrontend, H: crate::Maxwe
                 .into());
             }
             if address
-                .get()
                 .checked_add(u64::from(line_length))
                 .is_none_or(|end| end > (1_u64 << 40))
             {
@@ -368,81 +235,10 @@ pub(in crate::engines) fn call_method<L: crate::MaxwellFrontend, H: crate::Maxwe
                 ))
                 .into());
             }
-            MaxwellComputeStateWrite::InlineToMemoryLaunch {
-                value: launch,
-                pending: MaxwellComputeInlineToMemoryPendingTransfer::new(address, line_length),
-                source,
-            }
+            candidate.pending = Some(PendingTransfer::contiguous(address, line_length));
+            candidate.write(source.method().0, raw);
         }
-        MethodAction::ProgramRegionAddressUpper => {
-            MaxwellComputeStateWrite::ProgramRegionAddressUpper {
-                value: raw as u8,
-                source,
-            }
-        }
-        MethodAction::ProgramRegionAddressLower => {
-            MaxwellComputeStateWrite::ProgramRegionAddressLower { value: raw, source }
-        }
-        MethodAction::SpaVersion => MaxwellComputeStateWrite::SpaVersion {
-            value: MaxwellComputeSpaVersion::parse(raw)
-                .ok_or_else(|| invalid_value(source, declaration))?,
-            source,
-        },
-        MethodAction::ShaderExceptionsEnable => MaxwellComputeStateWrite::ShaderExceptionsEnable {
-            value: raw != 0,
-            source,
-        },
-        MethodAction::QmdAddress => MaxwellComputeStateWrite::QmdAddress {
-            shifted: raw,
-            source,
-        },
-        MethodAction::SendSignalingPcas => {
-            unreachable!("PCAS scheduling returns before state decoding")
-        }
-        MethodAction::TextureHeaderAddressUpper => {
-            MaxwellComputeStateWrite::TextureHeaderAddressUpper {
-                value: raw as u8,
-                source,
-            }
-        }
-        MethodAction::TextureHeaderAddressLower => {
-            MaxwellComputeStateWrite::TextureHeaderAddressLower { value: raw, source }
-        }
-        MethodAction::TextureHeaderMaximumIndex => {
-            MaxwellComputeStateWrite::TextureHeaderMaximumIndex { value: raw, source }
-        }
-        MethodAction::SamplerAddressUpper => MaxwellComputeStateWrite::SamplerAddressUpper {
-            value: raw as u8,
-            source,
-        },
-        MethodAction::SamplerAddressLower => {
-            MaxwellComputeStateWrite::SamplerAddressLower { value: raw, source }
-        }
-        MethodAction::SamplerMaximumIndex => {
-            MaxwellComputeStateWrite::SamplerMaximumIndex { value: raw, source }
-        }
-        MethodAction::BindlessTextureConstantBufferSlot => {
-            MaxwellComputeStateWrite::BindlessTextureConstantBufferSlot {
-                value: MaxwellComputeBindlessTextureConstantBufferSlot::parse(raw)
-                    .ok_or_else(|| invalid_value(source, declaration))?,
-                source,
-            }
-        }
-        MethodAction::CwdReferenceCounter => MaxwellComputeStateWrite::CwdReferenceCounter {
-            index: MaxwellComputeCwdRefCounterIndex::new((raw & 0x3f) as u8)
-                .expect("six-bit CWD reference-counter selector is always in range"),
-            value: MaxwellComputeCwdRefCounterValue::new((raw >> 8) as u16),
-            source,
-        },
-        MethodAction::WaitForIdle => unreachable!("WAIT_FOR_IDLE returns before state decoding"),
-        MethodAction::InvalidateShaderCaches | MethodAction::InvalidateShaderCachesNoWfi => {
-            unreachable!("shader cache invalidation returns before state decoding")
-        }
-        MethodAction::InlineToMemoryData => {
-            unreachable!("LOAD_INLINE_DATA returns before state decoding")
-        }
-    };
-    candidate.apply(write);
+    }
     Ok(())
 }
 
@@ -474,19 +270,13 @@ pub(in crate::engines) fn data_words(
     method: GpuMethodId,
     subchannel: crate::MaxwellPushbufferSubchannel,
     words: crate::MaxwellDmaArguments<'_>,
-) -> Result<(MaxwellComputeInlineToMemoryUpload, usize), MaxwellEngineDispatchError> {
+) -> Result<(MaxwellInlineToMemoryUpload, usize), MaxwellEngineDispatchError> {
     let source = words.source(0, method, subchannel);
-    let pending = candidate.inline_to_memory().pending();
-    let upload = process_data(source, candidate)?;
-    let pending = pending.expect("validated inline data has an armed transfer");
-    let count = words
-        .len()
-        .min(((pending.byte_length() - pending.next_offset()) / 4) as usize);
-    let last = words.source(count - 1, method, subchannel);
-    candidate.apply(MaxwellComputeStateWrite::InlineToMemoryData {
-        value: last.argument(),
-        next_offset: pending.next_offset() + count as u32 * 4,
-        source: last,
-    });
+    let (upload, count) = consume(&mut candidate.pending, source, words.len())
+        .map_err(|e| invalid_encoding(source, "LOAD_INLINE_DATA", e))?;
+    candidate.write(
+        method.0,
+        words.source(count - 1, method, subchannel).argument(),
+    );
     Ok((upload, count))
 }

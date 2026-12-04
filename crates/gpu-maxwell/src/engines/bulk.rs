@@ -46,29 +46,21 @@ pub(crate) fn execute_multi<L: crate::MaxwellFrontend, H: crate::MaxwellCommandH
     let mut cursor = 0;
     while cursor < data.len() {
         let tail = data.slice(cursor..);
-        let count = if engine == Engine::ThreeD {
-            let (_, state) = channel.three_d_with_profile_mut();
-            let (upload, count) = threed::embedded_words(state, method, subchannel, tail)
-                .map_err(MaxwellEngineStreamError::dispatch)?;
-            execution.inline_to_memory(upload, Some(tail.slice(..count)))?;
-            count
-        } else if engine == Engine::Compute {
-            let (upload, count) =
-                compute::data_words(channel.compute_mut(), method, subchannel, tail)
-                    .map_err(MaxwellEngineStreamError::dispatch)?;
-            execution.compute_inline(upload, Some(tail.slice(..count)))?;
-            count
-        } else {
-            let (upload, count) = inline_to_memory::data_words(
+        let (upload, count) = match engine {
+            Engine::ThreeD => {
+                threed::embedded_words(channel.three_d_mut(), method, subchannel, tail)
+            }
+            Engine::Compute => compute::data_words(channel.compute_mut(), method, subchannel, tail),
+            Engine::InlineToMemory => inline_to_memory::data_words(
                 channel.inline_to_memory_mut(),
                 method,
                 subchannel,
                 tail,
-            )
-            .map_err(MaxwellEngineStreamError::dispatch)?;
-            execution.inline_to_memory(upload, Some(tail.slice(..count)))?;
-            count
-        };
+            ),
+            _ => unreachable!("unadmitted inline port"),
+        }
+        .map_err(MaxwellEngineStreamError::dispatch)?;
+        execution.inline_to_memory(upload, Some(tail.slice(..count)))?;
         cursor += count;
     }
     Ok(())

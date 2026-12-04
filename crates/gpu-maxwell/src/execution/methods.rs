@@ -3,9 +3,9 @@
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/engines/maxwell_3d.cpp
 use super::*;
 use crate::{
-    MaxwellComputeInlineToMemoryUpload, MaxwellComputeLaunch, MaxwellComputeOperationTrigger,
-    MaxwellComputeState, MaxwellInlineToMemoryUpload, MaxwellThreeDState,
-    MaxwellThreeDSynchronizationTrigger, MaxwellTwoDBlitOperation, MaxwellTwoDSolidOperation,
+    MaxwellComputeState, MaxwellInlineToMemoryUpload, MaxwellShaderCacheInvalidation,
+    MaxwellThreeDState, MaxwellThreeDSynchronizationTrigger, MaxwellTwoDBlitOperation,
+    MaxwellTwoDSolidOperation,
 };
 
 impl<L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'_, L, H> {
@@ -94,65 +94,30 @@ impl<L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'_, L, H> {
         })();
         at_method(|| source, result)
     }
-    pub(crate) fn compute_inline(
-        &mut self,
-        upload: MaxwellComputeInlineToMemoryUpload,
-        inline_words: Option<crate::MaxwellDmaArguments<'_>>,
-    ) -> Result<(), MaxwellSubmissionExecutionError> {
-        let source = upload.source();
-        let result = (|| {
-            // Both FLUSH_DISABLE and FLUSH_ONLY use coherent canonical writes.
-            // Backend execution captures preceding overlapping accesses before
-            // these writes and commits them before the following operation;
-            // write-only initialization commits before returning completion.
-            // This also satisfies enabled SYSMEMBAR without an extra host wait
-            // or per-upload flush command. Neither mode releases a semaphore.
-            // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/compute/clb1c0.h#L129-L165
-            if let Some(words) = inline_words {
-                self.push_inline_words(
-                    upload.address().get(),
-                    upload.offset(),
-                    words,
-                    words.len() * 4,
-                    upload.source(),
-                )?;
-            } else {
-                self.push_inline_write(
-                    upload.address().get(),
-                    upload.offset(),
-                    upload.value(),
-                    upload.source(),
-                )?;
-            }
-            Ok(())
-        })();
-        at_method(|| source, result)
-    }
     pub(crate) fn inline_to_memory(
         &mut self,
         upload: MaxwellInlineToMemoryUpload,
         inline_words: Option<crate::MaxwellDmaArguments<'_>>,
     ) -> Result<(), MaxwellSubmissionExecutionError> {
-        let source = upload.source();
-        let result = (|| {
-            if let Some(words) = inline_words {
-                self.push_inline_words(
-                    upload.address().get(),
-                    upload.offset(),
-                    words,
-                    (words.len() * 4).min(upload.remaining_bytes() as usize),
-                    upload.source(),
-                )?;
-                return Ok(());
-            }
+        // Coherent ordered writes satisfy both FLUSH_DISABLE and FLUSH_ONLY,
+        // including SYSMEMBAR, without an additional host wait.
+        let source = upload.source;
+        let result = if let Some(words) = inline_words {
+            self.push_inline_words(
+                upload.address,
+                upload.offset,
+                words,
+                upload.bytes as usize,
+                source,
+            )
+        } else {
             self.write(
-                upload.address().get(),
-                upload.offset(),
-                &upload.value().to_le_bytes()[..upload.remaining_bytes().min(4) as usize],
-                upload.source(),
-            )?;
-            Ok(())
-        })();
+                upload.address,
+                upload.offset,
+                &source.argument().to_le_bytes()[..upload.bytes as usize],
+                source,
+            )
+        };
         at_method(|| source, result)
     }
     pub(crate) fn copy_memory(
@@ -183,34 +148,18 @@ impl<L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'_, L, H> {
     }
     pub(crate) fn compute_synchronization(
         &mut self,
-        operation: MaxwellComputeOperationTrigger,
+        source: MaxwellMethodSource,
+        wait: bool,
+        caches: Option<MaxwellShaderCacheInvalidation>,
     ) -> Result<(), MaxwellSubmissionExecutionError> {
-        let source = operation.source();
         let result = (|| {
-            let plan =
-                lower_maxwell_compute_synchronization(operation, self.progress.prior_work_pending);
-            match plan {
-                MaxwellComputeSynchronizationPlan::WaitForIdle { .. } => {
-                    self.host.order_device(self.frontend)?;
-                    self.progress.prior_work_pending = false;
-                }
-                MaxwellComputeSynchronizationPlan::InvalidateShaderCaches { caches, .. }
-                | MaxwellComputeSynchronizationPlan::InvalidateShaderCachesNoWfi { caches } => {
-                    if matches!(
-                        plan,
-                        MaxwellComputeSynchronizationPlan::InvalidateShaderCaches { .. }
-                    ) {
-                        self.progress.prior_work_pending = false;
-                    }
-                    self.host.cache_maintenance(
-                        self.frontend,
-                        CacheMaintenanceOperation::InvalidateShaderCaches {
-                            instruction: caches.instruction(),
-                            global_data: caches.global_data(),
-                            constant: caches.constant(),
-                        },
-                    )?;
-                }
+            if wait {
+                self.host.order_device(self.frontend)?;
+                self.progress.prior_work_pending = false;
+            }
+            if let Some(caches) = caches {
+                self.host
+                    .cache_maintenance(self.frontend, caches.maintenance())?;
             }
             Ok(())
         })();
@@ -259,85 +208,172 @@ impl<L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'_, L, H> {
         three_d: &MaxwellThreeDState,
         trigger: MaxwellThreeDSynchronizationTrigger,
     ) -> Result<(), MaxwellSubmissionExecutionError> {
+        use crate::{
+            MaxwellThreeDColorCompressionMode as Compression,
+            MaxwellThreeDReportSemaphoreOperation as ReportOperation,
+            MaxwellThreeDReportSemaphoreStructureSize as ReportSize,
+            MaxwellThreeDSynchronizationError as SyncError,
+            MaxwellThreeDSynchronizationTrigger as Trigger,
+            MaxwellThreeDTextureCacheTarget as TextureTarget,
+            MaxwellThreeDTiledCacheFlushMode as FlushMode,
+        };
         let source = trigger.source();
         let result = (|| {
-            let plan = lower_maxwell_three_d_synchronization(
-                trigger,
-                three_d,
-                self.progress.prior_work_pending,
-            )
-            .map_err(MaxwellSubmissionExecutionError::ThreeDSynchronization)?;
-            if let MaxwellThreeDSynchronizationPlan::IncrementSyncpoint { request } = plan {
-                self.increment_syncpoint(source, request.syncpoint())?;
-            }
-            let drains_prior_work = matches!(
-                plan,
-                MaxwellThreeDSynchronizationPlan::DecompressUncompressedSurface { .. }
-                    | MaxwellThreeDSynchronizationPlan::WaitForIdle { .. }
-                    | MaxwellThreeDSynchronizationPlan::InvalidateShaderCaches { .. }
-                    | MaxwellThreeDSynchronizationPlan::FlushPendingWrites { .. }
-                    | MaxwellThreeDSynchronizationPlan::InvalidateTextureCache { .. }
-                    | MaxwellThreeDSynchronizationPlan::ReportSemaphoreWrite(_)
-                    | MaxwellThreeDSynchronizationPlan::IncrementSyncpoint { .. }
-            );
-            if matches!(
-                plan,
-                MaxwellThreeDSynchronizationPlan::InvalidateTextureCache { .. }
-            ) {
-                // Maxwell3D::invalidate_texture_data_cache: invalidation then WFI.
-                self.host.invalidate_gpu_cache().map_err(|error| {
-                    MaxwellSubmissionExecutionError::Native(error.to_string().into())
-                })?;
-                self.host.order_device(self.frontend)?;
-            }
-            if let MaxwellThreeDSynchronizationPlan::ReportSemaphoreWrite(report) = plan {
-                let short = report.structure_size()
-                    == crate::MaxwellThreeDReportSemaphoreStructureSize::OneWord;
-                let target = self
-                    .address_space
-                    .borrow()
-                    .address(report.address().get())
-                    .map_err(MaxwellGpuAccessError::Address)
-                    .and_then(|address| {
-                        self.address_space
-                            .borrow()
-                            .resolve_range(address, if short { 4 } else { 16 })
-                    })
-                    .map_err(|error| MaxwellSubmissionExecutionError::InlineAddress {
-                        source: report.source(),
-                        error,
-                    })?;
-                if report.samples_passed() {
-                    let target = physical_subrange(&target, 0, if short { 4 } else { 16 })
-                        .map_err(|e| {
-                            canonical(MaxwellCanonicalExecutionError::InlineWrite {
-                                source: report.source(),
-                                error: e,
+            let invalid = MaxwellSubmissionExecutionError::ThreeDSynchronization;
+            let maintenance = match trigger {
+                Trigger::DecompressSurface { request, .. } => {
+                    let compression = three_d
+                        .render_targets()
+                        .color(usize::from(request.color_target()))
+                        .compression()
+                        .value()
+                        .copied()
+                        .ok_or_else(|| {
+                            invalid(SyncError::IncompleteDecompressSurfaceState {
+                                source,
+                                target: request.color_target(),
                             })
                         })?;
-                    self.cache.borrow_mut().report_samples_passed(
-                        target,
-                        short,
-                        self.host.timestamp(),
-                        self.frontend,
-                    )?;
-                } else {
-                    self.report(
-                        report.source(),
-                        &target,
-                        report.payload(),
-                        short,
-                        report.is_fence(),
-                        false,
-                    )?;
+                    if compression == Compression::Enabled {
+                        return Err(invalid(
+                            SyncError::CompressedSurfaceDecompressionUnavailable {
+                                source,
+                                request,
+                            },
+                        ));
+                    }
+                    // Compression is disabled, so no conversion is required.
+                    self.progress.prior_work_pending = false;
+                    return Ok(());
                 }
-            } else if matches!(plan, MaxwellThreeDSynchronizationPlan::WaitForIdle { .. }) {
-                self.host.order_device(self.frontend)?;
-            } else if let Some(operation) = three_d_synchronization_operation(plan) {
-                self.host.cache_maintenance(self.frontend, operation)?;
-            }
-            if drains_prior_work {
-                self.progress.prior_work_pending = matches!(plan, MaxwellThreeDSynchronizationPlan::ReportSemaphoreWrite(report) if report.samples_passed());
+                Trigger::WaitForIdle { .. } => {
+                    self.host.order_device(self.frontend)?;
+                    self.progress.prior_work_pending = false;
+                    return Ok(());
+                }
+                Trigger::PixelShaderBarrier { .. }
+                | Trigger::TiledCacheBarrier { .. }
+                | Trigger::FlushPendingWrites { .. } => {
+                    // The ordered-write boundary covers fragment outputs and
+                    // both SYSMEMBAR modes, without a CPU wait or syncpoint.
+                    CacheMaintenanceOperation::FlushDirtyDeviceWrites
+                }
+                Trigger::InvalidateShaderCaches { request, .. } => {
+                    if request.locks() {
+                        return Err(invalid(SyncError::UnsupportedShaderCacheLockInvalidation {
+                            source,
+                        }));
+                    }
+                    if request.flush_data() {
+                        return Err(invalid(SyncError::UnsupportedShaderDataCacheFlush {
+                            source,
+                        }));
+                    }
+                    request.caches().maintenance()
+                }
+                Trigger::InvalidateShaderCachesNoWfi { caches, .. } => caches.maintenance(),
+                Trigger::InvalidateTextureCache { request, .. }
+                | Trigger::InvalidateTextureCacheNoWfi { request, .. } => {
+                    if matches!(trigger, Trigger::InvalidateTextureCache { .. }) {
+                        // Maxwell3D::invalidate_texture_data_cache: invalidate, then WFI.
+                        self.host.invalidate_gpu_cache().map_err(|error| {
+                            MaxwellSubmissionExecutionError::Native(error.to_string().into())
+                        })?;
+                        self.host.order_device(self.frontend)?;
+                    }
+                    match request.target() {
+                        TextureTarget::Data => {
+                            CacheMaintenanceOperation::InvalidateTextureReadCaches
+                        }
+                        TextureTarget::Header => {
+                            CacheMaintenanceOperation::InvalidateTextureHeaderCaches
+                        }
+                        TextureTarget::Sampler => {
+                            CacheMaintenanceOperation::InvalidateSamplerCaches
+                        }
+                    }
+                }
+                Trigger::TiledCacheFlush { mode, .. } => {
+                    if mode != FlushMode::Flush {
+                        return Err(invalid(SyncError::UnsupportedTiledCacheFlushMode {
+                            source,
+                            mode,
+                        }));
+                    }
+                    CacheMaintenanceOperation::FlushDirtyDeviceWrites
+                }
+                Trigger::ReportSemaphore { control, .. } => {
+                    if !control.is_payload_write() && !control.is_samples_passed() {
+                        return Err(invalid(SyncError::UnsupportedReportSemaphoreControl {
+                            source,
+                            control,
+                        }));
+                    }
+                    // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L3609-L3619
+                    let r = three_d.register_words();
+                    if r[0x1b00 / 4] > 0xff {
+                        return Err(invalid(SyncError::IncompleteReportSemaphoreState {
+                            source,
+                        }));
+                    }
+                    let address = (u64::from(r[0x1b00 / 4]) << 32) | u64::from(r[0x1b04 / 4]);
+                    let payload = r[0x1b08 / 4];
+                    let short = control.structure_size() == ReportSize::OneWord;
+                    let bytes = if short { 4 } else { 16 };
+                    let target = self
+                        .address_space
+                        .borrow()
+                        .address(address)
+                        .map_err(MaxwellGpuAccessError::Address)
+                        .and_then(|address| {
+                            self.address_space.borrow().resolve_range(address, bytes)
+                        })
+                        .map_err(|error| MaxwellSubmissionExecutionError::InlineAddress {
+                            source,
+                            error,
+                        })?;
+                    if control.is_samples_passed() {
+                        let target =
+                            physical_subrange(&target, 0, bytes as usize).map_err(|error| {
+                                canonical(MaxwellCanonicalExecutionError::InlineWrite {
+                                    source,
+                                    error,
+                                })
+                            })?;
+                        self.cache.borrow_mut().report_samples_passed(
+                            target,
+                            short,
+                            self.host.timestamp(),
+                            self.frontend,
+                        )?;
+                    } else {
+                        // Only a short RELEASE commits pending reports as a fence.
+                        self.report(
+                            source,
+                            &target,
+                            payload,
+                            short,
+                            control.operation() == ReportOperation::Release && short,
+                            false,
+                        )?;
+                    }
+                    self.progress.prior_work_pending = control.is_samples_passed();
+                    return Ok(());
+                }
+                Trigger::IncrementSyncpoint { request, .. } => {
+                    self.increment_syncpoint(source, request.syncpoint())?;
+                    self.progress.prior_work_pending = false;
+                    return Ok(());
+                }
+            };
+            self.host.cache_maintenance(self.frontend, maintenance)?;
+            if matches!(
+                trigger,
+                Trigger::InvalidateShaderCaches { .. }
+                    | Trigger::InvalidateTextureCache { .. }
+                    | Trigger::FlushPendingWrites { .. }
+            ) {
+                self.progress.prior_work_pending = false;
             }
             Ok(())
         })();
@@ -425,12 +461,14 @@ impl<L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'_, L, H> {
     }
     pub(crate) fn launch(
         &mut self,
-        launch: MaxwellComputeLaunch,
+        source: MaxwellMethodSource,
+        address: u64,
         compute: &MaxwellComputeState,
     ) -> Result<(), MaxwellSubmissionExecutionError> {
         let result = (|| {
             let resolved = crate::engines::resolve_compute_launch(
-                &launch,
+                source,
+                address,
                 compute,
                 &self.address_space.borrow(),
             )
@@ -448,7 +486,7 @@ impl<L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'_, L, H> {
             self.progress.prior_work_pending = true;
             Ok(())
         })();
-        at_method(|| launch.source(), result)
+        at_method(|| source, result)
     }
 }
 fn at_method<T>(

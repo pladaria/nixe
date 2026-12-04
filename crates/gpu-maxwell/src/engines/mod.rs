@@ -18,28 +18,14 @@ pub mod twod;
 pub use spa::MaxwellSpaVersion;
 
 pub use compute::{
-    MAXWELL_COMPUTE_CWD_REF_COUNTER_COUNT, MaxwellComputeAddress,
-    MaxwellComputeBindlessTextureConstantBufferSlot, MaxwellComputeCwdRefCounterIndex,
-    MaxwellComputeCwdRefCounterState, MaxwellComputeCwdRefCounterValue,
-    MaxwellComputeDescriptorPoolState, MaxwellComputeInlineToMemoryLaunch,
-    MaxwellComputeInlineToMemoryLayout, MaxwellComputeInlineToMemoryPendingTransfer,
-    MaxwellComputeInlineToMemoryState, MaxwellComputeInlineToMemoryUpload, MaxwellComputeLaunch,
-    MaxwellComputeLaunchError, MaxwellComputeLocalMemoryAllocation, MaxwellComputeLocalMemoryState,
-    MaxwellComputeOperationTrigger, MaxwellComputeProgramState, MaxwellComputeRegister,
-    MaxwellComputeRegisterOrigin, MaxwellComputeShaderCacheInvalidation, MaxwellComputeSmCount,
-    MaxwellComputeSpaVersion, MaxwellComputeState, MaxwellComputeSynchronizationPlan,
-    MaxwellResolvedComputeLaunch, MaxwellShaderCacheInvalidation,
-    lower_maxwell_compute_synchronization,
+    MaxwellComputeLaunchError, MaxwellComputeState, MaxwellResolvedComputeLaunch,
+    MaxwellShaderCacheInvalidation,
 };
 
 pub(crate) use compute::resolve_compute_launch;
-pub use dma_copy::{MaxwellDmaCopyRegister, MaxwellDmaCopyRegisterName, MaxwellDmaCopyState};
-pub use inline_to_memory::{
-    MaxwellInlineToMemoryAddress, MaxwellInlineToMemoryLaunch,
-    MaxwellInlineToMemoryPendingTransfer, MaxwellInlineToMemoryRegister,
-    MaxwellInlineToMemorySemaphoreStructureSize, MaxwellInlineToMemoryState,
-    MaxwellInlineToMemoryUpload,
-};
+pub use dma_copy::MaxwellDmaCopyState;
+pub use inline_to_memory::MaxwellInlineToMemoryState;
+pub(crate) use inline_to_memory::MaxwellInlineToMemoryUpload;
 pub use memory_copy::{
     MaxwellMemoryCopyComponentSource, MaxwellMemoryCopyError, MaxwellMemoryCopyLayout,
     MaxwellMemoryCopyOperation, MaxwellMemoryCopyRemap,
@@ -59,9 +45,7 @@ pub use threed::{
     MaxwellThreeDDepthStencilTargetState, MaxwellThreeDDepthTargetCount,
     MaxwellThreeDDescriptorPoolState, MaxwellThreeDDrawIndexBuffer, MaxwellThreeDDrawState,
     MaxwellThreeDFlushPendingWrites, MaxwellThreeDGuestImageFormat, MaxwellThreeDImageKind,
-    MaxwellThreeDImageLayout, MaxwellThreeDInlineToMemoryCompletion,
-    MaxwellThreeDInlineToMemoryLaunch, MaxwellThreeDInlineToMemoryLayout,
-    MaxwellThreeDInlineToMemoryState, MaxwellThreeDMmeExecutionError, MaxwellThreeDMmeInstruction,
+    MaxwellThreeDImageLayout, MaxwellThreeDMmeExecutionError, MaxwellThreeDMmeInstruction,
     MaxwellThreeDMmeLoadError, MaxwellThreeDMmeRam, MaxwellThreeDMmeRamAddress,
     MaxwellThreeDMmeShadowRamControl, MaxwellThreeDMmeState, MaxwellThreeDMutableMethodControl,
     MaxwellThreeDPipelineBindingState, MaxwellThreeDProgramRegionState, MaxwellThreeDRawValue,
@@ -70,28 +54,17 @@ pub use threed::{
     MaxwellThreeDRenderTargetLayer, MaxwellThreeDRenderTargetLayerControl,
     MaxwellThreeDRenderTargetState, MaxwellThreeDReportSemaphoreControl,
     MaxwellThreeDReportSemaphoreOperation, MaxwellThreeDReportSemaphorePipelineLocation,
-    MaxwellThreeDReportSemaphoreState, MaxwellThreeDReportSemaphoreStructureSize,
-    MaxwellThreeDReportSemaphoreWrite, MaxwellThreeDResourceError, MaxwellThreeDResourceRole,
-    MaxwellThreeDSampleMode, MaxwellThreeDSamplerBindingMode, MaxwellThreeDSeparateFragmentData,
-    MaxwellThreeDShaderBindingState, MaxwellThreeDShaderCacheInvalidation, MaxwellThreeDState,
-    MaxwellThreeDSynchronizationError, MaxwellThreeDSynchronizationPlan,
+    MaxwellThreeDReportSemaphoreStructureSize, MaxwellThreeDResourceError,
+    MaxwellThreeDResourceRole, MaxwellThreeDSampleMode, MaxwellThreeDSamplerBindingMode,
+    MaxwellThreeDSeparateFragmentData, MaxwellThreeDShaderBindingState,
+    MaxwellThreeDShaderCacheInvalidation, MaxwellThreeDState, MaxwellThreeDSynchronizationError,
     MaxwellThreeDSynchronizationTrigger, MaxwellThreeDSyncpointCondition,
     MaxwellThreeDSyncpointIncrement, MaxwellThreeDTessellationLod, MaxwellThreeDTessellationMode,
     MaxwellThreeDTextureCacheInvalidation, MaxwellThreeDTextureCacheLines,
     MaxwellThreeDTextureCacheTarget, MaxwellThreeDTiledCacheFlushMode,
     MaxwellThreeDUnresolvedAddress, MaxwellThreeDZCompressionMode,
-    lower_maxwell_three_d_synchronization,
 };
-pub use twod::{
-    MAXWELL_TWO_D_CORRAL_SIZE_MAX, MAXWELL_TWO_D_NOTIFY_ADDRESS_UPPER_MAX, MaxwellTwoDBeta1,
-    MaxwellTwoDBeta4, MaxwellTwoDBetaState, MaxwellTwoDBlitOperation, MaxwellTwoDClipEnable,
-    MaxwellTwoDColorKeyEnable, MaxwellTwoDNotifyAddressLower, MaxwellTwoDNotifyAddressUpper,
-    MaxwellTwoDNotifyState, MaxwellTwoDOperation, MaxwellTwoDPixelsFromMemoryCorralSize,
-    MaxwellTwoDPixelsFromMemorySafeOverlap, MaxwellTwoDPixelsFromMemoryState,
-    MaxwellTwoDProcessingClusters, MaxwellTwoDRegister, MaxwellTwoDRegisterOrigin,
-    MaxwellTwoDRenderEnableMode, MaxwellTwoDRenderEnableState, MaxwellTwoDSolidOperation,
-    MaxwellTwoDState,
-};
+pub use twod::{MaxwellTwoDBlitOperation, MaxwellTwoDSolidOperation, MaxwellTwoDState};
 
 use std::fmt::{Display, Formatter};
 

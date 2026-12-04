@@ -26,11 +26,6 @@ pub use bindings::{
     MaxwellThreeDProgramRegionState, MaxwellThreeDSamplerBindingMode,
     MaxwellThreeDShaderBindingState, MaxwellThreeDTessellationLod,
 };
-pub use inline_to_memory::{
-    MaxwellThreeDInlineToMemoryCompletion, MaxwellThreeDInlineToMemoryLaunch,
-    MaxwellThreeDInlineToMemoryLayout, MaxwellThreeDInlineToMemoryState,
-    MaxwellThreeDInlineToMemoryStateWrite,
-};
 pub use mme::{
     MAXWELL_THREE_D_MME_EMITTED_METHOD_LIMIT, MAXWELL_THREE_D_MME_EXECUTION_INSTRUCTION_LIMIT,
     MAXWELL_THREE_D_MME_SHADOW_SCRATCH_COUNT, MaxwellThreeDMmeExecutionError,
@@ -41,14 +36,12 @@ pub use mme::{
 pub use operations::{
     MaxwellThreeDDecompressSurface, MaxwellThreeDFlushPendingWrites,
     MaxwellThreeDReportSemaphoreControl, MaxwellThreeDReportSemaphoreOperation,
-    MaxwellThreeDReportSemaphorePipelineLocation, MaxwellThreeDReportSemaphoreState,
-    MaxwellThreeDReportSemaphoreStructureSize, MaxwellThreeDReportSemaphoreWrite,
+    MaxwellThreeDReportSemaphorePipelineLocation, MaxwellThreeDReportSemaphoreStructureSize,
     MaxwellThreeDShaderCacheInvalidation, MaxwellThreeDSynchronizationError,
-    MaxwellThreeDSynchronizationPlan, MaxwellThreeDSynchronizationTrigger,
-    MaxwellThreeDSyncpointCondition, MaxwellThreeDSyncpointIncrement,
-    MaxwellThreeDTextureCacheInvalidation, MaxwellThreeDTextureCacheLines,
-    MaxwellThreeDTextureCacheTarget, MaxwellThreeDTiledCacheFlushMode,
-    lower_maxwell_three_d_synchronization,
+    MaxwellThreeDSynchronizationTrigger, MaxwellThreeDSyncpointCondition,
+    MaxwellThreeDSyncpointIncrement, MaxwellThreeDTextureCacheInvalidation,
+    MaxwellThreeDTextureCacheLines, MaxwellThreeDTextureCacheTarget,
+    MaxwellThreeDTiledCacheFlushMode,
 };
 
 pub use render_enable::{
@@ -1218,15 +1211,19 @@ fn execute_register<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
         candidate.append_inline_indices(source)?;
         return Ok(());
     }
-    if family == RegisterFamily::InlineToMemory
-        && let Some((write, upload)) =
-            inline_to_memory::preflight(source, &candidate.operation_state().inline_to_memory())?
-    {
-        candidate.apply_inline(write);
-        if let Some(upload) = upload {
-            execution.inline_to_memory(upload, None)?;
+    if family == RegisterFamily::InlineToMemory {
+        match source.method().0 {
+            0x01b0 => {
+                inline_to_memory::launch(source, candidate)?;
+                return Ok(());
+            }
+            0x01b4 => {
+                let (upload, _) = inline_to_memory::data(source, candidate, 1)?;
+                execution.inline_to_memory(upload, None)?;
+                return Ok(());
+            }
+            _ => {}
         }
-        return Ok(());
     }
     let Some(declaration) = (source.method().0 & 3 == 0)
         .then(|| METHODS_BY_DWORD.get((source.method().0 / 4) as usize))

@@ -1,36 +1,13 @@
 //! GM20B `FERMI_TWOD_A` engine boundary.
 
-mod beta;
 pub mod blit;
 pub use blit::MaxwellTwoDBlitOperation;
 mod methods;
-mod notify;
-mod pixels_from_memory;
-mod render_enable;
 mod solid;
 mod state;
 pub use solid::MaxwellTwoDSolidOperation;
 
-pub use beta::{
-    MaxwellTwoDBeta1, MaxwellTwoDBeta4, MaxwellTwoDBetaState, MaxwellTwoDBetaStateWrite,
-};
-pub use notify::{
-    MAXWELL_TWO_D_NOTIFY_ADDRESS_UPPER_MAX, MaxwellTwoDNotifyAddressLower,
-    MaxwellTwoDNotifyAddressUpper, MaxwellTwoDNotifyState, MaxwellTwoDNotifyStateWrite,
-};
-pub use pixels_from_memory::{
-    MAXWELL_TWO_D_CORRAL_SIZE_MAX, MaxwellTwoDPixelsFromMemoryCorralSize,
-    MaxwellTwoDPixelsFromMemorySafeOverlap, MaxwellTwoDPixelsFromMemoryState,
-    MaxwellTwoDPixelsFromMemoryStateWrite,
-};
-pub use render_enable::{
-    MaxwellTwoDRenderEnableMode, MaxwellTwoDRenderEnableState, MaxwellTwoDRenderEnableStateWrite,
-};
-pub use state::{
-    MaxwellTwoDClipEnable, MaxwellTwoDColorKeyEnable, MaxwellTwoDOperation,
-    MaxwellTwoDProcessingClusters, MaxwellTwoDRegister, MaxwellTwoDRegisterOrigin,
-    MaxwellTwoDState, MaxwellTwoDStateWrite,
-};
+pub use state::MaxwellTwoDState;
 
 use nixe_gpu::GpuClassId;
 

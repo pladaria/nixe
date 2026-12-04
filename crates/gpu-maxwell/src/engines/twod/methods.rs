@@ -2,43 +2,20 @@
 
 use nixe_gpu::GpuMethodId;
 
-use super::{
-    CLASS, MaxwellTwoDBeta1, MaxwellTwoDBeta4, MaxwellTwoDBetaStateWrite, MaxwellTwoDClipEnable,
-    MaxwellTwoDColorKeyEnable, MaxwellTwoDNotifyAddressLower, MaxwellTwoDNotifyAddressUpper,
-    MaxwellTwoDNotifyStateWrite, MaxwellTwoDOperation, MaxwellTwoDPixelsFromMemoryCorralSize,
-    MaxwellTwoDPixelsFromMemorySafeOverlap, MaxwellTwoDPixelsFromMemoryStateWrite,
-    MaxwellTwoDProcessingClusters, MaxwellTwoDRenderEnableMode, MaxwellTwoDRenderEnableStateWrite,
-    MaxwellTwoDState, MaxwellTwoDStateWrite,
-};
+use super::{CLASS, MaxwellTwoDState};
 use crate::MaxwellMethodSource;
 use crate::engines::{MaxwellEngineDispatchError, MaxwellEngineMethodMetadata};
 
 const CLASS_NAME: &str = "FERMI_TWOD_A";
 
 #[derive(Clone, Copy)]
-enum MethodAction {
-    ProcessingClusters,
-    Operation,
-    ClipEnable,
-    ColorKeyEnable,
-    Beta1,
-    Beta4,
-    PixelsFromMemoryCorralSize,
-    PixelsFromMemorySafeOverlap,
-    RenderEnableMode,
-    NotifyAddressUpper,
-    NotifyAddressLower,
-}
-
-#[derive(Clone, Copy)]
 struct MethodDeclaration {
     metadata: &'static MaxwellEngineMethodMetadata,
     defined_mask: u32,
-    action: MethodAction,
 }
 
 macro_rules! methods {
-    ($($identifier:ident => ($method:literal, $name:literal, $mask:expr, $action:expr)),+ $(,)?) => {
+    ($($identifier:ident => ($method:literal, $name:literal, $mask:expr)),+ $(,)?) => {
         $(const $identifier: MaxwellEngineMethodMetadata = MaxwellEngineMethodMetadata::new(
             CLASS,
             CLASS_NAME,
@@ -49,7 +26,6 @@ macro_rules! methods {
             $(MethodDeclaration {
                 metadata: &$identifier,
                 defined_mask: $mask,
-                action: $action,
             }),+
         ];
     };
@@ -82,68 +58,57 @@ methods!(
     SET_NOTIFY_A => (
         0x0104,
         "SET_NOTIFY_A",
-        0x01ff_ffff,
-        MethodAction::NotifyAddressUpper
+        0x01ff_ffff
     ),
     SET_NOTIFY_B => (
         0x0108,
         "SET_NOTIFY_B",
-        u32::MAX,
-        MethodAction::NotifyAddressLower
+        u32::MAX
     ),
     SET_NUM_PROCESSING_CLUSTERS => (
         0x0260,
         "SET_NUM_PROCESSING_CLUSTERS",
-        0x0000_0001,
-        MethodAction::ProcessingClusters
+        0x0000_0001
     ),
     SET_RENDER_ENABLE_C => (
         0x026c,
         "SET_RENDER_ENABLE_C",
-        0x0000_0007,
-        MethodAction::RenderEnableMode
+        0x0000_0007
     ),
     SET_CLIP_ENABLE => (
         0x0290,
         "SET_CLIP_ENABLE",
-        0x0000_0001,
-        MethodAction::ClipEnable
+        0x0000_0001
     ),
     SET_COLOR_KEY_ENABLE => (
         0x029c,
         "SET_COLOR_KEY_ENABLE",
-        0x0000_0001,
-        MethodAction::ColorKeyEnable
+        0x0000_0001
     ),
     SET_BETA1 => (
         0x02a4,
         "SET_BETA1",
-        u32::MAX,
-        MethodAction::Beta1
+        u32::MAX
     ),
     SET_BETA4 => (
         0x02a8,
         "SET_BETA4",
-        u32::MAX,
-        MethodAction::Beta4
+        u32::MAX
     ),
     SET_OPERATION => (
         0x02ac,
         "SET_OPERATION",
-        0x0000_0007,
-        MethodAction::Operation
+        0x0000_0007
     ),
     SET_PIXELS_FROM_MEMORY_CORRAL_SIZE => (
         0x0884,
         "SET_PIXELS_FROM_MEMORY_CORRAL_SIZE",
-        0x0000_03ff,
-        MethodAction::PixelsFromMemoryCorralSize
+        0x0000_03ff
     ),
     SET_PIXELS_FROM_MEMORY_SAFE_OVERLAP => (
         0x0888,
         "SET_PIXELS_FROM_MEMORY_SAFE_OVERLAP",
-        0x0000_0001,
-        MethodAction::PixelsFromMemorySafeOverlap
+        0x0000_0001
     ),
 );
 
@@ -170,72 +135,12 @@ pub(in crate::engines) fn call_method<L: crate::MaxwellFrontend, H: crate::Maxwe
         return Err((invalid_value(source, declaration)).into());
     }
 
-    let write = match declaration.action {
-        MethodAction::ProcessingClusters => MaxwellTwoDStateWrite::ProcessingClusters {
-            value: MaxwellTwoDProcessingClusters::parse(source.argument())
-                .ok_or_else(|| invalid_value(source, declaration))?,
-            source,
-        },
-        MethodAction::Operation => MaxwellTwoDStateWrite::Operation {
-            value: MaxwellTwoDOperation::parse(source.argument())
-                .ok_or_else(|| invalid_value(source, declaration))?,
-            source,
-        },
-        MethodAction::ClipEnable => MaxwellTwoDStateWrite::ClipEnable {
-            value: MaxwellTwoDClipEnable::parse(source.argument())
-                .ok_or_else(|| invalid_value(source, declaration))?,
-            source,
-        },
-        MethodAction::ColorKeyEnable => MaxwellTwoDStateWrite::ColorKeyEnable {
-            value: MaxwellTwoDColorKeyEnable::parse(source.argument())
-                .ok_or_else(|| invalid_value(source, declaration))?,
-            source,
-        },
-        MethodAction::Beta1 => MaxwellTwoDStateWrite::Beta(MaxwellTwoDBetaStateWrite::Beta1 {
-            value: MaxwellTwoDBeta1::new(source.argument()),
-            source,
-        }),
-        MethodAction::Beta4 => MaxwellTwoDStateWrite::Beta(MaxwellTwoDBetaStateWrite::Beta4 {
-            value: MaxwellTwoDBeta4::from_raw(source.argument()),
-            source,
-        }),
-        MethodAction::PixelsFromMemoryCorralSize => MaxwellTwoDStateWrite::PixelsFromMemory(
-            MaxwellTwoDPixelsFromMemoryStateWrite::CorralSize {
-                value: MaxwellTwoDPixelsFromMemoryCorralSize::parse(source.argument())
-                    .ok_or_else(|| invalid_value(source, declaration))?,
-                source,
-            },
-        ),
-        MethodAction::PixelsFromMemorySafeOverlap => MaxwellTwoDStateWrite::PixelsFromMemory(
-            MaxwellTwoDPixelsFromMemoryStateWrite::SafeOverlap {
-                value: MaxwellTwoDPixelsFromMemorySafeOverlap::parse(source.argument())
-                    .ok_or_else(|| invalid_value(source, declaration))?,
-                source,
-            },
-        ),
-        MethodAction::RenderEnableMode => {
-            MaxwellTwoDStateWrite::RenderEnable(MaxwellTwoDRenderEnableStateWrite::Mode {
-                value: MaxwellTwoDRenderEnableMode::parse(source.argument())
-                    .ok_or_else(|| invalid_value(source, declaration))?,
-                source,
-            })
-        }
-        MethodAction::NotifyAddressUpper => {
-            MaxwellTwoDStateWrite::Notify(MaxwellTwoDNotifyStateWrite::AddressUpper {
-                value: MaxwellTwoDNotifyAddressUpper::parse(source.argument())
-                    .ok_or_else(|| invalid_value(source, declaration))?,
-                source,
-            })
-        }
-        MethodAction::NotifyAddressLower => {
-            MaxwellTwoDStateWrite::Notify(MaxwellTwoDNotifyStateWrite::AddressLower {
-                value: MaxwellTwoDNotifyAddressLower::new(source.argument()),
-                source,
-            })
-        }
-    };
-
-    candidate.apply(write);
+    let method = source.method().0;
+    let raw = source.argument();
+    if (method == 0x026c && raw > 4) || (method == 0x02ac && raw > 6) {
+        return Err(invalid_value(source, declaration).into());
+    }
+    candidate.write(method, raw);
     Ok(())
 }
 

@@ -1,20 +1,8 @@
 //! Source-preserving 2D surfaces and the pixels-from-memory launch boundary.
-use super::{
-    MaxwellTwoDClipEnable, MaxwellTwoDColorKeyEnable, MaxwellTwoDOperation, MaxwellTwoDRegister,
-    MaxwellTwoDRenderEnableMode, MaxwellTwoDState,
-};
+use super::MaxwellTwoDState;
 use crate::MaxwellMethodSource;
 use crate::engines::MaxwellEngineDispatchError;
 use crate::engines::{MaxwellMemoryCopyLayout, MaxwellMemoryCopyOperation};
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MaxwellTwoDBlitState {
-    src: [MaxwellTwoDRegister<u32>; 10],
-    pub(super) dst: [MaxwellTwoDRegister<u32>; 10],
-    parameters: [MaxwellTwoDRegister<u32>; 12],
-    sample_mode: MaxwellTwoDRegister<u32>,
-    pub(super) compression: MaxwellTwoDRegister<u32>,
-}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct BlitSurface {
@@ -88,54 +76,51 @@ fn pixel_bytes(format: u8) -> Option<u32> {
     }
 }
 
-impl MaxwellTwoDBlitState {
+impl MaxwellTwoDState {
     fn launch<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
         &self,
-        state: &MaxwellTwoDState,
         source: MaxwellMethodSource,
         execution: &mut crate::execution::ChannelExecution<'_, L, H>,
     ) -> Result<(), crate::engines::MaxwellEngineStreamError> {
-        if state.operation().value() != Some(&MaxwellTwoDOperation::SourceCopy) {
+        let parameters = self.words::<12>(0x08b0);
+        if self.word(0x02ac) != Some(3) {
             return Err((error(
                 source,
                 "2D pixels-from-memory requires SET_OPERATION=SRCCOPY",
             ))
             .into());
         }
-        if state.clip_enable().value() != Some(&MaxwellTwoDClipEnable::Disabled) {
+        if self.word(0x0290) != Some(0) {
             return Err((error(
                 source,
                 "2D pixels-from-memory requires SET_CLIP_ENABLE=FALSE",
             ))
             .into());
         }
-        if state.color_key_enable().value() != Some(&MaxwellTwoDColorKeyEnable::Disabled) {
+        if self.word(0x029c) != Some(0) {
             return Err((error(
                 source,
                 "2D pixels-from-memory requires SET_COLOR_KEY_ENABLE=FALSE",
             ))
             .into());
         }
-        if state.render_enable().mode().value() != Some(&MaxwellTwoDRenderEnableMode::Enabled) {
+        if self.word(0x026c) != Some(1) {
             return Err((error(
                 source,
                 "2D pixels-from-memory requires SET_RENDER_ENABLE_C=TRUE",
             ))
             .into());
         }
-        if self
-            .sample_mode
-            .value()
-            .is_some_and(|mode| mode & 0x10 == 0)
-            && self.parameters[4..8]
+        if self.word(0x088c).is_some_and(|mode| mode & 0x10 == 0)
+            && parameters[4..8]
                 .iter()
-                .map(|r| r.value().copied())
+                .copied()
                 .eq([Some(0), Some(1), Some(0), Some(1)])
         {
             let (images, origins, extent) = self.point_surfaces(source)?;
             let converting = images[0].format != images[1].format;
             if !converting
-                && self.compression.value() != Some(&1)
+                && self.word(0x02d4) != Some(1)
                 && matches!(images[0].layout, BlitSurfaceLayout::Pitch(_))
             {
                 let bytes = pixel_bytes(images[0].format).expect("validated point format");
@@ -191,7 +176,7 @@ impl MaxwellTwoDBlitState {
             return Ok(execution.blit(&MaxwellTwoDBlitOperation {
                 source,
                 images,
-                destination_compression: self.compression.value() == Some(&1),
+                destination_compression: self.word(0x02d4) == Some(1),
                 kind: if converting {
                     BlitKind::Convert { origins, extent }
                 } else {
@@ -199,13 +184,11 @@ impl MaxwellTwoDBlitState {
                 },
             })?);
         }
-        let get = |register: &MaxwellTwoDRegister<u32>| {
+        let get = |register: &Option<u32>| {
             register
-                .value()
-                .copied()
                 .ok_or_else(|| error(source, "incomplete 2D surface or pixels-from-memory state"))
         };
-        let surface = |r: &[MaxwellTwoDRegister<u32>; 10],
+        let surface = |r: &[Option<u32>; 10],
                        dst: bool|
          -> Result<BlitSurface, MaxwellEngineDispatchError> {
             let format = get(&r[0])?;
@@ -230,7 +213,10 @@ impl MaxwellTwoDBlitState {
                 layout: BlitSurfaceLayout::BlockLinear((block >> 4) as u8),
             })
         };
-        let images = [surface(&self.src, false)?, surface(&self.dst, true)?];
+        let images = [
+            surface(self.words::<10>(0x0230), false)?,
+            surface(self.words::<10>(0x0200), true)?,
+        ];
         let [src, dst] = images;
         if src.width == 0 || src.height == 0 || dst.width == 0 || dst.height == 0 {
             return Err((error(source, "2D sampling surfaces must be nonempty")).into());
@@ -238,7 +224,7 @@ impl MaxwellTwoDBlitState {
         // deko3d averages each 2x2 sample block at its center. Other affine
         // transforms are blits, not hardware resolves, and must not be coerced.
         // https://github.com/devkitPro/deko3d/blob/master/source/dk_image.cpp#L666-L695
-        let mode = get(&self.sample_mode)?;
+        let mode = get(&self.word(0x088c))?;
         if mode & !0x11 != 0 {
             return Err((error(source, "2D downsample sample mode has reserved bits")).into());
         }
@@ -249,7 +235,7 @@ impl MaxwellTwoDBlitState {
         };
         let downsample = dst.width.checked_mul(2) == Some(src.width)
             && dst.height.checked_mul(2) == Some(src.height)
-            && self.parameters.iter().map(|r| r.value().copied()).eq([
+            && parameters.iter().copied().eq([
                 0, 0, dst.width, dst.height, 0, 2, 0, 2, fraction, integer, fraction, integer,
             ]
             .map(Some));
@@ -266,13 +252,13 @@ impl MaxwellTwoDBlitState {
             // to the corner-coordinate convention used by neutral blits.
             // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/twod/cl902d.h
             let destination_origin = nixe_gpu::ImageOrigin {
-                x: get(&self.parameters[0])?,
-                y: get(&self.parameters[1])?,
+                x: get(&parameters[0])?,
+                y: get(&parameters[1])?,
                 z: 0,
             };
             let extent = nixe_gpu::ImageExtent {
-                width: get(&self.parameters[2])?,
-                height: get(&self.parameters[3])?,
+                width: get(&parameters[2])?,
+                height: get(&parameters[3])?,
                 depth: 1,
             };
             if extent.width == 0
@@ -293,8 +279,8 @@ impl MaxwellTwoDBlitState {
                 .into());
             }
             let fixed = |slot: usize| -> Result<i64, MaxwellEngineDispatchError> {
-                Ok(((u64::from(get(&self.parameters[slot + 1])?) << 32)
-                    | u64::from(get(&self.parameters[slot])?)) as i64)
+                Ok(((u64::from(get(&parameters[slot + 1])?) << 32)
+                    | u64::from(get(&parameters[slot])?)) as i64)
             };
             let step = [fixed(4)?, fixed(6)?];
             let adjustment = if mode & 1 == 0 { 1_i64 << 31 } else { 0 };
@@ -332,7 +318,7 @@ impl MaxwellTwoDBlitState {
         Ok(execution.blit(&MaxwellTwoDBlitOperation {
             source,
             images,
-            destination_compression: get(&self.compression)? != 0,
+            destination_compression: get(&self.word(0x02d4))? != 0,
             kind,
         })?)
     }
@@ -350,23 +336,20 @@ impl MaxwellTwoDBlitState {
         ),
         MaxwellEngineDispatchError,
     > {
-        let get = |r: &MaxwellTwoDRegister<u32>| {
-            r.value()
-                .copied()
-                .ok_or_else(|| error(source, "incomplete 2D point state"))
-        };
-        let fraction = if get(&self.sample_mode)? & 1 == 0 {
+        let parameters = self.words::<12>(0x08b0);
+        let get = |r: &Option<u32>| r.ok_or_else(|| error(source, "incomplete 2D point state"));
+        let fraction = if get(&self.word(0x088c))? & 1 == 0 {
             0
         } else {
             0x8000_0000
         };
         if [
-            get(&self.parameters[4])?,
-            get(&self.parameters[5])?,
-            get(&self.parameters[6])?,
-            get(&self.parameters[7])?,
-            get(&self.parameters[8])?,
-            get(&self.parameters[10])?,
+            get(&parameters[4])?,
+            get(&parameters[5])?,
+            get(&parameters[6])?,
+            get(&parameters[7])?,
+            get(&parameters[8])?,
+            get(&parameters[10])?,
         ] != [0, 1, 0, 1, fraction, fraction]
         {
             return Err(error(
@@ -375,8 +358,8 @@ impl MaxwellTwoDBlitState {
             ));
         }
         let extent = nixe_gpu::ImageExtent {
-            width: get(&self.parameters[2])?,
-            height: get(&self.parameters[3])?,
+            width: get(&parameters[2])?,
+            height: get(&parameters[3])?,
             depth: 1,
         };
         if extent.width == 0 || extent.height == 0 {
@@ -384,17 +367,17 @@ impl MaxwellTwoDBlitState {
         }
         let mut origins = [
             nixe_gpu::ImageOrigin {
-                x: get(&self.parameters[9])?,
-                y: get(&self.parameters[11])?,
+                x: get(&parameters[9])?,
+                y: get(&parameters[11])?,
                 z: 0,
             },
             nixe_gpu::ImageOrigin {
-                x: get(&self.parameters[0])?,
-                y: get(&self.parameters[1])?,
+                x: get(&parameters[0])?,
+                y: get(&parameters[1])?,
                 z: 0,
             },
         ];
-        let surface = |r: &[MaxwellTwoDRegister<u32>; 10],
+        let surface = |r: &[Option<u32>; 10],
                        origin: nixe_gpu::ImageOrigin,
                        destination: bool|
          -> Result<BlitSurface, MaxwellEngineDispatchError> {
@@ -444,8 +427,8 @@ impl MaxwellTwoDBlitState {
             })
         };
         let mut images = [
-            surface(&self.src, origins[0], false)?,
-            surface(&self.dst, origins[1], true)?,
+            surface(self.words::<10>(0x0230), origins[0], false)?,
+            surface(self.words::<10>(0x0200), origins[1], true)?,
         ];
         if let BlitSurfaceLayout::Pitch(pitch) = images[0].layout {
             // A pitch is a row address increment, independent of SRC_WIDTH.
@@ -476,7 +459,7 @@ pub(super) fn apply<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
 ) -> Option<Result<(), crate::engines::MaxwellEngineStreamError>> {
     let address = source.method().0;
     // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/twod/cl902d.h
-    let (register, name, mask) = match address {
+    let (name, mask) = match address {
         0x0200..=0x0224 | 0x0230..=0x0254 if address & 3 == 0 && address != 0x0240 => {
             let dst = address < 0x0230;
             let slot = ((address - if dst { 0x0200 } else { 0x0230 }) / 4) as usize;
@@ -513,19 +496,10 @@ pub(super) fn apply<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
                 2 => 0x770,
                 _ => u32::MAX,
             };
-            let register = if dst {
-                &mut state.blit.dst[slot]
-            } else {
-                &mut state.blit.src[slot]
-            };
-            (register, name, mask)
+            (name, mask)
         }
-        0x02d4 => (&mut state.blit.compression, "SET_DST_COMPRESSION", 1),
-        0x088c => (
-            &mut state.blit.sample_mode,
-            "SET_PIXELS_FROM_MEMORY_SAMPLE_MODE",
-            0x11,
-        ),
+        0x02d4 => ("SET_DST_COMPRESSION", 1),
+        0x088c => ("SET_PIXELS_FROM_MEMORY_SAMPLE_MODE", 0x11),
         0x08b0..=0x08dc if address & 3 == 0 => {
             let slot = ((address - 0x08b0) / 4) as usize;
             let name = [
@@ -542,7 +516,7 @@ pub(super) fn apply<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
                 "SET_PIXELS_FROM_MEMORY_SRC_Y0_FRAC",
                 "PIXELS_FROM_MEMORY_SRC_Y0_INT",
             ][slot];
-            (&mut state.blit.parameters[slot], name, u32::MAX)
+            (name, u32::MAX)
         }
         _ => return None,
     };
@@ -556,11 +530,11 @@ pub(super) fn apply<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
             .into(),
         ));
     }
-    *register = MaxwellTwoDRegister::programmed(source.argument(), source.argument(), source);
+    state.write(address, source.argument());
     if address == 0x08dc {
-        let result = state.blit.launch(state, source, execution);
+        let result = state.launch(source, execution);
         if result.is_err() {
-            log::debug!("untranslated 2D blit state: {:?}", state.blit);
+            log::debug!("untranslated 2D blit state: {:?}", state);
         }
         Some(result)
     } else {

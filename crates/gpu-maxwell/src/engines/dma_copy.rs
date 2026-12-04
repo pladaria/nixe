@@ -14,122 +14,36 @@ pub(super) const CLASS: GpuClassId = GpuClassId(0xb0b5);
 const CLASS_NAME: &str = "MAXWELL_DMA_COPY_A";
 const GPU_ADDRESS_UPPER_MASK: u32 = 0xff;
 
-/// One persistent DMA register selected independently of its method encoding.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum MaxwellDmaCopyRegisterName {
-    SemaphoreAddressUpper,
-    SemaphoreAddressLower,
-    SemaphorePayload,
-    RenderEnableAddressUpper,
-    RenderEnableAddressLower,
-    RenderEnableControl,
-    SourcePhysicalTarget,
-    DestinationPhysicalTarget,
-    SourceAddressUpper,
-    SourceAddressLower,
-    DestinationAddressUpper,
-    DestinationAddressLower,
-    SourcePitch,
-    DestinationPitch,
-    LineLength,
-    LineCount,
-    RemapConstantA,
-    RemapConstantB,
-    RemapComponents,
-    DestinationBlockDimensions,
-    DestinationSizeX,
-    DestinationSizeY,
-    DestinationSizeZ,
-    DestinationPositionZ,
-    DestinationPositionXy,
-    SourceBlockDimensions,
-    SourceSizeX,
-    SourceSizeY,
-    SourceSizeZ,
-    SourcePositionZ,
-    SourcePositionXy,
-    Launch,
-}
-
-const DMA_REGISTER_COUNT: usize = MaxwellDmaCopyRegisterName::Launch as usize + 1;
-
-/// One source-preserving register in the DMA copy engine.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct MaxwellDmaCopyRegister {
-    raw: u32,
-    source: Option<MaxwellMethodSource>,
-}
-
-impl MaxwellDmaCopyRegister {
-    const fn programmed(raw: u32, source: MaxwellMethodSource) -> Self {
-        Self {
-            raw,
-            source: Some(source),
-        }
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u32 {
-        self.raw
-    }
-
-    #[must_use]
-    pub const fn source(self) -> Option<MaxwellMethodSource> {
-        self.source
-    }
-}
-
-/// Persistent state owned by one channel's `MAXWELL_DMA_COPY_A` object.
+/// Canonical zero-initialized DMA method words.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MaxwellDmaCopyState {
-    registers: [MaxwellDmaCopyRegister; DMA_REGISTER_COUNT],
+    registers: [u32; 0x073c / 4 + 1],
 }
-
 impl Default for MaxwellDmaCopyState {
     fn default() -> Self {
-        // DMA register reset state matches Eden's zero-initialized Regs bank.
         // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/engines/maxwell_dma.h
         Self {
-            registers: [MaxwellDmaCopyRegister::default(); DMA_REGISTER_COUNT],
+            registers: [0; 0x073c / 4 + 1],
         }
     }
 }
-
 impl MaxwellDmaCopyState {
-    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
-
-    #[must_use]
-    pub const fn register(&self, name: MaxwellDmaCopyRegisterName) -> MaxwellDmaCopyRegister {
-        self.registers[name as usize]
+    fn word(&self, method: u32) -> u32 {
+        self.registers[(method / 4) as usize]
     }
-
-    fn apply(&mut self, write: MaxwellDmaCopyStateWrite) {
-        self.registers[write.register as usize] =
-            MaxwellDmaCopyRegister::programmed(write.value, write.source);
-    }
-}
-
-/// One atomic persistent-state transition produced by a DMA method.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MaxwellDmaCopyStateWrite {
-    register: MaxwellDmaCopyRegisterName,
-    value: u32,
-    source: MaxwellMethodSource,
 }
 
 #[derive(Clone, Copy)]
 struct MethodDeclaration {
     metadata: &'static MaxwellEngineMethodMetadata,
     defined_mask: u32,
-    register: MaxwellDmaCopyRegisterName,
 }
 
 macro_rules! methods {
-    ($($identifier:ident => ($method:literal, $name:literal, $mask:expr, $register:ident)),+ $(,)?) => {
+    ($($identifier:ident => ($method:literal, $name:literal, $mask:expr)),+ $(,)?) => {
         $(const $identifier: MaxwellEngineMethodMetadata = MaxwellEngineMethodMetadata::new(
             CLASS,
             CLASS_NAME,
@@ -140,7 +54,6 @@ macro_rules! methods {
             $(MethodDeclaration {
                 metadata: &$identifier,
                 defined_mask: $mask,
-                register: MaxwellDmaCopyRegisterName::$register,
             }),+
         ];
     };
@@ -155,38 +68,38 @@ methods!(
     // Configuration alone does not release a semaphore. LAUNCH_DMA consumes
     // its semaphore flags and still rejects unimplemented completion modes.
     // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/dma-copy/clb0b5.h
-    SET_SEMAPHORE_A => (0x0240, "SET_SEMAPHORE_A", 0xff, SemaphoreAddressUpper),
-    SET_SEMAPHORE_B => (0x0244, "SET_SEMAPHORE_B", u32::MAX, SemaphoreAddressLower),
-    SET_SEMAPHORE_PAYLOAD => (0x0248, "SET_SEMAPHORE_PAYLOAD", u32::MAX, SemaphorePayload),
-    SET_RENDER_ENABLE_A => (0x0254, "SET_RENDER_ENABLE_A", 0xff, RenderEnableAddressUpper),
-    SET_RENDER_ENABLE_B => (0x0258, "SET_RENDER_ENABLE_B", u32::MAX, RenderEnableAddressLower),
-    SET_RENDER_ENABLE_C => (0x025c, "SET_RENDER_ENABLE_C", 7, RenderEnableControl),
-    SET_SRC_PHYS_MODE => (0x0260, "SET_SRC_PHYS_MODE", 3, SourcePhysicalTarget),
-    SET_DST_PHYS_MODE => (0x0264, "SET_DST_PHYS_MODE", 3, DestinationPhysicalTarget),
-    LAUNCH_DMA => (0x0300, "LAUNCH_DMA", 0x000f_ffff, Launch),
-    OFFSET_IN_UPPER => (0x0400, "OFFSET_IN_UPPER", GPU_ADDRESS_UPPER_MASK, SourceAddressUpper),
-    OFFSET_IN_LOWER => (0x0404, "OFFSET_IN_LOWER", u32::MAX, SourceAddressLower),
-    OFFSET_OUT_UPPER => (0x0408, "OFFSET_OUT_UPPER", GPU_ADDRESS_UPPER_MASK, DestinationAddressUpper),
-    OFFSET_OUT_LOWER => (0x040c, "OFFSET_OUT_LOWER", u32::MAX, DestinationAddressLower),
-    PITCH_IN => (0x0410, "PITCH_IN", u32::MAX, SourcePitch),
-    PITCH_OUT => (0x0414, "PITCH_OUT", u32::MAX, DestinationPitch),
-    LINE_LENGTH_IN => (0x0418, "LINE_LENGTH_IN", u32::MAX, LineLength),
-    LINE_COUNT => (0x041c, "LINE_COUNT", u32::MAX, LineCount),
-    SET_REMAP_CONST_A => (0x0700, "SET_REMAP_CONST_A", u32::MAX, RemapConstantA),
-    SET_REMAP_CONST_B => (0x0704, "SET_REMAP_CONST_B", u32::MAX, RemapConstantB),
-    SET_REMAP_COMPONENTS => (0x0708, "SET_REMAP_COMPONENTS", 0x0333_7777, RemapComponents),
-    SET_DST_BLOCK_SIZE => (0x070c, "SET_DST_BLOCK_SIZE", 0x0000_ffff, DestinationBlockDimensions),
-    SET_DST_WIDTH => (0x0710, "SET_DST_WIDTH", u32::MAX, DestinationSizeX),
-    SET_DST_HEIGHT => (0x0714, "SET_DST_HEIGHT", u32::MAX, DestinationSizeY),
-    SET_DST_DEPTH => (0x0718, "SET_DST_DEPTH", u32::MAX, DestinationSizeZ),
-    SET_DST_LAYER => (0x071c, "SET_DST_LAYER", u32::MAX, DestinationPositionZ),
-    SET_DST_ORIGIN => (0x0720, "SET_DST_ORIGIN", u32::MAX, DestinationPositionXy),
-    SET_SRC_BLOCK_SIZE => (0x0728, "SET_SRC_BLOCK_SIZE", 0x0000_ffff, SourceBlockDimensions),
-    SET_SRC_WIDTH => (0x072c, "SET_SRC_WIDTH", u32::MAX, SourceSizeX),
-    SET_SRC_HEIGHT => (0x0730, "SET_SRC_HEIGHT", u32::MAX, SourceSizeY),
-    SET_SRC_DEPTH => (0x0734, "SET_SRC_DEPTH", u32::MAX, SourceSizeZ),
-    SET_SRC_LAYER => (0x0738, "SET_SRC_LAYER", u32::MAX, SourcePositionZ),
-    SET_SRC_ORIGIN => (0x073c, "SET_SRC_ORIGIN", u32::MAX, SourcePositionXy),
+    SET_SEMAPHORE_A => (0x0240, "SET_SEMAPHORE_A", 0xff),
+    SET_SEMAPHORE_B => (0x0244, "SET_SEMAPHORE_B", u32::MAX),
+    SET_SEMAPHORE_PAYLOAD => (0x0248, "SET_SEMAPHORE_PAYLOAD", u32::MAX),
+    SET_RENDER_ENABLE_A => (0x0254, "SET_RENDER_ENABLE_A", 0xff),
+    SET_RENDER_ENABLE_B => (0x0258, "SET_RENDER_ENABLE_B", u32::MAX),
+    SET_RENDER_ENABLE_C => (0x025c, "SET_RENDER_ENABLE_C", 7),
+    SET_SRC_PHYS_MODE => (0x0260, "SET_SRC_PHYS_MODE", 3),
+    SET_DST_PHYS_MODE => (0x0264, "SET_DST_PHYS_MODE", 3),
+    LAUNCH_DMA => (0x0300, "LAUNCH_DMA", 0x000f_ffff),
+    OFFSET_IN_UPPER => (0x0400, "OFFSET_IN_UPPER", GPU_ADDRESS_UPPER_MASK),
+    OFFSET_IN_LOWER => (0x0404, "OFFSET_IN_LOWER", u32::MAX),
+    OFFSET_OUT_UPPER => (0x0408, "OFFSET_OUT_UPPER", GPU_ADDRESS_UPPER_MASK),
+    OFFSET_OUT_LOWER => (0x040c, "OFFSET_OUT_LOWER", u32::MAX),
+    PITCH_IN => (0x0410, "PITCH_IN", u32::MAX),
+    PITCH_OUT => (0x0414, "PITCH_OUT", u32::MAX),
+    LINE_LENGTH_IN => (0x0418, "LINE_LENGTH_IN", u32::MAX),
+    LINE_COUNT => (0x041c, "LINE_COUNT", u32::MAX),
+    SET_REMAP_CONST_A => (0x0700, "SET_REMAP_CONST_A", u32::MAX),
+    SET_REMAP_CONST_B => (0x0704, "SET_REMAP_CONST_B", u32::MAX),
+    SET_REMAP_COMPONENTS => (0x0708, "SET_REMAP_COMPONENTS", 0x0333_7777),
+    SET_DST_BLOCK_SIZE => (0x070c, "SET_DST_BLOCK_SIZE", 0x0000_ffff),
+    SET_DST_WIDTH => (0x0710, "SET_DST_WIDTH", u32::MAX),
+    SET_DST_HEIGHT => (0x0714, "SET_DST_HEIGHT", u32::MAX),
+    SET_DST_DEPTH => (0x0718, "SET_DST_DEPTH", u32::MAX),
+    SET_DST_LAYER => (0x071c, "SET_DST_LAYER", u32::MAX),
+    SET_DST_ORIGIN => (0x0720, "SET_DST_ORIGIN", u32::MAX),
+    SET_SRC_BLOCK_SIZE => (0x0728, "SET_SRC_BLOCK_SIZE", 0x0000_ffff),
+    SET_SRC_WIDTH => (0x072c, "SET_SRC_WIDTH", u32::MAX),
+    SET_SRC_HEIGHT => (0x0730, "SET_SRC_HEIGHT", u32::MAX),
+    SET_SRC_DEPTH => (0x0734, "SET_SRC_DEPTH", u32::MAX),
+    SET_SRC_LAYER => (0x0738, "SET_SRC_LAYER", u32::MAX),
+    SET_SRC_ORIGIN => (0x073c, "SET_SRC_ORIGIN", u32::MAX),
 );
 
 pub(super) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
@@ -210,32 +123,20 @@ pub(super) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHos
         .into());
     }
 
-    if (declaration.register == MaxwellDmaCopyRegisterName::RenderEnableControl
-        && source.argument() > 4)
-        || (matches!(
-            declaration.register,
-            MaxwellDmaCopyRegisterName::SourcePhysicalTarget
-                | MaxwellDmaCopyRegisterName::DestinationPhysicalTarget
-        ) && source.argument() > 2)
-    {
-        return Err((MaxwellEngineDispatchError::InvalidMethodValue {
+    let method = source.method().0;
+    let raw = source.argument();
+    if (method == 0x025c && raw > 4) || (matches!(method, 0x0260 | 0x0264) && raw > 2) {
+        return Err(MaxwellEngineDispatchError::InvalidMethodValue {
             source,
             metadata: declaration.metadata,
             defined_mask: declaration.defined_mask,
-        })
+        }
         .into());
     }
-    let write = MaxwellDmaCopyStateWrite {
-        register: declaration.register,
-        value: source.argument(),
-        source,
-    };
-    let operation = if declaration.register == MaxwellDmaCopyRegisterName::Launch {
-        Some(build_operation(candidate, source)?)
-    } else {
-        None
-    };
-    candidate.apply(write);
+    let operation = (method == 0x0300)
+        .then(|| build_operation(candidate, source))
+        .transpose()?;
+    candidate.registers[(method / 4) as usize] = raw;
     if let Some(operation) = operation {
         execution.copy_memory(operation)?;
     }
@@ -263,23 +164,14 @@ fn build_operation(
     let semaphore_release = match (raw >> 3) & 3 {
         0 => None,
         1 => {
-            let address = address(
-                state,
-                MaxwellDmaCopyRegisterName::SemaphoreAddressUpper,
-                MaxwellDmaCopyRegisterName::SemaphoreAddressLower,
-            );
+            let address = address(state, 0x0240, 0x0244);
             if address & 3 != 0 {
                 return Err(invalid_encoding(
                     source,
                     "one-word DMA semaphore address must be four-byte aligned",
                 ));
             }
-            Some((
-                address,
-                state
-                    .register(MaxwellDmaCopyRegisterName::SemaphorePayload)
-                    .raw(),
-            ))
+            Some((address, state.word(0x0248)))
         }
         _ => {
             return Err(invalid_encoding(
@@ -290,26 +182,14 @@ fn build_operation(
     };
     let multi_line = raw & (1 << 9) != 0;
     let remap_enabled = raw & (1 << 10) != 0;
-    let width = state.register(MaxwellDmaCopyRegisterName::LineLength).raw();
-    let height = if multi_line {
-        state.register(MaxwellDmaCopyRegisterName::LineCount).raw()
-    } else {
-        1
-    };
+    let width = state.word(0x0418);
+    let height = if multi_line { state.word(0x041c) } else { 1 };
     if width == 0 || height == 0 {
         return Err(invalid_encoding(source, "DMA dimensions must be nonzero"));
     }
 
-    let source_address = address(
-        state,
-        MaxwellDmaCopyRegisterName::SourceAddressUpper,
-        MaxwellDmaCopyRegisterName::SourceAddressLower,
-    );
-    let destination_address = address(
-        state,
-        MaxwellDmaCopyRegisterName::DestinationAddressUpper,
-        MaxwellDmaCopyRegisterName::DestinationAddressLower,
-    );
+    let source_address = address(state, 0x0400, 0x0404);
+    let destination_address = address(state, 0x0408, 0x040c);
     let remap = remap_enabled
         .then(|| parse_remap(state, source))
         .transpose()?;
@@ -384,21 +264,15 @@ fn build_operation(
     })
 }
 
-fn address(
-    state: &MaxwellDmaCopyState,
-    upper: MaxwellDmaCopyRegisterName,
-    lower: MaxwellDmaCopyRegisterName,
-) -> u64 {
-    (u64::from(state.register(upper).raw()) << 32) | u64::from(state.register(lower).raw())
+fn address(state: &MaxwellDmaCopyState, upper: u32, lower: u32) -> u64 {
+    (u64::from(state.word(upper)) << 32) | u64::from(state.word(lower))
 }
 
 fn parse_remap(
     state: &MaxwellDmaCopyState,
     source: MaxwellMethodSource,
 ) -> Result<MaxwellMemoryCopyRemap, MaxwellEngineDispatchError> {
-    let raw = state
-        .register(MaxwellDmaCopyRegisterName::RemapComponents)
-        .raw();
+    let raw = state.word(0x0708);
     let mut components = [MaxwellMemoryCopyComponentSource::NoWrite; 4];
     for (index, component) in components.iter_mut().enumerate() {
         *component = match (raw >> (index * 4)) & 0x7 {
@@ -414,12 +288,8 @@ fn parse_remap(
         component_bytes: ((raw >> 16) & 0x3) as u8 + 1,
         source_components: ((raw >> 20) & 0x3) as u8 + 1,
         destination_components: ((raw >> 24) & 0x3) as u8 + 1,
-        constant_a: state
-            .register(MaxwellDmaCopyRegisterName::RemapConstantA)
-            .raw(),
-        constant_b: state
-            .register(MaxwellDmaCopyRegisterName::RemapConstantB)
-            .raw(),
+        constant_a: state.word(0x0700),
+        constant_b: state.word(0x0704),
     };
     if remap.components[..remap.destination_components as usize]
         .iter()
@@ -445,28 +315,12 @@ fn layout(
     source: MaxwellMethodSource,
 ) -> Result<MaxwellMemoryCopyLayout, MaxwellEngineDispatchError> {
     let (pitch_register, block, size_x, size_y, size_z, position_z, position_xy) = if source_side {
-        (
-            MaxwellDmaCopyRegisterName::SourcePitch,
-            MaxwellDmaCopyRegisterName::SourceBlockDimensions,
-            MaxwellDmaCopyRegisterName::SourceSizeX,
-            MaxwellDmaCopyRegisterName::SourceSizeY,
-            MaxwellDmaCopyRegisterName::SourceSizeZ,
-            MaxwellDmaCopyRegisterName::SourcePositionZ,
-            MaxwellDmaCopyRegisterName::SourcePositionXy,
-        )
+        (0x0410, 0x0728, 0x072c, 0x0730, 0x0734, 0x0738, 0x073c)
     } else {
-        (
-            MaxwellDmaCopyRegisterName::DestinationPitch,
-            MaxwellDmaCopyRegisterName::DestinationBlockDimensions,
-            MaxwellDmaCopyRegisterName::DestinationSizeX,
-            MaxwellDmaCopyRegisterName::DestinationSizeY,
-            MaxwellDmaCopyRegisterName::DestinationSizeZ,
-            MaxwellDmaCopyRegisterName::DestinationPositionZ,
-            MaxwellDmaCopyRegisterName::DestinationPositionXy,
-        )
+        (0x0414, 0x070c, 0x0710, 0x0714, 0x0718, 0x071c, 0x0720)
     };
     if pitch {
-        let pitch = state.register(pitch_register).raw();
+        let pitch = state.word(pitch_register);
         let row_bytes = width
             .checked_mul(element_bytes)
             .ok_or_else(|| invalid_encoding(source, "DMA row size overflows"))?;
@@ -479,7 +333,7 @@ fn layout(
         return Ok(MaxwellMemoryCopyLayout::Pitch { pitch });
     }
 
-    let dimensions = state.register(block).raw();
+    let dimensions = state.word(block);
     let gob_height = (dimensions >> 12) & 0xf;
     let block_depth_log2 = (dimensions >> 8) & 0xf;
     let block_height_log2 = ((dimensions >> 4) & 0xf) as u8;
@@ -490,15 +344,15 @@ fn layout(
             "only 16Bx2 GOBs with unit block width/depth are implemented",
         ));
     }
-    let surface_width = state.register(size_x).raw();
-    let surface_height = state.register(size_y).raw();
-    if state.register(size_z).raw() != 1 || state.register(position_z).raw() != 0 {
+    let surface_width = state.word(size_x);
+    let surface_height = state.word(size_y);
+    if state.word(size_z) != 1 || state.word(position_z) != 0 {
         return Err(invalid_encoding(
             source,
             "three-dimensional block-linear DMA is not implemented",
         ));
     }
-    let position = state.register(position_xy).raw();
+    let position = state.word(position_xy);
     let x = position & 0xffff;
     let y = position >> 16;
     if x.checked_add(width).is_none_or(|end| end > surface_width)

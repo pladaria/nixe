@@ -398,25 +398,9 @@ pub(in crate::engines) fn embedded_words(
     subchannel: crate::MaxwellPushbufferSubchannel,
     words: crate::MaxwellDmaArguments<'_>,
 ) -> Result<(MaxwellInlineToMemoryUpload, usize), MaxwellEngineDispatchError> {
-    let count = words.len().min(
-        candidate
-            .operation_state()
-            .inline_to_memory()
-            .pending_words(),
-    );
     let first = words.source(0, method, subchannel);
-    let (_, upload) =
-        inline_to_memory::preflight(first, &candidate.operation_state().inline_to_memory())?
-            .expect("embedded inline data");
-    let upload = upload.expect("embedded inline data produces an upload");
-    debug_assert!(count != 0);
-    let last = words.source(count - 1, method, subchannel);
-    candidate.apply_inline(MaxwellThreeDInlineToMemoryStateWrite::Data {
-        value: last.argument(),
-        next_offset: upload.offset() + upload.remaining_bytes().min(count as u32 * 4),
-        source: last,
-    });
-    candidate.record_raw_register(last);
+    let (upload, count) = inline_to_memory::data(first, candidate, words.len())?;
+    candidate.record_raw_register(words.source(count - 1, method, subchannel));
     Ok((upload, count))
 }
 
