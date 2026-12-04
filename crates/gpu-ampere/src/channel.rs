@@ -24,55 +24,10 @@ pub trait FrontendHost {
         source: Source,
         dirty: crate::DirtyFlags,
         words: &[u64],
-    ) -> Result<()> {
-        for &word in words {
-            self.state(
-                Source {
-                    method: word as u32,
-                    argument: (word >> 32) as u32,
-                    ..source
-                },
-                dirty,
-            )?;
-        }
-        Ok(())
-    }
-    fn constant_words(&mut self, source: Source, words: &[u64], address: u64) -> Result<()> {
-        for (i, &word) in words.iter().enumerate() {
-            self.method(
-                Source {
-                    method: word as u32,
-                    argument: (word >> 32) as u32,
-                    ..source
-                },
-                crate::MemoryWrites::Range {
-                    address: address.wrapping_add(i as u64 * 4),
-                    bytes: 4,
-                },
-            )?;
-        }
-        Ok(())
-    }
-    /// Consecutive resolved primitive effects have no intervening memory
-    /// consumer. Publish and account for them together.
-    fn primitive_words(&mut self, source: Source, words: &[u64]) -> Result<()> {
-        for &word in words {
-            let method = word as u32;
-            self.method(
-                Source {
-                    method,
-                    argument: (word >> 32) as u32,
-                    ..source
-                },
-                if method == 0x1618 {
-                    crate::MemoryWrites::None
-                } else {
-                    crate::MemoryWrites::Draw
-                },
-            )?;
-        }
-        Ok(())
-    }
+    ) -> Result<()>;
+    fn constant_words(&mut self, source: Source, words: &[u64], address: u64) -> Result<()>;
+    fn primitive_words(&mut self, source: Source, words: &[u64]) -> Result<()>;
+    fn transfer(&mut self, source: Source, transfer: crate::Transfer) -> Result<()>;
     fn method(&mut self, source: Source, writes: crate::MemoryWrites) -> Result<()>;
     /// Drain prior methods, including their memory effects, before coherent reads.
     fn barrier(&mut self) -> Result<()>;
@@ -759,6 +714,11 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
         let class = self.regs.class;
         let (value, info, force, changed) = self.admit(m, value)?;
         if info.ordinary() {
+            // Transfer registers have one owner: only completed effects travel
+            // to preparation. No backend copy of their state is consumed.
+            if matches!(class, Class::Copy | Class::TwoD) {
+                return Ok(mme::Emission::Complete);
+            }
             return if force {
                 self.host.reconcile(Source {
                     method: m,
@@ -778,6 +738,18 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
                 Ok(())
             }
             .map(|()| mme::Emission::Complete);
+        }
+        if matches!((class, m), (Class::Copy, 0x300) | (Class::TwoD, 0x8dc)) {
+            let transfer = crate::Transfer::decode(self.regs, value)?;
+            self.host.transfer(
+                Source {
+                    method: m,
+                    argument: value,
+                    ..self.source
+                },
+                transfer,
+            )?;
+            return Ok(mme::Emission::Complete);
         }
         if class.mme() && matches!(m, 0x55c | 0x560) {
             return Ok(mme::Emission::Dma);

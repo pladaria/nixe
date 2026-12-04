@@ -10,7 +10,7 @@ use nixe_gpu::{
 };
 
 const FULL_RATE: u64 = 0x5555_5555_5555_5555;
-pub(super) const TABLE_COUNT: usize = 16;
+pub(in crate::native::ampere) const TABLE_COUNT: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Surface([u32; 8]);
@@ -173,9 +173,9 @@ impl Cache {
         &mut self,
         channel: u64,
         registers: &Registers,
-        dirty: &mut bool,
+        dirty: bool,
     ) -> Result<Mode, VulkanError> {
-        if *dirty || self.selection.as_ref().is_none_or(|(id, _)| *id != channel) {
+        if dirty || self.selection.as_ref().is_none_or(|(id, _)| *id != channel) {
             let selection = Selection::read(registers)?;
             if self.selection.as_ref().is_none_or(|(_, old)| {
                 selection.palettes != old.palettes || selection.mode != old.mode
@@ -183,7 +183,6 @@ impl Cache {
                 self.palette_serial += 1;
             }
             self.selection = Some((channel, selection));
-            *dirty = false;
         }
         Ok(self.selection.as_ref().unwrap().1.mode)
     }

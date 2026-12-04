@@ -2,13 +2,15 @@
 //! texel GOB order remain generation-specific.
 //! https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/textures/texture.h
 mod format;
+pub mod methods;
 mod sampler;
 pub mod shader;
 mod texture;
+pub mod twod;
 use crate::native::{ImageInfo, ImagePacking};
 use crate::*;
 use format::decode_sampled_texture_format;
-pub use format::sampled_aspect;
+pub use format::{render_target_format, sampled_aspect};
 pub use sampler::decode_sampler;
 pub use texture::{SampledImageInfo, sampled_image_info, texture_address, texture_dimension};
 /// Shader-visible dimensionality required from a sampled image.

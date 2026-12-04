@@ -235,7 +235,6 @@ pub struct RecordingStatistics {
     pub push_updates: u64,
     pub graphics_updates: u64,
     pub ampere_dynamic_fields_emitted: u64,
-    pub ampere_dynamic_fields_omitted: u64,
     pub rendering_scopes: u64,
     pub draw_calls: u64,
     #[cfg(feature = "execution-trace")]

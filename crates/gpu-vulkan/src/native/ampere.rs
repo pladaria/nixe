@@ -369,7 +369,7 @@ impl NativeExecution<'_> {
                     dst,
                     &[(src_plane, dst_plane)],
                     images::rect(rect),
-                    images::rect(operation.destination).offset,
+                    images::rect(operation.geometry.destination).offset,
                 )?;
                 return Ok(true);
             }
@@ -390,10 +390,10 @@ impl NativeExecution<'_> {
                     width: extent.width,
                     height: extent.height,
                 },
-                operation.destination,
-                operation.linear,
+                operation.geometry.destination,
+                operation.geometry.linear,
                 false,
-                Some((operation.first, operation.step)),
+                Some((operation.geometry.first, operation.geometry.step)),
                 [false; 2],
             )?;
             Ok(true)
@@ -409,7 +409,8 @@ impl NativeExecution<'_> {
     ) -> Result<(), VulkanError> {
         self.resolve_target_slots(
             memory.image_space_id(),
-            std::mem::take(&mut state.targets_dirty),
+            (state.dirty.take(nixe_gpu::native::GraphicsDirty::TARGETS)
+                >> nixe_gpu::native::GraphicsDirty::COLOR_SHIFT) as u16,
             |execution, slot| {
                 Ok(
                     if let Some(info) = model::targets::target(r, slot).map_err(compilation)? {

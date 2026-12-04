@@ -17,6 +17,93 @@ pub(super) struct Program {
     pub flow_constants: BTreeMap<CbufWordKey, u32>,
 }
 
+/// Graphics and compute captures share physical invalidation and validation
+/// of the branch-table constants that actually determined the captured code.
+pub(super) fn cached_program<K: Eq + Hash, M: RenderMemory>(
+    cache: &mut HashMap<K, Arc<Program>>,
+    key: K,
+    physical: u64,
+    residency: &mut Residency<'_>,
+    memory: &mut M,
+    constants: &[Option<(u64, u32)>],
+    capture: impl FnOnce(&mut Residency<'_>, &mut M) -> Result<Program, VulkanError>,
+) -> Result<Arc<Program>, VulkanError> {
+    if let Some(program) = cache.get(&key)
+        && program.info.is_valid()
+    {
+        if constants_match(residency, memory, constants, &program.flow_constants)? {
+            return Ok(program.clone());
+        }
+        // Changed flow can expose new code pages; invalidate the old extent.
+        residency
+            .shader_cache
+            .invalidate_region(physical, program.info.size_bytes as u64);
+    }
+    let program = Arc::new(capture(residency, memory)?);
+    cache.insert(key, program.clone());
+    Ok(program)
+}
+
+impl NativeExecution<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn translate_ampere<'p>(
+        &mut self,
+        pools: &mut Option<shader::Compiler>,
+        programs: impl ExactSizeIterator<Item = (&'p Program, u64, &'p [Option<(u64, u32)>])>,
+        registers: &Registers,
+        memory: &mut impl RenderMemory,
+        linked: bool,
+        mask: [u32; 8],
+        runtime: Option<&shader::passes::GraphicsRuntimeState>,
+    ) -> Result<
+        (
+            Arc<crate::cache::ShaderArtifact>,
+            Arc<nixe_gpu::shader_compilation::ShaderInputs>,
+        ),
+        VulkanError,
+    > {
+        if pools.is_none() {
+            *pools = Some(shader::Compiler::new().map_err(compilation)?);
+        }
+        let pools = pools.as_mut().unwrap();
+        pools.reset().map_err(compilation)?;
+        let mut configuration = self.residency.device().profile().shader_compiler.clone();
+        configuration.settings.resolution_info = self.residency.resolution();
+        let count = programs.len();
+        let _job = self.compiler.compiling_shaders(count);
+        let mut ids = Vec::with_capacity(count);
+        let mut snapshots = Vec::with_capacity(count);
+        let mut serializable = true;
+        for (program, address, constants) in programs {
+            serializable &= program.mesh.is_none();
+            let mut reader = EnvironmentReader::new(
+                program,
+                address,
+                constants,
+                registers,
+                linked,
+                memory,
+                &mut self.residency,
+                mask,
+            );
+            let mut recorded = RecordingEnvironment::new(&mut reader);
+            let translated =
+                pools.translate(&mut recorded, &configuration.host, &configuration.settings);
+            snapshots.push(recorded.into_snapshot());
+            ids.push(translated.map_err(compilation)?);
+        }
+        let shader = crate::cache::compile_guest(pools, &ids, &configuration, runtime)
+            .map_err(compilation)?;
+        Ok((
+            shader,
+            Arc::new(nixe_gpu::shader_compilation::ShaderInputs {
+                stages: snapshots.into_boxed_slice(),
+                serializable,
+            }),
+        ))
+    }
+}
+
 pub(super) fn storage_pointer_type(
     residency: &mut Residency<'_>,
     memory: &mut impl RenderMemory,
@@ -36,7 +123,19 @@ pub(super) fn storage_pointer_type(
     Ok(pointer != 0 && memory.image_device_address(pointer)?.is_some())
 }
 
-pub(super) fn pointer_types_match(
+pub(super) fn observations_match(
+    residency: &mut Residency<'_>,
+    memory: &mut impl RenderMemory,
+    constants: &[Option<(u64, u32)>],
+    observations: &Observations,
+) -> Result<bool, VulkanError> {
+    if !constants_match(residency, memory, constants, &observations.cbuf_words)? {
+        return Ok(false);
+    }
+    pointer_types_match(residency, memory, constants, observations)
+}
+
+fn pointer_types_match(
     residency: &mut Residency<'_>,
     memory: &mut impl RenderMemory,
     constants: &[Option<(u64, u32)>],
@@ -156,7 +255,7 @@ pub(super) struct EnvironmentReader<'a, 'b, M> {
 }
 impl<'a, 'b, M> EnvironmentReader<'a, 'b, M> {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn graphics(
+    pub(super) fn new(
         program: &'a Program,
         base: u64,
         constants: &'a [Option<(u64, u32)>],

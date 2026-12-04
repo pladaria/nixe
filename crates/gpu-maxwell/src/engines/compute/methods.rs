@@ -28,24 +28,6 @@ struct MethodDeclaration {
     action: MethodAction,
 }
 
-macro_rules! methods {
-    ($($identifier:ident => ($method:literal, $name:literal, $mask:expr, $action:expr)),+ $(,)?) => {
-        $(const $identifier: MaxwellEngineMethodMetadata = MaxwellEngineMethodMetadata::new(
-            CLASS,
-            CLASS_NAME,
-            GpuMethodId($method),
-            $name,
-        );)+
-        const METHODS: &[MethodDeclaration] = &[
-            $(MethodDeclaration {
-                metadata: &$identifier,
-                defined_mask: $mask,
-                action: $action,
-            }),+
-        ];
-    };
-}
-
 // Field widths are pinned to NVIDIA's public MAXWELL_COMPUTE_B header. It
 // publishes no reset values for these registers, so all state starts unset.
 // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/compute/clb1c0.h#L206-L207
@@ -63,40 +45,40 @@ macro_rules! methods {
 // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/compute/clb1c0.h#L349-L362
 // INVALIDATE_SHADER_CACHES and its LOCKS/FLUSH_DATA selectors:
 // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/compute/clb1c0.h#L214-L229
-methods!(
-    WAIT_FOR_IDLE => (0x0110, "WAIT_FOR_IDLE", u32::MAX, MethodAction::WaitForIdle),
-    INVALIDATE_SHADER_CACHES => (0x021c, "INVALIDATE_SHADER_CACHES", 0x0000_1017, MethodAction::InvalidateShaderCaches),
-    LINE_LENGTH_IN => (0x0180, "LINE_LENGTH_IN", u32::MAX, MethodAction::Store),
-    LINE_COUNT => (0x0184, "LINE_COUNT", u32::MAX, MethodAction::Store),
-    OFFSET_OUT_UPPER => (0x0188, "OFFSET_OUT_UPPER", 0x0000_00ff, MethodAction::Store),
-    OFFSET_OUT => (0x018c, "OFFSET_OUT", u32::MAX, MethodAction::Store),
-    LAUNCH_DMA => (0x01b0, "LAUNCH_DMA", 0x0000_f37f, MethodAction::InlineToMemoryLaunch),
-    LOAD_INLINE_DATA => (0x01b4, "LOAD_INLINE_DATA", u32::MAX, MethodAction::InlineToMemoryData),
-    SET_SHADER_SHARED_MEMORY_WINDOW => (0x0214, "SET_SHADER_SHARED_MEMORY_WINDOW", u32::MAX, MethodAction::Store),
-    SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A => (0x02e4, "SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A", 0x0000_00ff, MethodAction::Store),
-    SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B => (0x02e8, "SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B", u32::MAX, MethodAction::Store),
-    SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C => (0x02ec, "SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C", 0x0000_01ff, MethodAction::Store),
-    SET_SHADER_LOCAL_MEMORY_THROTTLED_A => (0x02f0, "SET_SHADER_LOCAL_MEMORY_THROTTLED_A", 0x0000_00ff, MethodAction::Store),
-    SET_SHADER_LOCAL_MEMORY_THROTTLED_B => (0x02f4, "SET_SHADER_LOCAL_MEMORY_THROTTLED_B", u32::MAX, MethodAction::Store),
-    SET_SHADER_LOCAL_MEMORY_THROTTLED_C => (0x02f8, "SET_SHADER_LOCAL_MEMORY_THROTTLED_C", 0x0000_01ff, MethodAction::Store),
-    SET_SHADER_LOCAL_MEMORY_WINDOW => (0x077c, "SET_SHADER_LOCAL_MEMORY_WINDOW", u32::MAX, MethodAction::Store),
-    SET_SHADER_LOCAL_MEMORY_A => (0x0790, "SET_SHADER_LOCAL_MEMORY_A", 0x0000_00ff, MethodAction::Store),
-    SET_SHADER_LOCAL_MEMORY_B => (0x0794, "SET_SHADER_LOCAL_MEMORY_B", u32::MAX, MethodAction::Store),
-    SET_SPA_VERSION => (0x0310, "SET_SPA_VERSION", 0x0000_ffff, MethodAction::Store),
-    SET_SHADER_EXCEPTIONS => (0x1528, "SET_SHADER_EXCEPTIONS", 0x0000_0001, MethodAction::Store),
-    SEND_PCAS_A => (0x02b4, "SEND_PCAS_A", u32::MAX, MethodAction::Store),
-    SEND_SIGNALING_PCAS_B => (0x02bc, "SEND_SIGNALING_PCAS_B", 0x0000_0003, MethodAction::SendSignalingPcas),
-    SET_PROGRAM_REGION_A => (0x1608, "SET_PROGRAM_REGION_A", 0x0000_00ff, MethodAction::Store),
-    SET_PROGRAM_REGION_B => (0x160c, "SET_PROGRAM_REGION_B", u32::MAX, MethodAction::Store),
-    INVALIDATE_SHADER_CACHES_NO_WFI => (0x1698, "INVALIDATE_SHADER_CACHES_NO_WFI", 0x0000_1011, MethodAction::InvalidateShaderCachesNoWfi),
-    SET_TEX_SAMPLER_POOL_A => (0x155c, "SET_TEX_SAMPLER_POOL_A", 0x0000_00ff, MethodAction::Store),
-    SET_TEX_SAMPLER_POOL_B => (0x1560, "SET_TEX_SAMPLER_POOL_B", u32::MAX, MethodAction::Store),
-    SET_TEX_SAMPLER_POOL_C => (0x1564, "SET_TEX_SAMPLER_POOL_C", 0x000f_ffff, MethodAction::Store),
-    SET_TEX_HEADER_POOL_A => (0x1574, "SET_TEX_HEADER_POOL_A", 0x0000_00ff, MethodAction::Store),
-    SET_TEX_HEADER_POOL_B => (0x1578, "SET_TEX_HEADER_POOL_B", u32::MAX, MethodAction::Store),
-    SET_TEX_HEADER_POOL_C => (0x157c, "SET_TEX_HEADER_POOL_C", 0x003f_ffff, MethodAction::Store),
-    SET_BINDLESS_TEXTURE => (0x2608, "SET_BINDLESS_TEXTURE", 0x0000_0007, MethodAction::Store),
-    SET_CWD_REF_COUNTER => (0x0248, "SET_CWD_REF_COUNTER", 0x00ff_ff3f, MethodAction::CwdReferenceCounter),
+crate::engines::declare_methods!(2435;
+    WAIT_FOR_IDLE => (shared, u32::MAX, MethodAction::WaitForIdle),
+    INVALIDATE_SHADER_CACHES => (shared, 0x0000_1017, MethodAction::InvalidateShaderCaches),
+    LINE_LENGTH_IN => (shared, u32::MAX, MethodAction::Store),
+    LINE_COUNT => (shared, u32::MAX, MethodAction::Store),
+    OFFSET_OUT_UPPER => (shared, 0x0000_00ff, MethodAction::Store),
+    OFFSET_OUT => (shared, u32::MAX, MethodAction::Store),
+    LAUNCH_DMA => (shared, 0x0000_f37f, MethodAction::InlineToMemoryLaunch),
+    LOAD_INLINE_DATA => (shared, u32::MAX, MethodAction::InlineToMemoryData),
+    SET_SHADER_SHARED_MEMORY_WINDOW => (0x0214, u32::MAX, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A => (shared, 0x0000_00ff, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B => (shared, u32::MAX, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_C => (shared, 0x0000_01ff, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_THROTTLED_A => (0x02f0, 0x0000_00ff, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_THROTTLED_B => (0x02f4, u32::MAX, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_THROTTLED_C => (0x02f8, 0x0000_01ff, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_WINDOW => (0x077c, u32::MAX, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_A => (shared, 0x0000_00ff, MethodAction::Store),
+    SET_SHADER_LOCAL_MEMORY_B => (shared, u32::MAX, MethodAction::Store),
+    SET_SPA_VERSION => (shared, 0x0000_ffff, MethodAction::Store),
+    SET_SHADER_EXCEPTIONS => (shared, 0x0000_0001, MethodAction::Store),
+    SEND_PCAS_A => (shared, u32::MAX, MethodAction::Store),
+    SEND_SIGNALING_PCAS_B => (shared, 0x0000_0003, MethodAction::SendSignalingPcas),
+    SET_PROGRAM_REGION_A => (0x1608, 0x0000_00ff, MethodAction::Store),
+    SET_PROGRAM_REGION_B => (0x160c, u32::MAX, MethodAction::Store),
+    INVALIDATE_SHADER_CACHES_NO_WFI => (shared, 0x0000_1011, MethodAction::InvalidateShaderCachesNoWfi),
+    SET_TEX_SAMPLER_POOL_A => (shared, 0x0000_00ff, MethodAction::Store),
+    SET_TEX_SAMPLER_POOL_B => (shared, u32::MAX, MethodAction::Store),
+    SET_TEX_SAMPLER_POOL_C => (shared, 0x000f_ffff, MethodAction::Store),
+    SET_TEX_HEADER_POOL_A => (shared, 0x0000_00ff, MethodAction::Store),
+    SET_TEX_HEADER_POOL_B => (shared, u32::MAX, MethodAction::Store),
+    SET_TEX_HEADER_POOL_C => (shared, 0x003f_ffff, MethodAction::Store),
+    SET_BINDLESS_TEXTURE => (shared, 0x0000_0007, MethodAction::Store),
+    SET_CWD_REF_COUNTER => (shared, 0x00ff_ff3f, MethodAction::CwdReferenceCounter),
 );
 
 pub(in crate::engines) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
@@ -104,9 +86,13 @@ pub(in crate::engines) fn call_method<L: crate::MaxwellFrontend, H: crate::Maxwe
     candidate: &mut MaxwellComputeState,
     execution: &mut crate::execution::ChannelExecution<'_, L, H>,
 ) -> Result<(), crate::engines::MaxwellEngineStreamError> {
-    let declaration = METHODS
-        .iter()
-        .find(|declaration| declaration.metadata.method() == source.method())
+    let declaration = source
+        .method()
+        .0
+        .is_multiple_of(4)
+        .then(|| METHODS_BY_DWORD.get((source.method().0 / 4) as usize))
+        .flatten()
+        .and_then(Option::as_ref)
         .ok_or(MaxwellEngineDispatchError::UnknownMethod {
             source,
             class_name: CLASS_NAME,

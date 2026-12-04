@@ -217,10 +217,9 @@ pub fn blit_image_infos(
     request: &crate::engines::twod::MaxwellTwoDBlitOperation,
     space: &MaxwellGpuMemory,
 ) -> Result<[AttachmentInfo; 2], MaxwellThreeDResourceError> {
-    let resolve = matches!(
-        request.kind,
-        crate::engines::twod::blit::BlitKind::Downsample2x { .. }
-    );
+    let resolve = request
+        .geometry
+        .downsample(request.images[0], request.images[1]);
     Ok([
         surface_info(
             request.images[0],
@@ -241,14 +240,14 @@ pub fn blit_image_infos(
     ])
 }
 fn surface_info(
-    surface: crate::engines::twod::blit::BlitSurface,
+    surface: nixe_gpu::nvidia::twod::Surface,
     space: &MaxwellGpuMemory,
     role: MaxwellThreeDResourceRole,
     zeta: bool,
     packed_copy: bool,
     resolve: bool,
 ) -> Result<AttachmentInfo, MaxwellThreeDResourceError> {
-    use crate::engines::twod::blit::BlitSurfaceLayout;
+    use nixe_gpu::physical::ImageStorage;
     let address = space.address(surface.address).map_err(|_| {
         MaxwellThreeDResourceError::AddressOutOfRange {
             role,
@@ -276,10 +275,10 @@ fn surface_info(
             });
         }
         _ => (
-            color_image_format(surface.format, role)?,
+            color_image_format(surface.format as u8, role)?,
             ImageKind::Color,
             MaxwellThreeDGuestImageFormat::Color(MaxwellThreeDColorTargetFormat::Color(
-                surface.format,
+                surface.format as u8,
             )),
         ),
     };
@@ -302,18 +301,19 @@ fn surface_info(
         ),
         description,
         layout: match surface.layout {
-            BlitSurfaceLayout::Pitch(_) => MaxwellThreeDImageLayout::PitchLinear,
-            BlitSurfaceLayout::BlockLinear(block_height_log2) => {
-                MaxwellThreeDImageLayout::BlockLinear {
-                    block_height_log2,
-                    block_depth_log2: 0,
-                }
-            }
+            ImageStorage::Pitch { .. } => MaxwellThreeDImageLayout::PitchLinear,
+            ImageStorage::BlockLinear {
+                block_height_log2, ..
+            } => MaxwellThreeDImageLayout::BlockLinear {
+                block_height_log2,
+                block_depth_log2: 0,
+            },
+            _ => unreachable!("Maxwell surface"),
         },
         array_pitch_dwords: None,
         guest_format,
         row_pitch_bytes: match surface.layout {
-            BlitSurfaceLayout::Pitch(pitch) => Some(pitch),
+            ImageStorage::Pitch { row_pitch } => Some(row_pitch as u32),
             _ => None,
         },
         sample_mode: Some(if resolve && pte_kind == MAXWELL_C32_MS4_2CBR_KIND {

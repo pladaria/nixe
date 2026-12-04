@@ -1,12 +1,9 @@
 //! C797 register consumption. Vulkan values belong to the shared recorder;
 //! generation-specific register interpretation stays here.
 //! https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc797.h
-use super::graphics::shading_rate::Mode as ShadingRate;
+use super::graphics::shading_rate::{self, Mode as ShadingRate};
 use super::*;
-use crate::{
-    GraphicsParameters,
-    cache::{BlendState, GraphicsState, StencilState, VertexAttribute, VertexBinding},
-};
+use crate::cache::{BlendState, GraphicsState, StencilState, VertexAttribute, VertexBinding};
 use nixe_shader_recompiler::{
     passes::GraphicsRuntimeState,
     types::{AttributeType, CompareFunction, InputTopology},
@@ -341,154 +338,265 @@ pub(super) fn fixed(
     Ok((state, runtime))
 }
 
-pub(super) fn parameters_from(
+/// Consume individual dirty registers in the command buffer that will draw.
+/// Pipeline state is already selected; no separate GraphicsParameters or
+/// value-delta snapshot is retained for the native engine.
+pub(super) fn record_dynamic(
+    residency: &mut Residency<'_>,
     r: &Registers,
-    residency: &Residency<'_>,
-    state: Arc<GraphicsState>,
+    fixed: &GraphicsState,
     runtime: &GraphicsRuntimeState,
-) -> Result<GraphicsParameters, VulkanError> {
-    let bank = &residency.texture_cache.bindings.channel.render_targets;
-    let extent = vk::Extent2D {
-        width: bank.size[0],
-        height: bank.size[1],
-    };
-    let mut params = GraphicsParameters::new(state, extent);
-    update_dynamic(r, residency, &mut params, runtime)?;
-    params.vertex_input.validate(residency.device().profile())?;
-    params
-        .blending
-        .validate(residency.device().profile(), &params.state)?;
-    Ok(params)
-}
-
-pub(super) fn update_dynamic(
-    r: &Registers,
-    residency: &Residency<'_>,
-    params: &mut GraphicsParameters,
-    runtime: &GraphicsRuntimeState,
+    pipeline: &NativePipeline,
+    flags: &nixe_gpu::native::GraphicsDirty,
 ) -> Result<(), VulkanError> {
+    use crate::residency::execution::{
+        validate_depth_bias, validate_depth_bounds, validate_line_width, validate_scissor,
+        validate_viewport,
+    };
+    use nixe_gpu::native::GraphicsDirty as D;
+
+    let index = residency.runtime.device.recording_slot()?;
     let size = residency.texture_cache.bindings.channel.render_targets.size;
-    let extent = vk::Extent2D {
-        width: size[0],
-        height: size[1],
-    };
-    if params.state.depth_bounds {
-        params.depth_bounds = [r.get(0xf9c), r.get(0xfa0)].map(f32::from_bits);
+    let scaling = residency.resolution();
+    let rescaled = residency.is_rescaling();
+    let device = &mut residency.runtime.device;
+    let command = &mut device.submission.slots[index].graphics_state;
+    let mesh = super::graphics::mesh::enabled(r);
+    let reset = command.begin_ampere((fixed.viewport_count, fixed.colors.len(), mesh));
+    let mut dirty = flags.bits(D::NATIVE_STATE);
+    if reset {
+        dirty |= D::NATIVE_STATE;
     }
-    if params.state.stencil_test {
-        params.stencil_reference = [r.get(0x1394); 2];
-        params.stencil_compare_mask = [r.get(0x1398); 2];
-        params.stencil_write_mask = [r.get(0x139c); 2];
-        if boolean(r, 0x1594)? {
-            params.stencil_reference[1] = r.get(0xf54);
-            params.stencil_compare_mask[1] = r.get(0xf5c);
-            params.stencil_write_mask[1] = r.get(0xf58);
-        }
+    if dirty & D::VIEWPORT != 0 {
+        dirty |= D::SCISSOR;
     }
-    if r.get(0x13ac) & !0x11 != 0 {
-        return Err(fail(r, 0x13ac, "invalid window origin mode"));
+    if dirty == 0 {
+        return Ok(());
     }
-    if runtime.input_topology == InputTopology::Lines
-        || params.state.polygon == vk::PolygonMode::LINE
-    {
-        let method = if boolean(r, 0x20c)? { 0x13b4 } else { 0x13b0 };
-        params.line_width = f32::from_bits(r.get(method));
-    }
-    if !boolean(r, 0x192c)? {
-        return Err(fail(
-            r,
-            0x192c,
-            "disabled native viewport transform is not implemented",
-        ));
-    }
-    if r.get(0xa18) != 0x6420 || r.get(0xa1c) != 0 {
-        return Err(fail(
-            r,
-            0xa18,
-            "native viewport swizzle/snap mode is not implemented",
-        ));
-    }
+    let profile = &device.profile;
+    let raw = &mut device.dispatch;
+    let needs = |mask| dirty & mask != 0;
     let f = |m| f32::from_bits(r.get(m));
-    let sx = f(0xa00);
-    let mut sy = f(0xa04);
-    let ox = f(0xa0c);
-    let mut oy = f(0xa10);
-    if r.get(0x13ac) & 1 != 0 {
-        sy = -sy;
-        oy = extent.height as f32 - oy;
-    }
-    params.viewports[0] = vk::Viewport {
-        x: ox - sx,
-        y: oy - sy,
-        width: sx * 2.,
-        height: sy * 2.,
-        min_depth: (f(0xa14)
-            - if runtime.ndc_minus_one_to_one {
-                f(0xa08)
+    let count = fixed.viewport_count as usize;
+    let mut emitted = 0;
+    if needs(D::VIEWPORT | D::SCISSOR) {
+        if r.get(0x13ac) & !0x11 != 0 {
+            return Err(fail(r, 0x13ac, "invalid window origin mode"));
+        }
+        if !boolean(r, 0x192c)? || r.get(0xa18) != 0x6420 || r.get(0xa1c) != 0 {
+            return Err(fail(
+                r,
+                0xa18,
+                "native viewport transform/swizzle/snap is not implemented",
+            ));
+        }
+        let flip = r.get(0x13ac) & 1 != 0;
+        if needs(D::VIEWPORT) {
+            let sx = f(0xa00);
+            let sy = if flip { -f(0xa04) } else { f(0xa04) };
+            let ox = f(0xa0c);
+            let oy = if flip {
+                size[1] as f32 - f(0xa10)
             } else {
-                0.
-            })
-        .clamp(0., 1.),
-        max_depth: (f(0xa14) + f(0xa08)).clamp(0., 1.),
-    };
-    let mut clip = vk::Rect2D {
-        offset: Default::default(),
-        extent,
-    };
-    if boolean(r, 0xe00)? {
-        let x = r.get(0xe04);
-        let y = r.get(0xe08);
-        let low = [x & 0xffff, y & 0xffff];
-        let high = [x >> 16, y >> 16];
-        clip.offset = vk::Offset2D {
-            x: low[0] as i32,
-            y: low[1] as i32,
-        };
-        clip.extent = vk::Extent2D {
-            width: high[0].saturating_sub(low[0]),
-            height: high[1].saturating_sub(low[1]),
-        };
-        if r.get(0x13ac) & 1 != 0 {
-            clip.offset.y = (extent.height as i32 - high[1] as i32).max(0);
+                f(0xa10)
+            };
+            let mut viewport = vk::Viewport {
+                x: ox - sx,
+                y: oy - sy,
+                width: sx * 2.,
+                height: sy * 2.,
+                min_depth: (f(0xa14)
+                    - if runtime.ndc_minus_one_to_one {
+                        f(0xa08)
+                    } else {
+                        0.
+                    })
+                .clamp(0., 1.),
+                max_depth: (f(0xa14) + f(0xa08)).clamp(0., 1.),
+            };
+            if rescaled {
+                viewport.x *= scaling.up_factor;
+                viewport.y *= scaling.up_factor;
+                viewport.width *= scaling.up_factor;
+                viewport.height *= scaling.up_factor;
+            }
+            validate_viewport(profile, viewport)?;
+            unsafe {
+                raw.cmd_set_viewport(0, &[viewport; shading_rate::TABLE_COUNT][..count]);
+            }
+            emitted += 1;
+        }
+        if needs(D::SCISSOR) {
+            let mut clip = vk::Rect2D {
+                offset: Default::default(),
+                extent: vk::Extent2D {
+                    width: size[0],
+                    height: size[1],
+                },
+            };
+            if boolean(r, 0xe00)? {
+                let x = r.get(0xe04);
+                let y = r.get(0xe08);
+                clip.offset.x = (x & 0xffff) as i32;
+                clip.offset.y = if flip {
+                    (size[1] as i32 - (y >> 16) as i32).max(0)
+                } else {
+                    (y & 0xffff) as i32
+                };
+                clip.extent.width = (x >> 16).saturating_sub(x & 0xffff);
+                clip.extent.height = (y >> 16).saturating_sub(y & 0xffff);
+            }
+            if rescaled {
+                clip.offset.x = scaling.scale_signed(clip.offset.x);
+                clip.offset.y = scaling.scale_signed(clip.offset.y);
+                clip.extent.width = scaling.scale(clip.extent.width);
+                clip.extent.height = scaling.scale(clip.extent.height);
+            }
+            validate_scissor(clip)?;
+            unsafe {
+                raw.cmd_set_scissor(0, &[clip; shading_rate::TABLE_COUNT][..count]);
+            }
+            emitted += 1;
         }
     }
-    params.scissors[0] = clip;
-    params.blend_constants = [f(0x131c), f(0x1320), f(0x1324), f(0x1328)];
-    // The hardware constant bias uses half the host API's depth units.
-    // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4192-L4220
-    if params.state.depth_bias {
-        params.depth_bias = [f(0x15bc) * 0.5, f(0x187c), f(0x156c)];
-    }
-    if residency.is_rescaling() {
-        let scaling = residency.resolution();
-        let v = &mut params.viewports[0];
-        v.x *= scaling.up_factor;
-        v.y *= scaling.up_factor;
-        v.width *= scaling.up_factor;
-        v.height *= scaling.up_factor;
-        params.scissors[0] = vk::Rect2D {
-            offset: vk::Offset2D {
-                x: scaling.scale_signed(clip.offset.x),
-                y: scaling.scale_signed(clip.offset.y),
-            },
-            extent: vk::Extent2D {
-                width: scaling.scale(clip.extent.width),
-                height: scaling.scale(clip.extent.height),
-            },
+    if needs(D::LINE_WIDTH) {
+        let width = if runtime.input_topology == InputTopology::Lines
+            || fixed.polygon == vk::PolygonMode::LINE
+        {
+            f(if boolean(r, 0x20c)? { 0x13b4 } else { 0x13b0 })
+        } else {
+            1.
         };
+        validate_line_width(profile, width)?;
+        unsafe {
+            raw.cmd_set_line_width(width);
+        }
+        emitted += 1;
     }
-    // The native renderer exposes the guest viewport zero. Give every
-    // palette the same transformation and scissor when the shader selects
-    // its palette through Vulkan ViewportIndex.
-    let viewport = params.viewports[0];
-    let scissor = params.scissors[0];
-    params.viewports[1..].fill(viewport);
-    params.scissors[1..].fill(scissor);
-    residency.validate_dynamic_parameters(params)?;
+    if needs(D::DEPTH_BIAS) {
+        let bias = if fixed.depth_bias {
+            [f(0x15bc) * 0.5, f(0x187c), f(0x156c)]
+        } else {
+            [0.; 3]
+        };
+        validate_depth_bias(profile, bias)?;
+        unsafe {
+            raw.cmd_set_depth_bias(bias[0], bias[1], bias[2]);
+        }
+        emitted += 1;
+    }
+    if needs(D::BLEND_CONSTANTS) {
+        unsafe {
+            raw.cmd_set_blend_constants(&[f(0x131c), f(0x1320), f(0x1324), f(0x1328)]);
+        }
+        emitted += 1;
+    }
+    if needs(D::DEPTH_BOUNDS)
+        && pipeline
+            .dynamic_states
+            .contains(&vk::DynamicState::DEPTH_BOUNDS)
+    {
+        let bounds = if fixed.depth_bounds {
+            [f(0xf9c), f(0xfa0)]
+        } else {
+            [0., 1.]
+        };
+        validate_depth_bounds(profile, bounds)?;
+        unsafe {
+            raw.cmd_set_depth_bounds(bounds[0], bounds[1]);
+        }
+        emitted += 1;
+    }
+    let stencil = |front, back, default| {
+        if !fixed.stencil_test {
+            [default; 2]
+        } else if r.get(0x1594) != 0 {
+            [r.get(front), r.get(back)]
+        } else {
+            [r.get(front); 2]
+        }
+    };
+    for (flag, values) in [
+        (D::STENCIL_REFERENCE, stencil(0x1394, 0xf54, 0)),
+        (D::STENCIL_WRITE_MASK, stencil(0x139c, 0xf58, u32::MAX)),
+        (D::STENCIL_COMPARE, stencil(0x1398, 0xf5c, u32::MAX)),
+    ] {
+        if !needs(flag) {
+            continue;
+        }
+        let mut emit = |face, value| unsafe {
+            match flag {
+                D::STENCIL_REFERENCE => raw.cmd_set_stencil_reference(face, value),
+                D::STENCIL_WRITE_MASK => raw.cmd_set_stencil_write_mask(face, value),
+                _ => raw.cmd_set_stencil_compare_mask(face, value),
+            }
+            emitted += 1;
+        };
+        if values[0] == values[1] {
+            emit(vk::StencilFaceFlags::FRONT_AND_BACK, values[0]);
+        } else {
+            emit(vk::StencilFaceFlags::FRONT, values[0]);
+            emit(vk::StencilFaceFlags::BACK, values[1]);
+        }
+    }
+    if needs(D::COLOR_OUTPUT)
+        && pipeline
+            .dynamic_states
+            .contains(&vk::DynamicState::COLOR_BLEND_ENABLE_EXT)
+    {
+        let blending = crate::native::Blending::host(fixed);
+        blending.record(raw, dirty);
+        if blending.count != 0 {
+            emitted += (dirty & D::COLOR_OUTPUT).count_ones() as u64;
+        }
+    }
+    if !mesh
+        && needs(D::VERTEX_INPUT)
+        && pipeline
+            .dynamic_states
+            .contains(&vk::DynamicState::VERTEX_INPUT_EXT)
+    {
+        let input = crate::native::VertexInput::host(fixed);
+        unsafe {
+            raw.cmd_set_vertex_input(&input.bindings, &input.attributes);
+        }
+        emitted += 1;
+    }
+    let mut mask = 0;
+    for (index, flag) in [
+        D::CULL_MODE,
+        D::FRONT_FACE,
+        D::DEPTH_TEST,
+        D::DEPTH_WRITE,
+        D::DEPTH_COMPARE,
+        D::DEPTH_BOUNDS_ENABLE,
+        D::STENCIL_TEST,
+        D::STENCIL_OP,
+        D::STENCIL_OP,
+        D::TOPOLOGY,
+        D::PRIMITIVE_RESTART,
+        D::RASTERIZER_DISCARD,
+        D::DEPTH_BIAS_ENABLE,
+        D::DEPTH_CLAMP_ENABLE,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if needs(flag) {
+            mask |= 1 << index;
+        }
+    }
+    if mesh {
+        mask &= !((1 << 9) | (1 << 10));
+    }
+    emitted += u64::from(unsafe { raw.record_dynamic_state(fixed, mask) }.count_ones());
+    flags.take(D::NATIVE_STATE);
+    device.submission.statistics.ampere_dynamic_fields_emitted += emitted;
+    device.submission.statistics.graphics_updates += u64::from(emitted != 0);
     Ok(())
 }
 
-fn vertex_input(
+pub(super) fn vertex_input(
     r: &Registers,
     profile: &crate::DeviceProfile,
     state: &mut GraphicsState,
@@ -555,19 +663,4 @@ fn vertex_input(
     state.vertex_bindings = bindings.into();
     state.vertex_divisors = divisors.into();
     Ok(())
-}
-pub(super) fn update_vertex_input(
-    r: &Registers,
-    residency: &Residency<'_>,
-    params: &mut GraphicsParameters,
-    runtime: &mut GraphicsRuntimeState,
-) -> Result<(), VulkanError> {
-    vertex_input(
-        r,
-        residency.device().profile(),
-        Arc::make_mut(&mut params.state),
-        runtime,
-    )?;
-    params.vertex_input = crate::native::VertexInput::host(&params.state);
-    params.vertex_input.validate(residency.device().profile())
 }

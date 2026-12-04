@@ -475,7 +475,7 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
         };
         let value = lowering(resolve::solid_clear_value(
             request.color,
-            request.destination.format,
+            request.destination.format as u8,
             info.guest_format,
         ))?;
         let [x, y, x1, y1] = request.rectangle;
@@ -528,60 +528,33 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
         space: &MaxwellGpuMemory,
         frontend: FrontendSubmissionId,
     ) -> Result<(), Error> {
-        use model::engines::twod::blit::BlitKind;
         let infos = blit_image_infos(request, space).map_err(Error::ThreeDResource)?;
         let source_description =
             rendered_description(infos[0], MaxwellThreeDResourceRole::BlitSource)?;
         let destination_description =
             rendered_description(infos[1], MaxwellThreeDResourceRole::BlitDestination)?;
-        let rect = |x, y, width, height| nixe_gpu::ScissorRect {
-            x,
-            y,
-            width,
-            height,
-        };
-        let (source_rectangle, destination_rectangle, linear, resolve) = match request.kind {
-            BlitKind::Copy { origins, extent } | BlitKind::Convert { origins, extent } => (
-                rect(origins[0].x, origins[0].y, extent.width, extent.height),
-                rect(origins[1].x, origins[1].y, extent.width, extent.height),
-                false,
-                source_description.samples() != nixe_gpu::SampleCount::One,
-            ),
-            BlitKind::Downsample2x { filter } => {
-                let destination_extent = destination_description.extent();
-                let resolve = source_description.samples() != nixe_gpu::SampleCount::One;
-                let source_extent = if resolve {
-                    destination_extent
-                } else {
-                    source_description.extent()
-                };
-                (
-                    rect(0, 0, source_extent.width, source_extent.height),
-                    rect(0, 0, destination_extent.width, destination_extent.height),
-                    filter == nixe_gpu::BlitFilter::Linear,
-                    resolve,
-                )
-            }
-            BlitKind::Scale {
-                filter,
-                destination_origin,
-                extent,
-                ..
-            } => {
-                let extent_source = source_description.extent();
-                (
-                    rect(0, 0, extent_source.width, extent_source.height),
-                    rect(
-                        destination_origin.x,
-                        destination_origin.y,
-                        extent.width,
-                        extent.height,
-                    ),
-                    filter == nixe_gpu::BlitFilter::Linear,
-                    false,
-                )
+        let geometry = request.geometry;
+        let downsample = geometry.downsample(request.images[0], request.images[1]);
+        let point =
+            !geometry.linear && geometry.step == [nixe_gpu::nvidia::twod::Geometry::UNIT; 2];
+        let resolve = (point || downsample) && source_description.samples() != SampleCount::One;
+        let source_rectangle = if point {
+            geometry.copy_source_rect().unwrap()
+        } else {
+            let extent = if resolve {
+                destination_description.extent()
+            } else {
+                source_description.extent()
+            };
+            nixe_gpu::ScissorRect {
+                x: 0,
+                y: 0,
+                width: extent.width,
+                height: extent.height,
             }
         };
+        let destination_rectangle = geometry.destination;
+        let linear = geometry.linear;
         self.renderer
             .borrow_mut()
             .as_mut()
@@ -596,32 +569,7 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
                     && destination_description.kind() == ImageKind::Color
                     && source_description.samples() == SampleCount::One
                     && destination_description.samples() == SampleCount::One;
-                let sampling = if color {
-                    Some(match request.kind {
-                        BlitKind::Scale { first, step, .. } => (first, step),
-                        _ => {
-                            let step = [
-                                (i64::from(source_rectangle.width) << 32)
-                                    .checked_div(i64::from(destination_rectangle.width))
-                                    .ok_or(crate::VulkanError::InvalidResource(
-                                        "color blit destination width is zero",
-                                    ))?,
-                                (i64::from(source_rectangle.height) << 32)
-                                    .checked_div(i64::from(destination_rectangle.height))
-                                    .ok_or(crate::VulkanError::InvalidResource(
-                                        "color blit destination height is zero",
-                                    ))?,
-                            ];
-                            let first = [
-                                (i64::from(source_rectangle.x) << 32) + step[0] / 2,
-                                (i64::from(source_rectangle.y) << 32) + step[1] / 2,
-                            ];
-                            (first, step)
-                        }
-                    })
-                } else {
-                    None
-                };
+                let sampling = color.then_some((geometry.first, geometry.step));
                 if sampling.is_some() {
                     native.ensure_blit_pipeline(super::images::format(
                         destination_description.format(),

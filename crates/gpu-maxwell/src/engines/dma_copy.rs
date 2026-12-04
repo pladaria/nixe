@@ -1,8 +1,8 @@
 //! GM20B `MAXWELL_DMA_COPY_A` state and virtual-memory copy semantics.
 
+use nixe_gpu::GpuClassId;
 use nixe_gpu::native::MemoryCopy;
 use nixe_gpu::physical::{ByteRect, ImageFootprint, ImageStorage};
-use nixe_gpu::{GpuClassId, GpuMethodId};
 
 use super::memory_copy::{
     MaxwellMemoryCopyComponentSource, MaxwellMemoryCopyOperation, MaxwellMemoryCopyRemap, surface,
@@ -43,64 +43,47 @@ struct MethodDeclaration {
     defined_mask: u32,
 }
 
-macro_rules! methods {
-    ($($identifier:ident => ($method:literal, $name:literal, $mask:expr)),+ $(,)?) => {
-        $(const $identifier: MaxwellEngineMethodMetadata = MaxwellEngineMethodMetadata::new(
-            CLASS,
-            CLASS_NAME,
-            GpuMethodId($method),
-            $name,
-        );)+
-        const METHODS: &[MethodDeclaration] = &[
-            $(MethodDeclaration {
-                metadata: &$identifier,
-                defined_mask: $mask,
-            }),+
-        ];
-    };
-}
-
 // The method offsets and bitfields are pinned to NVIDIA's public A0B5 copy
 // class, inherited by GM20B's B0B5 class. The Maxwell block-dimension methods
 // are additionally recorded by the pinned envytools register database.
 // https://github.com/torvalds/linux/blob/v6.16/drivers/gpu/drm/nouveau/include/nvhw/class/cla0b5.h
 // https://github.com/envytools/envytools/blob/f102b82381f3f11cee113d16374c87091db039d9/rnndb/fifo/gk104_copy.xml
-methods!(
+crate::engines::declare_methods!(464;
     // Configuration alone does not release a semaphore. LAUNCH_DMA consumes
     // its semaphore flags and still rejects unimplemented completion modes.
     // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/dma-copy/clb0b5.h
-    SET_SEMAPHORE_A => (0x0240, "SET_SEMAPHORE_A", 0xff),
-    SET_SEMAPHORE_B => (0x0244, "SET_SEMAPHORE_B", u32::MAX),
-    SET_SEMAPHORE_PAYLOAD => (0x0248, "SET_SEMAPHORE_PAYLOAD", u32::MAX),
-    SET_RENDER_ENABLE_A => (0x0254, "SET_RENDER_ENABLE_A", 0xff),
-    SET_RENDER_ENABLE_B => (0x0258, "SET_RENDER_ENABLE_B", u32::MAX),
-    SET_RENDER_ENABLE_C => (0x025c, "SET_RENDER_ENABLE_C", 7),
-    SET_SRC_PHYS_MODE => (0x0260, "SET_SRC_PHYS_MODE", 3),
-    SET_DST_PHYS_MODE => (0x0264, "SET_DST_PHYS_MODE", 3),
-    LAUNCH_DMA => (0x0300, "LAUNCH_DMA", 0x000f_ffff),
-    OFFSET_IN_UPPER => (0x0400, "OFFSET_IN_UPPER", GPU_ADDRESS_UPPER_MASK),
-    OFFSET_IN_LOWER => (0x0404, "OFFSET_IN_LOWER", u32::MAX),
-    OFFSET_OUT_UPPER => (0x0408, "OFFSET_OUT_UPPER", GPU_ADDRESS_UPPER_MASK),
-    OFFSET_OUT_LOWER => (0x040c, "OFFSET_OUT_LOWER", u32::MAX),
-    PITCH_IN => (0x0410, "PITCH_IN", u32::MAX),
-    PITCH_OUT => (0x0414, "PITCH_OUT", u32::MAX),
-    LINE_LENGTH_IN => (0x0418, "LINE_LENGTH_IN", u32::MAX),
-    LINE_COUNT => (0x041c, "LINE_COUNT", u32::MAX),
-    SET_REMAP_CONST_A => (0x0700, "SET_REMAP_CONST_A", u32::MAX),
-    SET_REMAP_CONST_B => (0x0704, "SET_REMAP_CONST_B", u32::MAX),
-    SET_REMAP_COMPONENTS => (0x0708, "SET_REMAP_COMPONENTS", 0x0333_7777),
-    SET_DST_BLOCK_SIZE => (0x070c, "SET_DST_BLOCK_SIZE", 0x0000_ffff),
-    SET_DST_WIDTH => (0x0710, "SET_DST_WIDTH", u32::MAX),
-    SET_DST_HEIGHT => (0x0714, "SET_DST_HEIGHT", u32::MAX),
-    SET_DST_DEPTH => (0x0718, "SET_DST_DEPTH", u32::MAX),
-    SET_DST_LAYER => (0x071c, "SET_DST_LAYER", u32::MAX),
-    SET_DST_ORIGIN => (0x0720, "SET_DST_ORIGIN", u32::MAX),
-    SET_SRC_BLOCK_SIZE => (0x0728, "SET_SRC_BLOCK_SIZE", 0x0000_ffff),
-    SET_SRC_WIDTH => (0x072c, "SET_SRC_WIDTH", u32::MAX),
-    SET_SRC_HEIGHT => (0x0730, "SET_SRC_HEIGHT", u32::MAX),
-    SET_SRC_DEPTH => (0x0734, "SET_SRC_DEPTH", u32::MAX),
-    SET_SRC_LAYER => (0x0738, "SET_SRC_LAYER", u32::MAX),
-    SET_SRC_ORIGIN => (0x073c, "SET_SRC_ORIGIN", u32::MAX),
+    SET_SEMAPHORE_A => (shared, 0xff),
+    SET_SEMAPHORE_B => (shared, u32::MAX),
+    SET_SEMAPHORE_PAYLOAD => (shared, u32::MAX),
+    SET_RENDER_ENABLE_A => (shared, 0xff),
+    SET_RENDER_ENABLE_B => (shared, u32::MAX),
+    SET_RENDER_ENABLE_C => (shared, 7),
+    SET_SRC_PHYS_MODE => (shared, 3),
+    SET_DST_PHYS_MODE => (shared, 3),
+    LAUNCH_DMA => (shared, 0x000f_ffff),
+    OFFSET_IN_UPPER => (shared, GPU_ADDRESS_UPPER_MASK),
+    OFFSET_IN_LOWER => (shared, u32::MAX),
+    OFFSET_OUT_UPPER => (shared, GPU_ADDRESS_UPPER_MASK),
+    OFFSET_OUT_LOWER => (shared, u32::MAX),
+    PITCH_IN => (shared, u32::MAX),
+    PITCH_OUT => (shared, u32::MAX),
+    LINE_LENGTH_IN => (shared, u32::MAX),
+    LINE_COUNT => (shared, u32::MAX),
+    SET_REMAP_CONST_A => (shared, u32::MAX),
+    SET_REMAP_CONST_B => (shared, u32::MAX),
+    SET_REMAP_COMPONENTS => (shared, 0x0333_7777),
+    SET_DST_BLOCK_SIZE => (shared, 0x0000_ffff),
+    SET_DST_WIDTH => (shared, u32::MAX),
+    SET_DST_HEIGHT => (shared, u32::MAX),
+    SET_DST_DEPTH => (shared, u32::MAX),
+    SET_DST_LAYER => (shared, u32::MAX),
+    SET_DST_ORIGIN => (shared, u32::MAX),
+    SET_SRC_BLOCK_SIZE => (shared, 0x0000_ffff),
+    SET_SRC_WIDTH => (shared, u32::MAX),
+    SET_SRC_HEIGHT => (shared, u32::MAX),
+    SET_SRC_DEPTH => (shared, u32::MAX),
+    SET_SRC_LAYER => (shared, u32::MAX),
+    SET_SRC_ORIGIN => (shared, u32::MAX),
 );
 
 pub(super) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
@@ -108,9 +91,13 @@ pub(super) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHos
     candidate: &mut MaxwellDmaCopyState,
     execution: &mut crate::execution::ChannelExecution<'_, L, H>,
 ) -> Result<bool, super::MaxwellEngineStreamError> {
-    let declaration = METHODS
-        .iter()
-        .find(|declaration| declaration.metadata.method() == source.method())
+    let declaration = source
+        .method()
+        .0
+        .is_multiple_of(4)
+        .then(|| METHODS_BY_DWORD.get((source.method().0 / 4) as usize))
+        .flatten()
+        .and_then(Option::as_ref)
         .ok_or(MaxwellEngineDispatchError::UnknownMethod {
             source,
             class_name: CLASS_NAME,

@@ -178,6 +178,7 @@ enum Ingress {
 enum Control {
     InstallChannel(u64, ampere::BackState),
     InstallMacro(ampere::MacroProgram),
+    Transfer(Source, Box<ampere::Transfer>),
     CaptureIndirect(Source, Arc<ampere::IndirectSnapshot>, GpuCapture),
     ReadIndirect(
         Arc<ampere::IndirectSnapshot>,
@@ -649,6 +650,13 @@ impl FrontendHost for Front<'_> {
         }
         Ok(())
     }
+    fn transfer(&mut self, source: Source, transfer: ampere::Transfer) -> Result<()> {
+        let writes = transfer.writes();
+        self.writer
+            .send(Control::Transfer(source, Box::new(transfer)))?;
+        self.note_effect(writes, self.writer.position());
+        Ok(())
+    }
     fn method(&mut self, source: Source, writes: ampere::MemoryWrites) -> Result<()> {
         self.writer.method(source)?;
         let position = self.writer.position();
@@ -965,6 +973,28 @@ fn preparation<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
                             .get_mut(&job.channel)
                             .unwrap()
                             .install_macro(program);
+                    }
+                    nixe_gpu::ordered::Read::Control(Control::Transfer(at, transfer)) => {
+                        let job = current.as_ref().ok_or("transfer outside submission")?;
+                        let channel = channels
+                            .get_mut(&job.channel)
+                            .ok_or("uninstalled transfer channel")?;
+                        channel
+                            .transfer(
+                                at,
+                                &transfer,
+                                &mut Back {
+                                    renderer,
+                                    source: at,
+                                    memory: Memory {
+                                        machine: &machine,
+                                        space: &job.space,
+                                        stop,
+                                    },
+                                    clock: &clock,
+                                },
+                            )
+                            .map_err(|e| at.error(e))?;
                     }
                     nixe_gpu::ordered::Read::Control(Control::CaptureIndirect(
                         at,

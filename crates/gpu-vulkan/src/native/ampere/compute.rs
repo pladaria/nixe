@@ -2,7 +2,7 @@
 //! https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/compute/clc6c0qmd.h
 use super::*;
 use crate::native::pipeline_resources::PipelineResources;
-use nixe_shader_recompiler::{self as compiler, environment::*, types::*};
+use nixe_shader_recompiler::{environment::*, types::*};
 
 use std::{cell::Cell, rc::Rc};
 
@@ -110,12 +110,7 @@ impl Pipeline {
         constants: &[Option<(u64, u32)>],
         linked: bool,
     ) -> Result<bool, VulkanError> {
-        Ok(shader::constants_match(
-            &mut execution.residency,
-            memory,
-            constants,
-            &self.observations.cbuf_words,
-        )? && shader::pointer_types_match(
+        Ok(shader::observations_match(
             &mut execution.residency,
             memory,
             constants,
@@ -211,44 +206,26 @@ impl NativeExecution<'_> {
                 .image_device_address(launch.program)?
                 .ok_or_else(|| compilation("unmapped native compute program"))?;
             let key = (physical, metadata.clone());
-            let valid = if let Some(program) = cache.compute.programs.get(&key) {
-                program.info.is_valid()
-                    && shader::constants_match(
-                        &mut self.residency,
+            shader::cached_program(
+                &mut cache.compute.programs,
+                key,
+                physical,
+                &mut self.residency,
+                memory,
+                constants,
+                |residency, memory| {
+                    shader::capture_program(
+                        residency,
                         memory,
+                        registers,
+                        launch.program,
+                        metadata,
                         constants,
-                        &program.flow_constants,
-                    )?
-            } else {
-                false
-            };
-            if !valid {
-                if let Some(program) = cache
-                    .compute
-                    .programs
-                    .get(&key)
-                    .filter(|p| p.info.is_valid())
-                {
-                    self.residency
-                        .shader_cache
-                        .invalidate_region(physical, program.info.size_bytes as u64);
-                }
-                let program = shader::capture_program(
-                    &mut self.residency,
-                    memory,
-                    registers,
-                    launch.program,
-                    metadata,
-                    constants,
-                    linked,
-                    None,
-                )?;
-                cache
-                    .compute
-                    .programs
-                    .insert(key.clone(), Arc::new(program));
-            }
-            Arc::clone(&cache.compute.programs[&key])
+                        linked,
+                        None,
+                    )
+                },
+            )?
         };
         let hash = program.unique_hash;
         let pipeline_key = (hash, resolution.up_scale, resolution.down_shift);
@@ -277,38 +254,19 @@ impl NativeExecution<'_> {
         let pipeline = if let Some(pipeline) = pipeline {
             pipeline
         } else {
-            if cache.compiler.is_none() {
-                cache.compiler = Some(compiler::Compiler::new().map_err(compilation)?);
-            }
-            let compiler = cache.compiler.as_mut().unwrap();
-            compiler.reset().map_err(compilation)?;
-            let mut configuration = self.residency.device().profile().shader_compiler.clone();
-            configuration.settings.resolution_info = self.residency.resolution();
-            let mut reader = shader::EnvironmentReader {
-                metadata: program.metadata.clone(),
-                mesh: None,
-                code: std::borrow::Cow::Borrowed(&program.instructions),
-                base: launch.program,
+            let (shader, inputs) = self.translate_ampere(
+                &mut cache.compiler,
+                std::iter::once((program.as_ref(), launch.program, &constants[..])),
                 registers,
-                linked,
-                constants,
                 memory,
-                residency: &mut self.residency,
-            };
-            let shader_job = self.compiler.compiling_shaders(1);
-            let mut recorded = RecordingEnvironment::new(&mut reader);
-            let translated =
-                compiler.translate(&mut recorded, &configuration.host, &configuration.settings);
-            let snapshot = recorded.into_snapshot();
-            let mut observations = shader::dependencies(&snapshot);
-            let id = translated.map_err(compilation)?;
-            observations.instructions.clear();
+                linked,
+                [0; 8],
+                None,
+            )?;
+            let mut observations = shader::dependencies(&inputs.stages[0]);
             observations
                 .cbuf_words
                 .retain(|word, _| !program.flow_constants.contains_key(word));
-            let shader = crate::cache::compile_guest(compiler, &[id], &configuration, None)
-                .map_err(compilation)?;
-            drop(shader_job);
             let pipeline = Arc::new(Pipeline::build(
                 self.compiler,
                 shader.clone(),
@@ -318,14 +276,8 @@ impl NativeExecution<'_> {
             if let Some(archive) = &mut cache.archive {
                 archive.serialize(
                     graphics::compute_key(hash, self.residency.device().profile()),
-                    Arc::new(nixe_gpu::shader_compilation::ShaderInputs {
-                        stages: Box::new([snapshot]),
-                        serializable: true,
-                    }),
-                    [
-                        configuration.settings.resolution_info.up_scale,
-                        configuration.settings.resolution_info.down_shift,
-                    ],
+                    inputs,
+                    [resolution.up_scale, resolution.down_shift],
                     shader,
                     true,
                 );

@@ -12,13 +12,11 @@ const MAX_STATE_WRITES: usize = 128;
 // direct primitive, or a consecutive run of identical instanced primitives.
 const DRAW_RUN: u64 = MACRO_END | (1 << 3);
 const MAX_PRIMITIVES: u32 = 64;
-// Tag: 3 bits; count: 8 bits; dirty domains: 47 bits. A single header
-// keeps even one-write blocks compact without a separate scalar path.
+// The low 53 dirty bits fit beside the count; a second word carries the
+// remaining canonical graphics flags without reclassifying method writes.
 const STATE_DIRTY_SHIFT: u32 = 11;
-const _: () = {
-    assert!(MAX_STATE_WRITES <= 0xff);
-    assert!(STATE_DIRTY_SHIFT + DirtyFlags::BITS <= 64);
-};
+const STATE_DIRTY_LOW: u32 = 64 - STATE_DIRTY_SHIFT;
+const _: () = assert!(MAX_STATE_WRITES <= 0xff);
 pub enum Operation<'a> {
     Method(Source),
     Reconcile(Source),
@@ -75,7 +73,7 @@ pub struct Writer<T> {
     ring: ordered::Sender<T>,
     previous: Option<Source>,
     state_source: Source,
-    state: [u64; MAX_STATE_WRITES + 1],
+    state: [u64; MAX_STATE_WRITES + 2],
     state_count: usize,
     primitive_begin: Option<Source>,
     primitive_count: Option<Source>,
@@ -102,7 +100,7 @@ impl<T> Writer<T> {
             ring,
             previous: None,
             state_source: Source::default(),
-            state: [0; MAX_STATE_WRITES + 1],
+            state: [0; MAX_STATE_WRITES + 2],
             state_count: 0,
             primitive_begin: None,
             primitive_count: None,
@@ -144,8 +142,9 @@ impl<T> Writer<T> {
             argument: (last >> 32) as u32,
             ..source
         };
-        self.state[self.state_count + 1..self.state_count + 1 + words.len()].copy_from_slice(words);
-        self.state[0] |= dirty.0 << STATE_DIRTY_SHIFT;
+        self.state[self.state_count + 2..self.state_count + 2 + words.len()].copy_from_slice(words);
+        self.state[0] |= (dirty.0 as u64) << STATE_DIRTY_SHIFT;
+        self.state[1] |= (dirty.0 >> STATE_DIRTY_LOW) as u64;
         self.state_count += words.len();
         Ok(())
     }
@@ -162,18 +161,18 @@ impl<T> Writer<T> {
             &mut self.ring,
             &mut self.previous,
             self.state_source,
-            &self.state[..1],
-            word_bytes(&self.state[1..self.state_count + 1]),
+            &self.state[..2],
+            word_bytes(&self.state[2..self.state_count + 2]),
         )?;
         #[cfg(feature = "performance-counters")]
         {
             self.statistics.state_writes += self.state_count as u64;
             self.statistics.state_blocks += 1;
-            self.statistics.state_words += self.state_count as u64 + 1;
+            self.statistics.state_words += self.state_count as u64 + 2;
             self.statistics.block_sizes[self.state_count.ilog2() as usize] += 1;
         }
         self.state_count = 0;
-        self.state[0] = 0;
+        self.state[..2].fill(0);
         Ok(())
     }
     /// Reserve one ordered record for its source delta and effect payload.
@@ -485,16 +484,19 @@ pub fn consume<T>(
             }
             STATE => {
                 let count = ((value >> 3) & 0xff) as usize;
-                let writes = &batch[1..1 + count];
+                let writes = &batch[2..2 + count];
                 let last = writes[count - 1];
                 source.method = last as u32;
                 source.argument = (last >> 32) as u32;
                 method(Operation::State(
                     *source,
-                    DirtyFlags(value >> STATE_DIRTY_SHIFT),
+                    DirtyFlags(
+                        u128::from(value >> STATE_DIRTY_SHIFT)
+                            | (u128::from(batch[1]) << STATE_DIRTY_LOW),
+                    ),
                     writes,
                 ))?;
-                consumed = 1 + count;
+                consumed = 2 + count;
             }
             RECONCILE => {
                 source.method = ((value >> 8) & 0xffff) as u32;

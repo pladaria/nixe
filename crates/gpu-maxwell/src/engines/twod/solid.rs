@@ -4,16 +4,17 @@
 //! for an exclusive-upper-bound rectangle, including repeated rectangle draws.
 //! https://github.com/NVIDIA/open-gpu-doc/blob/9e6d83fe0770bc8644850a0b1bf5ddb1519905ba/classes/twod/cl902d.h#L699-L807
 //! https://github.com/X11Libre/xf86-video-nouveau/blob/master/src/nv50_exa.c#L196-L241
-use super::{
-    blit::{BlitSurface, BlitSurfaceLayout},
-    *,
-};
+use super::*;
 use crate::{MaxwellEngineDispatchError, MaxwellMethodSource};
+use nixe_gpu::{
+    nvidia::{TextureTiling, twod::Surface},
+    physical::ImageStorage,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MaxwellTwoDSolidOperation {
     pub source: MaxwellMethodSource,
-    pub destination: BlitSurface,
+    pub destination: Surface,
     pub compression: bool,
     pub zeta: bool,
     pub color: u32,
@@ -55,27 +56,22 @@ fn launch(
             "solid rectangles require matching BGRA8/RGBA8 UNORM formats",
         ));
     }
-    let width = get(dst[6])?;
-    let height = get(dst[7])?;
-    let layout = if get(dst[1])? == 1 {
-        let pitch = get(dst[5])?;
-        if width.checked_mul(4).is_none_or(|row| row > pitch) {
-            return Err(error(
-                source,
-                "solid rectangle pitch is smaller than the row",
-            ));
-        }
-        BlitSurfaceLayout::Pitch(pitch)
-    } else {
-        let block = get(dst[2])?;
-        if block & !0x70 != 0 || (block >> 4) > 5 || get(dst[3])? != 1 || get(dst[4])? != 0 {
-            return Err(error(
-                source,
-                "solid rectangles require single-layer 2D surfaces",
-            ));
-        }
-        BlitSurfaceLayout::BlockLinear((block >> 4) as u8)
-    };
+    let destination = Surface::decode(
+        |m| state.word(m).ok_or("incomplete solid rectangle state"),
+        0x200,
+        TextureTiling::Maxwell,
+    )
+    .map_err(|e| error(source, e))?;
+    let width = destination.width;
+    let height = destination.height;
+    if let ImageStorage::Pitch { row_pitch } = destination.layout
+        && u64::from(width) * 4 > row_pitch
+    {
+        return Err(error(
+            source,
+            "solid rectangle pitch is smaller than the row",
+        ));
+    }
     let mut rectangle = [0; 4];
     for (out, coordinate) in rectangle.iter_mut().zip(state.words::<4>(0x0600)) {
         *out = (get(*coordinate)? as i32).max(0) as u32;
@@ -86,13 +82,7 @@ fn launch(
     rectangle[3] = rectangle[3].min(height);
     Ok(MaxwellTwoDSolidOperation {
         source,
-        destination: BlitSurface {
-            address: (u64::from(get(dst[8])?) << 32) | u64::from(get(dst[9])?),
-            width,
-            height,
-            format: format as u8,
-            layout,
-        },
+        destination,
         compression: state.word(0x02d4) == Some(1),
         zeta: get(state.word(0x02b8))? != 0,
         color: get(state.word(0x0540))?,

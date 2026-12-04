@@ -129,44 +129,26 @@ struct MethodDeclaration {
     action: MethodAction,
 }
 
-macro_rules! methods {
-    ($($identifier:ident => ($method:literal, $name:literal, $mask:expr, $action:expr)),+ $(,)?) => {
-        $(const $identifier: MaxwellEngineMethodMetadata = MaxwellEngineMethodMetadata::new(
-            CLASS,
-            CLASS_NAME,
-            GpuMethodId($method),
-            $name,
-        );)+
-        const METHODS: &[MethodDeclaration] = &[
-            $(MethodDeclaration {
-                metadata: &$identifier,
-                defined_mask: $mask,
-                action: $action,
-            }),+
-        ];
-    };
-}
-
 // Method fields are pinned to NVIDIA's public MAXWELL_INLINE_TO_MEMORY_A
 // header. The standalone class exposes a 25-bit address-upper field, while
 // the Switch 1 address-space profile accepted below remains 40-bit.
 // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/inline-to-memory/cla140.h#L86-L100
 // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/inline-to-memory/cla140.h#L137-L171
-methods!(
-    LINE_LENGTH_IN => (0x0180, "LINE_LENGTH_IN", u32::MAX, MethodAction::Store),
-    LINE_COUNT => (0x0184, "LINE_COUNT", u32::MAX, MethodAction::Store),
-    OFFSET_OUT_UPPER => (0x0188, "OFFSET_OUT_UPPER", 0x01ff_ffff, MethodAction::Store),
-    OFFSET_OUT => (0x018c, "OFFSET_OUT", u32::MAX, MethodAction::Store),
-    PITCH_OUT => (0x0190, "PITCH_OUT", u32::MAX, MethodAction::Store),
-    SET_DST_BLOCK_SIZE => (0x0194, "SET_DST_BLOCK_SIZE", 0xfff, MethodAction::Store),
-    SET_DST_WIDTH => (0x0198, "SET_DST_WIDTH", u32::MAX, MethodAction::Store),
-    SET_DST_HEIGHT => (0x019c, "SET_DST_HEIGHT", u32::MAX, MethodAction::Store),
-    SET_DST_DEPTH => (0x01a0, "SET_DST_DEPTH", u32::MAX, MethodAction::Store),
-    SET_DST_LAYER => (0x01a4, "SET_DST_LAYER", u32::MAX, MethodAction::Store),
-    SET_DST_ORIGIN_BYTES_X => (0x01a8, "SET_DST_ORIGIN_BYTES_X", 0x001f_ffff, MethodAction::Store),
-    SET_DST_ORIGIN_SAMPLES_Y => (0x01ac, "SET_DST_ORIGIN_SAMPLES_Y", 0x0001_ffff, MethodAction::Store),
-    LAUNCH_DMA => (0x01b0, "LAUNCH_DMA", 0x0000_f37f, MethodAction::Launch),
-    LOAD_INLINE_DATA => (0x01b4, "LOAD_INLINE_DATA", u32::MAX, MethodAction::Data),
+crate::engines::declare_methods!(110;
+    LINE_LENGTH_IN => (shared, u32::MAX, MethodAction::Store),
+    LINE_COUNT => (shared, u32::MAX, MethodAction::Store),
+    OFFSET_OUT_UPPER => (shared, 0x01ff_ffff, MethodAction::Store),
+    OFFSET_OUT => (shared, u32::MAX, MethodAction::Store),
+    PITCH_OUT => (shared, u32::MAX, MethodAction::Store),
+    SET_DST_BLOCK_SIZE => (shared, 0xfff, MethodAction::Store),
+    SET_DST_WIDTH => (shared, u32::MAX, MethodAction::Store),
+    SET_DST_HEIGHT => (shared, u32::MAX, MethodAction::Store),
+    SET_DST_DEPTH => (shared, u32::MAX, MethodAction::Store),
+    SET_DST_LAYER => (shared, u32::MAX, MethodAction::Store),
+    SET_DST_ORIGIN_BYTES_X => (shared, 0x001f_ffff, MethodAction::Store),
+    SET_DST_ORIGIN_SAMPLES_Y => (shared, 0x0001_ffff, MethodAction::Store),
+    LAUNCH_DMA => (shared, 0x0000_f37f, MethodAction::Launch),
+    LOAD_INLINE_DATA => (shared, u32::MAX, MethodAction::Data),
 );
 
 pub(super) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
@@ -174,9 +156,13 @@ pub(super) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHos
     candidate: &mut MaxwellInlineToMemoryState,
     execution: &mut crate::execution::ChannelExecution<'_, L, H>,
 ) -> Result<bool, super::MaxwellEngineStreamError> {
-    let declaration = METHODS
-        .iter()
-        .find(|declaration| declaration.metadata.method() == source.method())
+    let declaration = source
+        .method()
+        .0
+        .is_multiple_of(4)
+        .then(|| METHODS_BY_DWORD.get((source.method().0 / 4) as usize))
+        .flatten()
+        .and_then(Option::as_ref)
         .ok_or(MaxwellEngineDispatchError::UnknownMethod {
             source,
             class_name: CLASS_NAME,

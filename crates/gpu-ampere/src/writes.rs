@@ -33,7 +33,7 @@ pub enum MemoryWrites {
     Sync,
 }
 
-fn placed(first: (u64, u64), second: (u64, u64)) -> MemoryWrites {
+pub(crate) fn placed(first: (u64, u64), second: (u64, u64)) -> MemoryWrites {
     match (first.1, second.1) {
         (0, 0) => MemoryWrites::None,
         (0, _) => MemoryWrites::Range {
@@ -159,31 +159,6 @@ pub(crate) fn method(r: &Registers, method: u32) -> MemoryWrites {
         // External PCAS operations can load device-authored descriptors and
         // traverse a dependency chain. Their actual targets are not yet known.
         (Class::Compute, 0x2b8..=0x2c0) => Unplaced,
-        (Class::Copy, 0x300) => {
-            let flags = r.get(method);
-            let destination = if flags & 3 != 0 {
-                match crate::dma::decode(r, flags) {
-                    Ok(copy) => (copy.destination.address, copy.destination.bytes),
-                    Err(_) => return Unplaced,
-                }
-            } else {
-                (0, 0)
-            };
-            let report = match flags & 0x18 {
-                8 => (r.address(0x240, 0x244), 4),
-                0x10 => (r.address(0x240, 0x244), 16),
-                _ => (0, 0),
-            };
-            placed(destination, report)
-        }
-        (Class::TwoD, 0x8dc) => match crate::blit::decode(r) {
-            Ok(Some(blit)) => Range {
-                address: blit.images[1].address,
-                bytes: blit.images[1].size,
-            },
-            Ok(std::option::Option::None) => None,
-            Err(_) => Unplaced,
-        },
         (Class::TwoD, 0x860 | 0x918) => Unplaced,
         _ => None,
     }

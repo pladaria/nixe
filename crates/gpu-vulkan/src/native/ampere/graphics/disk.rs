@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
-    time::Instant,
 };
 
 // Keep the last two played sessions resident at boot; older recipes remain
@@ -332,109 +331,65 @@ impl Cache {
         stop: &Arc<AtomicBool>,
         service: impl FnMut(),
     ) {
-        let mut ui = crate::cache::archive::WarmupUi::new(service);
-        let start = Instant::now();
-        log::info!(
-            "loading Ampere shader and pipeline cache: {}",
-            directory.display()
-        );
-        let mut archive = match EnvironmentArchive::open(directory, Arc::clone(compiler), profile) {
-            Ok(archive) => archive,
-            Err(error) => {
-                log::warn!("Ampere shader environment cache load: {error}");
-                return;
-            }
-        };
         let scale = [
             configuration.settings.resolution_info.up_scale,
             configuration.settings.resolution_info.down_shift,
         ];
-        let configuration = Arc::new(configuration);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let mut total = 0;
         let mut graphics_queued = 0;
         let mut deferred = 0;
         self.recent_pipelines = RecentPipelines::open(directory);
-        archive.load(stop, scale, |record| {
-            ui.poll();
-            let Some(key) = DiskKey::decode(record.key(), profile, scale) else {
-                return;
-            };
-            if let DiskKey::Graphics(key) = &key
-                && compiler.normalize_graphics(key.graphics.clone()) != key.graphics
-            {
-                return;
-            }
-            if let DiskKey::Graphics(ref graphics) = key {
-                self.shaders.archived(graphics.shader_key(), &record);
-                if !self.recent_pipelines.preload(record.key(), graphics_queued) {
-                    self.deferred_pipelines
-                        .entry((**graphics).clone())
-                        .or_default()
-                        .push(record.deferred());
-                    deferred += 1;
-                    return;
+        self.archive = EnvironmentArchive::warmup(
+            directory,
+            compiler.clone(),
+            profile,
+            Arc::new(configuration),
+            stop,
+            service,
+            self,
+            |cache, record| {
+                let key = DiskKey::decode(record.key(), profile, scale)?;
+                if let DiskKey::Graphics(graphics) = &key {
+                    if compiler.normalize_graphics(graphics.graphics.clone()) != graphics.graphics {
+                        return None;
+                    }
+                    cache.shaders.archived(graphics.shader_key(), &record);
+                    if !cache
+                        .recent_pipelines
+                        .preload(record.key(), graphics_queued)
+                    {
+                        cache
+                            .deferred_pipelines
+                            .entry((**graphics).clone())
+                            .or_default()
+                            .push(record.deferred());
+                        deferred += 1;
+                        return None;
+                    }
+                    graphics_queued += 1;
                 }
-                graphics_queued += 1;
-            }
-            total += 1;
-            let compiler_job = Arc::clone(compiler);
-            let configuration = Arc::clone(&configuration);
-            let sender = sender.clone();
-            let stop = Arc::clone(stop);
-            let pipeline_job = compiler.queued_guest_pipeline();
-            if let Err(error) = compiler.queue(move |worker| {
-                let _pipeline_job = pipeline_job;
-                if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    restore_record(key, record, &compiler_job, &configuration, Some(worker))
-                }))
-                .unwrap_or_else(|_| {
-                    Err(compilation("cached native pipeline construction panicked"))
-                });
-                let _ = sender.send(result);
-            }) {
-                log::warn!("cached native pipeline queue: {error}");
-            }
-        });
-        log::info!(
-            "read and queued {total} Ampere pipeline environments ({deferred} deferred) in {:?}",
-            start.elapsed()
-        );
-        drop(sender);
-        let mut loaded = 0;
-        while let Some(result) = ui.receive(&receiver) {
-            match result {
-                Ok(Loaded::Graphics(key, pipeline)) => {
-                    self.pipelines
+                Some((key, record))
+            },
+            |key, record, compiler, configuration, worker| {
+                restore_record(key, record, compiler, configuration, Some(worker))
+            },
+            |cache, pipeline| {
+                match pipeline {
+                    Loaded::Graphics(key, pipeline) => cache
+                        .pipelines
                         .entry(*key)
                         .or_default()
-                        .push(Arc::from(pipeline));
-                    loaded += 1;
-                }
-                Ok(Loaded::Compute(hash, pipeline)) => {
-                    self.compute
+                        .push(Arc::from(pipeline)),
+                    Loaded::Compute(hash, pipeline) => cache
+                        .compute
                         .pipelines
                         .entry((hash, scale[0], scale[1]))
                         .or_default()
-                        .push(Arc::from(pipeline));
-                    loaded += 1;
+                        .push(Arc::from(pipeline)),
                 }
-                Err(error) => log::warn!("cached native pipeline construction: {error}"),
-            }
-        }
-        archive.checkpoint();
-        log::info!(
-            "restored linked SPIR-V for {} of {total} cached pipeline recipes",
-            archive.restored()
+                true
+            },
         );
-        self.archive = Some(archive);
-        log::info!(
-            "loaded {loaded}/{total} Ampere pipeline environments before guest execution in {:?}",
-            start.elapsed()
-        );
+        log::info!("deferred {deferred} native graphics pipeline environments");
     }
 }
 

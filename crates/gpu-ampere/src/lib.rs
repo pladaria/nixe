@@ -17,7 +17,7 @@ mod writes;
 
 pub use channel::{Channel, FrontendHost, Progress, SemaphoreAcquire};
 pub use engines::BackState;
-pub use engines::{Draw, GraphicsState, Preparation, PreparationHost};
+pub use engines::{Draw, GraphicsState, Preparation, PreparationHost, Transfer};
 pub use mme::MacroProgram;
 pub use packet::{GpfifoEntry, decode_entries};
 pub use registers::{Class, DirtyFlags, Registers};

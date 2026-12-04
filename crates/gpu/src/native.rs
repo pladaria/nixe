@@ -146,7 +146,12 @@ impl GraphicsDirty {
     pub const VERTEX_BUFFERS: u128 = Self::VERTEX_BUFFER_ADDRESSES | Self::VERTEX_STRIDES;
     pub const VIEWPORT_SWIZZLES: u128 = 1 << 77;
     pub const DEPTH_CLAMP_ENABLE: u128 = 1 << 78;
-    pub const NATIVE_STATE: u128 = Self::VERTEX_INPUT
+    pub const SHADING_RATE: u128 = 1 << 81;
+    pub const TOPOLOGY: u128 = 1 << 82;
+    /// Vertex descriptions are consumed by both pipeline selection and recording.
+    pub const VERTEX_PIPELINE: u128 = 1 << 83;
+    pub const NATIVE_STATE: u128 = Self::TOPOLOGY
+        | Self::VERTEX_INPUT
         | Self::COLOR_OUTPUT
         | Self::VIEWPORT
         | Self::SCISSOR
@@ -181,7 +186,9 @@ impl GraphicsDirty {
         | Self::RENDER_TARGET_CONTROL
         | Self::FRAMEBUFFER
         | Self::PARAMETERS
-        | Self::SHADERS;
+        | Self::SHADERS
+        | Self::SHADING_RATE
+        | Self::VERTEX_PIPELINE;
     /// Indexed writes touch one host word, as Maxwell3D::DirtyState::Flags.
     /// The 256-bit bank accepts every u8 table index without a bounds check.
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/engines/maxwell_3d.h#L3150-L3157

@@ -15,7 +15,10 @@ pub use graphics::{
 };
 pub(crate) use graphics::{DeferredClear, RenderPassState, ShaderImage, attachment_read_only};
 pub(crate) use graphics::{HostDrawState, MaskedClearPipelines, NativeIndexBuffer};
-pub(crate) use state::{AmpereDynamicValues, DynamicValues};
+pub(crate) use state::{
+    DynamicValues, validate_depth_bias, validate_depth_bounds, validate_line_width,
+    validate_scissor, validate_viewport,
+};
 pub use state::{GraphicsParameters, HostGraphics};
 
 pub(crate) fn shader_accesses(

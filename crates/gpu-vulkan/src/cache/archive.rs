@@ -122,6 +122,103 @@ pub(crate) struct EnvironmentArchive {
     last_flush: Instant,
 }
 impl EnvironmentArchive {
+    /// The single native pipeline warmup path. Each engine selects its own
+    /// recipes and builds its actual pipeline type; worker admission, stopping,
+    /// UI servicing, recovery and publication are archive responsibilities.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn warmup<S, K, T>(
+        directory: &Path,
+        compiler: Arc<PipelineCompiler>,
+        profile: &crate::DeviceProfile,
+        configuration: Arc<nixe_gpu::shader_compilation::Configuration>,
+        stop: &Arc<AtomicBool>,
+        service: impl FnMut(),
+        state: &mut S,
+        mut select: impl FnMut(&mut S, FileEnvironment) -> Option<(K, FileEnvironment)>,
+        build: impl Fn(
+            K,
+            FileEnvironment,
+            &PipelineCompiler,
+            &nixe_gpu::shader_compilation::Configuration,
+            usize,
+        ) -> Result<T, crate::VulkanError>
+        + Send
+        + Sync
+        + 'static,
+        mut publish: impl FnMut(&mut S, T) -> bool,
+    ) -> Option<Self>
+    where
+        K: Send + 'static,
+        T: Send + 'static,
+    {
+        let mut ui = WarmupUi::new(service);
+        let started = Instant::now();
+        log::info!("loading shader and pipeline cache: {}", directory.display());
+        let mut archive = match Self::open(directory, compiler.clone(), profile) {
+            Ok(archive) => archive,
+            Err(error) => {
+                log::warn!("shader environment cache load: {error}");
+                return None;
+            }
+        };
+        let resolution = configuration.settings.resolution_info;
+        let scale = [resolution.up_scale, resolution.down_shift];
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let build = Arc::new(build);
+        let mut total = 0;
+        archive.load(stop, scale, |record| {
+            ui.poll();
+            let Some((key, record)) = select(state, record) else {
+                return;
+            };
+            total += 1;
+            let owner = compiler.clone();
+            let configuration = configuration.clone();
+            let stop = stop.clone();
+            let sender = sender.clone();
+            let build = build.clone();
+            let job = compiler.queued_guest_pipeline();
+            if let Err(error) = compiler.queue(move |worker| {
+                let _job = job;
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    build(key, record, &owner, &configuration, worker)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(crate::VulkanError::Compilation(
+                        "cached pipeline construction panicked".into(),
+                    ))
+                });
+                let _ = sender.send(result);
+            }) {
+                log::warn!("cached pipeline queue: {error}");
+            }
+        });
+        log::info!(
+            "read and queued {total} native pipeline environments in {:?}",
+            started.elapsed()
+        );
+        drop(sender);
+        let mut loaded = 0;
+        while let Some(result) = ui.receive(&receiver) {
+            match result {
+                Ok(pipeline) => loaded += usize::from(publish(state, pipeline)),
+                Err(error) => log::warn!("cached pipeline construction: {error}"),
+            }
+        }
+        archive.checkpoint();
+        log::info!(
+            "restored linked SPIR-V for {} of {total} cached pipeline recipes",
+            archive.restored()
+        );
+        log::info!(
+            "loaded {loaded}/{total} native pipeline environments before guest execution in {:?}",
+            started.elapsed()
+        );
+        Some(archive)
+    }
     pub fn open(
         directory: &Path,
         compiler: Arc<PipelineCompiler>,

@@ -1,6 +1,11 @@
 //! 902D pixel copies with native image storage and signed 32.32 sampling coordinates.
 //! https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/twod/cl902d.h
 use crate::{Registers, Result};
+use nixe_gpu::nvidia::{
+    TextureTiling,
+    twod::{Geometry, Surface},
+};
+use nixe_gpu::physical::ImageStorage;
 use nixe_gpu::{
     native::{ImageInfo, ImagePacking},
     *,
@@ -10,10 +15,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Blit {
     pub images: [ImageInfo; 2],
-    pub destination: ScissorRect,
-    pub first: [i64; 2],
-    pub step: [i64; 2],
-    pub linear: bool,
+    pub geometry: Geometry,
 }
 
 impl Blit {
@@ -23,17 +25,10 @@ impl Blit {
     /// https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/engines/sw_blitter/blitter.cpp
     pub fn copy_source_rect(&self) -> Option<ScissorRect> {
         let [src, dst] = &self.images;
-        if src.description.format() != dst.description.format()
-            || self.step != [1 << 32; 2]
-            || self.linear && self.first.iter().any(|&v| v as u32 != 0x8000_0000)
-        {
+        if src.description.format() != dst.description.format() {
             return None;
         }
-        Some(ScissorRect {
-            x: (self.first[0] >> 32) as u32,
-            y: (self.first[1] >> 32) as u32,
-            ..self.destination
-        })
+        self.geometry.copy_source_rect()
     }
     pub fn byte_copy(&self) -> Result<Option<nixe_gpu::native::MemoryCopy>> {
         let Some(rect) = self.copy_source_rect() else {
@@ -42,7 +37,7 @@ impl Blit {
         let [src, dst] = &self.images;
         Ok(Some(nixe_gpu::native::MemoryCopy {
             source: copy_surface(src, rect)?,
-            destination: copy_surface(dst, self.destination)?,
+            destination: copy_surface(dst, self.geometry.destination)?,
         }))
     }
 }
@@ -104,89 +99,31 @@ pub(crate) fn decode(r: &Registers) -> Result<Option<Blit>> {
         },
         mode => return Err(format!("invalid 2D render override {mode:#x}").into()),
     }
-    let mode = r.get(0x88c);
-    if mode & !0x11 != 0 {
-        return Err("invalid 2D sampling mode".into());
-    }
-    let mut destination = ScissorRect {
-        x: r.get(0x8b0),
-        y: r.get(0x8b4),
-        width: r.get(0x8b8),
-        height: r.get(0x8bc),
-    };
-    if destination.width == 0 || destination.height == 0 {
+    let mut geometry = Geometry::decode(|m| Ok(r.get(m)))?;
+    if geometry.empty() {
         return Ok(None);
-    }
-    let fixed = |low| r.address(low + 4, low) as i64;
-    let step = [fixed(0x8c0), fixed(0x8c8)];
-    let adjustment = if mode & 1 == 0 { 1_i64 << 31 } else { 0 };
-    let mut first = [0; 2];
-    for (axis, low) in [0x8d0, 0x8d8].into_iter().enumerate() {
-        first[axis] = fixed(low)
-            .checked_add(adjustment)
-            .ok_or("2D sampling coordinate overflow")?;
     }
     match r.get(0x290) {
         0 => (),
-        1 => {
-            let old = [destination.x, destination.y];
-            let extent = [destination.width, destination.height];
-            let mut origins = [0; 2];
-            let mut counts = [0; 2];
-            for axis in 0..2 {
-                let clip = r.get(0x280 + axis as u32 * 4);
-                let end = u64::from(old[axis]) + u64::from(extent[axis]);
-                let clip_end = u64::from(clip) + u64::from(r.get(0x288 + axis as u32 * 4));
-                origins[axis] = old[axis].max(clip);
-                counts[axis] = end.min(clip_end).saturating_sub(u64::from(origins[axis])) as u32;
-                first[axis] = i64::try_from(
-                    i128::from(first[axis])
-                        + i128::from(origins[axis] - old[axis]) * i128::from(step[axis]),
-                )
-                .map_err(|_| "clipped 2D sampling coordinate overflow")?;
-            }
-            destination = ScissorRect {
-                x: origins[0],
-                y: origins[1],
-                width: counts[0],
-                height: counts[1],
-            };
-            if counts.contains(&0) {
-                return Ok(None);
-            }
-        }
+        1 => geometry.clip([r.get(0x280), r.get(0x284)], [r.get(0x288), r.get(0x28c)])?,
         _ => return Err("invalid 2D clipping enable".into()),
     }
-    let images = [surface(r, 0x230)?, surface(r, 0x200)?];
-    let dst = images[1].description.extent();
-    if u64::from(destination.x) + u64::from(destination.width) > u64::from(dst.width)
-        || u64::from(destination.y) + u64::from(destination.height) > u64::from(dst.height)
-    {
-        return Err("2D destination rectangle exceeds its surface".into());
+    if geometry.empty() {
+        return Ok(None);
     }
-    let src = images[0].description.extent();
-    for axis in 0..2 {
-        let last = i128::from(first[axis])
-            + i128::from(step[axis])
-                * i128::from([destination.width, destination.height][axis] - 1);
-        let limit = i128::from([src.width, src.height][axis]) << 32;
-        if i128::from(first[axis]).min(last) < 0 || i128::from(first[axis]).max(last) >= limit {
-            return Err("2D sampling rectangle exceeds its source surface".into());
-        }
-    }
+    let source = Surface::decode(|m| Ok(r.get(m)), 0x230, TextureTiling::Ampere)?;
+    let destination = Surface::decode(|m| Ok(r.get(m)), 0x200, TextureTiling::Ampere)?;
+    geometry.validate(source, destination)?;
     Ok(Some(Blit {
-        images,
-        destination,
-        first,
-        step,
-        linear: mode & 16 != 0,
+        images: [surface(source)?, surface(destination)?],
+        geometry,
     }))
 }
 
-fn surface(r: &Registers, base: u32) -> Result<ImageInfo> {
-    let format = crate::targets::color_format(r.get(base))?;
+fn surface(surface: Surface) -> Result<ImageInfo> {
+    let format = crate::targets::color_format(surface.format)?;
     if matches!(
-        r.get(base),
+        surface.format,
         0xc1 | 0xc2
             | 0xc4
             | 0xc5
@@ -209,73 +146,58 @@ fn surface(r: &Registers, base: u32) -> Result<ImageInfo> {
     ) {
         return Err(format!(
             "integer 2D blit format {:#x} is not implemented",
-            r.get(base)
+            surface.format
         )
         .into());
     }
-    let width = r.get(base + 24);
-    let height = r.get(base + 28);
-    if r.get(base + 12) == 0 || (base == 0x200 && r.get(base + 16) != 0) {
-        return Err(format!(
-            "unsupported 2D surface: base={base:#x} depth={} layer={} block={:#x} layout={} extent={width}x{height}",
-            r.get(base + 12), r.get(base + 16), r.get(base + 8), r.get(base + 4),
-        ).into());
-    }
+    let width = surface.width;
+    let height = surface.height;
     let bpp = u64::from(
         format
             .plane_bytes_per_texel(0)
             .ok_or("invalid 2D color format")?,
     );
-    let (layout, size, dimension) = match r.get(base + 4) {
-        0 => {
-            let block = r.get(base + 8);
-            let height_log2 = ((block >> 4) & 15) as u8;
-            let depth_log2 = ((block >> 8) & 15) as u8;
-            if block & !0x770 != 0 || height_log2 > 5 || depth_log2 > 5 {
-                return Err(format!("unsupported 2D block size {block:#x}").into());
-            }
-            // Each operation addresses one slice, even when the allocation
-            // has multiple slices interleaved inside a block. Keep that block
-            // depth for guest addressing and expose a one-slice native image;
-            // the cache can select the slice of an existing volume by address.
-            // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/twod/cl902d.h
-            // https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/video_core/texture_cache/image_info.cpp#L240-L278
+    let (layout, size, dimension) = match surface.layout {
+        ImageStorage::BlockLinearAmpere {
+            row_alignment_log2,
+            block_height_log2,
+            block_depth_log2,
+        } => {
             let size = (u64::from(width) * bpp)
                 .next_multiple_of(64)
-                .checked_mul(u64::from(height).next_multiple_of(8 << height_log2))
-                .and_then(|size| size.checked_mul(1 << depth_log2))
+                .checked_mul(u64::from(height).next_multiple_of(8 << block_height_log2))
+                .and_then(|size| size.checked_mul(1 << block_depth_log2))
                 .ok_or("2D surface storage overflow")?;
             (
                 ImageMemoryLayout::BlockLinearAmpere(BlockLinearLayout {
-                    row_alignment_log2: 0,
-                    block_height_log2: height_log2,
-                    block_depth_log2: depth_log2,
+                    row_alignment_log2,
+                    block_height_log2,
+                    block_depth_log2,
                     layer_stride: size,
                 }),
                 size,
-                if depth_log2 == 0 {
+                if block_depth_log2 == 0 {
                     ImageDimension::Two
                 } else {
                     ImageDimension::Three
                 },
             )
         }
-        1 => {
-            let pitch = u64::from(r.get(base + 20));
-            if pitch < u64::from(width) * bpp {
+        ImageStorage::Pitch { row_pitch } => {
+            if row_pitch < u64::from(width) * bpp {
                 return Err("2D row pitch does not cover the surface width".into());
             }
-            let size = pitch * u64::from(height);
+            let size = row_pitch * u64::from(height);
             (
                 ImageMemoryLayout::PitchLinear {
-                    row_pitch: pitch,
+                    row_pitch,
                     layer_stride: size,
                 },
                 size,
                 ImageDimension::Two,
             )
         }
-        mode => return Err(format!("invalid 2D memory layout {mode:#x}").into()),
+        _ => unreachable!("Ampere surface"),
     };
     let description = ImageDescription::new(
         dimension,
@@ -288,7 +210,7 @@ fn surface(r: &Registers, base: u32) -> Result<ImageInfo> {
     )
     .map_err(|e| e.to_string().into_boxed_str())?;
     let mut info = ImageInfo {
-        address: r.address(base + 32, base + 36),
+        address: surface.address,
         description,
         swizzle: Swizzle::IDENTITY,
         layout,

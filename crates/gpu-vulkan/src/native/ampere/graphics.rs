@@ -7,6 +7,7 @@ pub(super) mod shading_rate;
 use super::super::pipeline_resources::{PipelineResources, hardware_resource_stage};
 use super::*;
 pub(super) use disk::compute_key;
+use nixe_gpu::native::GraphicsDirty as D;
 use nixe_shader_recompiler::{
     self as compiler, environment::*, passes::GraphicsRuntimeState, types::*,
 };
@@ -21,7 +22,7 @@ use std::{
 
 #[derive(Clone)]
 pub(super) struct RasterContract {
-    pub fixed: Arc<crate::cache::GraphicsState>,
+    pub fixed: crate::cache::GraphicsState,
     pub normalized: crate::cache::GraphicsState,
     pub runtime: nixe_shader_recompiler::passes::GraphicsRuntimeState,
 }
@@ -34,9 +35,11 @@ impl RasterContract {
         mode: shading_rate::Mode,
     ) -> Result<Arc<Self>, VulkanError> {
         let (fixed, runtime) = super::state::fixed(r, &formats, profile, mode)?;
+        crate::native::VertexInput::host(&fixed).validate(profile)?;
+        crate::native::Blending::host(&fixed).validate(profile, &fixed)?;
         let normalized = compiler.normalize_graphics(fixed.clone());
         Ok(Arc::new(Self {
-            fixed: Arc::new(fixed),
+            fixed,
             normalized,
             runtime,
         }))
@@ -61,7 +64,6 @@ pub(in crate::native) struct Cache {
     channels: HashMap<u64, Selection>,
     recent_selections: HashMap<Rc<RecentKey>, Rc<Current>>,
     use_serial: u64,
-    next_parameters: u64,
     pub(super) constant_writes: Vec<(u64, u64)>,
     pub(super) constants: HashMap<u64, super::constants::Binding>,
     pub(super) archive: Option<crate::cache::archive::EnvironmentArchive>,
@@ -69,8 +71,6 @@ pub(in crate::native) struct Cache {
 }
 struct Selection {
     raster: Arc<RasterContract>,
-    parameters: crate::GraphicsParameters,
-    revision: u64,
     framebuffer: Arc<PreparedTargets>,
     scale: [u32; 3],
     current: Option<Rc<Current>>,
@@ -311,62 +311,6 @@ impl NativeExecution<'_> {
         self.state.ampere = cache;
         result
     }
-    #[allow(clippy::too_many_arguments)]
-    fn translate_graphics(
-        &mut self,
-        cache: &mut Cache,
-        key: &Key,
-        programs: &[(Arc<shader::Program>, u64, u8)],
-        state: &model::GraphicsState,
-        r: &Registers,
-        memory: &mut impl RenderMemory,
-        linked: bool,
-        resolution: nixe_shader_recompiler::profile::ResolutionScaling,
-    ) -> Result<shaders::Artifacts, VulkanError> {
-        if cache.compiler.is_none() {
-            cache.compiler = Some(compiler::Compiler::new().map_err(compilation)?);
-        }
-        let pools = cache.compiler.as_mut().unwrap();
-        pools.reset().map_err(compilation)?;
-        let mut configuration = self.residency.device().profile().shader_compiler.clone();
-        configuration.settings.resolution_info = resolution;
-        let mut ids = Vec::with_capacity(programs.len());
-        let shader_job = self.compiler.compiling_shaders(programs.len());
-        let mut snapshots = Vec::new();
-        for (program, base, group) in programs {
-            let mut reader = shader::EnvironmentReader::graphics(
-                program,
-                *base,
-                &state.constants[*group as usize],
-                r,
-                linked,
-                memory,
-                &mut self.residency,
-                key.gp_passthrough_mask,
-            );
-            let mut recorded = RecordingEnvironment::new(&mut reader);
-            let translated =
-                pools.translate(&mut recorded, &configuration.host, &configuration.settings);
-            let snapshot = recorded.into_snapshot();
-            snapshots.push(snapshot);
-            ids.push(translated.map_err(compilation)?);
-        }
-        let shader = crate::cache::compile_guest(
-            pools,
-            &ids,
-            &configuration,
-            Some(&key.shader_key().runtime()),
-        )
-        .map_err(compilation)?;
-        drop(shader_job);
-        Ok((
-            shader,
-            Arc::new(nixe_gpu::shader_compilation::ShaderInputs {
-                stages: snapshots.into_boxed_slice(),
-                serializable: !programs.iter().any(|(p, _, _)| p.mesh.is_some()),
-            }),
-        ))
-    }
     fn native_draw(
         primitive: model::Draw,
         r: &Registers,
@@ -469,16 +413,14 @@ impl NativeExecution<'_> {
         scale: [u32; 3],
         rate_mode: shading_rate::Mode,
     ) -> Result<(), VulkanError> {
-        let mesh_enabled = mesh::enabled(r);
-        let rate_enabled = rate_mode != shading_rate::Mode::Disabled;
-        if state.preparation_dirty
-            || cache.channels.get(&channel).is_none_or(|s| {
-                !Arc::ptr_eq(&s.framebuffer, targets)
-                    || s.scale != scale
-                    || s.parameters.state.shading_rate_image != rate_enabled
-                    || s.parameters.state.viewport_count != rate_mode.viewport_count()
-            })
-        {
+        let replace = cache.channels.get(&channel).is_none_or(|s| {
+            !Arc::ptr_eq(&s.framebuffer, targets)
+                || s.scale != scale
+                || s.raster.fixed.shading_rate_image != (rate_mode != shading_rate::Mode::Disabled)
+                || s.raster.fixed.viewport_count != rate_mode.viewport_count()
+        });
+        if replace || state.dirty.take(D::PIPELINE_STATE) != 0 {
+            state.dirty.take(D::PIPELINE_STATE);
             let raster = RasterContract::new(
                 r,
                 state::TargetFormats::resident(&self.residency),
@@ -486,15 +428,11 @@ impl NativeExecution<'_> {
                 self.compiler,
                 rate_mode,
             )?;
-            let parameters =
-                state::parameters_from(r, &self.residency, raster.fixed.clone(), &raster.runtime)?;
             self.state.statistics.ampere_raster_preparations += 1;
-            cache.next_parameters = cache
-                .next_parameters
-                .checked_add(1)
-                .expect("native state identity exhausted");
             let current = cache.channels.get_mut(&channel).and_then(|old| {
-                (!state.shader_dirty && old.raster.compatible(&raster) && old.scale == scale)
+                (!state.dirty.is_dirty(D::SHADERS)
+                    && old.raster.compatible(&raster)
+                    && old.scale == scale)
                     .then(|| old.current.take())
                     .flatten()
             });
@@ -502,60 +440,38 @@ impl NativeExecution<'_> {
                 channel,
                 Selection {
                     raster,
-                    parameters,
-                    revision: cache.next_parameters,
                     framebuffer: Arc::clone(targets),
                     scale,
                     current,
                     geometry: None,
                 },
             );
-            state.preparation_dirty = false;
-            state.dynamic_dirty = false;
-            state.vertex_input_dirty = false;
-            state.shader_dirty = false;
-        } else if state.dynamic_dirty || state.vertex_input_dirty {
+            if replace {
+                state.dirty.mark(D::NATIVE_STATE);
+            }
+            state.dirty.take(D::SHADERS | D::VERTEX_PIPELINE);
+        } else if state.dirty.take(D::VERTEX_PIPELINE) != 0 {
             let selection = cache.channels.get_mut(&channel).unwrap();
-            if state.vertex_input_dirty {
-                selection.geometry = None;
-                let old = selection.raster.clone();
-                let raster = Arc::make_mut(&mut selection.raster);
-                if !mesh_enabled {
-                    state::update_vertex_input(
-                        r,
-                        &self.residency,
-                        &mut selection.parameters,
-                        &mut raster.runtime,
-                    )?;
-                }
-                raster.fixed = selection.parameters.state.clone();
-                raster.normalized = self.compiler.normalize_graphics((*raster.fixed).clone());
-                if !old.compatible(raster) {
-                    selection.current = None;
-                }
-                state.vertex_input_dirty = false;
-            }
-            if state.dynamic_dirty {
-                state::update_dynamic(
+            selection.geometry = None;
+            let old = selection.raster.clone();
+            let raster = Arc::make_mut(&mut selection.raster);
+            if !mesh::enabled(r) {
+                state::vertex_input(
                     r,
-                    &self.residency,
-                    &mut selection.parameters,
-                    &selection.raster.runtime,
+                    self.residency.device().profile(),
+                    &mut raster.fixed,
+                    &mut raster.runtime,
                 )?;
-                state.dynamic_dirty = false;
+                crate::native::VertexInput::host(&raster.fixed)
+                    .validate(self.residency.device().profile())?;
             }
-            cache.next_parameters = cache
-                .next_parameters
-                .checked_add(1)
-                .expect("native state identity exhausted");
-            selection.revision = cache.next_parameters;
+            raster.normalized = self.compiler.normalize_graphics(raster.fixed.clone());
+            if !old.compatible(raster) {
+                selection.current = None;
+            }
         }
-        if state.shader_dirty {
-            // The selected programs and their observation contract have
-            // changed. Reuse independent raster state and its prepared
-            // vertex/dynamic objects, not the old program selection.
+        if state.dirty.take(D::SHADERS) != 0 {
             cache.channels.get_mut(&channel).unwrap().current = None;
-            state.shader_dirty = false;
             self.state.statistics.ampere_shader_only_refreshes += 1;
         }
         Ok(())
@@ -565,6 +481,7 @@ impl NativeExecution<'_> {
     fn record_ampere_draw(
         &mut self,
         selection: &Selection,
+        dirty: &D,
         shading_rate: &mut shading_rate::Cache,
         r: &Registers,
         draw: Draw,
@@ -592,15 +509,18 @@ impl NativeExecution<'_> {
             |aspect| {
                 Ok(crate::residency::execution::attachment_read_only(
                     aspect,
-                    &selection.parameters.state,
+                    &selection.raster.fixed,
                 ))
             },
             |residency| {
                 buffers.play(&mut residency.runtime.device);
-                residency.graphics_state_cached(
+                state::record_dynamic(
+                    residency,
+                    r,
+                    &selection.raster.fixed,
+                    &selection.raster.runtime,
                     &pipeline.pipeline,
-                    &selection.parameters,
-                    selection.revision,
+                    dirty,
                 )?;
                 if rate_enabled {
                     shading_rate.bind(residency, rate_view)?;
@@ -707,37 +627,18 @@ impl NativeExecution<'_> {
                     .ok_or_else(|| compilation("unmapped native shader address"))?;
                 let stage_mesh = mesh_state.as_ref().filter(|_| stage.uses_mesh_pipeline());
                 let key = (physical, stage, stage_mesh.map(|state| state.hash));
-                let valid = if let Some(program) = cache.programs.get(&key) {
-                    program.info.is_valid()
-                        && shader::constants_match(
-                            &mut self.residency,
-                            memory,
-                            &state.constants[group as usize],
-                            &program.flow_constants,
-                        )?
-                } else {
-                    false
-                };
-                if !valid {
-                    if let Some(program) = cache.programs.get(&key).filter(|p| p.info.is_valid()) {
-                        // A changed branch table may expose new code pages. Retire
-                        // the old capture before registering the new physical range.
-                        self.residency
-                            .shader_cache
-                            .invalidate_region(physical, program.info.size_bytes as u64);
-                    }
-                    let program = shader::capture(
-                        &mut self.residency,
-                        memory,
-                        r,
-                        address,
-                        stage,
-                        &state.constants[group as usize],
-                        stage_mesh,
-                    )?;
-                    cache.programs.insert(key, Arc::new(program));
-                }
-                let program = Arc::clone(&cache.programs[&key]);
+                let constants = &state.constants[group as usize];
+                let program = shader::cached_program(
+                    &mut cache.programs,
+                    key,
+                    physical,
+                    &mut self.residency,
+                    memory,
+                    constants,
+                    |residency, memory| {
+                        shader::capture(residency, memory, r, address, stage, constants, stage_mesh)
+                    },
+                )?;
                 hashes[slot as usize] = program.unique_hash;
                 programs.push((program, address, group as u8));
             }
@@ -786,20 +687,12 @@ impl NativeExecution<'_> {
                     let mut matches = true;
                     for (stage, observations) in &candidate.observations {
                         let group = groups[*stage as usize].expect("active pipeline stage");
-                        matches = shader::constants_match(
+                        matches = shader::observations_match(
                             &mut self.residency,
                             memory,
                             &state.constants[group as usize],
-                            &observations.cbuf_words,
+                            observations,
                         )?;
-                        if matches {
-                            matches = shader::pointer_types_match(
-                                &mut self.residency,
-                                memory,
-                                &state.constants[group as usize],
-                                observations,
-                            )?;
-                        }
                         if !matches {
                             break;
                         }
@@ -844,7 +737,7 @@ impl NativeExecution<'_> {
                         }
                         inputs.stages.iter().zip(&programs).all(
                             |(snapshot, (program, base, group))| {
-                                let mut reader = shader::EnvironmentReader::graphics(
+                                let mut reader = shader::EnvironmentReader::new(
                                     program,
                                     *base,
                                     &state.constants[*group as usize],
@@ -861,8 +754,20 @@ impl NativeExecution<'_> {
                 let (shader, inputs) = if let Some(reused) = reused {
                     reused
                 } else {
-                    let artifacts = self.translate_graphics(
-                        cache, &key, &programs, state, r, memory, linked, resolution,
+                    let artifacts = self.translate_ampere(
+                        &mut cache.compiler,
+                        programs.iter().map(|(program, base, group)| {
+                            (
+                                program.as_ref(),
+                                *base,
+                                &state.constants[*group as usize][..],
+                            )
+                        }),
+                        r,
+                        memory,
+                        linked,
+                        key.gp_passthrough_mask,
+                        Some(&key.shader_key().runtime()),
                     )?;
                     cache.shaders.remember(shader_key, &artifacts);
                     artifacts
@@ -967,16 +872,17 @@ impl NativeExecution<'_> {
             return Ok(());
         }
         let resolution = self.residency.resolution();
-        let rate_mode =
-            if self.residency.device().profile().shading_rate_image && !resolution.active {
-                cache
-                    .shading_rate
-                    .select(source.channel, r, &mut state.shading_rate_dirty)?
-            } else {
-                // @SIMPLIFICATION Scaling and hosts without matching VRS texels
-                // use full-rate shading for the native guest attachment.
-                shading_rate::Mode::Disabled
-            };
+        let rate_mode = if self.residency.device().profile().shading_rate_image
+            && !resolution.active
+        {
+            cache
+                .shading_rate
+                .select(source.channel, r, state.dirty.take(D::SHADING_RATE) != 0)?
+        } else {
+            // @SIMPLIFICATION Scaling and hosts without matching VRS texels
+            // use full-rate shading for the native guest attachment.
+            shading_rate::Mode::Disabled
+        };
         let rate_enabled = rate_mode != shading_rate::Mode::Disabled;
         let topology = if mesh_enabled {
             0
@@ -1014,8 +920,8 @@ impl NativeExecution<'_> {
                 mask
             } else {
                 let mask = selection
-                    .parameters
-                    .state
+                    .raster
+                    .fixed
                     .vertex_attributes
                     .iter()
                     .filter(|attribute| pipeline.vertex_attributes & (1 << attribute.location) != 0)
@@ -1062,8 +968,7 @@ impl NativeExecution<'_> {
                 {
                     bank.address_space = Some(memory.image_space_id());
                     bank.mapping_generation = memory.mapping_generation();
-                    state.vertex_dirty = u32::MAX;
-                    state.index_dirty = true;
+                    state.dirty.mark(D::BUFFERS);
                     state.uniform_dirty = [u32::MAX; 5];
                 }
                 loop {
@@ -1084,12 +989,12 @@ impl NativeExecution<'_> {
                         disabled &= disabled - 1;
                         self.residency.bind_vertex_buffer(slot, None)?;
                     }
-                    for binding in selection.parameters.state.vertex_bindings.iter() {
+                    for binding in selection.raster.fixed.vertex_bindings.iter() {
                         let slot = binding.binding;
                         if wanted & (1 << slot) == 0 {
                             continue;
                         }
-                        if state.vertex_dirty & (1 << slot) == 0
+                        if !state.dirty.is_dirty(1 << (D::VERTEX_SHIFT + slot))
                             && self
                                 .residency
                                 .runtime
@@ -1118,7 +1023,7 @@ impl NativeExecution<'_> {
                                 size: range.size,
                             }),
                         )?;
-                        state.vertex_dirty &= !(1 << slot);
+                        state.dirty.take(1 << (D::VERTEX_SHIFT + slot));
                     }
                     if let Draw::Indexed {
                         indices,
@@ -1137,7 +1042,7 @@ impl NativeExecution<'_> {
                             }
                         };
                         let size = (first_index as u64 + indices as u64) * element;
-                        if state.index_dirty
+                        if state.dirty.is_dirty(D::INDEX)
                             || self
                                 .residency
                                 .runtime
@@ -1158,7 +1063,7 @@ impl NativeExecution<'_> {
                                 size: range.size,
                                 kind,
                             }))?;
-                            state.index_dirty = false;
+                            state.dirty.take(D::INDEX);
                         }
                     } else {
                         self.residency.bind_index_buffer(None)?;
@@ -1322,6 +1227,7 @@ impl NativeExecution<'_> {
             };
             let buffer_work = self.record_ampere_draw(
                 selection,
+                &state.dirty,
                 &mut cache.shading_rate,
                 r,
                 draw,

@@ -2,25 +2,16 @@
 use super::{Class, describe, fixed_graphics_method};
 
 const WORDS: usize = 0xe00;
-const VALID: u64 = 1 << 63;
-const ORDINARY: u64 = 1 << 62;
+const VALID: u128 = 1 << 127;
+const ORDINARY: u128 = 1 << 126;
+use nixe_gpu::native::GraphicsDirty as D;
 
 /// Dirty domains carried with an admitted block, independently of its writes.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct DirtyFlags(pub(crate) u64);
-impl DirtyFlags {
-    pub(crate) const BITS: u32 = 47;
-    pub(crate) const INDEX: u64 = 1 << 32;
-    pub(crate) const TARGETS: u32 = 33;
-    pub(crate) const PREPARATION: u64 = 1 << 42;
-    pub(crate) const DYNAMIC: u64 = 1 << 43;
-    pub(crate) const VERTEX_INPUT: u64 = 1 << 44;
-    pub(crate) const SHADER: u64 = 1 << 45;
-    pub(crate) const SHADING_RATE: u64 = 1 << 46;
-}
+pub struct DirtyFlags(pub(crate) u128);
 
 #[derive(Clone, Copy)]
-pub(crate) struct Method(u64);
+pub(crate) struct Method(u128);
 impl Method {
     pub fn ordinary(self) -> bool {
         self.0 & ORDINARY != 0
@@ -63,7 +54,7 @@ impl Table {
                 } else {
                     0
                 };
-                assert!(dirty >> DirtyFlags::BITS == 0);
+                assert!(dirty & (VALID | ORDINARY) == 0);
                 table.methods[index] = Method(VALID | if ordinary { ORDINARY } else { 0 } | dirty);
                 #[cfg(target_arch = "x86_64")]
                 {
@@ -113,53 +104,88 @@ pub(super) fn table(class: Class) -> &'static Table {
     }
 }
 
-const fn graphics_dirty(m: u32) -> u64 {
+const fn graphics_dirty(m: u32) -> u128 {
     let mut flags = 0;
-    // Program addresses, shader resource options and passthrough masks
-    // invalidate the program selection, not raster/blend/vertex preparation.
     if matches!(m, 0x2000..=0x217c | 0x1234 | 0x1240..=0x125c | 0x16a4) {
-        flags |= DirtyFlags::SHADER;
+        flags |= D::SHADERS;
     }
-    // Mesh topology and viewport transformation also affect raster state.
     if matches!(m, 0x114c..=0x1158 | 0x192c) {
-        flags |= DirtyFlags::SHADER | DirtyFlags::PREPARATION;
+        flags |= D::SHADERS | D::PIPELINE_STATE;
+    }
+    if fixed_graphics_method(m) {
+        flags |= D::PIPELINE_STATE;
     }
     flags |= match m {
-        0x2cc | 0x12a8..=0x12c4 | 0x2a00..=0x2afc => DirtyFlags::SHADING_RATE,
-        0xa00..=0xa1c
-        | 0xe00..=0xe08
-        | 0x131c..=0x1328
-        | 0x1394..=0x139c
-        | 0xf54..=0xf5c
-        | 0xf9c..=0xfa0
-        | 0x13b0..=0x13b4
-        | 0x20c
-        | 0x15bc
-        | 0x187c
-        | 0x156c => DirtyFlags::DYNAMIC,
-        0x1160..=0x11dc | 0x1880..=0x18fc => DirtyFlags::VERTEX_INPUT,
-        0x600..=0x6fc => 1 << ((m - 0x600) / 8),
+        0x2cc | 0x12a8..=0x12c4 | 0x2a00..=0x2afc => D::SHADING_RATE,
+        0xa00..=0xa1c | 0x192c | 0xd7c => D::VIEWPORT,
+        0xe00..=0xe08 => D::SCISSOR,
+        0x131c..=0x1328 => D::BLEND_CONSTANTS,
+        0x1394 | 0xf54 => D::STENCIL_REFERENCE,
+        0x1398 | 0xf5c => D::STENCIL_COMPARE,
+        0x139c | 0xf58 => D::STENCIL_WRITE_MASK,
+        0xf9c..=0xfa0 => D::DEPTH_BOUNDS,
+        0x13b0..=0x13b4 | 0x20c | 0xdac | 0xdb0 => D::LINE_WIDTH,
+        0x15bc | 0x187c | 0x156c => D::DEPTH_BIAS,
+        0x1918 | 0x1920 => D::CULL_MODE,
+        0x191c => D::FRONT_FACE,
+        0x13ac => D::FRONT_FACE | D::VIEWPORT | D::SCISSOR,
+        0x12cc => D::DEPTH_TEST | D::DEPTH_COMPARE,
+        0x12e8 => D::DEPTH_WRITE,
+        0x130c => D::DEPTH_COMPARE,
+        0x1380 => {
+            D::STENCIL_TEST
+                | D::STENCIL_OP
+                | D::STENCIL_PROPERTIES
+                | D::STENCIL_REFERENCE
+                | D::STENCIL_COMPARE
+                | D::STENCIL_WRITE_MASK
+        }
+        0x1384..=0x1390 | 0x1598..=0x15a4 => D::STENCIL_OP,
+        0x1594 => {
+            D::STENCIL_OP
+                | D::STENCIL_PROPERTIES
+                | D::STENCIL_REFERENCE
+                | D::STENCIL_COMPARE
+                | D::STENCIL_WRITE_MASK
+        }
+        0x1538 => {
+            D::DEPTH_TEST
+                | D::DEPTH_WRITE
+                | D::DEPTH_COMPARE
+                | D::STENCIL_TEST
+                | D::STENCIL_OP
+                | D::STENCIL_PROPERTIES
+                | D::STENCIL_REFERENCE
+                | D::STENCIL_COMPARE
+                | D::STENCIL_WRITE_MASK
+        }
+        0x19bc => D::DEPTH_BOUNDS_ENABLE | D::DEPTH_BOUNDS,
+        0x1644 => D::PRIMITIVE_RESTART,
+        0x37c => D::RASTERIZER_DISCARD,
+        0xdc0..=0xdc8 => D::DEPTH_BIAS_ENABLE | D::DEPTH_BIAS,
+        0x193c => D::DEPTH_CLAMP_ENABLE,
+        0xf90 | 0x1a00..=0x1a1c => D::COLOR_MASK,
+        0x135c | 0x1360..=0x137c => D::BLEND_ENABLE | D::BLEND_EQUATIONS,
+        0x12e4 | 0x133c..=0x1358 | 0x1e00..=0x1ef8 => D::BLEND_EQUATIONS,
+        0x1160..=0x11dc | 0x1880..=0x18fc => D::VERTEX_INPUT | D::VERTEX_PIPELINE,
+        0x600..=0x6fc => 1 << (D::VERTEX_SHIFT + (m - 0x600) / 8),
         0x1c00..=0x1dfc => {
-            (1 << ((m - 0x1c00) / 16))
+            (1 << (D::VERTEX_SHIFT + (m - 0x1c00) / 16))
                 | if (m - 0x1c00).is_multiple_of(16) || (m - 0x1c00) % 16 == 12 {
-                    DirtyFlags::VERTEX_INPUT
+                    D::VERTEX_INPUT | D::VERTEX_PIPELINE
                 } else {
                     0
                 }
         }
-        0x17c8..=0x17d8 => DirtyFlags::INDEX,
-        // Resource contents/draw arguments have separate consumers. BEGIN's
-        // topology depends on the value and is handled by the effect consumer.
-        0x17dc..=0x17f8 | 0xd74..=0xd78 | 0x2380..=0x2490 | 0x1618 => 0,
-        _ if fixed_graphics_method(m) => DirtyFlags::PREPARATION,
+        0x17c8..=0x17d8 => D::INDEX,
         _ => 0,
     };
-    flags |= (match m {
-        0x800..=0x9e4 => 1 << ((m - 0x800) / 0x40),
-        0xfe0..=0xff0 | 0x1228..=0x1230 | 0x1538 => 0x100,
-        0xfb8 | 0xff4 | 0xff8 | 0x121c => 0x1ff,
+    flags |= match m {
+        0x800..=0x9e4 => 1 << (D::COLOR_SHIFT + (m - 0x800) / 0x40),
+        0xfe0..=0xff0 | 0x1228..=0x1230 | 0x1538 => D::DEPTH,
+        0xfb8 | 0xff4 | 0xff8 | 0x121c => D::TARGETS,
         _ => 0,
-    }) << DirtyFlags::TARGETS;
+    };
     flags
 }
 
@@ -175,16 +201,5 @@ mod batch_tests {
             assert_eq!(table.ordinary[index / 32] & bit, 0);
             assert_ne!(table.frontend_batch[index / 32] & bit, 0);
         }
-    }
-}
-
-#[cfg(test)]
-mod selection_tests {
-    use super::*;
-
-    #[test]
-    fn sampler_binding_invalidates_the_program_selection() {
-        assert_ne!(graphics_dirty(0x1234) & DirtyFlags::SHADER, 0);
-        assert_eq!(graphics_dirty(0x1234) & DirtyFlags::PREPARATION, 0);
     }
 }

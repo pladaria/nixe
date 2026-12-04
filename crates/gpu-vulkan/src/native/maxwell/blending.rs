@@ -76,6 +76,35 @@ impl Blending {
         self.validate_independent(profile)
     }
 
+    pub(crate) fn record(&self, raw: &mut crate::dispatch::Dispatch, dirty: u128) {
+        let count = self.count;
+        if count == 0 {
+            return;
+        }
+        unsafe {
+            if dirty & D::BLEND_ENABLE != 0 {
+                raw.cmd_set_color_blend_enable(
+                    &self.attachments.map(|b| u32::from(b.enabled))[..count],
+                );
+            }
+            if dirty & D::COLOR_MASK != 0 {
+                raw.cmd_set_color_write_mask(&self.attachments.map(|b| b.write_mask)[..count]);
+            }
+            if dirty & D::BLEND_EQUATIONS != 0 {
+                raw.cmd_set_color_blend_equation(
+                    &self.attachments.map(|b| vk::ColorBlendEquationEXT {
+                        src_color_blend_factor: b.src_color,
+                        dst_color_blend_factor: b.dst_color,
+                        color_blend_op: b.color_op,
+                        src_alpha_blend_factor: b.src_alpha,
+                        dst_alpha_blend_factor: b.dst_alpha,
+                        alpha_blend_op: b.alpha_op,
+                    })[..count],
+                );
+            }
+        }
+    }
+
     pub(crate) fn validate(
         &self,
         profile: &DeviceProfile,

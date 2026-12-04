@@ -456,14 +456,13 @@ impl Dispatch {
             Ok(())
         });
     }
-    pub(crate) unsafe fn dynamic_state_delta(
+    pub(crate) unsafe fn record_dynamic_state(
         &mut self,
         state: &crate::cache::GraphicsState,
-        previous: Option<&crate::cache::GraphicsState>,
+        dirty: u16,
     ) -> u16 {
         let s = DynamicState::from(state);
-        let changed =
-            self.dynamic_mask & previous.map_or(u16::MAX, |old| s.changed(DynamicState::from(old)));
+        let changed = self.dynamic_mask & dirty;
         if changed == 0 {
             return 0;
         }

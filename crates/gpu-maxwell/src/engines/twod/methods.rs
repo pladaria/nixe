@@ -1,7 +1,5 @@
 //! `FERMI_TWOD_A` method declarations and validated register writes.
 
-use nixe_gpu::GpuMethodId;
-
 use super::{CLASS, MaxwellTwoDState};
 use crate::MaxwellMethodSource;
 use crate::engines::{MaxwellEngineDispatchError, MaxwellEngineMethodMetadata};
@@ -12,23 +10,6 @@ const CLASS_NAME: &str = "FERMI_TWOD_A";
 struct MethodDeclaration {
     metadata: &'static MaxwellEngineMethodMetadata,
     defined_mask: u32,
-}
-
-macro_rules! methods {
-    ($($identifier:ident => ($method:literal, $name:literal, $mask:expr)),+ $(,)?) => {
-        $(const $identifier: MaxwellEngineMethodMetadata = MaxwellEngineMethodMetadata::new(
-            CLASS,
-            CLASS_NAME,
-            GpuMethodId($method),
-            $name,
-        );)+
-        const METHODS: &[MethodDeclaration] = &[
-            $(MethodDeclaration {
-                metadata: &$identifier,
-                defined_mask: $mask,
-            }),+
-        ];
-    };
 }
 
 // Method fields and enum values are pinned to NVIDIA's generated public
@@ -54,60 +35,49 @@ macro_rules! methods {
 // NOTIFY remain separate methods, so accepting A neither constructs an address
 // nor performs a notification:
 // https://github.com/NVIDIA/open-gpu-doc/blob/9e6d83fe0770bc8644850a0b1bf5ddb1519905ba/classes/twod/cl902d.h#L234-L247
-methods!(
+crate::engines::declare_methods!(547;
     SET_NOTIFY_A => (
-        0x0104,
-        "SET_NOTIFY_A",
+        shared,
         0x01ff_ffff
     ),
     SET_NOTIFY_B => (
-        0x0108,
-        "SET_NOTIFY_B",
+        shared,
         u32::MAX
     ),
     SET_NUM_PROCESSING_CLUSTERS => (
-        0x0260,
-        "SET_NUM_PROCESSING_CLUSTERS",
+        shared,
         0x0000_0001
     ),
     SET_RENDER_ENABLE_C => (
-        0x026c,
-        "SET_RENDER_ENABLE_C",
+        shared,
         0x0000_0007
     ),
     SET_CLIP_ENABLE => (
-        0x0290,
-        "SET_CLIP_ENABLE",
+        shared,
         0x0000_0001
     ),
     SET_COLOR_KEY_ENABLE => (
-        0x029c,
-        "SET_COLOR_KEY_ENABLE",
+        shared,
         0x0000_0001
     ),
     SET_BETA1 => (
-        0x02a4,
-        "SET_BETA1",
+        shared,
         u32::MAX
     ),
     SET_BETA4 => (
-        0x02a8,
-        "SET_BETA4",
+        shared,
         u32::MAX
     ),
     SET_OPERATION => (
-        0x02ac,
-        "SET_OPERATION",
+        shared,
         0x0000_0007
     ),
     SET_PIXELS_FROM_MEMORY_CORRAL_SIZE => (
-        0x0884,
-        "SET_PIXELS_FROM_MEMORY_CORRAL_SIZE",
+        shared,
         0x0000_03ff
     ),
     SET_PIXELS_FROM_MEMORY_SAFE_OVERLAP => (
-        0x0888,
-        "SET_PIXELS_FROM_MEMORY_SAFE_OVERLAP",
+        shared,
         0x0000_0001
     ),
 );
@@ -123,9 +93,13 @@ pub(in crate::engines) fn call_method<L: crate::MaxwellFrontend, H: crate::Maxwe
     if let Some(result) = super::solid::apply(source, candidate, execution) {
         return result;
     }
-    let declaration = METHODS
-        .iter()
-        .find(|declaration| declaration.metadata.method() == source.method())
+    let declaration = source
+        .method()
+        .0
+        .is_multiple_of(4)
+        .then(|| METHODS_BY_DWORD.get((source.method().0 / 4) as usize))
+        .flatten()
+        .and_then(Option::as_ref)
         .ok_or(MaxwellEngineDispatchError::UnknownMethod {
             source,
             class_name: CLASS_NAME,

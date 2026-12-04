@@ -3,18 +3,12 @@
 mod condition;
 mod macros;
 use crate::{Class, DirtyFlags, Registers, Result, Source, compute, registers};
+use nixe_gpu::native::GraphicsDirty as D;
 use std::sync::Arc;
 
 pub struct GraphicsState {
-    pub preparation_dirty: bool,
-    pub dynamic_dirty: bool,
-    pub vertex_input_dirty: bool,
-    pub shader_dirty: bool,
-    pub shading_rate_dirty: bool,
-    pub vertex_dirty: u32,
-    pub index_dirty: bool,
+    pub dirty: D,
     pub uniform_dirty: [u32; 5],
-    pub targets_dirty: u16,
     /// (defined bits, values) of retained privileged configuration writes.
     /// Unwritten bits have no invented reset value.
     pub privileged: std::collections::BTreeMap<u32, (u32, u32)>,
@@ -24,14 +18,7 @@ pub struct GraphicsState {
 impl Default for GraphicsState {
     fn default() -> Self {
         Self {
-            targets_dirty: 0x1ff,
-            preparation_dirty: true,
-            dynamic_dirty: true,
-            vertex_input_dirty: true,
-            shader_dirty: true,
-            shading_rate_dirty: true,
-            vertex_dirty: u32::MAX,
-            index_dirty: true,
+            dirty: D::default(),
             uniform_dirty: [u32::MAX; 5],
             privileged: Default::default(),
             roots: [[0; 64]; 8],
@@ -41,14 +28,7 @@ impl Default for GraphicsState {
 }
 impl GraphicsState {
     fn dirty(&mut self, flags: DirtyFlags) {
-        self.vertex_dirty |= flags.0 as u32;
-        self.index_dirty |= flags.0 & DirtyFlags::INDEX != 0;
-        self.targets_dirty |= ((flags.0 >> DirtyFlags::TARGETS) & 0x1ff) as u16;
-        self.preparation_dirty |= flags.0 & DirtyFlags::PREPARATION != 0;
-        self.dynamic_dirty |= flags.0 & DirtyFlags::DYNAMIC != 0;
-        self.vertex_input_dirty |= flags.0 & DirtyFlags::VERTEX_INPUT != 0;
-        self.shader_dirty |= flags.0 & DirtyFlags::SHADER != 0;
-        self.shading_rate_dirty |= flags.0 & DirtyFlags::SHADING_RATE != 0;
+        self.dirty.mark(flags.0);
     }
 }
 /// A completed native primitive, with a consecutive range of hardware instance IDs.
@@ -96,6 +76,55 @@ pub trait PreparationHost {
         state: &mut GraphicsState,
     ) -> Result<()>;
 }
+/// Executable transfer with all launch registers consumed by its producer.
+/// Ordering and report timestamps remain on the preparation owner.
+pub enum Transfer {
+    Copy {
+        copy: Option<nixe_gpu::native::MemoryCopy>,
+        report: Option<(u64, u32, bool)>,
+    },
+    Blit(Option<crate::blit::Blit>),
+}
+impl Transfer {
+    pub(crate) fn decode(regs: &Registers, flags: u32) -> Result<Self> {
+        if regs.class == Class::TwoD {
+            return Ok(Self::Blit(crate::blit::decode(regs)?));
+        }
+        // @SIMPLIFICATION: DISABLE_PLC controls hardware compression. Native
+        // copies operate on decoded storage and need no separate PLC state.
+        // https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/class/clc7b5.h
+        if flags & !0x0600_039f != 0 || flags & 3 == 3 || flags & 0x18 > 0x10 {
+            return Err("unsupported DMA launch flags".into());
+        }
+        Ok(Self::Copy {
+            copy: (flags & 3 != 0)
+                .then(|| crate::dma::decode(regs, flags))
+                .transpose()?,
+            report: (flags & 0x18 != 0).then(|| {
+                (
+                    regs.address(0x240, 0x244),
+                    regs.get(0x248),
+                    flags & 0x18 == 0x10,
+                )
+            }),
+        })
+    }
+    pub fn writes(&self) -> crate::MemoryWrites {
+        match self {
+            Self::Copy { copy, report } => crate::writes::placed(
+                copy.as_ref()
+                    .map_or((0, 0), |c| (c.destination.address, c.destination.bytes)),
+                report.map_or((0, 0), |(a, _, long)| (a, if long { 16 } else { 4 })),
+            ),
+            Self::Blit(Some(blit)) => crate::MemoryWrites::Range {
+                address: blit.images[1].address,
+                bytes: blit.images[1].size,
+            },
+            Self::Blit(None) => crate::MemoryWrites::None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Upload {
     bytes: Vec<u8>,
@@ -187,7 +216,7 @@ impl BackState {
     }
 }
 pub struct Preparation {
-    engines: [Engine; 5],
+    engines: [Engine; 3],
     host: [u32; 64],
     shadow: Arc<registers::Bank>,
     macros: Option<macros::Execution>,
@@ -198,8 +227,6 @@ impl Preparation {
             Engine::with_registers(back.registers),
             Engine::new(Class::Compute),
             Engine::new(Class::Inline),
-            Engine::new(Class::TwoD),
-            Engine::new(Class::Copy),
         ];
         Self {
             engines,
@@ -309,6 +336,36 @@ impl Preparation {
         self.engines[Class::ThreeD.index()].flush(host)?;
         host.flush_constants()
     }
+    pub fn transfer(
+        &mut self,
+        source: Source,
+        transfer: &Transfer,
+        host: &mut impl PreparationHost,
+    ) -> Result<()> {
+        self.flush(host)?;
+        match transfer {
+            Transfer::Copy { copy, report } => {
+                if let Some(copy) = copy {
+                    if host.stopped() {
+                        return Err("DMA copy cancelled".into());
+                    }
+                    host.copy(copy)?;
+                }
+                host.barrier()?;
+                if let Some((address, payload, long)) = *report {
+                    let mut bytes = payload.to_le_bytes().to_vec();
+                    if long {
+                        bytes.extend_from_slice(&[0; 4]);
+                        bytes.extend_from_slice(&host.timestamp().to_le_bytes());
+                    }
+                    host.report(address, bytes)?;
+                }
+            }
+            Transfer::Blit(Some(blit)) => host.blit(source, blit)?,
+            Transfer::Blit(None) => (),
+        }
+        Ok(())
+    }
     pub fn execute(
         &mut self,
         source: Source,
@@ -362,7 +419,16 @@ impl Preparation {
             let graphics = engine.graphics.as_mut().unwrap();
             graphics.dirty(engine.regs.method(m).expect("primitive method").dirty());
             if m == 0x1618 {
-                graphics.preparation_dirty |= (previous ^ value) & 0xffff != 0;
+                if (previous ^ value) & 0xffff != 0 {
+                    graphics.dirty.mark(
+                        D::PIPELINE_STATE
+                            | D::TOPOLOGY
+                            | D::DEPTH_BIAS_ENABLE
+                            | D::DEPTH_BIAS
+                            | D::LINE_WIDTH
+                            | D::PRIMITIVE_RESTART,
+                    );
+                }
             }
         }
         match m {
@@ -473,6 +539,19 @@ impl Preparation {
             return self.host_method(m, value, host);
         }
         let class = Class::from_id(source.class)?;
+        if matches!(class, Class::Copy | Class::TwoD) {
+            self.flush(host)?;
+            return match m {
+                0x100 | 0x1a2c | 0x148 | 0x14c => Ok(()),
+                0x110 | 0x13c | 0x1144 | 0x11f4 | 0x56c | 0x570 | 0xdec => host.barrier(),
+                _ => {
+                    let (name, _) =
+                        registers::describe(class, m).ok_or("unknown transfer method")?;
+                    Err(format!("unsupported {class:?} effect {name}").into())
+                }
+            };
+        }
+
         if class == Class::ThreeD && matches!(m, 0x1618 | 0x1614 | 0xd78 | 0x17e0) {
             return self.primitive_method(source, host);
         }
@@ -512,12 +591,6 @@ impl Preparation {
             graphics.dirty(info.dirty());
         }
         let regs = &mut engine.regs;
-        if class == Class::TwoD && m == 0x8dc {
-            if let Some(operation) = crate::blit::decode(regs)? {
-                host.blit(source, &operation)?;
-            }
-            return Ok(());
-        }
         if class == Class::Compute {
             match m {
                 0x1b0c => {
@@ -614,9 +687,6 @@ impl Preparation {
                 }
                 _ => (),
             }
-        }
-        if class == Class::Copy && m == 0x300 {
-            return copy(regs, value, host);
         }
         if class == Class::ThreeD {
             let graphics = engine.graphics.as_mut().unwrap();
@@ -927,32 +997,6 @@ impl Preparation {
         }
     }
 }
-fn copy(regs: &Registers, flags: u32, host: &mut impl PreparationHost) -> Result<()> {
-    // @SIMPLIFICATION: DISABLE_PLC controls the hardware compression path.
-    // Copies operate on decoded storage, so this flag does not change their
-    // bytes or ordering and requires no separate compression state.
-    // https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/class/clc7b5.h
-    if flags & !0x0600_039f != 0 || flags & 3 == 3 || flags & 0x18 > 0x10 {
-        return Err("unsupported DMA launch flags".into());
-    }
-    if flags & 3 != 0 {
-        if host.stopped() {
-            return Err("DMA copy cancelled".into());
-        }
-        host.copy(&crate::dma::decode(regs, flags)?)?;
-    }
-    host.barrier()?;
-    if flags & 0x18 != 0 {
-        let mut bytes = regs.get(0x248).to_le_bytes().to_vec();
-        if flags & 0x18 == 0x10 {
-            bytes.extend_from_slice(&[0; 4]);
-            bytes.extend_from_slice(&host.timestamp().to_le_bytes());
-        }
-        host.report(regs.address(0x240, 0x244), bytes)?;
-    }
-    Ok(())
-}
-
 /// @SPECULATIVE: Falcon-4 masked configuration protocol, inferred from the
 /// native SDK macros and the reference's completion mailbox. Restrict it to the
 /// observed SETUP/SWDX configuration registers, rather than acknowledging an

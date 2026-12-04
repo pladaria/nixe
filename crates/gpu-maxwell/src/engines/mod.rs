@@ -4,6 +4,37 @@
 //! order and returns the first typed fatal boundary. It contains no Horizon
 //! ABI, guest mappings, scheduler state, or host-backend objects.
 
+// Names/addresses shared with other classes come from the common NVIDIA
+// definitions. Each class retains its own masks and executable method actions.
+macro_rules! declare_methods {
+    (@address shared, $name:ident) => {
+        nixe_gpu::nvidia::methods::address(CLASS.0, stringify!($name))
+    };
+    (@address $address:literal, $name:ident) => { $address };
+    (@name $identifier:ident) => { stringify!($identifier) };
+    (@name $identifier:ident, $name:literal) => { $name };
+    ($words:expr; $($identifier:ident => ($method:tt $(as $name:literal)?, $mask:expr $(, $action:expr)?)),+ $(,)?) => {
+        $(const $identifier: MaxwellEngineMethodMetadata = MaxwellEngineMethodMetadata::new(
+            CLASS, CLASS_NAME,
+            nixe_gpu::GpuMethodId($crate::engines::declare_methods!(@address $method, $identifier)),
+            $crate::engines::declare_methods!(@name $identifier $(, $name)?),
+        );)+
+        static METHODS_BY_DWORD: [Option<MethodDeclaration>; $words] = {
+            let mut table = [None; $words];
+            $(let method = $identifier.method().0 as usize;
+            assert!(method % 4 == 0 && method / 4 < table.len());
+            assert!(table[method / 4].is_none());
+            table[method / 4] = Some(MethodDeclaration {
+                metadata: &$identifier,
+                defined_mask: $mask,
+                $(action: $action,)?
+            });)+
+            table
+        };
+    };
+}
+pub(crate) use declare_methods;
+
 mod bulk;
 pub mod compute;
 mod dma_copy;

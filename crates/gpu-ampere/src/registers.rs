@@ -162,13 +162,9 @@ impl Registers {
         (u64::from(self.get(high)) << 32) | u64::from(self.get(low))
     }
     /// Apply admitted state without repeating classification or same-value
-    /// checks. Packed DMA origins still update their full-width aliases.
+    /// checks. Transfer-only engines retain their registers on the frontend.
     pub(crate) fn store_state(&mut self, writes: &[u64], shadow: Option<&Bank>) {
-        if self.class == Class::Copy {
-            for &write in writes {
-                self.set(write as u32, (write >> 32) as u32);
-            }
-        } else if let Some(shadow) = shadow {
+        if let Some(shadow) = shadow {
             let mut mode = self.get(0x124);
             for &write in writes {
                 let method = write as u32;
