@@ -325,19 +325,19 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'a, L, H> {
             error,
         };
         let src = space
-            .address(operation.source_address())
+            .address(operation.copy.source.address)
             .map_err(MaxwellGpuAccessError::Address)
             .map_err(address_error)?;
         let dst = space
-            .address(operation.destination_address())
+            .address(operation.copy.destination.address)
             .map_err(MaxwellGpuAccessError::Address)
             .map_err(address_error)?;
-        let mut source = memory_copy_buffer(operation.source_range_size(), operation.source())
+        let mut source = memory_copy_buffer(operation.copy.source.bytes, operation.source())
             .map_err(canonical)?;
         space
             .read_into(src, &mut source, self.host)
             .map_err(address_error)?;
-        let mut bytes = memory_copy_buffer(operation.destination_range_size(), operation.source())
+        let mut bytes = memory_copy_buffer(operation.copy.destination.bytes, operation.source())
             .map_err(canonical)?;
         // Padding and NoWrite components retain their previous destination bytes.
         space

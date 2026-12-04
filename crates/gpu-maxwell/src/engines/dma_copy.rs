@@ -1,10 +1,11 @@
 //! GM20B `MAXWELL_DMA_COPY_A` state and virtual-memory copy semantics.
 
+use nixe_gpu::native::MemoryCopy;
+use nixe_gpu::physical::{ByteRect, ImageFootprint, ImageStorage};
 use nixe_gpu::{GpuClassId, GpuMethodId};
 
 use super::memory_copy::{
-    MaxwellMemoryCopyComponentSource, MaxwellMemoryCopyLayout, MaxwellMemoryCopyOperation,
-    MaxwellMemoryCopyRemap, required_range_size,
+    MaxwellMemoryCopyComponentSource, MaxwellMemoryCopyOperation, MaxwellMemoryCopyRemap, surface,
 };
 
 use super::{MaxwellEngineDispatchError, MaxwellEngineMethodMetadata};
@@ -225,41 +226,39 @@ fn build_operation(
         )
     } else {
         let contiguous = |element_bytes| {
-            width
+            let pitch = width
                 .checked_mul(element_bytes)
-                .map(|pitch| MaxwellMemoryCopyLayout::Pitch { pitch })
-                .ok_or_else(|| invalid_encoding(source, "DMA row size overflows"))
+                .ok_or_else(|| invalid_encoding(source, "DMA row size overflows"))?;
+            Ok::<_, MaxwellEngineDispatchError>(ImageFootprint::packed_rect(
+                [width, height],
+                0,
+                element_bytes,
+                ImageStorage::Pitch {
+                    row_pitch: u64::from(pitch),
+                },
+                ByteRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+            ))
         };
         (
             contiguous(source_element_bytes)?,
             contiguous(destination_element_bytes)?,
         )
     };
-    let source_range_size =
-        required_range_size(source_layout, width, height, source_element_bytes)?;
-    let destination_range_size =
-        required_range_size(destination_layout, width, height, destination_element_bytes)?;
-    if source_address
-        .checked_add(source_range_size)
-        .is_none_or(|end| end > 1_u64 << 40)
-        || destination_address
-            .checked_add(destination_range_size)
-            .is_none_or(|end| end > 1_u64 << 40)
-    {
-        return Err(invalid_encoding(source, "DMA GPU range overflows"));
-    }
-
+    let copy = MemoryCopy {
+        source: surface(source_address, source_layout)
+            .map_err(|_| invalid_encoding(source, "DMA source range overflows"))?,
+        destination: surface(destination_address, destination_layout)
+            .map_err(|_| invalid_encoding(source, "DMA destination range overflows"))?,
+    };
     Ok(MaxwellMemoryCopyOperation {
+        copy,
         semaphore_release,
-        source_address,
-        destination_address,
-        source_layout,
-        destination_layout,
-        width,
-        height,
         remap,
-        source_range_size,
-        destination_range_size,
         source,
     })
 }
@@ -313,7 +312,7 @@ fn layout(
     height: u32,
     element_bytes: u32,
     source: MaxwellMethodSource,
-) -> Result<MaxwellMemoryCopyLayout, MaxwellEngineDispatchError> {
+) -> Result<ImageFootprint, MaxwellEngineDispatchError> {
     let (pitch_register, block, size_x, size_y, size_z, position_z, position_xy) = if source_side {
         (0x0410, 0x0728, 0x072c, 0x0730, 0x0734, 0x0738, 0x073c)
     } else {
@@ -330,7 +329,20 @@ fn layout(
                 "DMA pitch is shorter than one copied row",
             ));
         }
-        return Ok(MaxwellMemoryCopyLayout::Pitch { pitch });
+        return Ok(ImageFootprint::packed_rect(
+            [width, height],
+            0,
+            element_bytes,
+            ImageStorage::Pitch {
+                row_pitch: u64::from(pitch),
+            },
+            ByteRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+        ));
     }
 
     let dimensions = state.word(block);
@@ -363,13 +375,22 @@ fn layout(
             "DMA rectangle exceeds its block-linear surface",
         ));
     }
-    Ok(MaxwellMemoryCopyLayout::BlockLinear {
-        surface_width,
-        surface_height,
-        x,
-        y,
-        block_height_log2,
-    })
+    Ok(ImageFootprint::packed_rect(
+        [surface_width, surface_height],
+        0,
+        element_bytes,
+        ImageStorage::BlockLinear {
+            row_alignment_log2: 0,
+            block_height_log2,
+            block_depth_log2: 0,
+        },
+        ByteRect {
+            x,
+            y,
+            width,
+            height,
+        },
+    ))
 }
 
 fn invalid_encoding(

@@ -413,6 +413,30 @@ impl WriteDomain {
     }
 }
 impl ImageFootprint {
+    /// A complete packed element, with no aspect selection or native padding.
+    pub fn packed_rect(
+        extent: [u32; 2],
+        depth_slice: u32,
+        packed_bytes: u32,
+        storage: ImageStorage,
+        rect: ByteRect,
+    ) -> Self {
+        Self {
+            depth_slice,
+            base: 0,
+            columns: extent[0],
+            rows: extent[1],
+            packed_bytes,
+            aspect_offset: 0,
+            aspect_bytes: packed_bytes,
+            storage,
+            native_base: 0,
+            native_element_bytes: packed_bytes,
+            native_row_pitch: u64::from(extent[0]) * u64::from(packed_bytes),
+            rect,
+        }
+    }
+
     /// Validate the layout and return the required storage extent from its base.
     pub fn storage_bytes(self) -> Result<u64, MemoryError> {
         self.dimensions().map(|(_, bytes)| bytes)
@@ -451,7 +475,9 @@ impl ImageFootprint {
             .next_multiple_of(1 << row_alignment_log2)
     }
 
-    fn offset(self, x: u64, y: u64) -> u64 {
+    /// Offset within validated storage, using absolute byte X and row Y.
+    #[inline]
+    pub fn offset(self, x: u64, y: u64) -> u64 {
         match self.storage {
             ImageStorage::Pitch { row_pitch } => {
                 (u64::from(self.depth_slice) * u64::from(self.rows) + y) * row_pitch + x

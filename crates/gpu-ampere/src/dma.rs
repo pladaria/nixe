@@ -93,19 +93,8 @@ fn decode_surface(
             },
         )
     };
-    let layout = ImageFootprint {
-        depth_slice: slice,
-        base: 0,
-        columns,
-        rows,
-        packed_bytes: 1,
-        aspect_offset: 0,
-        aspect_bytes: 1,
-        storage,
-        native_base: 0,
-        native_element_bytes: 1,
-        native_row_pitch: u64::from(columns),
-        rect,
-    };
-    surface(address, layout)
+    surface(
+        address,
+        ImageFootprint::packed_rect([columns, rows], slice, 1, storage, rect),
+    )
 }

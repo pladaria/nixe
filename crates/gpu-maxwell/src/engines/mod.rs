@@ -27,8 +27,8 @@ pub use dma_copy::MaxwellDmaCopyState;
 pub use inline_to_memory::MaxwellInlineToMemoryState;
 pub(crate) use inline_to_memory::MaxwellInlineToMemoryUpload;
 pub use memory_copy::{
-    MaxwellMemoryCopyComponentSource, MaxwellMemoryCopyError, MaxwellMemoryCopyLayout,
-    MaxwellMemoryCopyOperation, MaxwellMemoryCopyRemap,
+    MaxwellMemoryCopyComponentSource, MaxwellMemoryCopyError, MaxwellMemoryCopyOperation,
+    MaxwellMemoryCopyRemap,
 };
 pub use threed::{
     MAXWELL_BIND_GROUP_COUNT, MAXWELL_COLOR_TARGET_COUNT, MAXWELL_CONSTANT_BUFFER_SLOT_COUNT,

@@ -71,25 +71,18 @@ fn copy_surface(
     let columns = extent.width.checked_mul(bpp).ok_or("copy width overflow")?;
     crate::dma::surface(
         info.address,
-        ImageFootprint {
-            depth_slice: 0,
-            base: 0,
-            columns,
-            rows: extent.height,
-            packed_bytes: 1,
-            aspect_offset: 0,
-            aspect_bytes: 1,
+        ImageFootprint::packed_rect(
+            [columns, extent.height],
+            0,
+            1,
             storage,
-            native_base: 0,
-            native_element_bytes: 1,
-            native_row_pitch: u64::from(columns),
-            rect: ByteRect {
+            ByteRect {
                 x: rect.x.checked_mul(bpp).ok_or("copy origin overflow")?,
                 y: rect.y,
                 width: rect.width.checked_mul(bpp).ok_or("copy width overflow")?,
                 height: rect.height,
             },
-        },
+        ),
     )
 }
 

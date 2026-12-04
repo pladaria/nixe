@@ -2,7 +2,9 @@
 use super::MaxwellTwoDState;
 use crate::MaxwellMethodSource;
 use crate::engines::MaxwellEngineDispatchError;
-use crate::engines::{MaxwellMemoryCopyLayout, MaxwellMemoryCopyOperation};
+use crate::engines::{MaxwellMemoryCopyOperation, memory_copy};
+use nixe_gpu::native::MemoryCopy;
+use nixe_gpu::physical::{ByteRect, ImageFootprint, ImageStorage};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct BlitSurface {
@@ -124,53 +126,70 @@ impl MaxwellTwoDState {
                 && matches!(images[0].layout, BlitSurfaceLayout::Pitch(_))
             {
                 let bytes = pixel_bytes(images[0].format).expect("validated point format");
-                let surface =
-                    |image: BlitSurface,
-                     origin: nixe_gpu::ImageOrigin|
-                     -> Result<_, MaxwellEngineDispatchError> {
-                        match image.layout {
-                            BlitSurfaceLayout::Pitch(pitch) => Ok((
-                                image
-                                    .address
-                                    .checked_add(u64::from(origin.y) * u64::from(pitch))
-                                    .and_then(|address| {
-                                        address.checked_add(u64::from(origin.x) * u64::from(bytes))
-                                    })
-                                    .ok_or_else(|| error(source, "2D pitch address overflows"))?,
-                                MaxwellMemoryCopyLayout::Pitch { pitch },
-                            )),
-                            BlitSurfaceLayout::BlockLinear(block_height_log2) => Ok((
-                                image.address,
-                                MaxwellMemoryCopyLayout::BlockLinear {
-                                    surface_width: image.width.checked_mul(bytes).ok_or_else(
-                                        || error(source, "2D byte dimensions overflow"),
-                                    )?,
-                                    surface_height: image.height,
-                                    x: origin.x.checked_mul(bytes).ok_or_else(|| {
-                                        error(source, "2D byte dimensions overflow")
-                                    })?,
-                                    y: origin.y,
-                                    block_height_log2,
-                                },
-                            )),
-                        }
+                let width = extent
+                    .width
+                    .checked_mul(bytes)
+                    .ok_or_else(|| error(source, "2D byte dimensions overflow"))?;
+                let surface = |image: BlitSurface, origin: nixe_gpu::ImageOrigin| {
+                    let (address, columns, rows, rect, storage) = match image.layout {
+                        BlitSurfaceLayout::Pitch(pitch) => (
+                            image
+                                .address
+                                .checked_add(u64::from(origin.y) * u64::from(pitch))
+                                .and_then(|address| {
+                                    address.checked_add(u64::from(origin.x) * u64::from(bytes))
+                                })
+                                .ok_or_else(|| error(source, "2D pitch address overflows"))?,
+                            width,
+                            extent.height,
+                            ByteRect {
+                                x: 0,
+                                y: 0,
+                                width,
+                                height: extent.height,
+                            },
+                            ImageStorage::Pitch {
+                                row_pitch: u64::from(pitch),
+                            },
+                        ),
+                        BlitSurfaceLayout::BlockLinear(block_height_log2) => (
+                            image.address,
+                            image
+                                .width
+                                .checked_mul(bytes)
+                                .ok_or_else(|| error(source, "2D byte dimensions overflow"))?,
+                            image.height,
+                            ByteRect {
+                                x: origin
+                                    .x
+                                    .checked_mul(bytes)
+                                    .ok_or_else(|| error(source, "2D byte dimensions overflow"))?,
+                                y: origin.y,
+                                width,
+                                height: extent.height,
+                            },
+                            ImageStorage::BlockLinear {
+                                row_alignment_log2: 0,
+                                block_height_log2,
+                                block_depth_log2: 0,
+                            },
+                        ),
                     };
-                let (src, src_layout) = surface(images[0], origins[0])?;
-                let (dst, dst_layout) = surface(images[1], origins[1])?;
-                let copy = MaxwellMemoryCopyOperation::byte_copy(
-                    src,
-                    dst,
-                    src_layout,
-                    dst_layout,
-                    extent
-                        .width
-                        .checked_mul(bytes)
-                        .ok_or_else(|| error(source, "2D byte dimensions overflow"))?,
-                    extent.height,
+                    memory_copy::surface(
+                        address,
+                        ImageFootprint::packed_rect([columns, rows], 0, 1, storage, rect),
+                    )
+                    .map_err(|_| error(source, "2D copy address range overflows"))
+                };
+                execution.copy_memory(MaxwellMemoryCopyOperation {
+                    copy: MemoryCopy {
+                        source: surface(images[0], origins[0])?,
+                        destination: surface(images[1], origins[1])?,
+                    },
                     source,
-                )
-                .map_err(|_| error(source, "2D copy address range overflows"))?;
-                execution.copy_memory(copy)?;
+                    remap: None,
+                    semaphore_release: None,
+                })?;
                 return Ok(());
             }
             return Ok(execution.blit(&MaxwellTwoDBlitOperation {

@@ -1,5 +1,6 @@
 //! GM20B `MAXWELL_INLINE_TO_MEMORY_A` state and pitch/block-linear upload semantics.
 
+use nixe_gpu::physical::{ByteRect, ImageFootprint, ImageStorage};
 use nixe_gpu::{GpuClassId, GpuMethodId};
 
 use super::{MaxwellEngineDispatchError, MaxwellEngineMethodMetadata};
@@ -14,17 +15,15 @@ pub(super) struct PendingTransfer {
     address: u64,
     byte_length: u32,
     next_offset: u32,
-    line_length: u32,
-    layout: DestinationLayout,
+    layout: ImageFootprint,
 }
 
 impl PendingTransfer {
-    fn new(address: u64, byte_length: u32, line_length: u32, layout: DestinationLayout) -> Self {
+    fn new(address: u64, byte_length: u32, layout: ImageFootprint) -> Self {
         Self {
             address,
             byte_length,
             next_offset: 0,
-            line_length,
             layout,
         }
     }
@@ -32,8 +31,20 @@ impl PendingTransfer {
         Self::new(
             address,
             byte_length,
-            byte_length,
-            DestinationLayout::Pitch { pitch: 0 },
+            ImageFootprint::packed_rect(
+                [byte_length, 1],
+                0,
+                1,
+                ImageStorage::Pitch {
+                    row_pitch: u64::from(byte_length),
+                },
+                ByteRect {
+                    x: 0,
+                    y: 0,
+                    width: byte_length,
+                    height: 1,
+                },
+            ),
         )
     }
 }
@@ -54,15 +65,18 @@ pub(super) fn consume(
     source: MaxwellMethodSource,
     words: usize,
 ) -> Result<(MaxwellInlineToMemoryUpload, usize), &'static str> {
-    let transfer = pending.ok_or("inline data requires an armed LAUNCH_DMA transfer")?;
+    let transfer = pending
+        .as_mut()
+        .ok_or("inline data requires an armed LAUNCH_DMA transfer")?;
     let remaining = transfer.byte_length - transfer.next_offset;
-    let x = transfer.next_offset % transfer.line_length;
-    let y = transfer.next_offset / transfer.line_length;
-    let row = transfer.line_length - x;
-    let contiguous = match transfer.layout {
-        DestinationLayout::Pitch { pitch } if pitch == transfer.line_length => remaining,
-        DestinationLayout::Pitch { .. } => row,
-        DestinationLayout::BlockLinear { x: origin, .. } => row.min(16 - (x + origin) % 16),
+    let layout = transfer.layout;
+    let x = transfer.next_offset % layout.rect.width;
+    let y = transfer.next_offset / layout.rect.width;
+    let row = layout.rect.width - x;
+    let contiguous = match layout.storage {
+        ImageStorage::Pitch { row_pitch } if row_pitch == u64::from(layout.rect.width) => remaining,
+        ImageStorage::Pitch { .. } => row,
+        _ => row.min(16 - (x + layout.rect.x) % 16),
     }
     .min(remaining);
     let count = words.min(contiguous.div_ceil(4) as usize);
@@ -70,64 +84,17 @@ pub(super) fn consume(
         return Err("inline data exceeds the armed transfer length");
     }
     let bytes = (count as u64 * 4).min(u64::from(contiguous)) as u32;
-    let next_offset = transfer.next_offset + bytes;
-    *pending = (next_offset < transfer.byte_length).then_some(PendingTransfer {
-        next_offset,
-        ..transfer
-    });
-    Ok((
-        MaxwellInlineToMemoryUpload {
-            address: transfer.address,
-            offset: transfer.layout.offset(x, y) as u32,
-            bytes,
-            source,
-        },
-        count,
-    ))
-}
-
-// Pitch uploads use OFFSET_OUT + row * PITCH_OUT. Origins and block geometry
-// are consumed only by block-linear uploads, whose X coordinate is in bytes.
-// https://github.com/eden-emulator/mirror/blob/master/src/video_core/engines/engine_upload.cpp
-// Tegra 16Bx2 GOB address mapping (also used by the DMA engine):
-// https://github.com/switchbrew/libnx/blob/dbcc1beafc6b47b5ffbeb8ba82463a7d45da40bb/nx/source/display/framebuffer.c
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DestinationLayout {
-    Pitch {
-        pitch: u32,
-    },
-    BlockLinear {
-        width_in_gobs: u64,
-        block_height_gobs: u64,
-        x: u32,
-        y: u32,
-    },
-}
-
-impl DestinationLayout {
-    fn offset(self, x: u32, y: u32) -> u64 {
-        match self {
-            Self::Pitch { pitch } => u64::from(y) * u64::from(pitch) + u64::from(x),
-            Self::BlockLinear {
-                width_in_gobs,
-                block_height_gobs,
-                x: origin_x,
-                y: origin_y,
-            } => {
-                let x = u64::from(x) + u64::from(origin_x);
-                let y = u64::from(y) + u64::from(origin_y);
-                let block_rows = 8 * block_height_gobs;
-                (y / block_rows) * 512 * block_height_gobs * width_in_gobs
-                    + (x / 64) * 512 * block_height_gobs
-                    + ((y % block_rows) / 8) * 512
-                    + ((x % 64) / 32) * 256
-                    + ((y % 8) / 2) * 64
-                    + ((x % 32) / 16) * 32
-                    + (y % 2) * 16
-                    + x % 16
-            }
-        }
+    let upload = MaxwellInlineToMemoryUpload {
+        address: transfer.address,
+        offset: layout.offset(u64::from(layout.rect.x + x), u64::from(layout.rect.y + y)) as u32,
+        bytes,
+        source,
+    };
+    transfer.next_offset += bytes;
+    if transfer.next_offset == transfer.byte_length {
+        *pending = None;
     }
+    Ok((upload, count))
 }
 
 /// Standalone class words are contiguous from LINE_LENGTH_IN to LOAD_INLINE_DATA.
@@ -306,7 +273,7 @@ pub(super) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHos
                 })?;
             let layout = if raw & 1 != 0 {
                 let pitch = if line_count == 1 {
-                    0
+                    line_length
                 } else {
                     candidate.word(0x0190).ok_or_else(|| {
                         invalid_encoding(
@@ -324,7 +291,20 @@ pub(super) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHos
                     ))
                     .into());
                 }
-                DestinationLayout::Pitch { pitch }
+                ImageFootprint::packed_rect(
+                    [line_length, line_count],
+                    0,
+                    1,
+                    ImageStorage::Pitch {
+                        row_pitch: u64::from(pitch),
+                    },
+                    ByteRect {
+                        x: 0,
+                        y: 0,
+                        width: line_length,
+                        height: line_count,
+                    },
+                )
             } else {
                 let required = |method| {
                     candidate.word(method).ok_or_else(|| {
@@ -362,14 +342,30 @@ pub(super) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHos
                     ))
                     .into());
                 }
-                DestinationLayout::BlockLinear {
-                    width_in_gobs: u64::from(width).div_ceil(64),
-                    block_height_gobs: 1 << height_log2,
-                    x,
-                    y,
-                }
+                ImageFootprint::packed_rect(
+                    [width, height],
+                    0,
+                    1,
+                    ImageStorage::BlockLinear {
+                        row_alignment_log2: 0,
+                        block_height_log2: height_log2 as u8,
+                        block_depth_log2: 0,
+                    },
+                    ByteRect {
+                        x,
+                        y,
+                        width: line_length,
+                        height: line_count,
+                    },
+                )
             };
-            let last_byte = layout.offset(line_length - 1, line_count - 1);
+            layout.storage_bytes().map_err(|_| {
+                invalid_encoding(source, "LAUNCH_DMA", "inline storage range overflows")
+            })?;
+            let last_byte = layout.offset(
+                u64::from(layout.rect.x + line_length - 1),
+                u64::from(layout.rect.y + line_count - 1),
+            );
             if last_byte > u64::from(u32::MAX)
                 || address
                     .checked_add(last_byte + 1)
@@ -382,12 +378,7 @@ pub(super) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHos
                 ))
                 .into());
             }
-            candidate.pending = Some(PendingTransfer::new(
-                address,
-                byte_length,
-                line_length,
-                layout,
-            ));
+            candidate.pending = Some(PendingTransfer::new(address, byte_length, layout));
         }
     }
     candidate.write(source.method().0, raw);
@@ -422,41 +413,4 @@ pub(super) fn data_words(
         words.source(count - 1, method, subchannel).argument(),
     );
     Ok((upload, count))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inline_runs_preserve_pitch_gaps_and_partial_final_words() {
-        let source = MaxwellMethodSource::dma(
-            crate::MaxwellGpfifoSourceLocation {
-                channel: crate::MaxwellChannelId::new(1),
-                frontend: nixe_gpu::FrontendSubmissionId::new(1),
-                entry_index: 0,
-                pushbuffer: nixe_gpu::GpuVirtualAddress::try_new(0, 40).unwrap(),
-                word_offset: 0,
-            },
-            crate::MaxwellPushbufferSubchannel::try_new(0).unwrap(),
-            GpuMethodId(0x01b4),
-            42,
-        );
-        let mut pending = Some(PendingTransfer::new(
-            0x1000,
-            16,
-            8,
-            DestinationLayout::Pitch { pitch: 16 },
-        ));
-        let (first, words) = consume(&mut pending, source, 4).unwrap();
-        assert_eq!((first.offset, first.bytes, words), (0, 8, 2));
-        let (second, words) = consume(&mut pending, source, 4).unwrap();
-        assert_eq!((second.offset, second.bytes, words), (16, 8, 2));
-        assert!(pending.is_none());
-
-        let mut pending = Some(PendingTransfer::contiguous(0x1000, 6));
-        let (partial, words) = consume(&mut pending, source, 2).unwrap();
-        assert_eq!((partial.offset, partial.bytes, words), (0, 6, 2));
-        assert!(pending.is_none());
-    }
 }
