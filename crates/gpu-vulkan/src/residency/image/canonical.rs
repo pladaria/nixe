@@ -83,7 +83,6 @@ impl Residency<'_> {
                         || source.dma.pending()
                         || source.dma.mixed_authority
                         || (source.gpu_modified && (!source.current() || !source.initialized))
-                        || self.runtime.constructing.contains(&Resource::Image(image))
                         || !fully_mapped(&source.contents.geometry)
                     {
                         continue;
@@ -255,6 +254,18 @@ impl Residency<'_> {
                 retired.push(old.native);
                 self.texture_cache.images[target].views.push(view);
                 moved.push(view);
+            }
+            // Prepared bindings retain logical views, not an immutable
+            // backing. Transfer their construction pins to the new owner;
+            // invalidate_image_views below restarts descriptor/target
+            // preparation before any subsequent draw or dispatch records.
+            // Previously submitted uses keep the old native storage alive
+            // through its retirement tick.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L5054-L5080
+            for pin in &mut self.runtime.constructing {
+                if *pin == Resource::Image(source.image) {
+                    *pin = Resource::Image(target);
+                }
             }
             self.texture_cache
                 .retire_image_storage(source.image, retired);

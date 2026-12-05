@@ -763,6 +763,91 @@ fn canonical_array_migration_preserves_views_and_layer_contents() -> Result<(), 
 }
 
 #[test]
+fn canonical_mip_migration_rebinds_prepared_image_pins() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let storage = ImageStorage::BlockLinearAmpere {
+        row_alignment_log2: 0,
+        block_height_log2: 0,
+        block_depth_log2: 0,
+    };
+    let layout = |layer_stride| ImageMemoryLayout {
+        storage,
+        layer_stride,
+    };
+    let mut child = info(address + 2048, ImageFormat::R32Uint, 16, 8, layout(2560));
+    child.size = 512;
+    child.layer_stride = 2560;
+    child.maybe_unaligned_layer_stride = 2560;
+    let image = r.insert_guest_image(&child, &SPACE)?;
+    let view = r.attachment_view(image, 0)?;
+    r.clear_color_image(
+        image,
+        0,
+        vk::ClearColorValue {
+            uint32: [0x1234_abcd, 0, 0, 0],
+        },
+    )?;
+    let mut parent = info(address, ImageFormat::R32Uint, 32, 16, layout(2560));
+    parent.description = ImageDescription::new(
+        ImageDimension::Two,
+        parent.description.extent(),
+        ImageFormat::R32Uint,
+        ImageKind::Color,
+        2,
+        1,
+        SampleCount::One,
+    )
+    .unwrap();
+    parent.mip_layouts = Arc::from([(0, layout(2048)), (2048, layout(512))]);
+    parent.size = 2560;
+    parent.layer_stride = 2560;
+    parent.maybe_unaligned_layer_stride = 2560;
+    // A target selected earlier in the same preparation remains pinned.
+    // Joining its parent must restart bindings and transfer that pin, not
+    // leave an independent image to synchronize on every later draw.
+    r.runtime.constructing.push(Resource::Image(image));
+    let parent = r.insert_guest_image(&parent, &SPACE)?;
+    assert_eq!(
+        r.runtime.constructing.as_slice(),
+        &[Resource::Image(parent)]
+    );
+    assert!(r.texture_cache.has_deleted_images);
+    assert_eq!(r.texture_cache.views[view].image, parent);
+    assert_eq!(r.texture_cache.views[view].description.base_mip, 1);
+    assert_eq!(r.find_image(&child, &SPACE)?, Some((parent, [1, 0])));
+    assert!(r.texture_cache.get(parent).aliases.is_empty());
+    assert!(!r.texture_cache.binding_current(image));
+    r.unpin(Resource::Image(parent));
+    r.download_image_memory(parent)?;
+    let mut word = [0; 4];
+    memory
+        .reader()
+        .read_block_unsafe(child.address, &mut word)?;
+    assert_eq!(u32::from_le_bytes(word), 0x1234_abcd);
+    drop(r);
+    validation.check()
+}
+
+#[test]
 fn storage_write_restores_the_guest_grid_for_aliased_targets() -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());
