@@ -1463,7 +1463,7 @@ fn sparse_eviction_publishes_only_written_resident_tiles() -> Result<(), VulkanE
         offset,
     )?;
     let entry = r.texture_cache.get(output);
-    let tiles = entry.sparse_uploads.as_ref().unwrap();
+    let tiles = &entry.sparse.as_ref().unwrap().tiles;
     let writes = entry.sparse_written.as_ref().unwrap();
     assert!(tiles.len() >= 3);
     let dirty: Vec<_> = tiles
@@ -1496,7 +1496,8 @@ fn sparse_eviction_publishes_only_written_resident_tiles() -> Result<(), VulkanE
 }
 
 #[test]
-fn native_color_masks_use_only_mapped_tiles() -> Result<(), VulkanError> {
+fn native_color_masks_add_tiles_without_replacing_pending_native_reads() -> Result<(), VulkanError>
+{
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());
     };
@@ -1547,11 +1548,11 @@ fn native_color_masks_use_only_mapped_tiles() -> Result<(), VulkanError> {
     if !r.supports_sparse_color(r.texture_cache.get(id).description) {
         return Ok(());
     }
-    assert!(r.texture_cache.get(id).sparse_uploads.is_some());
+    assert!(r.texture_cache.get(id).sparse.is_some());
     assert_eq!(r.statistics().sparse_color_allocations, 1);
     assert_eq!(r.statistics().sparse_color_guest_bytes, size);
     assert!(r.statistics().sparse_color_bound_bytes < size / 4);
-    let read_row = |r: &mut Residency<'_>, id| -> Result<Vec<u8>, VulkanError> {
+    let record_row = |r: &mut Residency<'_>, id| -> Result<crate::ReadbackTicket, VulkanError> {
         r.prepare_image(id, false, false)?;
         let plane = r.texture_cache.get(id).planes[0];
         let (image, range) = r.transfer_image(id, commands::plane_range(plane))?;
@@ -1575,27 +1576,71 @@ fn native_color_masks_use_only_mapped_tiles() -> Result<(), VulkanError> {
                 .dispatch
                 .copy_image_to_buffer(image, range, copy.buffer, &[region]);
         }
-        let work = r.flush()?;
-        assert!(
-            r.runtime
-                .device
-                .wait_for_work(work, std::time::Duration::from_secs(5))?
-        );
-        Ok(ticket.completed()?.as_ref().to_vec())
+        Ok(ticket)
     };
-    let first = read_row(&mut r, id)?;
+    let native = r.texture_cache.get(id).native.handle;
+    // Leave the first read in the current command buffer. Newly bound
+    // blocks must not become visible to it before the sparse-bind dependency.
+    let pending_old = record_row(&mut r, id)?;
+    let uploaded = r.statistics().cpu_uploaded_bytes;
+    let old_tiles = r.texture_cache.get(id).sparse.as_ref().unwrap().tiles.len();
+    let _second = map(page, 0x72)?;
+    r.add_sparse_image_mappings(&SPACE, &RangeSet::from_range(base + page, page))?;
+    assert_eq!(r.find_image(&image, &SPACE)?, Some((id, [0, 0])));
+    assert_eq!(r.texture_cache.get(id).native.handle, native);
+    assert!(!r.texture_cache.get(id).synchronized);
+    let pending_new = record_row(&mut r, id)?;
+    assert_eq!(r.statistics().sparse_color_allocations, 1);
+    assert_eq!(r.statistics().sparse_mapping_updates, 1);
+    assert_eq!(r.texture_cache.get(id).native.handle, native);
+    assert!(r.texture_cache.get(id).sparse.as_ref().unwrap().tiles.len() > old_tiles);
+    assert_eq!(
+        r.statistics().sparse_remap_upload_tiles,
+        r.statistics().sparse_tiles_added
+    );
+    assert!(r.statistics().cpu_uploaded_bytes - uploaded < 2 * uploaded);
+    let work = r.flush()?;
+    assert!(
+        r.runtime
+            .device
+            .wait_for_work(work, std::time::Duration::from_secs(5))?
+    );
+    let first = pending_old.completed()?;
+    let bytes = pending_new.completed()?;
     let tile_width = (page / 8) as usize;
     assert_eq!(&first[..tile_width], vec![0x51; tile_width]);
     assert!(first[tile_width..].iter().all(|&value| value == 0));
-    r.texture_cache
-        .modify_gpu_memory(SPACE.0, base + page, page);
-    assert!(r.texture_cache.images.get(id).is_none());
-    let _second = map(page, 0x72)?;
-    let next = r.insert_guest_image(&image, &SPACE)?;
-    let bytes = read_row(&mut r, next)?;
     assert_eq!(&bytes[..tile_width], vec![0x51; tile_width]);
     assert_eq!(&bytes[tile_width..tile_width * 2], vec![0x72; tile_width]);
     assert!(bytes[tile_width * 2..].iter().all(|&value| value == 0));
+    // Writes to two separated GOBs of the first mapped page must accumulate
+    // without invalidating or reuploading the untouched second page.
+    for (offset, value) in [(0, 0x31), (1024, 0x43)] {
+        r.texture_cache.write_memory(base + offset, 512);
+        memory.write_contiguous(base + offset, WriteSource::Bytes(&[value; 512]))?;
+    }
+    let sparse = r.texture_cache.get(id).sparse.as_ref().unwrap();
+    assert_eq!(sparse.cpu_dirty.iter().count(), 2);
+    assert!(r.texture_cache.get(id).cpu_tracked);
+    let resident_tiles = sparse.tiles.len() as u64;
+    let prior_tiles = r.statistics().sparse_cpu_upload_tiles;
+    let updated = record_row(&mut r, id)?;
+    let updated_tiles = r.statistics().sparse_cpu_upload_tiles - prior_tiles;
+    assert!(updated_tiles > 0 && updated_tiles < resident_tiles);
+    let work = r.flush()?;
+    assert!(
+        r.runtime
+            .device
+            .wait_for_work(work, std::time::Duration::from_secs(5))?
+    );
+    let bytes = updated.completed()?;
+    assert_eq!(&bytes[..64], &[0x31; 64]);
+    assert_eq!(&bytes[64..128], &[0x51; 64]);
+    assert_eq!(&bytes[128..192], &[0x43; 64]);
+    assert_eq!(&bytes[tile_width..tile_width * 2], vec![0x72; tile_width]);
+    // Replacing already-backed memory still expires the physical snapshot.
+    r.texture_cache.modify_gpu_memory(SPACE.0, base, page);
+    assert!(!r.texture_cache.binding_current(id));
     drop(r);
     drop(cache);
     validation.check()
@@ -1945,7 +1990,7 @@ fn remapped_native_compressed_snapshots_retire_with_pending_reads() -> Result<()
     let (old, retained) = {
         let mut r = cache.access();
         let id = r.insert_guest_image(&image, &SPACE)?;
-        assert!(r.texture_cache.get(id).sparse_uploads.is_some());
+        assert!(r.texture_cache.get(id).sparse.is_some());
         r.prepare_image(id, false, false)?;
         let retained = Arc::clone(&r.texture_cache.get(id).native);
         (id, retained)
@@ -1953,8 +1998,13 @@ fn remapped_native_compressed_snapshots_retire_with_pending_reads() -> Result<()
     let _second = map(page)?;
     {
         let mut r = cache.access();
-        r.texture_cache
-            .modify_gpu_memory(SPACE.0, base + page, page);
+        r.add_sparse_image_mappings(&SPACE, &RangeSet::from_range(base + page, page))?;
+        assert_eq!(r.find_image(&image, &SPACE)?, Some((old, [0, 0])));
+        r.prepare_image(old, false, false)?;
+        assert_eq!(r.texture_cache.get(old).native.handle, retained.handle);
+        assert!(r.statistics().sparse_remap_upload_tiles > 0);
+        // Only an actual replacement expires the retained snapshot.
+        r.texture_cache.modify_gpu_memory(SPACE.0, base, page);
         assert!(!r.texture_cache.binding_current(old));
         assert_eq!(r.find_image(&image, &SPACE)?, None);
         let replacement = r.insert_guest_image(&image, &SPACE)?;

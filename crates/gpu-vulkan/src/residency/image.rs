@@ -209,7 +209,7 @@ impl Residency<'_> {
             return Ok(id);
         }
         let owner = Arc::clone(&self.runtime.device.owner);
-        let (native, sparse_uploads) = if super::sparse_image::uses_sparse_image(
+        let (native, sparse) = if super::sparse_image::uses_sparse_image(
             description,
             cached.as_ref().map(|cached| &cached.info),
             &geometry,
@@ -222,8 +222,8 @@ impl Residency<'_> {
             let source = decoded
                 .as_ref()
                 .map_or(planes.as_slice(), |decoded| &decoded.planes);
-            let (native, tiles) = self.allocate_sparse_image(description, &geometry, source)?;
-            (native, Some(tiles))
+            let (native, sparse) = self.allocate_sparse_image(description, &geometry, source)?;
+            (native, Some(sparse))
         } else {
             (
                 allocate_image_charged(
@@ -239,7 +239,7 @@ impl Residency<'_> {
         let storage_write = cached
             .as_ref()
             .is_some_and(|cached| cached.storage_access());
-        let can_rescale = sparse_uploads.is_none()
+        let can_rescale = sparse.is_none()
             && cached.as_ref().is_some_and(|cached| {
                 cached.can_rescale(
                     sync::native_image_aspects(description.format) != vk::ImageAspectFlags::COLOR,
@@ -247,7 +247,7 @@ impl Residency<'_> {
             });
         let native = Arc::new(native);
         let id = self.texture_cache.images.insert(ImageEntry {
-            sparse_uploads,
+            sparse,
             sparse_written: None,
             synchronized: false,
             astc_content: Vec::new(),
@@ -345,6 +345,15 @@ impl Residency<'_> {
                 }
             }
             if invalidate {
+                if self
+                    .texture_cache
+                    .get(id)
+                    .sparse
+                    .as_ref()
+                    .is_some_and(|sparse| !sparse.added.is_empty())
+                {
+                    self.refresh_sparse_image(id)?;
+                }
                 let entry = &mut self.texture_cache.images[id];
                 entry.dma.discard(dma_upload::DmaUse::Clear);
                 entry.synchronized = true;
@@ -438,15 +447,15 @@ impl Residency<'_> {
         if entry.reactive_download && entry.gpu_modified {
             self.texture_cache.forget_nvn_readback(id);
         }
+        if self.texture_cache.get(id).sparse.is_some() {
+            return self.refresh_sparse_image(id);
+        }
         if self.uses_astc_transcode(id) {
-            return self.refresh_transcoded_astc(id);
+            return self.refresh_transcoded_astc(id, None);
         }
         // Eden RefreshContents uploads the full CPU-modified image. Aliases are
         // synchronized separately by their image modification ticks.
         // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L1115-L1178
-        if self.texture_cache.get(id).sparse_uploads.is_some() {
-            return self.refresh_sparse_image(id);
-        }
         if self.texture_cache.get(id).decoded.is_some() {
             return self.refresh_decoded_image(id);
         }

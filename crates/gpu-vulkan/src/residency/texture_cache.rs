@@ -22,6 +22,35 @@ pub(super) struct CachedImage {
     cpu_address: u64,
     slices: smallvec::SmallVec<[(u64, [u32; 2]); 16]>,
 }
+fn mapping_preserves(
+    old: &nixe_memory::PhysicalMapping,
+    new: &nixe_memory::PhysicalMapping,
+) -> bool {
+    if old.machine() != new.machine() || old.bytes() != new.bytes() {
+        return false;
+    }
+    let spans = new.spans();
+    for part in old.spans() {
+        let mut at = part.logical;
+        let end = at + part.bytes;
+        let mut index = spans.partition_point(|span| span.logical + span.bytes <= at);
+        while at < end {
+            let Some(span) = spans.get(index) else {
+                return false;
+            };
+            if span.logical > at
+                || span.allocation != part.allocation
+                || span.start.get() + at - span.logical != part.start.get() + at - part.logical
+            {
+                return false;
+            }
+            at = end.min(span.logical + span.bytes);
+            index += 1;
+        }
+    }
+    true
+}
+
 fn failure(error: impl std::fmt::Display) -> VulkanError {
     VulkanError::Compilation(error.to_string().into())
 }
@@ -445,7 +474,7 @@ impl TextureCache {
             cached.remapped = true;
             if cached.info.sparse
                 && (cached.address_space == crate::native::NVN_IMAGE_SPACE_ID
-                    || entry.sparse_uploads.is_some())
+                    || entry.sparse.is_some())
                 && !entry.gpu_modified
             {
                 // Clean sparse snapshots cannot satisfy new selections or
@@ -460,6 +489,10 @@ impl TextureCache {
             }
             views.extend_from_slice(&entry.views);
             entry.dma.discard(dma_upload::DmaUse::Invalidate);
+            if let Some(sparse) = &mut entry.sparse {
+                sparse.upload_all = true;
+                sparse.cpu_dirty.clear();
+            }
             entry.synchronized = false;
             entry.untrack_cpu(&self.device_memory);
         }
@@ -504,6 +537,7 @@ impl TextureCache {
         let end = address + bytes;
         self.supersede_mixed_cpu_store(address, end);
         let mut reconsider_format = smallvec::SmallVec::<[ImageId; 4]>::new();
+        let mut sparse_seen = smallvec::SmallVec::<[ImageId; 4]>::new();
         for page in address >> PAGE_BITS..=(end - 1) >> PAGE_BITS {
             let Some(ids) = self.image_pages.get(&page) else {
                 continue;
@@ -513,6 +547,41 @@ impl TextureCache {
                     continue;
                 }
                 let entry = &mut self.images[id];
+                // Sparse resources stay tracked after the first CPU write:
+                // later writes must contribute their ranges before the next
+                // upload, as in Lichii MarkRangeWritten.
+                let mut partial = false;
+                if let Some(sparse) = &mut entry.sparse {
+                    if sparse_seen.contains(&id) {
+                        continue;
+                    }
+                    sparse_seen.push(id);
+                    if !entry
+                        .maps
+                        .iter()
+                        .any(|&(base, size)| base < end && address < base + size)
+                    {
+                        continue;
+                    }
+                    partial = entry.cpu_tracked
+                        && !entry.gpu_modified
+                        && entry.aliases_current
+                        && !entry.dma.pending()
+                        && !entry.dma.mixed_authority
+                        && !sparse.upload_all;
+                    if partial {
+                        for &(base, size) in &entry.maps {
+                            let begin = address.max(base);
+                            let stop = end.min(base + size);
+                            if begin < stop {
+                                sparse.cpu_dirty.insert(begin, stop - begin);
+                            }
+                        }
+                    } else {
+                        sparse.upload_all = true;
+                        sparse.cpu_dirty.clear();
+                    }
+                }
                 if !entry.synchronized
                     || (BEFORE_STORE && entry.gpu_modified && entry.dma.mixed_authority)
                 {
@@ -534,7 +603,9 @@ impl TextureCache {
                     }
                     entry.dma.discard(dma_upload::DmaUse::Invalidate);
                     entry.synchronized = false;
-                    entry.untrack_cpu(&self.device_memory);
+                    if !partial {
+                        entry.untrack_cpu(&self.device_memory);
+                    }
                 }
             }
         }
@@ -619,13 +690,11 @@ impl Residency<'_> {
         }
         Ok(found)
     }
-    /// InsertImage keeps hardware shape and current mapped segments separate.
-    /// Empty map views are a GPU-only image, as Eden virtual_invalid_space.
-    pub(crate) fn insert_guest_image(
-        &mut self,
+    fn capture_guest_image_mapping(
+        &self,
         info: &ImageInfo,
         space: &(impl ImageAddressSpace + ?Sized),
-    ) -> Result<ImageId, VulkanError> {
+    ) -> Result<(Arc<nixe_memory::PhysicalMapping>, RangeSet, Option<u64>), VulkanError> {
         let mut parts = Vec::new();
         let mut maps = RangeSet::default();
         let mut first_cpu = None;
@@ -648,6 +717,95 @@ impl Residency<'_> {
         } else {
             nixe_memory::PhysicalMapping::sparse(self.runtime.memory.identity(), info.size, &parts)?
         };
+        Ok((mapping, maps, first_cpu))
+    }
+
+    /// Sparse tile additions change physical backing but not the logical
+    /// image. Retain its views, record the precise new byte ranges and let
+    /// preparation bind/upload only the affected host tiles on consumption.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L3894-L3936
+    pub(crate) fn add_sparse_image_mappings(
+        &mut self,
+        space: &(impl ImageAddressSpace + ?Sized),
+        ranges: &RangeSet,
+    ) -> Result<(), VulkanError> {
+        let images = self
+            .texture_cache
+            .images_in_gpu_ranges(space.image_space_id(), ranges.iter());
+        let mut discard = smallvec::SmallVec::<[ImageId; 16]>::new();
+        for id in images {
+            let entry = self.texture_cache.get(id);
+            if entry.sparse.is_none()
+                || entry.gpu_modified
+                || !entry.aliases_current
+                || entry.dma.pending()
+                || entry.dma.mixed_authority
+                || entry.rescaled
+            {
+                discard.push(id);
+                continue;
+            }
+            let info = entry.cached.as_ref().unwrap().info.clone();
+            let (mapping, maps, first_cpu) = self.capture_guest_image_mapping(&info, space)?;
+            // The ordered GSV edit admits only additions. Check the actual
+            // captured footprint as well: never reuse a GPU snapshot when
+            // physical provenance of an existing tile changed.
+            let old = entry.contents.geometry[0].mapping();
+            if !mapping_preserves(old, &mapping) {
+                discard.push(id);
+                continue;
+            }
+            let mut added = RangeSet::default();
+            for (start, bytes) in ranges.intersections(info.address, info.size) {
+                added.insert(start - info.address, bytes);
+            }
+            let geometry = entry
+                .contents
+                .geometry
+                .iter()
+                .map(|plane| Footprint::new(Arc::clone(&mapping), plane.domain()))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.texture_cache.unregister_image_aliases(id);
+            self.texture_cache.unregister_image_mappings(id);
+            let entry = &mut self.texture_cache.images[id];
+            let previous = std::mem::replace(&mut entry.contents.geometry, geometry);
+            entry.maps = maps.iter().collect();
+            if let Some(cpu) = first_cpu {
+                entry.cached.as_mut().unwrap().cpu_address = cpu;
+            }
+            entry.command_free = None;
+            entry.sparse_written = None;
+            let sparse = entry.sparse.as_mut().unwrap();
+            for (start, bytes) in added.iter() {
+                sparse.added.insert(start, bytes);
+            }
+            entry.synchronized = false;
+            let cache = &mut *self.texture_cache;
+            cache.physical_retirement.remove(id, &previous);
+            cache
+                .physical_retirement
+                .register(id, &cache.images[id].contents.geometry);
+            self.texture_cache.register_image_mappings(id);
+            // CPU writes between the ordered remap and the first consumer
+            // still have to invalidate any already-bound tiles.
+            self.texture_cache.track_image_cpu(id)?;
+            self.register_image_aliases(id)?;
+            self.runtime.statistics.sparse_mapping_updates += 1;
+        }
+        if !discard.is_empty() {
+            self.texture_cache.invalidate_remapped_images(discard);
+        }
+        Ok(())
+    }
+
+    /// InsertImage keeps hardware shape and current mapped segments separate.
+    /// Empty map views are a GPU-only image, as Eden virtual_invalid_space.
+    pub(crate) fn insert_guest_image(
+        &mut self,
+        info: &ImageInfo,
+        space: &(impl ImageAddressSpace + ?Sized),
+    ) -> Result<ImageId, VulkanError> {
+        let (mapping, maps, first_cpu) = self.capture_guest_image_mapping(info, space)?;
         let address_space = space.image_space_id();
         let mut info = info.clone();
         // The native SDK can view a partially mapped GPU range through a

@@ -423,7 +423,7 @@ impl Residency<'_> {
         self.runtime.device.realize_deferred_clear()?;
         self.apply_dma_patches(id, dma_upload::DmaUse::Evict)?;
         let entry = self.texture_cache.get(id);
-        let tiles = Arc::clone(entry.sparse_uploads.as_ref().unwrap());
+        let tiles = Arc::clone(&entry.sparse.as_ref().unwrap().tiles);
         let written = entry.sparse_written.clone();
         let source = Arc::clone(&entry.native);
         let mut regions = Vec::new();
@@ -526,7 +526,7 @@ impl Residency<'_> {
         if !entry.gpu_modified || !entry.synchronized {
             return Ok(());
         }
-        if entry.sparse_uploads.is_some() {
+        if entry.sparse.is_some() {
             self.download_sparse_image(id)?;
             self.texture_cache.images[id].gpu_modified = false;
         } else if let Some(download) =

@@ -204,10 +204,15 @@ impl Residency<'_> {
             })
     }
 
-    pub(super) fn refresh_transcoded_astc(&mut self, id: ImageId) -> Result<(), VulkanError> {
+    pub(super) fn refresh_transcoded_astc(
+        &mut self,
+        id: ImageId,
+        tiles: Option<&[super::sparse_image::Tile]>,
+    ) -> Result<(), VulkanError> {
         self.texture_cache.forget_astc_content(id);
+        let regions = self.astc_regions(id, tiles);
         let mut capture = std::mem::take(&mut self.runtime.astc.scratch);
-        let result = self.refresh_astc_batches(id, &mut capture);
+        let result = self.refresh_astc_batches(id, &regions, &mut capture);
         self.runtime.astc.scratch = capture;
         result
     }
@@ -215,11 +220,11 @@ impl Residency<'_> {
     fn refresh_astc_batches(
         &mut self,
         id: ImageId,
+        regions: &[Region],
         capture: &mut Capture,
     ) -> Result<(), VulkanError> {
         let started = Instant::now();
         let description = self.texture_cache.get(id).description;
-        let regions = self.astc_regions(id);
         let mut encoded_bytes = 0;
         let mut encoded_regions = 0;
         let mut encoded_batches = 0;
@@ -347,9 +352,13 @@ impl Residency<'_> {
         Ok(())
     }
 
-    fn astc_regions(&self, id: ImageId) -> Vec<Region> {
+    fn astc_regions(
+        &self,
+        id: ImageId,
+        tiles: Option<&[super::sparse_image::Tile]>,
+    ) -> Vec<Region> {
         let entry = self.texture_cache.get(id);
-        if let Some(tiles) = &entry.sparse_uploads {
+        if let Some(tiles) = tiles {
             return tiles
                 .iter()
                 .map(|tile| Region {

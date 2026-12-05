@@ -4,10 +4,29 @@ use super::*;
 use nixe_gpu::physical::{ByteRect, ImageFootprint, ImageStorage, WriteDomain};
 use std::time::Duration;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tile {
     pub(super) plane: usize,
     pub(super) rect: vk::Rect2D,
+}
+impl Tile {
+    fn key(&self) -> (usize, i32, i32) {
+        (self.plane, self.rect.offset.y, self.rect.offset.x)
+    }
+}
+struct SparseLayout {
+    requirements: vk::MemoryRequirements,
+    sparse: Vec<vk::SparseImageMemoryRequirements>,
+}
+pub(super) struct SparseImage {
+    layout: Arc<SparseLayout>,
+    pub(super) tiles: Arc<[Tile]>,
+    // Guest byte ranges whose physical backing was added since preparation.
+    // Binding and upload are deferred to the next actual image consumer.
+    pub(super) added: RangeSet,
+    // Writes arrive in device-address coordinates, not GPU virtual addresses.
+    pub(super) cpu_dirty: RangeSet,
+    pub(super) upload_all: bool,
 }
 
 impl ImageEntry {
@@ -15,9 +34,10 @@ impl ImageEntry {
         &mut self,
         regions: impl IntoIterator<Item = (usize, vk::Rect2D)>,
     ) {
-        let Some(tiles) = &self.sparse_uploads else {
+        let Some(sparse) = &self.sparse else {
             return;
         };
+        let tiles = &sparse.tiles;
         if !self.gpu_modified {
             self.sparse_written = Some(vec![false; tiles.len()]);
         }
@@ -37,12 +57,6 @@ impl ImageEntry {
             }
         }
     }
-}
-
-fn intersects(mapping: &PhysicalMapping, start: u64, end: u64) -> bool {
-    let spans = mapping.spans();
-    let first = spans.partition_point(|span| span.logical + span.bytes <= start);
-    spans.get(first).is_some_and(|span| span.logical < end)
 }
 
 pub(super) fn block_rect(plane: ImagePlane, rect: vk::Rect2D) -> ByteRect {
@@ -94,30 +108,70 @@ pub(super) fn uses_sparse_image(
         })
 }
 
-fn tile_is_mapped(
-    mapping: &PhysicalMapping,
+// Walk the actual overlapping GOB columns, rather than testing every
+// host tile against every mapped interval. Guest compression blocks and host
+// sparse tiles need not have the same dimensions (notably ASTC to BC7).
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/util.cpp#L1076
+fn touched_tiles(
     image: ImageFootprint,
-    rect: ByteRect,
+    extent: vk::Extent3D,
+    block: vk::Extent2D,
+    tile: vk::Extent3D,
     log_height: u8,
-) -> bool {
-    // Each block row is made of consecutive GOB columns. Skip discontiguous
-    // columns between the rows of a host tile, particularly for decoded ASTC.
+    ranges: impl Iterator<Item = (u64, u64)>,
+) -> Vec<bool> {
+    let width = u64::from(extent.width);
+    let height = u64::from(extent.height);
+    let tw = u64::from(tile.width);
+    let th = u64::from(tile.height);
+    let tx = width.div_ceil(tw);
+    let ty = height.div_ceil(th);
+    let mut touched = vec![false; (tx * ty) as usize];
     let packed = u64::from(image.packed_bytes);
     let columns = image.gobs_per_row();
-    let rows_per_block = 8_u64 << log_height;
+    let rows_per_block = (8_u64 << log_height) * u64::from(block.height);
     let bytes_per_column = 512_u64 << log_height;
-    let x = u64::from(rect.x) * packed / 64;
-    let end_x = (u64::from(rect.x + rect.width) * packed).div_ceil(64);
-    let y = u64::from(rect.y) / rows_per_block;
-    let end_y = u64::from(rect.y + rect.height).div_ceil(rows_per_block);
-    (y..end_y).any(|row| {
-        let start = image.base + row * columns * bytes_per_column;
-        intersects(
-            mapping,
-            start + x * bytes_per_column,
-            start + end_x * bytes_per_column,
-        )
-    })
+    for (start, bytes) in ranges {
+        let first = (start.max(image.base) - image.base) / bytes_per_column;
+        let last = (start + bytes - 1 - image.base) / bytes_per_column;
+        for row in first / columns..=last / columns {
+            let y0 = row * rows_per_block;
+            if y0 >= height {
+                break;
+            }
+            let low = first.max(row * columns) - row * columns;
+            let high = (last + 1).min((row + 1) * columns) - row * columns;
+            let x0 = low * 64 / packed * u64::from(block.width);
+            if x0 >= width {
+                continue;
+            }
+            let x1 = ((high * 64).div_ceil(packed) * u64::from(block.width)).min(width);
+            let y1 = (y0 + rows_per_block).min(height);
+            for y in y0 / th..=(y1 - 1) / th {
+                let lo = y * tx + x0 / tw;
+                let hi = y * tx + (x1 - 1) / tw;
+                touched[lo as usize..=hi as usize].fill(true);
+            }
+        }
+    }
+    touched
+}
+
+fn upload_rectangles(tiles: &[Tile]) -> Vec<Tile> {
+    let mut rects: Vec<Tile> = Vec::new();
+    for &tile in tiles {
+        if let Some(last) = rects.last_mut()
+            && last.plane == tile.plane
+            && last.rect.offset.y == tile.rect.offset.y
+            && last.rect.extent.height == tile.rect.extent.height
+            && last.rect.offset.x + last.rect.extent.width as i32 == tile.rect.offset.x
+        {
+            last.rect.extent.width += tile.rect.extent.width;
+        } else {
+            rects.push(tile);
+        }
+    }
+    rects
 }
 
 impl Residency<'_> {
@@ -168,7 +222,7 @@ impl Residency<'_> {
         description: NativeImageDescription,
         geometry: &[Arc<Footprint>],
         source_planes: &[ImagePlane],
-    ) -> Result<(AllocatedImage, Arc<[Tile]>), VulkanError> {
+    ) -> Result<(AllocatedImage, SparseImage), VulkanError> {
         let device = &self.runtime.device;
         let profile = device.profile();
         let owner = &device.owner;
@@ -188,13 +242,55 @@ impl Residency<'_> {
                 "large sparse image requires sparse 2D residency with zero reads of unmapped tiles",
             ));
         }
-        let mut native = crate::memory::create_unbound_image(owner, description)?;
-        let mut requirements = unsafe { owner.device.get_image_memory_requirements(native.handle) };
-        let sparse = unsafe {
-            owner
-                .device
-                .get_image_sparse_memory_requirements(native.handle)
-        };
+        let native = crate::memory::create_unbound_image(owner, description)?;
+        let layout = Arc::new(SparseLayout {
+            requirements: unsafe { owner.device.get_image_memory_requirements(native.handle) },
+            sparse: unsafe {
+                owner
+                    .device
+                    .get_image_sparse_memory_requirements(native.handle)
+            },
+        });
+        let tiles = self.bind_sparse_tiles(
+            &native,
+            description,
+            &layout,
+            geometry,
+            source_planes,
+            None,
+            None,
+            None,
+        )?;
+        Ok((
+            native,
+            SparseImage {
+                layout,
+                tiles,
+                added: RangeSet::default(),
+                cpu_dirty: RangeSet::default(),
+                upload_all: true,
+            },
+        ))
+    }
+
+    // One native tile planner for initial residency and additions. A bound
+    // block is never allocated or bound again merely because guest pages
+    // underneath another block have appeared.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_texture_cache.cpp#L4147-L4293
+    fn bind_sparse_tiles(
+        &mut self,
+        native: &AllocatedImage,
+        description: NativeImageDescription,
+        layout: &SparseLayout,
+        geometry: &[Arc<Footprint>],
+        source_planes: &[ImagePlane],
+        previous: Option<&[Tile]>,
+        added: Option<&RangeSet>,
+        last_use: Option<WorkTicket>,
+    ) -> Result<Arc<[Tile]>, VulkanError> {
+        let owner = Arc::clone(&self.runtime.device.owner);
+        let mut requirements = layout.requirements;
+        let sparse = &layout.sparse;
         let color = sparse
             .iter()
             .find(|req| req.format_properties.aspect_mask == vk::ImageAspectFlags::COLOR)
@@ -208,6 +304,18 @@ impl Residency<'_> {
             ));
         }
 
+        let mapped;
+        let ranges = if let Some(ranges) = added {
+            ranges
+        } else {
+            mapped = geometry[0]
+                .mapping()
+                .spans()
+                .iter()
+                .map(|span| (span.logical, span.bytes))
+                .collect::<RangeSet>();
+            &mapped
+        };
         let mut tiles = Vec::new();
         let mut uploads = Vec::new();
         let mut tail_layers = vec![false; description.array_layers as usize];
@@ -233,7 +341,7 @@ impl Residency<'_> {
                 ));
             };
             let bounds = footprint.bounds();
-            if !intersects(footprint.mapping(), bounds.start, bounds.end) {
+            if !ranges.intersects(bounds.start, bounds.end - bounds.start) {
                 continue;
             }
             if source.mip_level >= color.image_mip_tail_first_lod {
@@ -252,45 +360,56 @@ impl Residency<'_> {
                     "native sparse tile splits a guest compression block",
                 ));
             }
-            for y in (0..source.extent.height).step_by(tile.height as usize) {
-                for x in (0..source.extent.width).step_by(tile.width as usize) {
-                    let rect = vk::Rect2D {
-                        offset: vk::Offset2D {
-                            x: x as i32,
-                            y: y as i32,
-                        },
-                        extent: vk::Extent2D {
-                            width: tile.width.min(source.extent.width - x),
-                            height: tile.height.min(source.extent.height - y),
-                        },
-                    };
-                    if tile_is_mapped(
-                        footprint.mapping(),
-                        image,
-                        block_rect(*source, rect),
-                        block_height_log2,
-                    ) {
-                        let subresource = vk::ImageSubresource::default()
-                            .aspect_mask(source.aspect)
-                            .mip_level(source.mip_level)
-                            .array_layer(source.array_layer);
-                        tiles.push(
-                            vk::SparseImageMemoryBind::default()
-                                .subresource(subresource)
-                                .offset(vk::Offset3D {
-                                    x: rect.offset.x,
-                                    y: rect.offset.y,
-                                    z: 0,
-                                })
-                                .extent(vk::Extent3D {
-                                    width: rect.extent.width,
-                                    height: rect.extent.height,
-                                    depth: 1,
-                                }),
-                        );
-                        uploads.push(Tile { plane: index, rect });
-                    }
+            let mask = touched_tiles(
+                image,
+                source.extent,
+                source.block_extent,
+                tile,
+                block_height_log2,
+                ranges.intersections(bounds.start, bounds.end - bounds.start),
+            );
+            let tiles_x = source.extent.width.div_ceil(tile.width) as usize;
+            for (slot, touched) in mask.into_iter().enumerate() {
+                if !touched {
+                    continue;
                 }
+                let x = (slot % tiles_x) as u32 * tile.width;
+                let y = (slot / tiles_x) as u32 * tile.height;
+                let rect = vk::Rect2D {
+                    offset: vk::Offset2D {
+                        x: x as i32,
+                        y: y as i32,
+                    },
+                    extent: vk::Extent2D {
+                        width: tile.width.min(source.extent.width - x),
+                        height: tile.height.min(source.extent.height - y),
+                    },
+                };
+                let upload = Tile { plane: index, rect };
+                uploads.push(upload);
+                if previous
+                    .is_some_and(|old| old.binary_search_by_key(&upload.key(), Tile::key).is_ok())
+                {
+                    continue;
+                }
+                let subresource = vk::ImageSubresource::default()
+                    .aspect_mask(source.aspect)
+                    .mip_level(source.mip_level)
+                    .array_layer(source.array_layer);
+                tiles.push(
+                    vk::SparseImageMemoryBind::default()
+                        .subresource(subresource)
+                        .offset(vk::Offset3D {
+                            x: rect.offset.x,
+                            y: rect.offset.y,
+                            z: 0,
+                        })
+                        .extent(vk::Extent3D {
+                            width: rect.extent.width,
+                            height: rect.extent.height,
+                            depth: 1,
+                        }),
+                );
             }
         }
 
@@ -299,9 +418,32 @@ impl Residency<'_> {
             .flags
             .contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
         let any_tail = tail_layers.iter().any(|&bound| bound);
+        let mut previous_tail = vec![false; description.array_layers as usize];
+        if let Some(previous) = previous {
+            for tile in previous {
+                let source = source_planes[tile.plane];
+                if source.mip_level >= color.image_mip_tail_first_lod {
+                    previous_tail[source.array_layer as usize] = true;
+                }
+            }
+        }
+        let previous_any_tail = previous_tail.iter().any(|&bound| bound);
         for (index, source) in source_planes.iter().enumerate() {
+            let bound = if layer_shared {
+                previous_any_tail
+            } else {
+                previous_tail[source.array_layer as usize]
+            };
             if source.mip_level >= color.image_mip_tail_first_lod
                 && (tail_layers[source.array_layer as usize] || layer_shared && any_tail)
+                && (!bound
+                    || added.is_none_or(|ranges| {
+                        let bounds = geometry[index].bounds();
+                        ranges
+                            .intersections(bounds.start, bounds.end - bounds.start)
+                            .next()
+                            .is_some()
+                    }))
             {
                 uploads.push(Tile {
                     plane: index,
@@ -327,12 +469,13 @@ impl Residency<'_> {
                 continue;
             }
             for layer in 0..if shared { 1 } else { description.array_layers } {
-                if metadata
-                    || (if shared {
-                        any_tail
-                    } else {
-                        tail_layers[layer as usize]
-                    })
+                if (metadata && previous.is_none())
+                    || (!metadata
+                        && if shared {
+                            any_tail && !previous_any_tail
+                        } else {
+                            tail_layers[layer as usize] && !previous_tail[layer as usize]
+                        })
                 {
                     opaque.push(
                         vk::SparseMemoryBind::default()
@@ -379,7 +522,23 @@ impl Residency<'_> {
             let opaque_bind = vk::SparseImageOpaqueMemoryBindInfo::default()
                 .image(native.handle)
                 .binds(&opaque);
-            let bind = vk::BindSparseInfo::default()
+            let dependency = last_use
+                .filter(|work| work.tick() > self.runtime.device.submission.progress.completed());
+            if let Some(work) = dependency {
+                if work.tick() > self.runtime.device.scheduled_tick() {
+                    self.flush()?;
+                }
+                self.runtime
+                    .device
+                    .submission
+                    .progress
+                    .wait_submitted(work.tick(), None)?;
+            }
+            let semaphores = [self.runtime.device.submission.timeline.handle];
+            let values = [dependency.map_or(0, WorkTicket::tick)];
+            let mut timeline =
+                vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
+            let mut bind = vk::BindSparseInfo::default()
                 .image_binds(if tiles.is_empty() {
                     &[]
                 } else {
@@ -390,6 +549,9 @@ impl Residency<'_> {
                 } else {
                     std::slice::from_ref(&opaque_bind)
                 });
+            if dependency.is_some() {
+                bind = bind.wait_semaphores(&semaphores).push_next(&mut timeline);
+            }
             let fence = unsafe {
                 owner
                     .device
@@ -398,7 +560,11 @@ impl Residency<'_> {
             .map_err(|error| VulkanError::vk("vkCreateFence(sparse image)", error))?;
             let result = {
                 let _queue = owner.queue_mutex.lock().unwrap();
-                unsafe { owner.device.queue_bind_sparse(device.queue, &[bind], fence) }
+                unsafe {
+                    owner
+                        .device
+                        .queue_bind_sparse(self.runtime.device.queue, &[bind], fence)
+                }
             };
             let result = result
                 .map_err(|err| VulkanError::vk("vkQueueBindSparse(image)", err))
@@ -412,11 +578,18 @@ impl Residency<'_> {
         if format::copy_block(description.format, vk::ImageAspectFlags::COLOR)
             .is_some_and(|(block, _)| block.width == 1 && block.height == 1)
         {
-            self.runtime.statistics.sparse_color_allocations += 1;
+            self.runtime.statistics.sparse_color_allocations += u64::from(previous.is_none());
             self.runtime.statistics.sparse_color_bound_bytes += total;
-            self.runtime.statistics.sparse_color_guest_bytes += geometry[0].mapping().bytes();
+            if previous.is_none() {
+                self.runtime.statistics.sparse_color_guest_bytes += geometry[0].mapping().bytes();
+            }
             log::debug!(
-                "Sparse color allocation {:?} {}x{}: {} MiB backing for {} MiB guest range",
+                "Sparse color {} {:?} {}x{}: {} MiB backing for {} MiB guest range",
+                if previous.is_some() {
+                    "growth"
+                } else {
+                    "allocation"
+                },
                 description.format,
                 description.extent.width,
                 description.extent.height,
@@ -430,13 +603,97 @@ impl Residency<'_> {
             uploads.len(),
             total >> 20
         );
-        uploads.sort_by_key(|tile| tile.plane);
-        Ok((native, uploads.into()))
+        uploads.sort_unstable_by_key(Tile::key);
+        Ok(uploads.into())
     }
 
     pub(super) fn refresh_sparse_image(&mut self, id: ImageId) -> Result<(), VulkanError> {
         let entry = self.texture_cache.get(id);
-        let tiles = entry.sparse_uploads.as_ref().unwrap().clone();
+        let sparse = entry.sparse.as_ref().unwrap();
+        let old = Arc::clone(&sparse.tiles);
+        let mut tiles = Arc::clone(&old);
+        let remapped = !sparse.added.is_empty();
+        let cpu_written = !sparse.cpu_dirty.is_empty();
+        let mut dirty = sparse.added.clone();
+        let upload_all = sparse.upload_all;
+        // Resolve device-address notifications only once per refresh. Physical
+        // spans already carry the logical offsets, including disjoint SMMU
+        // backing and repeated physical aliases; no second mapping index.
+        if !upload_all && cpu_written {
+            let mut physical = RangeSet::default();
+            for (address, bytes) in sparse.cpu_dirty.iter() {
+                let mapping = self.runtime.device_memory.read_mapping(address, bytes)?;
+                physical.extend(
+                    mapping
+                        .spans()
+                        .iter()
+                        .map(|span| (span.start.get(), span.bytes)),
+                );
+            }
+            for span in entry.contents.geometry[0].mapping().spans() {
+                for (start, bytes) in physical.intersections(span.start.get(), span.bytes) {
+                    dirty.insert(span.logical + start - span.start.get(), bytes);
+                }
+            }
+        }
+        if !dirty.is_empty() {
+            let native = Arc::clone(&entry.native);
+            let layout = Arc::clone(&sparse.layout);
+            let description = entry.description;
+            let geometry = entry.contents.geometry.clone();
+            let source_planes = entry
+                .decoded
+                .as_ref()
+                .map_or_else(|| entry.planes.to_vec(), |decoded| decoded.planes.clone());
+            let last_use = entry.contents.last_use;
+            let touched = self.bind_sparse_tiles(
+                &native,
+                description,
+                &layout,
+                &geometry,
+                &source_planes,
+                Some(&old),
+                Some(&dirty),
+                last_use,
+            )?;
+            let mut resident = old.to_vec();
+            resident.extend_from_slice(&touched);
+            resident.sort_unstable_by_key(Tile::key);
+            resident.dedup_by_key(|tile| tile.key());
+            let resident: Arc<[Tile]> = resident.into();
+            tiles = if upload_all {
+                Arc::clone(&resident)
+            } else {
+                touched
+            };
+            self.runtime.statistics.sparse_tiles_added += (resident.len() - old.len()) as u64;
+            if remapped {
+                self.runtime.statistics.sparse_remap_upload_tiles += tiles.len() as u64;
+            }
+            if cpu_written {
+                self.runtime.statistics.sparse_cpu_upload_tiles += tiles.len() as u64;
+            }
+            self.texture_cache.images[id].sparse.as_mut().unwrap().tiles = resident;
+        }
+        // Only the upload rectangles are joined; per-tile residency and
+        // writeback coverage retain their original granularity.
+        let rects = upload_rectangles(&tiles);
+        self.runtime.statistics.sparse_uploaded_tiles += tiles.len() as u64;
+        self.runtime.statistics.sparse_upload_rects += rects.len() as u64;
+        if self.uses_astc_transcode(id) {
+            self.refresh_transcoded_astc(id, Some(&rects))?;
+        } else {
+            self.upload_sparse_tiles(id, &rects)?;
+        }
+        let sparse = self.texture_cache.images[id].sparse.as_mut().unwrap();
+        sparse.added.clear();
+        sparse.cpu_dirty.clear();
+        sparse.upload_all = false;
+        Ok(())
+    }
+
+    fn upload_sparse_tiles(&mut self, id: ImageId, tiles: &[Tile]) -> Result<(), VulkanError> {
+        let entry = self.texture_cache.get(id);
         let geometry = entry.contents.geometry.clone();
         let planes = entry.planes.clone();
         let decoded = entry.decoded.clone();
@@ -517,15 +774,10 @@ impl Residency<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nixe_memory::{AllocationRange, Machine, MemoryError};
 
     #[test]
-    fn resident_tiles_skip_unmapped_columns_between_block_rows() -> Result<(), MemoryError> {
-        let machine = Machine::new(1 << 20)?;
-        let allocation = machine.account(4096)?.allocate(4096)?;
-        let gob = PhysicalMapping::new(&[AllocationRange::new(allocation.pin(), 0, 512)?])?;
+    fn resident_tiles_skip_unmapped_columns_between_block_rows() {
         // The sole mapped GOB is in column 2 of block row 1.
-        let mapping = PhysicalMapping::sparse(machine.identity(), 16 << 10, &[(18 * 512, gob)])?;
         let image = ImageFootprint {
             depth_slice: 0,
             base: 0,
@@ -549,25 +801,26 @@ mod tests {
                 height: 16,
             },
         };
-        let tile = ByteRect {
-            x: 8,
-            y: 0,
-            width: 4,
-            height: 16,
-        };
-        assert!(tile_is_mapped(&mapping, image, tile, 0));
-        assert!(!tile_is_mapped(
-            &mapping,
+        let touched = touched_tiles(
             image,
-            ByteRect { x: 12, ..tile },
-            0
-        ));
-        assert!(!tile_is_mapped(
-            &mapping,
-            image,
-            ByteRect { height: 8, ..tile },
-            0
-        ));
-        Ok(())
+            vk::Extent3D {
+                width: 64,
+                height: 16,
+                depth: 1,
+            },
+            vk::Extent2D {
+                width: 1,
+                height: 1,
+            },
+            vk::Extent3D {
+                width: 4,
+                height: 8,
+                depth: 1,
+            },
+            0,
+            [(18 * 512, 512)].into_iter(),
+        );
+        assert_eq!(touched.iter().filter(|&&value| value).count(), 1);
+        assert!(touched[18]);
     }
 }

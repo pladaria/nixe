@@ -126,7 +126,7 @@ struct BufferEntry {
     used: sync::UsageTracker,
 }
 pub(crate) struct ImageEntry {
-    sparse_uploads: Option<Arc<[sparse_image::Tile]>>,
+    sparse: Option<sparse_image::SparseImage>,
     // Unknown write coverage leaves every resident tile potentially dirty.
     sparse_written: Option<Vec<bool>>,
     command_free: Option<[u64; 2]>,
@@ -292,6 +292,12 @@ pub struct ResidencyStatistics {
     pub canonical_join_avoided_upload_bytes: u64,
     pub gpu_only_image_allocations: u64,
     pub sparse_color_allocations: u64,
+    pub sparse_mapping_updates: u64,
+    pub sparse_tiles_added: u64,
+    pub sparse_remap_upload_tiles: u64,
+    pub sparse_cpu_upload_tiles: u64,
+    pub sparse_uploaded_tiles: u64,
+    pub sparse_upload_rects: u64,
     pub sparse_native_remap_retirements: u64,
     pub sparse_native_remap_retired_bytes: u64,
     pub sparse_color_guest_bytes: u64,

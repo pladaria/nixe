@@ -46,7 +46,10 @@ pub(super) fn same_backing(a: &Footprint, b: &Footprint) -> bool {
     lhs.peek().is_some() && lhs.eq(spans(b.mapping(), br.start, bytes))
 }
 impl Residency<'_> {
-    pub(super) fn register_image_aliases(&mut self, id: ImageId) -> Result<(), VulkanError> {
+    pub(in crate::residency) fn register_image_aliases(
+        &mut self,
+        id: ImageId,
+    ) -> Result<(), VulkanError> {
         let mut candidates = smallvec::SmallVec::<[ImageId; 16]>::new();
         for &(address, size) in &self.texture_cache.get(id).maps {
             for page in address >> 20..=(address + size - 1) >> 20 {

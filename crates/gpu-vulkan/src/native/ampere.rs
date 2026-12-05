@@ -290,6 +290,17 @@ impl model::Rasterizer for NativeGpuExecution {
             .unwrap()
             .modify_gpu_memory(space, address, bytes);
     }
+    fn add_space_mappings(
+        &mut self,
+        space: &impl nixe_gpu::native::ImageAddressSpace,
+        ranges: &nixe_memory::RangeSet,
+    ) -> model::Result<()> {
+        self.state.ampere.delta.invalidate();
+        self.residency
+            .access()
+            .add_sparse_image_mappings(space, ranges)
+            .map_err(|error| error.to_string().into())
+    }
     fn composite(
         &mut self,
         image: nixe_gpu::native::NativePresentationImage,

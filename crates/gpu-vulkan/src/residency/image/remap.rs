@@ -116,7 +116,7 @@ impl Residency<'_> {
             || entry.rescaled
             || entry.scaled.is_some()
             || entry.decoded.is_some()
-            || entry.sparse_uploads.is_some()
+            || entry.sparse.is_some()
             || self
                 .buffer_cache
                 .nvn_sample_producer(address, size)

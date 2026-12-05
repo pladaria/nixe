@@ -164,6 +164,12 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
         memory: &mut impl RenderMemory,
     ) -> Result<bool>;
     fn invalidate_space(&mut self, space: u64, address: u64, bytes: u64);
+    /// Newly backed sparse tiles retain the existing logical image identity.
+    fn add_space_mappings(
+        &mut self,
+        space: &impl nixe_gpu::native::ImageAddressSpace,
+        ranges: &nixe_memory::RangeSet,
+    ) -> Result<()>;
     fn composite(
         &mut self,
         image: nixe_gpu::native::NativePresentationImage,

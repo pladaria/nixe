@@ -603,6 +603,10 @@ impl Residency<'_> {
             let entry = &mut self.texture_cache.images[other];
             if !entry.gpu_modified && entry.synchronized {
                 entry.synchronized = false;
+                if let Some(sparse) = &mut entry.sparse {
+                    sparse.upload_all = true;
+                    sparse.cpu_dirty.clear();
+                }
                 entry.untrack_cpu(&self.runtime.device_memory);
                 entry.dma.discard(DmaUse::Invalidate);
             }

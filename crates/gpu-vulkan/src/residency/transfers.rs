@@ -125,7 +125,7 @@ impl Residency<'_> {
             self.prepare_image(image, false, discard_image)?;
             if UPLOAD {
                 let entry = self.texture_cache.get(image);
-                if entry.sparse_uploads.is_some() {
+                if entry.sparse.is_some() {
                     let rect = vk::Rect2D {
                         offset: vk::Offset2D {
                             x: x as i32,

@@ -1093,13 +1093,30 @@ fn preparation<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
                 nixe_gpu::ordered::Read::Control(Control::Memory(job, reply)) => {
                     let mut invalidations = qmd::Invalidations::new();
                     let result = job
-                        .apply(|space, address, size, compute| {
-                            renderer
-                                .gpu
-                                .invalidate_space(space.image_space_id(), address, size);
-                            if compute {
-                                space.qmd.lock().unwrap().invalidate(address, size)?;
-                                invalidations.push((space.image_space_id(), address, size));
+                        .apply(|space, change| {
+                            match change {
+                                MemoryChange::Invalidate {
+                                    address,
+                                    size,
+                                    compute,
+                                } => {
+                                    renderer.gpu.invalidate_space(
+                                        space.image_space_id(),
+                                        address,
+                                        size,
+                                    );
+                                    if compute {
+                                        space.qmd.lock().unwrap().invalidate(address, size)?;
+                                        invalidations.push((space.image_space_id(), address, size));
+                                    }
+                                }
+                                MemoryChange::Added(ranges) => {
+                                    renderer.gpu.add_space_mappings(space, ranges)?;
+                                    for (address, size) in ranges.iter() {
+                                        space.qmd.lock().unwrap().invalidate(address, size)?;
+                                        invalidations.push((space.image_space_id(), address, size));
+                                    }
+                                }
                             }
                             Ok(())
                         })
@@ -1222,19 +1239,51 @@ pub(crate) enum MemoryJob {
         _source: Arc<nixe_runtime::memory::GpuMemoryLease>,
     },
 }
+pub(crate) enum MemoryChange<'a> {
+    Invalidate {
+        address: u64,
+        size: u64,
+        compute: bool,
+    },
+    Added(&'a nixe_memory::RangeSet),
+}
 impl MemoryJob {
     pub fn apply(
         self,
-        mut invalidate: impl FnMut(&GpuAddressSpace, u64, u64, bool) -> Result<()>,
+        mut invalidate: impl FnMut(&GpuAddressSpace, MemoryChange<'_>) -> Result<()>,
     ) -> Result<()> {
         match self {
             Self::Remap { space, tiles } => {
                 let mut space = space.write().unwrap();
+                let mut additions = nixe_memory::RangeSet::default();
                 for tile in tiles {
-                    invalidate(&space, tile.address, tile.bytes, true)?;
+                    let (address, size) = (tile.address, tile.bytes);
+                    let end = address.checked_add(size).ok_or("GPU tile range overflow")?;
+                    let mapped = space
+                        .mappings
+                        .range(..end)
+                        .next_back()
+                        .is_some_and(|(_, old)| old.end > address);
+                    let added = tile.source.is_some() && !mapped;
+                    if mapped {
+                        invalidate(
+                            &space,
+                            MemoryChange::Invalidate {
+                                address,
+                                size,
+                                compute: true,
+                            },
+                        )?;
+                    }
                     space
                         .remap(tile)
                         .map_err(|e| e.to_string().into_boxed_str())?;
+                    if added {
+                        additions.insert(address, size);
+                    }
+                }
+                if !additions.is_empty() {
+                    invalidate(&space, MemoryChange::Added(&additions))?;
                 }
                 Ok(())
             }
@@ -1245,7 +1294,14 @@ impl MemoryJob {
                 account,
             } => {
                 let mut space = space.write().unwrap();
-                invalidate(&space, address, bytes, true)?;
+                invalidate(
+                    &space,
+                    MemoryChange::Invalidate {
+                        address,
+                        size: bytes,
+                        compute: true,
+                    },
+                )?;
                 if let Some(account) = account {
                     space.create_region(address, bytes, account)
                 } else {
@@ -1259,7 +1315,14 @@ impl MemoryJob {
                 bytes,
             } => {
                 let mut space = space.write().unwrap();
-                invalidate(&space, address, bytes, true)?;
+                invalidate(
+                    &space,
+                    MemoryChange::Invalidate {
+                        address,
+                        size: bytes,
+                        compute: true,
+                    },
+                )?;
                 space
                     .unmap(address, bytes)
                     .map_err(|e| e.to_string().into())
@@ -1272,7 +1335,14 @@ impl MemoryJob {
             } => {
                 let mut space = space.write().unwrap();
                 // Kind has no compute scheduler effect; invalidate image selection.
-                invalidate(&space, address, bytes, false)?;
+                invalidate(
+                    &space,
+                    MemoryChange::Invalidate {
+                        address,
+                        size: bytes,
+                        compute: false,
+                    },
+                )?;
                 space
                     .modify_kind(address, bytes, kind)
                     .map_err(|e| e.to_string().into())
@@ -1287,7 +1357,14 @@ impl MemoryJob {
                 kind,
             } => {
                 let mut space = space.write().unwrap();
-                invalidate(&space, address, bytes, true)?;
+                invalidate(
+                    &space,
+                    MemoryChange::Invalidate {
+                        address,
+                        size: bytes,
+                        compute: true,
+                    },
+                )?;
                 space
                     .map(address, bytes, handle, source, offset, kind)
                     .map_err(|e| e.to_string().into())
@@ -1302,7 +1379,14 @@ impl MemoryJob {
                         .map(|(&a, m)| (a, m.end - a))
                         .collect();
                     for (address, bytes) in ranges {
-                        invalidate(&space, address, bytes, true)?;
+                        invalidate(
+                            &space,
+                            MemoryChange::Invalidate {
+                                address,
+                                size: bytes,
+                                compute: true,
+                            },
+                        )?;
                         space
                             .unmap(address, bytes)
                             .map_err(|e| e.to_string().into_boxed_str())?;

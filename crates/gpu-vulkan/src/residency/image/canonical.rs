@@ -79,7 +79,7 @@ impl Residency<'_> {
                         || source.rescaled
                         || source.scaled.is_some()
                         || source.decoded.is_some()
-                        || source.sparse_uploads.is_some()
+                        || source.sparse.is_some()
                         || source.dma.pending()
                         || source.dma.mixed_authority
                         || (source.gpu_modified && (!source.current() || !source.initialized))
