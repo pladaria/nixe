@@ -196,6 +196,12 @@ enum Control {
     Memory(MemoryJob, mpsc::SyncSender<Result<qmd::Invalidations>>),
     Retire(u64, Reply),
 }
+// SAFETY: the only data producer is Ampere's ordered Writer.
+unsafe impl nixe_gpu::ordered::WordEncoding for Control {
+    fn record_words(header: u64) -> usize {
+        ampere::ordered::record_words(header)
+    }
+}
 #[derive(Debug)]
 pub(crate) struct Executor {
     input: mpsc::SyncSender<Ingress>,
@@ -611,16 +617,22 @@ impl FrontendHost for Front<'_> {
     fn reconcile(&mut self, source: Source) -> Result<()> {
         self.writer.reconcile(source)
     }
-    fn state(&mut self, source: Source, dirty: ampere::DirtyFlags) -> Result<()> {
-        self.writer.state(source, dirty)
+    fn state(
+        &mut self,
+        class: ampere::Class,
+        method: u32,
+        value: u32,
+        dirty: ampere::DirtyFlags,
+    ) -> Result<()> {
+        self.writer.state(class, method, value, dirty)
     }
     fn state_words(
         &mut self,
-        source: Source,
+        class: ampere::Class,
         dirty: ampere::DirtyFlags,
         words: &[u64],
     ) -> Result<()> {
-        self.writer.state_words(source, dirty, words)
+        self.writer.state_words(class, dirty, words)
     }
     fn constant_words(&mut self, source: Source, words: &[u64], address: u64) -> Result<()> {
         self.writer.constant_words(source, words)?;
@@ -726,6 +738,12 @@ struct Back<'a, E: ampere::Rasterizer> {
     qmd: &'a Mutex<ampere::compute::Scheduler>,
 }
 impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back<'_, E> {
+    fn set_source(&mut self, source: Source) {
+        self.source = source;
+    }
+    fn invalidate_draw_reuse(&mut self) {
+        self.renderer.gpu.invalidate_draw_reuse(false);
+    }
     fn constants(
         &mut self,
         registers: &ampere::Registers,
@@ -1134,41 +1152,7 @@ fn preparation<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
                         .as_mut()
                         .ok_or("methods outside submission")?
                         .host(renderer, &machine, &clock, stop, source);
-                    ampere::ordered::consume(
-                        &mut words,
-                        &mut source,
-                        |operation| match operation {
-                            ampere::ordered::Operation::Reconcile(source) => {
-                                host.source = source;
-                                channel.reconcile(source, &mut host)
-                            }
-                            ampere::ordered::Operation::Macro(source, start, parameters) => {
-                                host.source = source;
-                                channel.run_macro(source, start, parameters, &mut host)
-                            }
-                            ampere::ordered::Operation::Method(source) => {
-                                host.source = source;
-                                channel.execute(source, &mut host)
-                            }
-                            ampere::ordered::Operation::Primitive(run) => {
-                                host.source = run.count;
-                                channel.primitive_run(run, &mut host)
-                            }
-                            ampere::ordered::Operation::Constants(source, constants) => {
-                                host.source = source;
-                                channel.constants(source, constants, &mut host)
-                            }
-                            ampere::ordered::Operation::State(source, dirty, writes) => {
-                                host.source = source;
-                                channel.state(source, dirty, writes, &mut host)
-                            }
-                            ampere::ordered::Operation::Flush => {
-                                channel.flush(&mut host)?;
-                                host.renderer.gpu.invalidate_draw_reuse(false);
-                                Ok(())
-                            }
-                        },
-                    )?;
+                    channel.consume(&mut words, &mut source, &mut host)?;
                 }
             }
             input.complete();

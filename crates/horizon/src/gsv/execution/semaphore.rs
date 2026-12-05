@@ -262,6 +262,45 @@ impl Waiters {
         slots.remove(&channel);
         self.active.store(!slots.is_empty(), Ordering::Release);
     }
+    /// Reports already own their exact physical destinations. A complete
+    /// 32-bit publication can latch an existing acquire without another
+    /// capture, GPU read or speculative semaphore value.
+    pub fn published_report(&self, target: &[nixe_memory::AllocationRange], bytes: &[u8]) {
+        if !self.active() {
+            return;
+        }
+        let slots = self.slots.lock().unwrap();
+        let mut matched = false;
+        let mut at = 0usize;
+        for extent in target
+            .iter()
+            .flat_map(nixe_memory::AllocationRange::physical_extents)
+        {
+            let start = extent.start.get();
+            let end = start + extent.bytes;
+            if self.pages.any(start, extent.bytes) {
+                for wait in slots.values() {
+                    if wait.latched.load(Ordering::Relaxed)
+                        || wait.physical < start
+                        || wait.physical + 4 > end
+                    {
+                        continue;
+                    }
+                    let offset = at + (wait.physical - start) as usize;
+                    let value = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+                    if wait.acquire.matches(value) {
+                        wait.latched.store(true, Ordering::Release);
+                        matched = true;
+                    }
+                }
+            }
+            at += extent.bytes as usize;
+        }
+        drop(slots);
+        if matched {
+            self.wake.notify();
+        }
+    }
     pub fn written(
         &self,
         capture: &nixe_memory::CapturedMemory,

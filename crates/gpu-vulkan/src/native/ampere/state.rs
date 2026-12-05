@@ -5,10 +5,7 @@ use super::super::nvidia_state as native;
 use super::graphics::shading_rate::{self, Mode as ShadingRate};
 use super::*;
 use crate::cache::{BlendState, GraphicsState, StencilState, VertexAttribute, VertexBinding};
-use nixe_shader_recompiler::{
-    passes::GraphicsRuntimeState,
-    types::{AttributeType, CompareFunction, InputTopology},
-};
+use nixe_shader_recompiler::types::{AttributeType, CompareFunction, InputTopology};
 
 fn fail(r: &Registers, method: u32, why: &str) -> VulkanError {
     compilation(format!("C797 {method:#06x}={:#x}: {why}", r.get(method)))
@@ -133,156 +130,190 @@ impl TargetFormats {
     }
 }
 
-pub(super) fn fixed(
+/// Only the shader-affecting state used by this engine. The recompiler's
+/// full runtime (including unsupported transform feedback) is not live
+/// draw state; Key::shader_key constructs it on a compilation miss.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct ShaderState {
+    pub types: [AttributeType; 32],
+    pub input_topology: InputTopology,
+    pub ndc: bool,
+    pub point_size: u32,
+    pub alpha_test: (CompareFunction, u32),
+}
+impl Default for ShaderState {
+    fn default() -> Self {
+        Self {
+            types: [AttributeType::Float; 32],
+            input_topology: InputTopology::Triangles,
+            ndc: false,
+            point_size: 0,
+            alpha_test: (CompareFunction::Always, 0),
+        }
+    }
+}
+
+/// Refresh the existing live state; vertex and attachment arrays have
+/// independent dirty domains and remain allocated when those domains agree.
+pub(super) fn refresh(
     r: &Registers,
     formats: &TargetFormats,
     profile: &crate::DeviceProfile,
     shading_rate: ShadingRate,
-) -> Result<(GraphicsState, GraphicsRuntimeState), VulkanError> {
-    // Reject enabled effects before drawing until their complete contracts are
-    // supported. Disabled state does not require interpreting dormant operands.
-    for method in [0x153c, 0x194c, 0x197c, 0x19c4, 0x1148] {
-        if r.get(method) != 0 {
-            return Err(fail(r, method, "native raster effect is not implemented"));
-        }
-    }
-    if r.get(0x15d0) != 0 {
-        return Err(fail(
-            r,
-            0x15d0,
-            "native multisample drawing is not implemented",
-        ));
-    }
+    state: &mut GraphicsState,
+    shader: &mut ShaderState,
+    scalars: bool,
+    colors: bool,
+    vertices: bool,
+) -> Result<(), VulkanError> {
     let mesh = super::graphics::mesh::enabled(r);
-    let primitive = if mesh {
-        super::graphics::mesh::topology(r)
-    } else {
-        r.get(0x1618) & 0xffff
-    };
-    let (topology, input_topology) = match primitive {
-        0 => (vk::PrimitiveTopology::POINT_LIST, InputTopology::Points),
-        1 => (vk::PrimitiveTopology::LINE_LIST, InputTopology::Lines),
-        3 => (vk::PrimitiveTopology::LINE_STRIP, InputTopology::Lines),
-        4 | 7 | 8 => (
-            vk::PrimitiveTopology::TRIANGLE_LIST,
-            InputTopology::Triangles,
-        ),
-        5 => (
-            vk::PrimitiveTopology::TRIANGLE_STRIP,
-            InputTopology::Triangles,
-        ),
-        6 => (
-            vk::PrimitiveTopology::TRIANGLE_FAN,
-            InputTopology::Triangles,
-        ),
-        _ => {
+    if scalars {
+        // Reject enabled effects before drawing until their complete contracts are
+        // supported. Disabled state does not require interpreting dormant operands.
+        for method in [0x153c, 0x194c, 0x197c, 0x19c4, 0x1148] {
+            if r.get(method) != 0 {
+                return Err(fail(r, method, "native raster effect is not implemented"));
+            }
+        }
+        if r.get(0x15d0) != 0 {
             return Err(fail(
                 r,
-                if mesh { 0x1150 } else { 0x1618 },
-                "native primitive type is not implemented",
+                0x15d0,
+                "native multisample drawing is not implemented",
             ));
         }
-    };
-    let mut state = GraphicsState::color(vk::Format::UNDEFINED);
-    state.shading_rate_image = shading_rate != ShadingRate::Disabled;
-    state.viewport_count = shading_rate.viewport_count();
-    state.topology = topology;
-    state.raster_discard = !boolean(r, 0x37c)?;
-    state.provoking = if boolean(r, 0x1684)? {
-        vk::ProvokingVertexModeEXT::LAST_VERTEX
-    } else {
-        vk::ProvokingVertexModeEXT::FIRST_VERTEX
-    };
-    state.primitive_restart = !mesh && boolean(r, 0x1644)?;
-    state.depth_bias = boolean(
-        r,
-        match input_topology {
-            InputTopology::Points => 0x0dc0,
-            InputTopology::Lines => 0x0dc4,
-            _ => 0x0dc8,
-        },
-    )?;
-    state.depth_test = boolean(r, 0x1538)? && boolean(r, 0x12cc)?;
-    state.depth_write = boolean(r, 0x1538)? && boolean(r, 0x12e8)?;
-    state.depth_bounds = boolean(r, 0x19bc)?;
-    if state.depth_test {
-        state.depth_compare = compare(r, 0x130c)?;
-    }
-    state.stencil_test = boolean(r, 0x1538)? && boolean(r, 0x1380)?;
-    let two_sided_stencil = state.stencil_test && boolean(r, 0x1594)?;
-    if state.stencil_test {
-        state.front = stencil_face(r, 0x1384)?;
-        state.back = if two_sided_stencil {
-            stencil_face(r, 0x1598)?
+        let primitive = if mesh {
+            super::graphics::mesh::topology(r)
         } else {
-            state.front
+            r.get(0x1618) & 0xffff
         };
-    }
-    state.front_face = native::front_face(r.get(0x191c), r.get(0x13ac) & 0x10 != 0)
-        .ok_or_else(|| fail(r, 0x191c, "invalid front face"))?;
-    if boolean(r, 0x1918)? {
-        state.cull =
-            native::cull_face(r.get(0x1920)).ok_or_else(|| fail(r, 0x1920, "invalid cull face"))?;
-    }
-    state.polygon =
-        native::polygon(r.get(0xdac)).ok_or_else(|| fail(r, 0xdac, "invalid polygon mode"))?;
-    if r.get(0xdb0) != r.get(0xdac) {
-        return Err(fail(r, 0xdb0, "separate polygon modes are not implemented"));
-    }
-    state.depth_clamp = native::depth_clamp(r.get(0x193c))
-        .ok_or_else(|| fail(r, 0x193c, "invalid geometry clip mode"))?;
-    state.sample_mask = (r.get(0xfbc) as u64)
-        | ((r.get(0xfc0) as u64) << 16)
-        | ((r.get(0xfc4) as u64) << 32)
-        | ((r.get(0xfc8) as u64) << 48);
-    let count = formats
-        .colors
-        .iter()
-        .rposition(|&format| format != vk::Format::UNDEFINED)
-        .map_or(0, |i| i + 1);
-    state.colors = (0..count)
-        .map(|slot| {
-            Ok((
-                formats.colors[slot],
-                blending(r, slot as u32, formats.colors[slot])?,
-            ))
-        })
-        .collect::<Result<Vec<_>, VulkanError>>()?
-        .into();
-    state.depth_format = formats.depth;
-    state.stencil_format = formats.stencil;
-    let mut runtime = GraphicsRuntimeState {
-        fragment_shading_rate_image: state.shading_rate_image,
-        primitive_shading_rate_palette: shading_rate == ShadingRate::PrimitivePalette,
-        instance_offset: true,
-        input_topology,
-        ndc_minus_one_to_one: !boolean(r, 0xd7c)?,
-        point_size: f32::from_bits(r.get(0x1518)),
-        use_integer_fragment_outputs: true,
-        color_output_types: std::array::from_fn(|slot| {
-            match state
-                .colors
-                .get(slot)
-                .map(|(format, _)| super::super::images::color_kind(*format))
-            {
-                Some(1) => AttributeType::UnsignedInt,
-                Some(2) => AttributeType::SignedInt,
-                _ => AttributeType::Float,
+        let (topology, input_topology) = match primitive {
+            0 => (vk::PrimitiveTopology::POINT_LIST, InputTopology::Points),
+            1 => (vk::PrimitiveTopology::LINE_LIST, InputTopology::Lines),
+            3 => (vk::PrimitiveTopology::LINE_STRIP, InputTopology::Lines),
+            4 | 7 | 8 => (
+                vk::PrimitiveTopology::TRIANGLE_LIST,
+                InputTopology::Triangles,
+            ),
+            5 => (
+                vk::PrimitiveTopology::TRIANGLE_STRIP,
+                InputTopology::Triangles,
+            ),
+            6 => (
+                vk::PrimitiveTopology::TRIANGLE_FAN,
+                InputTopology::Triangles,
+            ),
+            _ => {
+                return Err(fail(
+                    r,
+                    if mesh { 0x1150 } else { 0x1618 },
+                    "native primitive type is not implemented",
+                ));
             }
-        }),
-        ..Default::default()
-    };
-    if boolean(r, 0x12ec)? {
-        runtime.alpha_test_func =
-            CompareFunction::try_from(compare(r, 0x1314)?.as_raw() as u32).map_err(compilation)?;
-        if runtime.alpha_test_func != CompareFunction::Always {
-            runtime.alpha_test_reference = f32::from_bits(r.get(0x1310));
+        };
+        state.shading_rate_image = shading_rate != ShadingRate::Disabled;
+        state.viewport_count = shading_rate.viewport_count();
+        state.topology = topology;
+        state.raster_discard = !boolean(r, 0x37c)?;
+        state.provoking = if boolean(r, 0x1684)? {
+            vk::ProvokingVertexModeEXT::LAST_VERTEX
+        } else {
+            vk::ProvokingVertexModeEXT::FIRST_VERTEX
+        };
+        state.primitive_restart = !mesh && boolean(r, 0x1644)?;
+        state.depth_bias = boolean(
+            r,
+            match input_topology {
+                InputTopology::Points => 0x0dc0,
+                InputTopology::Lines => 0x0dc4,
+                _ => 0x0dc8,
+            },
+        )?;
+        state.depth_test = boolean(r, 0x1538)? && boolean(r, 0x12cc)?;
+        state.depth_write = boolean(r, 0x1538)? && boolean(r, 0x12e8)?;
+        state.depth_bounds = boolean(r, 0x19bc)?;
+        state.depth_compare = if state.depth_test {
+            compare(r, 0x130c)?
+        } else {
+            vk::CompareOp::ALWAYS
+        };
+        state.stencil_test = boolean(r, 0x1538)? && boolean(r, 0x1380)?;
+        let two_sided_stencil = state.stencil_test && boolean(r, 0x1594)?;
+        if state.stencil_test {
+            state.front = stencil_face(r, 0x1384)?;
+            state.back = if two_sided_stencil {
+                stencil_face(r, 0x1598)?
+            } else {
+                state.front
+            };
+        } else {
+            state.front = StencilState::default();
+            state.back = StencilState::default();
+        }
+        state.front_face = native::front_face(r.get(0x191c), r.get(0x13ac) & 0x10 != 0)
+            .ok_or_else(|| fail(r, 0x191c, "invalid front face"))?;
+        state.cull = if boolean(r, 0x1918)? {
+            native::cull_face(r.get(0x1920)).ok_or_else(|| fail(r, 0x1920, "invalid cull face"))?
+        } else {
+            vk::CullModeFlags::NONE
+        };
+        state.polygon =
+            native::polygon(r.get(0xdac)).ok_or_else(|| fail(r, 0xdac, "invalid polygon mode"))?;
+        if r.get(0xdb0) != r.get(0xdac) {
+            return Err(fail(r, 0xdb0, "separate polygon modes are not implemented"));
+        }
+        state.depth_clamp = native::depth_clamp(r.get(0x193c))
+            .ok_or_else(|| fail(r, 0x193c, "invalid geometry clip mode"))?;
+        state.sample_mask = (r.get(0xfbc) as u64)
+            | ((r.get(0xfc0) as u64) << 16)
+            | ((r.get(0xfc4) as u64) << 32)
+            | ((r.get(0xfc8) as u64) << 48);
+        shader.input_topology = input_topology;
+        shader.ndc = !boolean(r, 0xd7c)?;
+        shader.point_size = r.get(0x1518);
+        shader.alpha_test = (CompareFunction::Always, 0);
+        if boolean(r, 0x12ec)? {
+            let func = CompareFunction::try_from(compare(r, 0x1314)?.as_raw() as u32)
+                .map_err(compilation)?;
+            shader.alpha_test = (
+                func,
+                if func != CompareFunction::Always {
+                    r.get(0x1310)
+                } else {
+                    0
+                },
+            );
         }
     }
-    if !mesh {
-        vertex_input(r, profile, &mut state, &mut runtime)?;
+    if colors {
+        let count = formats
+            .colors
+            .iter()
+            .rposition(|&format| format != vk::Format::UNDEFINED)
+            .map_or(0, |i| i + 1);
+        state.colors = (0..count)
+            .map(|slot| {
+                Ok((
+                    formats.colors[slot],
+                    blending(r, slot as u32, formats.colors[slot])?,
+                ))
+            })
+            .collect::<Result<Vec<_>, VulkanError>>()?
+            .into();
     }
-    Ok((state, runtime))
+    state.depth_format = formats.depth;
+    state.stencil_format = formats.stencil;
+    if vertices {
+        if mesh {
+            state.vertex_attributes = Arc::from([]);
+            state.vertex_bindings = Arc::from([]);
+            state.vertex_divisors = Arc::from([]);
+            shader.types = [AttributeType::Float; 32];
+        } else {
+            vertex_input(r, profile, state, shader)?;
+        }
+    }
+    Ok(())
 }
 
 /// Consume individual dirty registers in the command buffer that will draw.
@@ -292,7 +323,7 @@ pub(super) fn record_dynamic(
     residency: &mut Residency<'_>,
     r: &Registers,
     fixed: &GraphicsState,
-    runtime: &GraphicsRuntimeState,
+    shader: &ShaderState,
     pipeline: &NativePipeline,
     flags: &nixe_gpu::native::GraphicsDirty,
 ) -> Result<(), VulkanError> {
@@ -347,12 +378,8 @@ pub(super) fn record_dynamic(
             } else {
                 f(0xa10)
             };
-            let mut viewport = native::viewport(
-                [sx, sy, f(0xa08)],
-                [ox, oy, f(0xa14)],
-                runtime.ndc_minus_one_to_one,
-                false,
-            );
+            let mut viewport =
+                native::viewport([sx, sy, f(0xa08)], [ox, oy, f(0xa14)], shader.ndc, false);
             if rescaled {
                 viewport.x *= scaling.up_factor;
                 viewport.y *= scaling.up_factor;
@@ -391,7 +418,7 @@ pub(super) fn record_dynamic(
         }
     }
     if needs(D::LINE_WIDTH) {
-        let width = if runtime.input_topology == InputTopology::Lines
+        let width = if shader.input_topology == InputTopology::Lines
             || fixed.polygon == vk::PolygonMode::LINE
         {
             f(if boolean(r, 0x20c)? { 0x13b4 } else { 0x13b0 })
@@ -527,11 +554,11 @@ pub(super) fn record_dynamic(
     Ok(())
 }
 
-pub(super) fn vertex_input(
+fn vertex_input(
     r: &Registers,
     profile: &crate::DeviceProfile,
     state: &mut GraphicsState,
-    runtime: &mut GraphicsRuntimeState,
+    shader: &mut ShaderState,
 ) -> Result<(), VulkanError> {
     let mut attributes = Vec::new();
     let mut bindings = Vec::new();
@@ -540,7 +567,7 @@ pub(super) fn vertex_input(
     for location in 0..32u32 {
         let word = r.get(0x1160 + location * 4);
         if word & 64 != 0 {
-            runtime.vertex_input_types[location as usize] = AttributeType::Disabled;
+            shader.types[location as usize] = AttributeType::Disabled;
             continue;
         }
         if word >> 31 != 0 {
@@ -552,7 +579,7 @@ pub(super) fn vertex_input(
         }
         let attr = crate::native::vertex_format::Attribute::from_guest(word);
         let binding = attr.buffer();
-        runtime.vertex_input_types[location as usize] = match attr.kind() {
+        shader.types[location as usize] = match attr.kind() {
             3 => AttributeType::SignedInt,
             4 => AttributeType::UnsignedInt,
             5 if profile.emulate_scaled_formats => AttributeType::UnsignedScaled,

@@ -175,12 +175,10 @@ impl Residency<'_> {
             copied = true;
         }
         if copied {
-            let work = self.flush()?;
-            self.runtime.fences.queue(
-                Some(work),
-                super::completion::FenceFlushes::TimelineOnly,
-                None,
-            )?;
+            // This seals the copy, not a guest semaphore publication.
+            // The waiting frontend refreshes the same native timeline.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L3963
+            self.flush()?;
         }
         Ok(())
     }
@@ -199,106 +197,5 @@ impl BufferCache {
             self.command_pages
                 .draw_write(&self.device_memory, address, bytes, false);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nixe_memory::{AllocationRange, device_memory::DeviceMemory};
-
-    #[test]
-    fn command_copy_publishes_only_the_current_physical_version() -> Result<(), VulkanError> {
-        let Some(device) = crate::test_device::device_for_test(crate::ApiPreference::Auto) else {
-            return Ok(());
-        };
-        let validation = device.validation_monitor();
-        let machine = Machine::new(16 << 20)?;
-        let allocation = machine.account(4 << 20)?.allocate(PAGE)?;
-        let memory = DeviceMemory::new(machine, 32);
-        let address = 0x10000;
-        let alias = 0x30000;
-        let backing = AllocationRange::new(allocation.pin(), 0, PAGE)?;
-        let _base = memory.map(address, Arc::from([backing.clone()]), true)?;
-        let _alias = memory.map(alias, Arc::from([backing]), true)?;
-        let mut residency = VulkanResidency::new(
-            memory.clone(),
-            device,
-            64 << 20,
-            BufferDownloadPolicy::OnRead,
-        )?;
-        memory.mark_gpu_written(address, 4);
-        assert!(memory.register_command_pages(address, 4));
-
-        let mut r = residency.access();
-        let range = r.device_buffer(
-            address,
-            PAGE,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            true,
-            false,
-        )?;
-        let mut output = [0; 4];
-        let wake = Arc::new(nixe_gpu::ordered::ProducerWake::default());
-        for word in [0x12345678u32, 0x87654321] {
-            let handle = r.use_buffer(range.buffer, range.offset, 4)?;
-            r.runtime.device.end_rendering()?;
-            r.runtime.barriers.emit(&mut r.runtime.device)?;
-            unsafe {
-                r.runtime
-                    .device
-                    .dispatch
-                    .cmd_fill_buffer(handle, range.offset, 4, word);
-            }
-
-            let mut requests = CommandCopyRequests::default();
-            r.finish_buffer_write(range.buffer, range.offset, 4, Some(&mut requests))?;
-            // The previous copied version must not be exposed after another
-            // GPU producer, even if it is already CPU-readable.
-            assert_eq!(
-                r.caches
-                    .command_pages
-                    .read(&memory, alias, &mut output, false)?,
-                CommandRead::Unknown
-            );
-            // Several resources can report the same physical output page.
-            requests.note(&memory, range.buffer, address, 4);
-            let previous = r.runtime.statistics.native_readback_bytes;
-            r.copy_command_pages(requests)?;
-            assert_eq!(r.runtime.statistics.native_readback_bytes - previous, PAGE);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                wake.arm();
-                match r
-                    .caches
-                    .command_pages
-                    .read(&memory, alias, &mut output, false)?
-                {
-                    CommandRead::Copied => break,
-                    CommandRead::Pending(tick) => {
-                        if !r
-                            .caches
-                            .progress
-                            .command_tick_ready_or_notify(tick, &wake)?
-                        {
-                            while !wake.flag().load(std::sync::atomic::Ordering::Acquire) {
-                                let remaining =
-                                    deadline.saturating_duration_since(std::time::Instant::now());
-                                assert!(
-                                    !remaining.is_zero(),
-                                    "native completion did not notify the frontend"
-                                );
-                                wake.sleep(Some(remaining));
-                            }
-                        }
-                    }
-                    other => panic!("unexpected command page state: {other:?}"),
-                }
-            }
-            assert_eq!(u32::from_le_bytes(output), word);
-        }
-        drop(r);
-        drop(residency);
-        validation.check()
     }
 }

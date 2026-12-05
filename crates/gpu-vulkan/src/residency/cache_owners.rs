@@ -675,9 +675,16 @@ impl nixe_gpu::command_memory::CommandMemory for CacheOwners {
         tick: u64,
         wake: &Arc<nixe_gpu::ordered::ProducerWake>,
     ) -> Result<bool, Arc<nixe_memory::MemoryError>> {
-        self.progress
+        let error =
+            |e: VulkanError| Arc::new(nixe_memory::MemoryError::Execution(e.to_string().into()));
+        if self
+            .progress
             .command_tick_ready_or_notify(tick, wake)
-            .map_err(|e| Arc::new(nixe_memory::MemoryError::Execution(e.to_string().into())))
+            .map_err(error)?
+        {
+            return Ok(true);
+        }
+        self.timeline.is_done(&self.progress, tick).map_err(error)
     }
     fn read_command(
         &self,

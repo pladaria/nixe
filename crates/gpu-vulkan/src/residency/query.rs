@@ -94,6 +94,7 @@ pub(crate) struct QueryCache {
     uniform_sync: Arc<std::sync::atomic::AtomicU64>,
     cached: BTreeMap<u64, Arc<Query>>,
     pending_sync: Vec<Arc<Query>>,
+    report_publication: Option<nixe_gpu_ampere::ReportPublication>,
     pub(super) canonical_readback_bytes: u64,
 }
 impl QueryCache {
@@ -102,8 +103,12 @@ impl QueryCache {
             uniform_sync,
             cached: Default::default(),
             pending_sync: Vec::new(),
+            report_publication: None,
             canonical_readback_bytes: 0,
         }
+    }
+    pub(crate) fn bind_report_publication(&mut self, observer: nixe_gpu_ampere::ReportPublication) {
+        self.report_publication = Some(observer);
     }
     fn activate(&mut self, query: Arc<Query>) {
         if let Some(previous) = self.cached.insert(query.address, query.clone()) {
@@ -142,6 +147,11 @@ impl QueryCache {
         let result = result.and_then(|()| {
             if !query.invalidated.load(Ordering::Relaxed) {
                 query.write(&query.bytes).map_err(Arc::new)?;
+                // Match completed physical writes, never queued or invalidated reports.
+                // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/query_cache/query_cache.h#L431
+                if let Some(publish) = &self.report_publication {
+                    publish(&query.target, &query.bytes);
+                }
                 self.uniform_sync.fetch_add(1, Ordering::Release);
                 self.canonical_readback_bytes += query.bytes.len() as u64;
             }

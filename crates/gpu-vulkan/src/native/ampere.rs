@@ -30,6 +30,14 @@ impl NativeGpuExecution {
 }
 
 impl model::Rasterizer for NativeGpuExecution {
+    fn bind_report_publication(&mut self, observer: model::ReportPublication) {
+        self.residency
+            .caches
+            .query_cache
+            .lock()
+            .unwrap()
+            .bind_report_publication(observer);
+    }
     fn command_memory(&self) -> Arc<dyn nixe_gpu::command_memory::CommandMemory> {
         self.residency.caches.clone()
     }

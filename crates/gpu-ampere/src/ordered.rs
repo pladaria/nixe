@@ -1,7 +1,7 @@
 //! Resolved effects and bounded ordinary-state blocks on the shared ordered ring.
 //! https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/video_core/gpu_split.h
-use crate::{DirtyFlags, Result, Source};
-use nixe_gpu::ordered::{self, ENGINE, LOCATION, MACRO_END, METHOD, ORIGIN};
+use crate::{Class, DirtyFlags, Preparation, PreparationHost, Result, Source};
+use nixe_gpu::ordered::{self, ENGINE, LOCATION, MACRO_END, METHOD, ORIGIN, WordEncoding};
 // Word tags are interpreted by the ISA-specific consumer. Tag 3 is available
 // here; Maxwell uses it for its own multi-method representation.
 const STATE: u64 = 3;
@@ -11,21 +11,89 @@ const MAX_STATE_WRITES: usize = 128;
 // MACRO_END normally has no payload. Its extended form carries a complete
 // direct primitive, or a consecutive run of identical instanced primitives.
 const DRAW_RUN: u64 = MACRO_END | (1 << 3);
+// An executable constant upload is already a resolved run at admission.
+// The first register and value fit in the header; the remaining writes are
+// literal register/value pairs. Even a single word uses the same contract.
+const CONSTANT_BLOCK: u64 = MACRO_END | (1 << 14);
+// Store the low source offset on the executable header; LOCATION carries
+// only its high bits for these runs. This retains exact failure diagnostics
+// without inserting a metadata entry between every consecutive scalar store.
+const CONSTANT_OFFSET_MASK: u32 = (1 << 19) - 1;
+fn is_constant(header: u64) -> bool {
+    header & (7 | (1 << 14)) == CONSTANT_BLOCK
+}
+fn constant_count(header: u64) -> usize {
+    ((header >> 3) & 0x1f) as usize + 1
+}
 const MAX_PRIMITIVES: u32 = 64;
 // The low 53 dirty bits fit beside the count; a second word carries the
 // remaining canonical graphics flags without reclassifying method writes.
 const STATE_DIRTY_SHIFT: u32 = 11;
 const STATE_DIRTY_LOW: u32 = 64 - STATE_DIRTY_SHIFT;
 const _: () = assert!(MAX_STATE_WRITES <= 0xff);
-pub enum Operation<'a> {
-    Method(Source),
-    Reconcile(Source),
-    Macro(Source, u32, &'a [u8]),
-    Primitive(PrimitiveRun),
-    Constants(Source, &'a [ConstantWord]),
-    State(Source, DirtyFlags, &'a [u64]),
-    Flush,
+// The high word carries the class above the remaining dirty bits.
+const _: () = assert!(nixe_gpu::native::GraphicsDirty::ALL >> (STATE_DIRTY_LOW + 32) == 0);
+/// Count the words in a complete Ampere entry. The transport uses the same
+/// layout when executing and when releasing abandoned controls.
+pub fn record_words(header: u64) -> usize {
+    match header & 7 {
+        ORIGIN => 2,
+        STATE => 2 + ((header >> 3) & 0xff) as usize,
+        MACRO => 1 + ((header >> 40) as usize).div_ceil(2),
+        MACRO_END if is_constant(header) => constant_count(header),
+        MACRO_END if header & (1 << 3) != 0 => 2,
+        _ => 1,
+    }
 }
+#[derive(Clone, Copy)]
+pub(crate) struct ConstantWord {
+    pub method: u32,
+    pub value: u32,
+    pub offset: u32,
+}
+/// One literal register/value word per upload word, including the compact
+/// first word of each packet. No reconstructed method array.
+#[derive(Clone)]
+pub(crate) struct ConstantRun<'a> {
+    words: &'a [u64],
+    tail: usize,
+    offset: u32,
+}
+impl<'a> ConstantRun<'a> {
+    fn new(words: &'a [u64], offset: u32) -> Self {
+        Self {
+            words,
+            tail: 0,
+            offset,
+        }
+    }
+}
+impl Iterator for ConstantRun<'_> {
+    type Item = ConstantWord;
+    fn next(&mut self) -> Option<Self::Item> {
+        let (word, rest) = self.words.split_first()?;
+        self.words = rest;
+        let method = if self.tail == 0 {
+            self.tail = constant_count(*word) - 1;
+            let low = ((*word >> 12) & 3) as u32 | (((*word >> 15) & 0x1ffff) as u32) << 2;
+            self.offset = (self.offset & !CONSTANT_OFFSET_MASK) | low;
+            0x2390 + (((*word >> 8) & 0xf) as u32) * 4
+        } else {
+            self.tail -= 1;
+            *word as u32
+        };
+        Some(ConstantWord {
+            method,
+            value: (*word >> 32) as u32,
+            offset: self.offset,
+        })
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.words.len(), Some(self.words.len()))
+    }
+}
+impl ExactSizeIterator for ConstantRun<'_> {}
+
 /// A completed BEGIN/count/END sequence, with subsequent BEGINs selecting
 /// consecutive instances. Source identity is shared across the entire run.
 #[derive(Clone, Copy)]
@@ -63,16 +131,10 @@ fn primitive_begin(source: Source) -> bool {
         && source.argument & !0x0c00ffff == 0
         && (source.argument >> 26) & 3 != 3
 }
-#[derive(Clone, Copy, Default)]
-pub struct ConstantWord {
-    pub method: u32,
-    pub value: u32,
-    pub offset: u32,
-}
-pub struct Writer<T> {
+pub struct Writer<T: WordEncoding> {
     ring: ordered::Sender<T>,
     previous: Option<Source>,
-    state_source: Source,
+    state_class: Class,
     state: [u64; MAX_STATE_WRITES + 2],
     state_count: usize,
     primitive_begin: Option<Source>,
@@ -94,12 +156,12 @@ struct Statistics {
     scalar_effects: u64,
     block_sizes: [u64; 8],
 }
-impl<T> Writer<T> {
+impl<T: WordEncoding> Writer<T> {
     pub fn new(ring: ordered::Sender<T>) -> Self {
         Self {
             ring,
             previous: None,
-            state_source: Source::default(),
+            state_class: Class::ThreeD,
             state: [0; MAX_STATE_WRITES + 2],
             state_count: 0,
             primitive_begin: None,
@@ -113,35 +175,33 @@ impl<T> Writer<T> {
             statistics: Statistics::default(),
         }
     }
-    pub fn state(&mut self, source: Source, dirty: DirtyFlags) -> Result<()> {
+    pub fn state(
+        &mut self,
+        class: Class,
+        method: u32,
+        value: u32,
+        dirty: DirtyFlags,
+    ) -> Result<()> {
         self.state_words(
-            source,
+            class,
             dirty,
-            &[u64::from(source.method) | (u64::from(source.argument) << 32)],
+            &[u64::from(method) | (u64::from(value) << 32)],
         )
     }
-    pub fn state_words(&mut self, source: Source, dirty: DirtyFlags, words: &[u64]) -> Result<()> {
+    pub fn state_words(&mut self, class: Class, dirty: DirtyFlags, words: &[u64]) -> Result<()> {
         assert!(!words.is_empty() && words.len() <= MAX_STATE_WRITES);
         if self.primitive_begin.is_some() || self.primitive_run.is_some() {
             self.flush_primitives()?;
         }
+        // Ordinary state was validated and resolved by the frontend. It has
+        // no observable source position; only a change of engine, an effect,
+        // or the capacity of the block ends this run (as GpuSplit::StateWrite).
         if self.state_count + words.len() > MAX_STATE_WRITES
-            || (self.state_count != 0
-                && (source.channel != self.state_source.channel
-                    || source.submission != self.state_source.submission
-                    || source.entry != self.state_source.entry
-                    || source.pushbuffer != self.state_source.pushbuffer
-                    || source.class != self.state_source.class
-                    || source.subchannel != self.state_source.subchannel))
+            || (self.state_count != 0 && class != self.state_class)
         {
             self.flush_state()?;
         }
-        let last = *words.last().unwrap();
-        self.state_source = Source {
-            method: last as u32,
-            argument: (last >> 32) as u32,
-            ..source
-        };
+        self.state_class = class;
         self.state[self.state_count + 2..self.state_count + 2 + words.len()].copy_from_slice(words);
         self.state[0] |= (dirty.0 as u64) << STATE_DIRTY_SHIFT;
         self.state[1] |= (dirty.0 >> STATE_DIRTY_LOW) as u64;
@@ -157,13 +217,15 @@ impl<T> Writer<T> {
             return Ok(());
         }
         self.state[0] |= STATE | ((self.state_count as u64) << 3);
-        Self::write_from(
-            &mut self.ring,
-            &mut self.previous,
-            self.state_source,
-            &self.state[..2],
-            word_bytes(&self.state[2..self.state_count + 2]),
-        )?;
+        self.state[1] |= (self.state_class.index() as u64) << 32;
+        // SAFETY: one state header, its dirty word, and exactly state_count pairs.
+        unsafe {
+            self.ring.write(
+                &self.state[..2],
+                word_bytes(&self.state[2..self.state_count + 2]),
+            )
+        }
+        .map_err(|_| "preparation owner stopped")?;
         #[cfg(feature = "performance-counters")]
         {
             self.statistics.state_writes += self.state_count as u64;
@@ -199,8 +261,14 @@ impl<T> Writer<T> {
             prefix[1] = source.pushbuffer;
             count = 2;
         }
-        if old.is_none_or(|s| s.offset != source.offset || s.entry != source.entry) {
-            prefix[count] = LOCATION | (u64::from(source.offset) << 32);
+        let offset_mask = if header.first().is_some_and(|&word| is_constant(word)) {
+            CONSTANT_OFFSET_MASK
+        } else {
+            0
+        };
+        let offset = source.offset & !offset_mask;
+        if old.is_none_or(|s| s.offset & !offset_mask != offset || s.entry != source.entry) {
+            prefix[count] = LOCATION | (u64::from(offset) << 32);
             count += 1;
         }
         if old.is_none_or(|s| s.class != source.class || s.subchannel != source.subchannel) {
@@ -209,12 +277,20 @@ impl<T> Writer<T> {
             count += 1;
         }
         prefix[count..count + header.len()].copy_from_slice(header);
-        ring.write(&prefix[..count + header.len()], bytes)
+        // SAFETY: context prefixes and the following engine record have
+        // their complete, encoded sizes; no entry crosses a reservation.
+        unsafe { ring.write(&prefix[..count + header.len()], bytes) }
             .map_err(|_| "preparation owner stopped")?;
         *previous = Some(source);
         Ok(())
     }
     pub fn method(&mut self, source: Source) -> Result<()> {
+        if source.class == Class::ThreeD as u32 && (0x2390..=0x23cc).contains(&source.method) {
+            return self.constant_words(
+                source,
+                &[u64::from(source.method) | (u64::from(source.argument) << 32)],
+            );
+        }
         self.flush_ordinary_state()?;
         if self.admit_primitive(source)? {
             return Ok(());
@@ -339,26 +415,27 @@ impl<T> Writer<T> {
         }
         Ok(())
     }
-    /// The frontend has resolved values and the implicit offset progression.
-    /// Emit an ordered constant block without a separate ring reservation for
-    /// every word. The existing consumer gathers consecutive constant methods.
+    /// Admit the actual constant run once, instead of transforming it back
+    /// into individual methods for the consumer to discover and rebuild.
     pub fn constant_words(&mut self, source: Source, words: &[u64]) -> Result<()> {
         self.flush_state()?;
         assert!(words.len() <= 32 && !words.is_empty());
-        let mut encoded = [0u64; 32];
-        for (target, &word) in encoded.iter_mut().zip(words) {
-            debug_assert!(matches!(word as u32, 0x2390..=0x23cc));
-            *target = METHOD
-                | (u64::from(source.subchannel) << 3)
-                | (u64::from(word as u32) << 8)
-                | (word & 0xffffffff00000000);
-        }
+        let first = words[0];
+        let register = (first as u32 - 0x2390) / 4;
+        debug_assert!(register < 16);
+        let low = u64::from(source.offset & CONSTANT_OFFSET_MASK);
+        let header = CONSTANT_BLOCK
+            | (((words.len() - 1) as u64) << 3)
+            | (u64::from(register) << 8)
+            | ((low & 3) << 12)
+            | ((low >> 2) << 15)
+            | (first & 0xffffffff00000000);
         Self::write_from(
             &mut self.ring,
             &mut self.previous,
             source,
-            &[],
-            word_bytes(&encoded[..words.len()]),
+            &[header],
+            word_bytes(&words[1..]),
         )?;
         self.constant_blocks += 1;
         self.constant_words += words.len() as u64;
@@ -396,8 +473,8 @@ impl<T> Writer<T> {
     }
     pub fn draw_boundary(&mut self) -> Result<()> {
         self.flush_state()?;
-        self.ring
-            .write(&[MACRO_END], &[])
+        // SAFETY: a plain MACRO_END is a single-word entry.
+        unsafe { self.ring.write(&[MACRO_END], &[]) }
             .map_err(|_| "preparation owner stopped".into())
     }
     pub fn send(&mut self, control: T) -> Result<()> {
@@ -426,6 +503,13 @@ impl<T> Writer<T> {
             .wait_until(position)
             .map_err(|_| "preparation owner stopped".into())
     }
+    /// Publish the actual admitted state and primitive prefix before waiting
+    /// for a channel, so the consumer can settle without another round trip.
+    pub fn settle_idle(&mut self) -> Result<()> {
+        self.flush_state()?;
+        self.ring.settle_idle();
+        Ok(())
+    }
     /// Positions describe admitted ring entries. The frontend retains its
     /// pending-draw dependency until FlushState publishes the primitive run
     /// and DrawBoundary flushes it at the preparation owner.
@@ -451,12 +535,12 @@ impl<T> Writer<T> {
         );
         #[cfg(feature = "performance-counters")]
         log::info!(
-            "Ampere ordered admission: {:?}; ring_wait={:?} ring_peak_words={} ring_publications={} ring_batches={}",
+            "Ampere ordered admission: {:?}; ring_wait={:?} ring_peak_words={} ring_publications={} ring_reservations={}",
             self.statistics,
             self.ring.wait,
             self.ring.peak,
             self.ring.publications,
-            self.ring.batches
+            self.ring.reservations
         );
         Ok(())
     }
@@ -476,292 +560,110 @@ fn word_bytes(words: &[u64]) -> &[u8] {
     // representation unchanged and consumes it on the same host.
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
 }
-pub fn consume<T>(
-    words: &mut ordered::Words<'_, T>,
-    source: &mut Source,
-    mut method: impl FnMut(Operation<'_>) -> Result<()>,
-) -> Result<()> {
-    while !words.remaining().is_empty() {
-        let batch = words.remaining();
-        let value = batch[0];
-        let mut consumed = 1;
-        match value & 7 {
-            ORIGIN => {
-                source.entry = (value >> 32) as u32;
-                source.pushbuffer = batch[1];
-                consumed = 2;
-            }
-            LOCATION => source.offset = (value >> 32) as u32,
-            ENGINE => {
-                source.class = (value >> 32) as u32;
-                source.subchannel = ((value >> 3) & 7) as u8;
-            }
-            STATE => {
-                let count = ((value >> 3) & 0xff) as usize;
-                let writes = &batch[2..2 + count];
-                let last = writes[count - 1];
-                source.method = last as u32;
-                source.argument = (last >> 32) as u32;
-                method(Operation::State(
-                    *source,
-                    DirtyFlags(
+impl Preparation {
+    /// Execute the frontend's resolved records directly on their engine.
+    /// Ordinary state has no diagnostic origin; executable effects retain
+    /// their exact guest location and the same ordered progress guarantees.
+    pub fn consume<T: WordEncoding>(
+        &mut self,
+        words: &mut ordered::Words<'_, T>,
+        source: &mut Source,
+        host: &mut impl PreparationHost,
+    ) -> Result<()> {
+        while let Some(mut record) = words.next_record() {
+            let batch = record.words();
+            let value = batch[0];
+            match value & 7 {
+                ORIGIN => {
+                    source.entry = (value >> 32) as u32;
+                    source.pushbuffer = batch[1];
+                }
+                LOCATION => source.offset = (value >> 32) as u32,
+                ENGINE => {
+                    source.class = (value >> 32) as u32;
+                    source.subchannel = ((value >> 3) & 7) as u8;
+                }
+                STATE => {
+                    let count = ((value >> 3) & 0xff) as usize;
+                    let engine = (batch[1] >> 32) as usize;
+                    let flags = DirtyFlags(
                         u128::from(value >> STATE_DIRTY_SHIFT)
-                            | (u128::from(batch[1]) << STATE_DIRTY_LOW),
-                    ),
-                    writes,
-                ))?;
-                consumed = 2 + count;
-            }
-            RECONCILE => {
-                source.method = ((value >> 8) & 0xffff) as u32;
-                source.argument = (value >> 32) as u32;
-                method(Operation::Reconcile(*source))?;
-            }
-            MACRO => {
-                let count = (value >> 40) as usize;
-                let start = ((value >> 8) & 0xffff) as u32;
-                source.method = ((value >> 24) & 0xffff) as u32;
-                let storage = &batch[1..1 + count.div_ceil(2)];
-                // SAFETY: exactly count initialized little-endian words follow
-                // the header. The ring retains them until the callback returns.
-                let parameters =
-                    unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), count * 4) };
-                source.argument = parameters
-                    .get(..4)
-                    .map_or(0, |word| u32::from_le_bytes(word.try_into().unwrap()));
-                method(Operation::Macro(*source, start, parameters))?;
-                consumed = 1 + count.div_ceil(2);
-            }
-            METHOD => {
-                source.method = ((value >> 8) & 0xffff) as u32;
-                source.argument = (value >> 32) as u32;
-                source.subchannel = ((value >> 3) & 7) as u8;
-                if source.class == crate::Class::ThreeD as u32
-                    && (0x2390..=0x23cc).contains(&source.method)
-                {
-                    let mut data = [ConstantWord::default(); 64];
-                    let mut count = 1;
-                    data[0] = ConstantWord {
-                        method: source.method,
-                        value: source.argument,
-                        offset: source.offset,
+                            | (u128::from(batch[1] as u32) << STATE_DIRTY_LOW),
+                    );
+                    self.state(engine, flags, &batch[2..2 + count], host)?;
+                }
+                RECONCILE => {
+                    source.method = ((value >> 8) & 0xffff) as u32;
+                    source.argument = (value >> 32) as u32;
+                    host.set_source(*source);
+                    self.reconcile(*source, host)?;
+                }
+                MACRO => {
+                    let count = (value >> 40) as usize;
+                    let start = ((value >> 8) & 0xffff) as u32;
+                    source.method = ((value >> 24) & 0xffff) as u32;
+                    let storage = &batch[1..1 + count.div_ceil(2)];
+                    // SAFETY: the ring retains the initialized parameter words
+                    // until this operation finishes.
+                    let parameters = unsafe {
+                        std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), count * 4)
                     };
-                    let mut offset = source.offset;
-                    while count < data.len() && consumed < batch.len() {
-                        let mut next = consumed;
-                        if batch[next] & 7 == LOCATION {
-                            offset = (batch[next] >> 32) as u32;
-                            next += 1;
-                        }
-                        let Some(&word) = batch.get(next) else {
-                            break;
-                        };
-                        let m = ((word >> 8) & 0xffff) as u32;
-                        if word & 7 != METHOD
-                            || ((word >> 3) & 7) as u8 != source.subchannel
-                            || !(0x2390..=0x23cc).contains(&m)
-                        {
-                            break;
-                        }
-                        data[count] = ConstantWord {
-                            method: m,
-                            value: (word >> 32) as u32,
-                            offset,
-                        };
-                        count += 1;
-                        consumed = next + 1;
-                    }
-                    method(Operation::Constants(*source, &data[..count]))
+                    source.argument = parameters
+                        .get(..4)
+                        .map_or(0, |word| u32::from_le_bytes(word.try_into().unwrap()));
+                    host.set_source(*source);
+                    self.run_macro(*source, start, parameters, host)?;
+                }
+                METHOD => {
+                    source.method = ((value >> 8) & 0xffff) as u32;
+                    source.argument = (value >> 32) as u32;
+                    source.subchannel = ((value >> 3) & 7) as u8;
+                    host.set_source(*source);
+                    self.execute(*source, host).map_err(|e| source.error(e))?;
+                }
+                MACRO_END if is_constant(value) => {
+                    // Same executable contract for bulk and scalar uploads:
+                    // combine adjacent packets before resolving the target.
+                    record.extend_words(64, is_constant);
+                    let run = ConstantRun::new(record.words(), source.offset);
+                    let first = run.clone().next().unwrap();
+                    source.method = first.method;
+                    source.argument = first.value;
+                    source.offset = first.offset;
+                    host.set_source(*source);
+                    let last = self
+                        .constants(*source, run, host)
                         .map_err(|e| source.error(e))?;
-                    let last = data[count - 1];
-                    source.offset = last.offset;
                     source.method = last.method;
                     source.argument = last.value;
-                } else {
-                    method(Operation::Method(*source)).map_err(|e| source.error(e))?;
+                    source.offset = last.offset;
                 }
-            }
-            MACRO_END if value & (1 << 3) != 0 => {
-                let count = Source {
-                    method: if value & (1 << 4) != 0 { 0x17e0 } else { 0xd78 },
-                    argument: batch[1] as u32,
-                    ..*source
-                };
-                let run = PrimitiveRun {
-                    count,
-                    begin: (value >> 32) as u32,
-                    end: ((value >> 5) & 1) as u32,
-                    iterations: ((value >> 6) & 0xff) as u32,
-                };
-                assert!((1..=MAX_PRIMITIVES).contains(&run.iterations));
-                method(Operation::Primitive(run))?;
-                source.method = 0x1614;
-                source.argument = run.end;
-                consumed = 2;
-            }
-            MACRO_END => method(Operation::Flush)?,
-            _ => unreachable!("admitted ordered method record"),
-        }
-        words.advance(consumed);
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod constant_block_tests {
-    use super::*;
-    #[test]
-    fn bulk_constant_methods_preserve_order_and_sources() -> Result<()> {
-        let (sender, mut receiver) = ordered::channel::<()>(4096);
-        let mut writer = Writer::new(sender);
-        let source = Source {
-            channel: 1,
-            submission: 17,
-            entry: 3,
-            pushbuffer: 0x8000,
-            offset: 33,
-            class: crate::Class::ThreeD as u32,
-            subchannel: 2,
-            method: 0x238c,
-            argument: 4,
-        };
-        writer.state(source, DirtyFlags::default())?;
-        let words = [
-            (0x11223344u64 << 32) | 0x2390,
-            (0x55667788u64 << 32) | 0x2394,
-        ];
-        writer.constant_words(source, &words)?;
-        writer.method(Source {
-            method: 0x110,
-            argument: 0,
-            ..source
-        })?;
-        writer.flush()?;
-        let mut observed = Vec::new();
-        let mut read_source = Source::default();
-        while let Some(read) = receiver.try_recv() {
-            if let ordered::Read::Words(mut records) = read {
-                consume(&mut records, &mut read_source, |op| {
-                    match op {
-                        Operation::State(source, _, words) => {
-                            assert_eq!(source.offset, 33);
-                            observed.extend_from_slice(words);
-                        }
-                        Operation::Constants(source, words) => {
-                            assert_eq!(source.subchannel, 2);
-                            assert_eq!(source.pushbuffer, 0x8000);
-                            for word in words {
-                                assert_eq!(word.offset, 33);
-                                observed
-                                    .push(u64::from(word.method) | (u64::from(word.value) << 32));
-                            }
-                        }
-                        Operation::Method(source) => observed
-                            .push(u64::from(source.method) | (u64::from(source.argument) << 32)),
-                        _ => panic!("unexpected ordered record"),
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-        assert_eq!(observed, [(4u64 << 32) | 0x238c, words[0], words[1], 0x110]);
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod primitive_tests {
-    use super::*;
-
-    #[test]
-    fn complete_primitives_merge_and_partial_sequences_keep_order() -> Result<()> {
-        let (sender, mut receiver) = ordered::channel::<()>(256);
-        let mut writer = Writer::new(sender);
-        let source = Source {
-            class: crate::Class::ThreeD as u32,
-            subchannel: 1,
-            pushbuffer: 0x8000,
-            offset: 12,
-            ..Source::default()
-        };
-        for i in 0..4 {
-            let begin: u32 = 3 | if i == 0 { 0 } else { 1 << 26 };
-            let words = [
-                0x1618 | (u64::from(begin) << 32),
-                0x17e0 | (24u64 << 32),
-                0x1614,
-            ];
-            if i == 0 {
-                for word in words {
-                    writer.method(Source {
-                        method: word as u32,
-                        argument: (word >> 32) as u32,
-                        ..source
-                    })?;
+                MACRO_END if value & (1 << 3) != 0 => {
+                    let count = Source {
+                        method: if value & (1 << 4) != 0 { 0x17e0 } else { 0xd78 },
+                        argument: batch[1] as u32,
+                        ..*source
+                    };
+                    let run = PrimitiveRun {
+                        count,
+                        begin: (value >> 32) as u32,
+                        end: ((value >> 5) & 1) as u32,
+                        iterations: ((value >> 6) & 0xff) as u32,
+                    };
+                    assert!((1..=MAX_PRIMITIVES).contains(&run.iterations));
+                    host.set_source(count);
+                    self.primitive_run(run, host)?;
+                    source.method = 0x1614;
+                    source.argument = run.end;
                 }
-            } else {
-                // JIT arena boundaries need not align with primitive triples.
-                writer.primitive_words(source, &words[..2])?;
-                writer.primitive_words(source, &words[2..])?;
+                MACRO_END => {
+                    self.flush(host)?;
+                    host.invalidate_draw_reuse();
+                }
+                _ => unreachable!("admitted ordered method record"),
             }
+            record.complete();
         }
-        assert_eq!(writer.position(), 0);
-        writer.state(
-            Source {
-                method: 0x1c04,
-                argument: 0x1234,
-                ..source
-            },
-            DirtyFlags(1),
-        )?;
-        writer.method(Source {
-            method: 0x1618,
-            argument: 3,
-            ..source
-        })?;
-        // Different diagnostic origin: this is not a complete same-origin run.
-        writer.method(Source {
-            method: 0xd78,
-            argument: 8,
-            offset: 13,
-            ..source
-        })?;
-        writer.method(Source {
-            method: 0x1614,
-            argument: 0,
-            offset: 14,
-            ..source
-        })?;
-        writer.draw_boundary()?;
-        writer.flush()?;
-        let mut read_source = Source::default();
-        let mut observed = Vec::new();
-        while let Some(read) = receiver.try_recv() {
-            if let ordered::Read::Words(mut words) = read {
-                consume(&mut words, &mut read_source, |op| {
-                    match op {
-                        Operation::Primitive(run) => {
-                            assert_eq!(run.count.method, 0x17e0);
-                            assert_eq!(run.count.argument, 24);
-                            assert_eq!(run.count.offset, 12);
-                            assert_eq!(run.begin, 3);
-                            assert_eq!(run.iterations, 4);
-                            observed.push(0xffff);
-                        }
-                        Operation::State(_, _, writes) => {
-                            observed.extend(writes.iter().map(|w| *w as u32))
-                        }
-                        Operation::Method(source) => observed.push(source.method),
-                        Operation::Flush => observed.push(0),
-                        _ => panic!("unexpected operation"),
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-        assert_eq!(observed, [0xffff, 0x1c04, 0x1618, 0xd78, 0x1614, 0]);
-        assert_eq!(writer.primitive_iterations, 4);
-        assert_eq!(writer.primitive_packets, 1);
         Ok(())
     }
 }

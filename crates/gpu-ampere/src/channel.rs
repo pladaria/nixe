@@ -18,13 +18,14 @@ pub trait FrontendHost {
     ) -> Result<u64>;
     fn wait_until(&mut self, position: u64) -> Result<()>;
     fn reconcile(&mut self, source: Source) -> Result<()>;
-    fn state(&mut self, source: Source, dirty: crate::DirtyFlags) -> Result<()>;
-    fn state_words(
+    fn state(
         &mut self,
-        source: Source,
+        class: Class,
+        method: u32,
+        value: u32,
         dirty: crate::DirtyFlags,
-        words: &[u64],
     ) -> Result<()>;
+    fn state_words(&mut self, class: Class, dirty: crate::DirtyFlags, words: &[u64]) -> Result<()>;
     fn constant_words(&mut self, source: Source, words: &[u64], address: u64) -> Result<()>;
     fn primitive_words(&mut self, source: Source, words: &[u64]) -> Result<()>;
     fn transfer(&mut self, source: Source, transfer: crate::Transfer) -> Result<()>;
@@ -381,7 +382,7 @@ impl Channel {
             return if m == 0x120 {
                 host.method(source, crate::MemoryWrites::None)
             } else {
-                host.state(source, crate::DirtyFlags::default())
+                host.state(class, m, value, crate::DirtyFlags::default())
             };
         }
         let mut callback = MacroHost {
@@ -512,7 +513,8 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
             let value = (word >> 32) as u32;
             if word & 0x8000 != 0 {
                 if count != 0 {
-                    self.host.state_words(self.source, dirty, &state[..count])?;
+                    self.host
+                        .state_words(self.regs.class, dirty, &state[..count])?;
                     count = 0;
                     dirty = Default::default();
                 }
@@ -533,7 +535,8 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
             }
         }
         if count != 0 {
-            self.host.state_words(self.source, dirty, &state[..count])?;
+            self.host
+                .state_words(self.regs.class, dirty, &state[..count])?;
         }
         Ok(())
     }
@@ -555,6 +558,7 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
         let mut count = 0;
         let mut dirty = crate::DirtyFlags::default();
         let source = self.source;
+        let class = self.regs.class;
         let mode = self.regs.get(0x124);
         let fast = self.regs.class == Class::ThreeD && mode <= 2 && self.indirect.is_none();
         // A shadow ownership read may wait for a preceding backend macro.
@@ -565,7 +569,7 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
                      dirty: &mut crate::DirtyFlags|
          -> Result<()> {
             if *count != 0 {
-                host.state_words(source, *dirty, &state[..*count])?;
+                host.state_words(class, *dirty, &state[..*count])?;
                 *count = 0;
                 *dirty = crate::DirtyFlags::default();
             }
@@ -738,14 +742,7 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
                     ..self.source
                 })
             } else if changed {
-                self.host.state(
-                    Source {
-                        method: m,
-                        argument: value,
-                        ..self.source
-                    },
-                    info.dirty(),
-                )
+                self.host.state(class, m, value, info.dirty())
             } else {
                 Ok(())
             }
@@ -874,14 +871,8 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
         }
         // The DMA already ran here. Publish only its resulting register
         // and shadow value for later backend STATE/replay, not another DMA.
-        self.host.state(
-            Source {
-                method: m,
-                argument: value,
-                ..self.source
-            },
-            crate::DirtyFlags::default(),
-        )
+        self.host
+            .state(self.regs.class, m, value, crate::DirtyFlags::default())
     }
 }
 use mme::Host as _;

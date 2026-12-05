@@ -134,7 +134,9 @@ impl Fetch {
                     if done {
                         Readiness::Ready
                     } else {
-                        Readiness::Notified
+                        // Other timeline observers still notify us; a bounded
+                        // poll also covers a copy followed by no more work.
+                        Readiness::Poll
                     }
                 })
                 .map_err(|e| e.to_string().into());

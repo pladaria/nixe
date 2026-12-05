@@ -217,6 +217,12 @@ enum GpuMessage {
         bytes: u64,
     },
 }
+// SAFETY: the only engine-word producer is Maxwell's ordered Writer.
+unsafe impl nixe_gpu::ordered::WordEncoding for GpuMessage {
+    fn record_words(header: u64) -> usize {
+        nixe_gpu_maxwell::record_words(header)
+    }
+}
 
 /// Ingress and coherent replies share the command thread's wake token. Messages
 /// remain owned by the inbox; the token only prevents sleeping past new work.

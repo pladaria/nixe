@@ -37,8 +37,9 @@ pub struct NativeExecutionStatistics {
     pub ampere_direct_constant_writes: u64,
     pub ampere_raster_preparations: u64,
     pub ampere_shader_only_refreshes: u64,
-    pub ampere_recent_program_lookups: u64,
-    pub ampere_recent_program_hits: u64,
+    pub ampere_selection_lookups: u64,
+    pub ampere_selection_hits: u64,
+    pub ampere_transition_hits: u64,
     #[cfg(feature = "performance-counters")]
     pub ampere_delta_draws: u64,
     #[cfg(feature = "performance-counters")]
@@ -463,9 +464,7 @@ impl NativeGpuExecution {
         residency.commit_buffer_downloads()?;
         let flushes = FenceFlushes::All;
         let work = residency.visibility_work();
-        if work.is_some_and(|work| work.tick() > residency.device().scheduled_tick())
-            && !residency.device_mut().submission.defer_flush()
-        {
+        if work.is_some_and(|work| work.tick() > residency.device().scheduled_tick()) {
             residency.flush()?;
         }
         residency.runtime.fences.queue(work, flushes, action)?;

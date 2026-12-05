@@ -30,6 +30,10 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
     ) -> Result<(Self, Ready)> {
         let mut gpu = initialize().map_err(|e| e.to_string().into_boxed_str())?;
         endpoint.bind(&mut gpu, thread::current())?;
+        let report_waiters = waiters.clone();
+        gpu.bind_report_publication(Arc::new(move |target, bytes| {
+            report_waiters.published_report(target, bytes)
+        }));
         let ready = Ready {
             commands: gpu.command_memory(),
             indirect_grid: gpu.supports_indirect_grid(),

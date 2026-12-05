@@ -717,7 +717,7 @@ where
             nixe_memory::trace::event("split_back_idle", sequence, self.back_idle_ns, 0);
             nixe_memory::trace::event("split_queue", sequence, s.occupancy, s.entries);
             nixe_memory::trace::event("split_queue_peak", sequence, s.peak, s.words);
-            nixe_memory::trace::event("split_requests", sequence, s.read_count, s.batches);
+            nixe_memory::trace::event("split_requests", sequence, s.read_count, s.reservations);
         }
         let Composite {
             request,

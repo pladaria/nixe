@@ -13,11 +13,26 @@ use std::time::Duration;
 #[cfg(feature = "performance-counters")]
 use std::time::Instant;
 
-const WRAP: u64 = 0;
-const WORDS: u64 = 1;
-const CONTROL: u64 = 2;
+// Native engine headers never use these two full-word values. Controls are
+// moved in place; the rest of the ring is the ISA's flat effect stream.
+const WRAP: u64 = u64::MAX;
+const CONTROL: u64 = u64::MAX - 1;
+
+/// Record length for a particular engine's native ordered stream.
+///
+/// # Safety
+/// For every header admitted by a matching producer, this must return the
+/// exact number of initialized u64 words (including the header). Neither
+/// reserved transport sentinel may be emitted as an engine header.
+pub unsafe trait WordEncoding {
+    fn record_words(header: u64) -> usize;
+}
 const PUBLISH_WORDS: u64 = 256;
 const EARLY_PUBLISH_WORDS: u64 = 8;
+// The producer may settle an idle consumer explicitly when it has no
+// runnable channel. Otherwise allow brief gaps to close without parking.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/gpu_split.cpp#L1689-L1755
+const CONSUMER_SPINS: u32 = 8192;
 /// Learn short queue gaps without reading a clock on the command path. Long
 /// dependencies reduce the active wait; successful spins estimate the next gap.
 /// The sleep handshake remains independent of this bounded performance policy.
@@ -92,11 +107,14 @@ impl ProducerWake {
         self.sleeping.0.store(false, Ordering::Relaxed);
     }
 }
-struct Shared<T> {
+struct Shared<T: WordEncoding> {
     words: Box<[UnsafeCell<MaybeUninit<u64>>]>,
     written: Cursor,
     read: Cursor,
     idle_at: Cursor,
+    // The producer's last runnable position, independent of the consumer's
+    // empty-queue observation. The owner can settle as soon as it reaches it.
+    producer_idle_at: Cursor,
     wait_target: Cursor,
     producer_alive: AtomicBool,
     consumer_alive: AtomicBool,
@@ -111,8 +129,8 @@ struct Shared<T> {
 }
 // Only one producer writes unpublished words. A consumer lease prevents their
 // reuse until execution returns. Control values move exactly once out of the ring.
-unsafe impl<T: Send> Sync for Shared<T> {}
-impl<T> Shared<T> {
+unsafe impl<T: WordEncoding + Send> Sync for Shared<T> {}
+impl<T: WordEncoding> Shared<T> {
     fn pointer(&self, position: u64) -> *mut u64 {
         self.words[position as usize & (self.words.len() - 1)]
             .get()
@@ -136,27 +154,35 @@ impl<T> Shared<T> {
         self.producer.notify();
     }
 }
-impl<T> Drop for Shared<T> {
+impl<T: WordEncoding> Shared<T> {
+    fn entry_words(&self, position: u64, header: u64) -> u64 {
+        match header {
+            WRAP => (self.words.len() - (position as usize & (self.words.len() - 1))) as u64,
+            CONTROL => 1 + size_of::<T>().div_ceil(8) as u64,
+            _ => T::record_words(header) as u64,
+        }
+    }
+}
+impl<T: WordEncoding> Drop for Shared<T> {
     fn drop(&mut self) {
         let mut position = *self.abandoned_at.get_mut();
         let end = *self.written.0.get_mut();
         while position < end {
-            // All headers below written are initialized, including wrap records.
             let header = unsafe { self.pointer(position).read() };
-            if header & 3 == CONTROL {
-                unsafe { self.pointer(position + 1).cast::<T>().read_unaligned() };
+            if header == CONTROL {
+                drop(unsafe { self.pointer(position + 1).cast::<T>().read_unaligned() });
             }
-            position += header >> 2;
+            position += self.entry_words(position, header);
         }
     }
 }
-pub struct Sender<T> {
+pub struct Sender<T: WordEncoding> {
     shared: Arc<Shared<T>>,
     position: u64,
     read: u64,
     published: u64,
     publish_every: u64,
-    batch: Option<u64>,
+    idle: bool,
     spins: SpinLimit,
     #[cfg(feature = "performance-counters")]
     pub wait: Duration,
@@ -167,41 +193,90 @@ pub struct Sender<T> {
     #[cfg(feature = "performance-counters")]
     pub publications: u64,
     #[cfg(feature = "performance-counters")]
-    pub batches: u64,
+    pub reservations: u64,
 }
-pub struct Receiver<T> {
+pub struct Receiver<T: WordEncoding> {
     shared: Arc<Shared<T>>,
     position: u64,
-    record_end: u64,
     published: u64,
     released: u64,
-    spins: SpinLimit,
 }
-pub enum Read<'a, T> {
+pub enum Read<'a, T: WordEncoding> {
     Control(T),
     Words(Words<'a, T>),
 }
-/// A lexical lease prevents nested consumption and reuse of unread words.
-/// Advancing the lease releases only methods whose execution has returned.
-pub struct Words<'a, T> {
+/// A lexical lease over the currently published, physically contiguous
+/// prefix. Like GpuSplit::BackLoop, execute native records directly until a
+/// control or the ring boundary, rather than decoding publication envelopes.
+/// Only the current initialized record (or a run of single-word methods) is
+/// borrowed; releasing it cannot invalidate a live Rust slice.
+pub struct Words<'a, T: WordEncoding> {
     receiver: &'a mut Receiver<T>,
+    end: u64,
 }
-impl<T> Words<'_, T> {
-    pub fn remaining(&self) -> &[u64] {
+impl<T: WordEncoding> Words<'_, T> {
+    pub fn next_record(&mut self) -> Option<Record<'_, T>> {
+        let position = self.receiver.position;
+        if position >= self.end {
+            return None;
+        }
+        let header = unsafe { self.receiver.shared.pointer(position).read() };
+        if matches!(header, WRAP | CONTROL) {
+            return None;
+        }
+        let count = T::record_words(header);
+        assert!(count != 0 && position + count as u64 <= self.end);
+        Some(Record {
+            receiver: self.receiver,
+            end: self.end,
+            count,
+        })
+    }
+}
+/// A finished record is the only way to advance the consumer. Its length is
+/// decoded once from the engine header, not reconstructed by each executor.
+pub struct Record<'a, T: WordEncoding> {
+    receiver: &'a mut Receiver<T>,
+    end: u64,
+    count: usize,
+}
+impl<T: WordEncoding> Record<'_, T> {
+    pub fn words(&self) -> &[u64] {
+        // SAFETY: the admitted native encoding describes initialized words,
+        // and this lease retains storage until complete consumes it.
         unsafe {
             std::slice::from_raw_parts(
                 self.receiver.shared.pointer(self.receiver.position),
-                (self.receiver.record_end - self.receiver.position) as usize,
+                self.count,
             )
         }
     }
-    pub fn advance(&mut self, words: usize) {
-        assert!(words as u64 <= self.receiver.record_end - self.receiver.position);
-        self.receiver.position += words as u64;
+    /// Join consecutive records of one executable kind. The caller chooses
+    /// the semantic run; the encoding still determines each record's length.
+    pub fn extend_words(&mut self, max: usize, accepts: impl Fn(u64) -> bool) {
+        while self.count < max {
+            let at = self.receiver.position + self.count as u64;
+            if at >= self.end {
+                break;
+            }
+            let header = unsafe { self.receiver.shared.pointer(at).read() };
+            if matches!(header, WRAP | CONTROL) || !accepts(header) {
+                break;
+            }
+            let next = T::record_words(header);
+            assert!(next != 0 && at + next as u64 <= self.end);
+            if self.count + next > max {
+                break;
+            }
+            self.count += next;
+        }
+    }
+    pub fn complete(self) {
+        self.receiver.position += self.count as u64;
         self.receiver.release(false);
     }
 }
-pub fn channel<T: Send>(capacity: usize) -> (Sender<T>, Receiver<T>) {
+pub fn channel<T: WordEncoding + Send>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     assert!(capacity.is_power_of_two() && capacity > 1 + size_of::<T>().div_ceil(8));
     let shared = Arc::new(Shared {
         words: (0..capacity)
@@ -210,6 +285,7 @@ pub fn channel<T: Send>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         written: Cursor(AtomicU64::new(0)),
         read: Cursor(AtomicU64::new(0)),
         idle_at: Cursor(AtomicU64::new(u64::MAX)),
+        producer_idle_at: Cursor(AtomicU64::new(u64::MAX)),
         wait_target: Cursor(AtomicU64::new(u64::MAX)),
         producer_alive: AtomicBool::new(true),
         consumer_alive: AtomicBool::new(true),
@@ -227,7 +303,7 @@ pub fn channel<T: Send>(capacity: usize) -> (Sender<T>, Receiver<T>) {
             read: 0,
             published: 0,
             publish_every: PUBLISH_WORDS,
-            batch: None,
+            idle: false,
             spins: SpinLimit::new(),
             #[cfg(feature = "performance-counters")]
             wait: Duration::ZERO,
@@ -238,39 +314,18 @@ pub fn channel<T: Send>(capacity: usize) -> (Sender<T>, Receiver<T>) {
             #[cfg(feature = "performance-counters")]
             publications: 0,
             #[cfg(feature = "performance-counters")]
-            batches: 0,
+            reservations: 0,
         },
         Receiver {
             shared,
             position: 0,
-            record_end: 0,
             published: 0,
             released: 0,
-            spins: SpinLimit::new(),
         },
     )
 }
-impl<T> Sender<T> {
-    fn seal(&mut self) {
-        if let Some(start) = self.batch.take() {
-            debug_assert!(
-                (start as usize & (self.shared.words.len() - 1)) + (self.position - start) as usize
-                    <= self.shared.words.len(),
-                "word batch crosses the physical ring boundary"
-            );
-            #[cfg(feature = "performance-counters")]
-            {
-                self.batches += 1;
-            }
-            unsafe {
-                self.shared
-                    .pointer(start)
-                    .write(((self.position - start) << 2) | WORDS);
-            }
-        }
-    }
+impl<T: WordEncoding> Sender<T> {
     pub fn flush(&mut self) {
-        self.seal();
         if self.position == self.published {
             return;
         }
@@ -313,14 +368,31 @@ impl<T> Sender<T> {
         }
         self.read >= position
     }
-    /// Ask an empty consumer to settle once, without waking it again on each
-    /// poll of a dependency. Explicit progress requests remain independent.
-    pub fn needs_idle_hook(&mut self) -> bool {
-        !self.shared.consumer_quiet.0.load(Ordering::Acquire) && self.consumed(self.position)
+    /// Publish the exact runnable prefix before parking or polling a guest
+    /// dependency. The consumer need not wait for a second host request
+    /// after it reaches that position. Repeated polls publish nothing.
+    pub fn settle_idle(&mut self) {
+        self.flush();
+        if !self.idle {
+            self.idle = true;
+            self.shared
+                .producer_idle_at
+                .0
+                .store(self.position, Ordering::Release);
+        }
+    }
+    fn resume(&mut self) {
+        if self.idle {
+            self.idle = false;
+            self.shared
+                .producer_idle_at
+                .0
+                .store(u64::MAX, Ordering::Release);
+        }
     }
     /// Register the earliest outstanding admission target, for both suspended
     /// channels and synchronous producer waits. The consumer publishes the
-    /// actual executed prefix at that target or at its next batch boundary.
+    /// actual executed prefix at that target or at its published boundary.
     /// Recheck after arming to close the publication/park race.
     pub fn ready_or_notify(&mut self, position: u64) -> Result<bool, Disconnected> {
         if self.consumed(position) {
@@ -378,10 +450,9 @@ impl<T> Sender<T> {
         let index = self.position as usize & (self.shared.words.len() - 1);
         let rest = (self.shared.words.len() - index) as u64;
         if rest < words {
-            self.seal();
             self.space(rest)?;
             unsafe {
-                self.shared.pointer(self.position).write((rest << 2) | WRAP);
+                self.shared.pointer(self.position).write(WRAP);
             }
             self.position += rest;
             self.flush();
@@ -399,15 +470,13 @@ impl<T> Sender<T> {
         if !self.shared.consumer_alive.load(Ordering::Acquire) {
             return Err(value);
         }
-        self.seal();
+        self.resume();
         let words = 1 + size_of::<T>().div_ceil(8) as u64;
         if self.reserve(words).is_err() {
             return Err(value);
         }
         unsafe {
-            self.shared
-                .pointer(self.position)
-                .write((words << 2) | CONTROL);
+            self.shared.pointer(self.position).write(CONTROL);
             self.shared
                 .pointer(self.position + 1)
                 .cast::<T>()
@@ -416,9 +485,13 @@ impl<T> Sender<T> {
         self.position += words;
         Ok(())
     }
-    /// Append a word header and an optional literal byte block directly into
-    /// the ring. Only the final partial word needs padding.
-    pub fn write(&mut self, prefix: &[u64], bytes: &[u8]) -> Result<(), Disconnected> {
+    /// Append a native record or consecutive native records directly.
+    ///
+    /// # Safety
+    /// Prefix and literal bytes must form complete records described by T's
+    /// WordEncoding, with no transport sentinel in a header. A final partial
+    /// literal word is padded here.
+    pub unsafe fn write(&mut self, prefix: &[u64], bytes: &[u8]) -> Result<(), Disconnected> {
         let count = prefix.len() as u64 + bytes.len().div_ceil(8) as u64;
         if count == 0 {
             return Ok(());
@@ -426,26 +499,8 @@ impl<T> Sender<T> {
         if !self.shared.consumer_alive.load(Ordering::Acquire) {
             return Err(Disconnected);
         }
-        let index = self.position as usize & (self.shared.words.len() - 1);
-        let rest = self.shared.words.len() - index;
-        // A preceding append can fill the ring exactly without publishing.
-        // Its batch must end there even though this append fits at index zero.
-        if self.batch.is_some() && (index == 0 || rest < count as usize) {
-            self.seal();
-        }
-        if self.batch.is_none() {
-            self.reserve(count + 1)?;
-            self.batch = Some(self.position);
-            self.position += 1;
-        } else {
-            // Reserving space may publish the open batch before waiting.
-            self.space(count + 1)?;
-            if self.batch.is_none() {
-                self.reserve(count + 1)?;
-                self.batch = Some(self.position);
-                self.position += 1;
-            }
-        }
+        self.resume();
+        self.reserve(count)?;
         unsafe {
             let destination = self.shared.pointer(self.position);
             std::ptr::copy_nonoverlapping(prefix.as_ptr(), destination, prefix.len());
@@ -461,6 +516,10 @@ impl<T> Sender<T> {
             }
         }
         self.position += count;
+        #[cfg(feature = "performance-counters")]
+        {
+            self.reservations += 1;
+        }
         let unpublished = self.position - self.published;
         if unpublished >= self.publish_every
             || (unpublished >= EARLY_PUBLISH_WORDS
@@ -476,7 +535,7 @@ impl<T> Sender<T> {
 }
 #[derive(Debug)]
 pub struct Disconnected;
-impl<T> Receiver<T> {
+impl<T: WordEncoding> Receiver<T> {
     fn release(&mut self, force: bool) {
         if self.position != self.released
             && (force
@@ -489,7 +548,6 @@ impl<T> Receiver<T> {
         }
     }
     pub fn ready(&mut self) -> bool {
-        assert_eq!(self.position, self.record_end, "unfinished word record");
         loop {
             if self.position == self.published {
                 self.published = self.shared.written.0.load(Ordering::Acquire);
@@ -498,35 +556,28 @@ impl<T> Receiver<T> {
                 }
             }
             let header = unsafe { self.shared.pointer(self.position).read() };
-            if header & 3 != WRAP {
+            if header != WRAP {
                 return true;
             }
-            // Padding may be published before the following record. Consuming
-            // it must not report an available message and then return None.
-            self.position += header >> 2;
-            self.record_end = self.position;
+            self.position += self.shared.entry_words(self.position, header);
             self.release(false);
         }
     }
-    /// Finish an executed control record. Word leases publish only after a
-    /// successful method, through advance; this also finalizes their boundary.
-    /// No failed or discarded record can satisfy a producer dependency.
+    /// Publish completion only after an executed entry.
     pub fn complete(&mut self) {
-        assert_eq!(self.position, self.record_end, "unfinished word record");
         self.release(false);
     }
-    /// Cancel pending controls without publishing admission of discarded words.
-    /// The producer is disconnected before draining the retained requests.
+
+    /// Cancel retained controls and discard their preceding engine records.
+    /// No discarded position is published as executed.
     pub fn cancel(&mut self, mut cancel: impl FnMut(T)) {
         self.shared.disconnect_consumer();
-        self.position = self.record_end;
         let end = self.shared.written.0.load(Ordering::Acquire);
         while self.position < end {
             let start = self.position;
             let header = unsafe { self.shared.pointer(start).read() };
-            self.position += header >> 2;
-            self.record_end = self.position;
-            if header & 3 == CONTROL {
+            self.position += self.shared.entry_words(start, header);
+            if header == CONTROL {
                 cancel(unsafe { self.shared.pointer(start + 1).cast::<T>().read_unaligned() });
             }
         }
@@ -535,27 +586,26 @@ impl<T> Receiver<T> {
         if !self.ready() {
             return None;
         }
-        // The consumer alone changes quiet state. Publish the transition before
-        // its first record; subsequent records need no shared atomic write.
         if self.shared.consumer_quiet.0.load(Ordering::Relaxed) {
             self.shared.consumer_quiet.0.store(false, Ordering::SeqCst);
         }
         let start = self.position;
         let header = unsafe { self.shared.pointer(start).read() };
-        let end = start + (header >> 2);
-        self.record_end = end;
-        match header & 3 {
-            CONTROL => {
-                self.position = end;
-                Some(Read::Control(unsafe {
-                    self.shared.pointer(start + 1).cast::<T>().read_unaligned()
-                }))
-            }
-            WORDS => {
-                self.position = start + 1;
-                Some(Read::Words(Words { receiver: self }))
-            }
-            _ => unreachable!("ready skips ring padding"),
+        if header == CONTROL {
+            self.position += self.shared.entry_words(start, header);
+            Some(Read::Control(unsafe {
+                self.shared.pointer(start + 1).cast::<T>().read_unaligned()
+            }))
+        } else {
+            let end = self.published.min(
+                start
+                    + (self.shared.words.len() - (start as usize & (self.shared.words.len() - 1)))
+                        as u64,
+            );
+            Some(Read::Words(Words {
+                receiver: self,
+                end,
+            }))
         }
     }
     /// Announce an empty queue before spinning so the producer publishes early.
@@ -572,23 +622,22 @@ impl<T> Receiver<T> {
             .idle_at
             .0
             .store(self.position, Ordering::Relaxed);
-        let mut explicit_request = false;
-        for spins in 0..self.spins.0 {
-            if self.ready() {
-                self.spins.completed(spins);
+        // Poll the producer cursor, not the parser, and stop immediately
+        // when the frontend says its runnable prefix is exhausted.
+        for _ in 0..CONSUMER_SPINS {
+            self.published = self.shared.written.0.load(Ordering::Acquire);
+            if self.position != self.published && self.ready() {
                 return Ok(true);
             }
-            if stopped() {
-                return Ok(false);
-            }
-            if requested() {
-                explicit_request = true;
+            if requested()
+                || self.shared.producer_idle_at.0.load(Ordering::Acquire) == self.position
+            {
                 break;
             }
             std::hint::spin_loop();
         }
-        if !explicit_request {
-            self.spins.expired();
+        if stopped() {
+            return Ok(false);
         }
         let mut timeout = None;
         loop {
@@ -639,7 +688,7 @@ impl<T> Receiver<T> {
         }
     }
 }
-impl<T> Drop for Sender<T> {
+impl<T: WordEncoding> Drop for Sender<T> {
     fn drop(&mut self) {
         self.flush();
         self.shared.producer_alive.store(false, Ordering::SeqCst);
@@ -648,12 +697,12 @@ impl<T> Drop for Sender<T> {
         }
     }
 }
-impl<T> Drop for Receiver<T> {
+impl<T: WordEncoding> Drop for Receiver<T> {
     fn drop(&mut self) {
         self.shared.disconnect_consumer();
         self.shared
             .abandoned_at
-            .store(self.record_end, Ordering::Relaxed);
+            .store(self.position, Ordering::Relaxed);
     }
 }
 pub const METHOD: u64 = 0;
@@ -669,6 +718,17 @@ pub const HOST: u64 = 7;
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    // Test data consists exclusively of individual initialized words.
+    unsafe impl WordEncoding for u32 {
+        fn record_words(_: u64) -> usize {
+            1
+        }
+    }
+    unsafe impl WordEncoding for u64 {
+        fn record_words(_: u64) -> usize {
+            1
+        }
+    }
 
     #[test]
     fn producer_notification_survives_the_transition_to_sleep() {
@@ -698,9 +758,9 @@ mod tests {
         let (mut producer, mut consumer) = channel::<u32>(128);
         producer.send(7).unwrap();
         let control = producer.position();
-        producer.write(&[10, 11], &[]).unwrap();
+        unsafe { producer.write(&[10, 11], &[]) }.unwrap();
         let first = producer.position();
-        producer.write(&[12, 13], &[]).unwrap();
+        unsafe { producer.write(&[12, 13], &[]) }.unwrap();
         let last = producer.position();
         producer.flush();
         assert!(!producer.ready_or_notify(control).unwrap());
@@ -712,12 +772,21 @@ mod tests {
         let Some(Read::Words(mut words)) = consumer.try_recv() else {
             panic!("missing methods");
         };
-        assert_eq!(words.remaining(), &[10, 11, 12, 13]);
-        words.advance(2);
+        let entry = words.next_record().unwrap();
+        assert_eq!(entry.words(), &[10]);
+        entry.complete();
+        let entry = words.next_record().unwrap();
+        assert_eq!(entry.words(), &[11]);
+        entry.complete();
         assert!(producer.consumed(first));
         assert!(!producer.consumed(last));
         assert!(!producer.ready_or_notify(last).unwrap());
-        words.advance(2);
+        let entry = words.next_record().unwrap();
+        assert_eq!(entry.words(), &[12]);
+        entry.complete();
+        let entry = words.next_record().unwrap();
+        assert_eq!(entry.words(), &[13]);
+        entry.complete();
         consumer.complete();
         assert!(producer.consumed(last));
     }
@@ -744,7 +813,7 @@ mod tests {
     #[test]
     fn stopped_consumer_does_not_publish_its_discarded_tail() {
         let (mut producer, mut consumer) = channel::<u32>(64);
-        producer.write(&[3, 4], &[]).unwrap();
+        unsafe { producer.write(&[3, 4], &[]) }.unwrap();
         let failed = producer.position();
         producer.send(7).unwrap();
         let last = producer.position();
@@ -752,7 +821,9 @@ mod tests {
         let Some(Read::Words(mut words)) = consumer.try_recv() else {
             panic!("missing methods");
         };
-        words.advance(1);
+        let entry = words.next_record().unwrap();
+        assert_eq!(entry.words(), &[3]);
+        entry.complete();
         drop(words);
         let mut cancelled = Vec::new();
         consumer.cancel(|control| cancelled.push(control));
@@ -764,6 +835,11 @@ mod tests {
     #[test]
     fn control_values_are_dropped_once_on_consumer_shutdown() {
         struct Count(Arc<AtomicUsize>);
+        unsafe impl WordEncoding for Count {
+            fn record_words(_: u64) -> usize {
+                1
+            }
+        }
         impl Drop for Count {
             fn drop(&mut self) {
                 self.0.fetch_add(1, Ordering::Relaxed);
@@ -782,6 +858,132 @@ mod tests {
         drop(consumer);
         drop(producer);
         assert_eq!(count.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn flat_records_skip_payload_sentinels_and_cancel_only_retained_controls() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Message(u32);
+        // SAFETY: header 42 has exactly two literal payload words.
+        unsafe impl WordEncoding for Message {
+            fn record_words(header: u64) -> usize {
+                if header == 42 { 3 } else { 1 }
+            }
+        }
+        let (mut producer, mut consumer) = channel::<Message>(16);
+        // Literal values may equal the two transport sentinels.
+        unsafe { producer.write(&[42, CONTROL, WRAP, 7], &[]) }.unwrap();
+        producer.send(Message(5)).unwrap();
+        unsafe { producer.write(&[42, WRAP, CONTROL], &[]) }.unwrap();
+        producer.send(Message(6)).unwrap();
+        let Some(Read::Words(mut words)) = consumer.try_recv() else {
+            panic!("missing records")
+        };
+        let entry = words.next_record().unwrap();
+        assert_eq!(entry.words(), &[42, CONTROL, WRAP]);
+        entry.complete();
+        let entry = words.next_record().unwrap();
+        assert_eq!(entry.words(), &[7]);
+        entry.complete();
+        assert!(words.next_record().is_none());
+        consumer.complete();
+        assert!(matches!(
+            consumer.try_recv(),
+            Some(Read::Control(Message(5)))
+        ));
+        consumer.complete();
+        let Some(Read::Words(mut words)) = consumer.try_recv() else {
+            panic!("missing final record")
+        };
+        assert_eq!(words.next_record().unwrap().words(), &[42, WRAP, CONTROL]);
+        drop(words);
+        let mut cancelled = Vec::new();
+        consumer.cancel(|value| cancelled.push(value));
+        assert_eq!(cancelled, [Message(6)]);
+    }
+
+    #[test]
+    fn producer_idle_prefix_notifies_owner_without_an_extra_control() {
+        let (mut producer, mut consumer) = channel::<u32>(32);
+        // SAFETY: these are individual test words.
+        unsafe { producer.write(&[1, 2], &[]) }.unwrap();
+        producer.settle_idle();
+        let idle_position = producer.position();
+        assert_eq!(
+            producer.shared.producer_idle_at.0.load(Ordering::Acquire),
+            idle_position
+        );
+        let (notify, settled) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let Some(Read::Words(mut words)) = consumer.try_recv() else {
+                    panic!("missing prefix")
+                };
+                while let Some(record) = words.next_record() {
+                    record.complete();
+                }
+                consumer.complete();
+                let mut calls = 0;
+                assert!(
+                    consumer
+                        .wait(
+                            || false,
+                            || false,
+                            || {
+                                calls += 1;
+                                assert_eq!(calls, 1);
+                                notify.send(()).unwrap();
+                                Ok::<_, ()>(None)
+                            }
+                        )
+                        .unwrap()
+                );
+                assert!(matches!(consumer.try_recv(), Some(Read::Control(7))));
+                consumer.complete();
+            });
+            settled
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap();
+            producer.send(7).unwrap();
+            assert_eq!(
+                producer.shared.producer_idle_at.0.load(Ordering::Acquire),
+                u64::MAX
+            );
+        });
+    }
+
+    #[test]
+    fn flat_data_records_wrap_without_releasing_unexecuted_words() {
+        let (mut producer, mut consumer) = channel::<u64>(16);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut next = 0u64;
+                while next < 4096 {
+                    assert!(
+                        consumer
+                            .wait(|| false, || false, || Ok::<_, ()>(None))
+                            .unwrap()
+                    );
+                    match consumer.try_recv().unwrap() {
+                        Read::Words(mut data) => {
+                            while let Some(entry) = data.next_record() {
+                                assert_eq!(entry.words(), &[next]);
+                                entry.complete();
+                                next += 1;
+                            }
+                        }
+                        Read::Control(_) => panic!("unexpected control"),
+                    }
+                    consumer.complete();
+                }
+            });
+            for first in (0..4096u64).step_by(7) {
+                let words = (first..(first + 7).min(4096)).collect::<Vec<_>>();
+                // SAFETY: every value is a separate one-word test record.
+                unsafe { producer.write(&words, &[]) }.unwrap();
+            }
+            producer.wait_until(producer.position()).unwrap();
+        });
     }
 
     #[test]

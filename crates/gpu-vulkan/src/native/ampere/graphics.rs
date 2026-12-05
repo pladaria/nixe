@@ -8,45 +8,12 @@ use super::super::pipeline_resources::{PipelineResources, hardware_resource_stag
 use super::*;
 pub(super) use disk::compute_key;
 use nixe_gpu::native::GraphicsDirty as D;
-use nixe_shader_recompiler::{
-    self as compiler, environment::*, passes::GraphicsRuntimeState, types::*,
-};
+use nixe_shader_recompiler::{self as compiler, environment::*, types::*};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
-
-#[derive(Clone)]
-pub(super) struct RasterContract {
-    pub fixed: crate::cache::GraphicsState,
-    pub normalized: crate::cache::GraphicsState,
-    pub runtime: nixe_shader_recompiler::passes::GraphicsRuntimeState,
-}
-impl RasterContract {
-    pub fn new(
-        r: &Registers,
-        formats: super::state::TargetFormats,
-        profile: &crate::DeviceProfile,
-        compiler: &crate::cache::PipelineCompiler,
-        mode: shading_rate::Mode,
-    ) -> Result<Arc<Self>, VulkanError> {
-        let (fixed, runtime) = super::state::fixed(r, &formats, profile, mode)?;
-        crate::native::VertexInput::host(&fixed).validate(profile)?;
-        crate::native::Blending::host(&fixed).validate(profile, &fixed)?;
-        let normalized = compiler.normalize_graphics(fixed.clone());
-        Ok(Arc::new(Self {
-            fixed,
-            normalized,
-            runtime,
-        }))
-    }
-
-    pub fn compatible(&self, other: &Self) -> bool {
-        std::ptr::eq(self, other)
-            || (self.normalized == other.normalized && self.runtime == other.runtime)
-    }
-}
 
 #[derive(Default)]
 pub(in crate::native) struct Cache {
@@ -59,7 +26,7 @@ pub(in crate::native) struct Cache {
     recent_pipelines: disk::RecentPipelines,
     shaders: shaders::Variants,
     channels: HashMap<u64, Selection>,
-    recent_selections: HashMap<Rc<RecentKey>, Rc<Current>>,
+    selections: HashMap<Rc<SelectionKey>, Rc<Current>>,
     use_serial: u64,
     pub(super) constant_writes: Vec<(u64, u64)>,
     pub(super) constant_observation: Option<[u64; 3]>,
@@ -69,7 +36,11 @@ pub(in crate::native) struct Cache {
     pub(super) delta: delta::PreviousDraw,
 }
 struct Selection {
-    raster: Arc<RasterContract>,
+    fixed: crate::cache::GraphicsState,
+    shader: state::ShaderState,
+    formats: state::TargetFormats,
+    key: Option<SelectionKey>,
+    current_matches: bool,
     framebuffer: Arc<PreparedTargets>,
     scale: [u32; 3],
     current: Option<Rc<Current>>,
@@ -78,13 +49,11 @@ struct Selection {
 /// A retained program selection with immutable shader and raster dependencies.
 struct Current {
     pub(super) pipeline: Rc<Pipeline>,
-    pub(super) key: Rc<RecentKey>,
-    registered: Cell<bool>,
+    key: Rc<SelectionKey>,
+    transitions: RefCell<Vec<Weak<Current>>>,
     shaders: smallvec::SmallVec<[Arc<nixe_gpu::shader_memory::ShaderInfo>; 7]>,
     groups: [Option<u8>; 5],
     pub(super) mapping: [u64; 3],
-    pub(super) raster: Arc<RasterContract>,
-    pub(super) scale: [u32; 3],
     pub(super) mesh: bool,
     last_use: Cell<u64>,
 }
@@ -105,41 +74,38 @@ struct Key {
 /// shader switch. This cache uses exact guest program registers and the
 /// normalized Vulkan state, not just a hash of shader addresses.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct RecentKey {
+struct SelectionKey {
     pub(super) channel: u64,
     space: u64,
     programs: [[u32; 4]; 6],
     mesh: [u32; 4],
+    mesh_enabled: bool,
     linked: u32,
     options: u32,
     primitive: u32,
-    state: Key,
+    scale: [u32; 3],
+    passthrough: [u32; 8],
+    viewport: u32,
+    shader: state::ShaderState,
+    state: Vec<u8>,
 }
 impl Selection {
-    fn pipeline_key(&self, r: &Registers, shaders: [u64; 6], scale: [u32; 2]) -> Key {
+    fn pipeline_key(
+        &self,
+        r: &Registers,
+        shaders: [u64; 6],
+        compiler: &crate::cache::PipelineCompiler,
+    ) -> Key {
         Key::from_state(
             r,
             shaders,
-            self.raster.normalized.clone(),
-            &self.raster.runtime,
-            scale,
+            compiler.normalize_graphics(self.fixed.clone()),
+            &self.shader,
+            [self.scale[0], self.scale[1]],
         )
     }
-    fn recent_key(
-        &self,
-        channel: u64,
-        r: &Registers,
-        mapping: [u64; 3],
-        scale: [u32; 2],
-    ) -> RecentKey {
-        RecentKey::new(
-            channel,
-            r,
-            mapping,
-            self.raster.normalized.clone(),
-            &self.raster.runtime,
-            scale,
-        )
+    fn current(&self) -> Option<&Rc<Current>> {
+        self.current.as_ref().filter(|_| self.current_matches)
     }
 }
 impl Key {
@@ -147,38 +113,39 @@ impl Key {
         r: &Registers,
         shaders: [u64; 6],
         graphics: crate::cache::GraphicsState,
-        runtime: &GraphicsRuntimeState,
+        shader: &state::ShaderState,
         scale: [u32; 2],
     ) -> Self {
         Self {
             shaders,
             gp_passthrough_mask: std::array::from_fn(|i| r.get(0x1240 + i as u32 * 4)),
             graphics,
-            types: runtime.vertex_input_types,
-            topology: runtime.input_topology,
-            ndc: runtime.ndc_minus_one_to_one,
+            types: shader.types,
+            topology: shader.input_topology,
+            ndc: shader.ndc,
             viewport: r.get(0x192c),
-            point_size: runtime.point_size.to_bits(),
-            alpha_test: (
-                runtime.alpha_test_func,
-                runtime.alpha_test_reference.to_bits(),
-            ),
+            point_size: shader.point_size,
+            alpha_test: shader.alpha_test,
             scale,
         }
     }
 }
-impl RecentKey {
-    pub(super) fn new(
+impl SelectionKey {
+    // The exact normalized contract is packed using the existing canonical
+    // pipeline encoding. Equality never traverses renderer objects or unused
+    // recompiler state. Refresh it only when the corresponding register
+    // domains, address space, or attachment formats change.
+    fn new(
         channel: u64,
         r: &Registers,
-        mapping: [u64; 3],
-        fixed: crate::cache::GraphicsState,
-        runtime: &GraphicsRuntimeState,
-        scale: [u32; 2],
+        space: u64,
+        scale: [u32; 3],
+        shader: state::ShaderState,
+        state: Vec<u8>,
     ) -> Self {
         Self {
             channel,
-            space: mapping[0],
+            space,
             programs: std::array::from_fn(|slot| {
                 let base = 0x2000 + slot as u32 * 64;
                 [
@@ -189,6 +156,7 @@ impl RecentKey {
                 ]
             }),
             mesh: std::array::from_fn(|i| r.get(0x114c + i as u32 * 4)),
+            mesh_enabled: mesh::enabled(r),
             linked: r.get(0x1234),
             options: r.get(0x16a4),
             primitive: if mesh::enabled(r) {
@@ -196,7 +164,11 @@ impl RecentKey {
             } else {
                 r.get(0x1618) & 0xffff
             },
-            state: Key::from_state(r, [0; 6], fixed, runtime, scale),
+            scale,
+            passthrough: std::array::from_fn(|i| r.get(0x1240 + i as u32 * 4)),
+            viewport: r.get(0x192c),
+            shader,
+            state,
         }
     }
 }
@@ -229,6 +201,12 @@ impl Current {
         )
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionSource {
+    Transition,
+    Lookup,
+    New,
+}
 pub(super) struct Pipeline {
     pipeline: NativePipeline,
     resources: PipelineResources,
@@ -241,52 +219,58 @@ impl Cache {
         self.delta.invalidate();
         self.channels.remove(&channel);
         self.constants.remove(&channel);
-        self.recent_selections
-            .retain(|key, _| key.channel != channel);
+        self.selections.retain(|key, _| key.channel != channel);
     }
 
     pub(in crate::native) fn change_resolution(&mut self) {
         self.delta.invalidate();
         self.channels.clear();
-        self.recent_selections.clear();
+        self.selections.clear();
         self.compute.clear_selections();
     }
 
-    fn publish_current(&mut self, channel: u64) {
-        let Some(current) = self.channels[&channel].current.as_ref() else {
-            return;
-        };
-        if current.registered.get() {
-            return;
-        }
-        let recent = &mut self.recent_selections;
-        if recent.len() >= 4096 && !recent.contains_key(&current.key) {
-            recent.retain(|_, entry| {
-                let keep = entry.shaders_valid();
-                if !keep {
-                    entry.registered.set(false);
+    /// As with GraphicsPipeline::Next, a previous selection names known
+    /// outgoing transitions. Weak edges never retain invalidated selections
+    /// or form ownership cycles.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h#L320
+    fn choose(&mut self, channel: u64, current: Rc<Current>, source: SelectionSource) {
+        let selection = self.channels.get_mut(&channel).unwrap();
+        if source != SelectionSource::Transition
+            && let Some(previous) = &selection.current
+            && !Rc::ptr_eq(previous, &current)
+        {
+            let mut transitions = previous.transitions.borrow_mut();
+            transitions.retain(|edge| edge.strong_count() != 0);
+            let edge = Rc::downgrade(&current);
+            if !transitions.iter().any(|existing| existing.ptr_eq(&edge)) {
+                if transitions.len() == 16 {
+                    transitions.remove(0);
                 }
-                keep
-            });
-            if recent.len() >= 4096 {
-                let mut ages: Vec<_> = recent.values().map(|entry| entry.last_use.get()).collect();
-                let discard = ages.len() / 4;
-                let (_, cutoff, _) = ages.select_nth_unstable(discard);
-                recent.retain(|_, entry| {
-                    let keep = entry.last_use.get() >= *cutoff;
-                    if !keep {
-                        entry.registered.set(false);
-                    }
-                    keep
-                });
+                transitions.push(edge);
             }
         }
+        selection.current_matches = true;
+        selection.current = Some(Rc::clone(&current));
         self.use_serial += 1;
         current.last_use.set(self.use_serial);
-        if let Some(old) = recent.insert(current.key.clone(), current.clone()) {
-            old.registered.set(false);
+        if source != SelectionSource::New {
+            return;
         }
-        current.registered.set(true);
+        if self.selections.len() >= 4096 {
+            self.selections.retain(|_, entry| entry.shaders_valid());
+            if self.selections.len() >= 4096 {
+                let mut ages: Vec<_> = self
+                    .selections
+                    .values()
+                    .map(|entry| entry.last_use.get())
+                    .collect();
+                let discard = ages.len() / 4;
+                let (_, cutoff, _) = ages.select_nth_unstable(discard);
+                self.selections
+                    .retain(|_, entry| entry.last_use.get() >= *cutoff);
+            }
+        }
+        self.selections.insert(Rc::clone(&current.key), current);
     }
 }
 
@@ -407,67 +391,101 @@ impl NativeExecution<'_> {
         targets: &Arc<PreparedTargets>,
         scale: [u32; 3],
         rate_mode: shading_rate::Mode,
+        space: u64,
     ) -> Result<(), VulkanError> {
-        let replace = cache.channels.get(&channel).is_none_or(|s| {
-            !Arc::ptr_eq(&s.framebuffer, targets)
-                || s.scale != scale
-                || s.raster.fixed.shading_rate_image != (rate_mode != shading_rate::Mode::Disabled)
-                || s.raster.fixed.viewport_count != rate_mode.viewport_count()
+        let selection = cache.channels.entry(channel).or_insert_with(|| Selection {
+            fixed: crate::cache::GraphicsState::color(vk::Format::UNDEFINED),
+            shader: state::ShaderState::default(),
+            formats: state::TargetFormats::resident(&self.residency),
+            framebuffer: Arc::clone(targets),
+            scale,
+            key: None,
+            current_matches: false,
+            current: None,
+            geometry: None,
         });
-        if replace || state.dirty.take(D::PIPELINE_STATE) != 0 {
-            state.dirty.take(D::PIPELINE_STATE);
-            let raster = RasterContract::new(
-                r,
-                state::TargetFormats::resident(&self.residency),
-                self.residency.device().profile(),
-                self.compiler,
-                rate_mode,
-            )?;
-            self.state.statistics.ampere_raster_preparations += 1;
-            let current = cache.channels.get_mut(&channel).and_then(|old| {
-                (!state.dirty.is_dirty(D::SHADERS)
-                    && old.raster.compatible(&raster)
-                    && old.scale == scale)
-                    .then(|| old.current.take())
-                    .flatten()
-            });
-            cache.channels.insert(
-                channel,
-                Selection {
-                    raster,
-                    framebuffer: Arc::clone(targets),
-                    scale,
-                    current,
-                    geometry: None,
-                },
-            );
-            if replace {
-                state.dirty.mark(D::NATIVE_STATE);
-            }
-            state.dirty.take(D::SHADERS | D::VERTEX_PIPELINE);
-        } else if state.dirty.take(D::VERTEX_PIPELINE) != 0 {
-            let selection = cache.channels.get_mut(&channel).unwrap();
-            selection.geometry = None;
-            let old = selection.raster.clone();
-            let raster = Arc::make_mut(&mut selection.raster);
-            if !mesh::enabled(r) {
-                state::vertex_input(
-                    r,
-                    self.residency.device().profile(),
-                    &mut raster.fixed,
-                    &mut raster.runtime,
-                )?;
-                crate::native::VertexInput::host(&raster.fixed)
-                    .validate(self.residency.device().profile())?;
-            }
-            raster.normalized = self.compiler.normalize_graphics(raster.fixed.clone());
-            if !old.compatible(raster) {
-                selection.current = None;
-            }
+        let first = selection.key.is_none();
+        let target_changed = !Arc::ptr_eq(&selection.framebuffer, targets);
+        let scale_changed = selection.scale != scale;
+        let rate_changed = selection.fixed.shading_rate_image
+            != (rate_mode != shading_rate::Mode::Disabled)
+            || selection.fixed.viewport_count != rate_mode.viewport_count();
+        let mut formats_changed = first;
+        if target_changed {
+            let formats = state::TargetFormats::resident(&self.residency);
+            formats_changed = selection.formats != formats;
+            selection.formats = formats;
+            selection.framebuffer = Arc::clone(targets);
         }
-        if state.dirty.take(D::SHADERS) != 0 {
-            cache.channels.get_mut(&channel).unwrap().current = None;
-            self.state.statistics.ampere_shader_only_refreshes += 1;
+        let pipeline_dirty = state.dirty.take(D::PIPELINE_STATE) != 0;
+        let shader_dirty = state.dirty.take(D::SHADERS) != 0;
+        let vertex_dirty = state.dirty.take(D::VERTEX_PIPELINE) != 0;
+        // A mesh/non-mesh change also changes the live vertex arrays.
+        let mesh_changed = shader_dirty
+            && selection
+                .key
+                .as_ref()
+                .is_some_and(|key| key.mesh_enabled != mesh::enabled(r));
+        let refresh = first
+            || formats_changed
+            || rate_changed
+            || pipeline_dirty
+            || vertex_dirty
+            || mesh_changed;
+        if refresh {
+            let scalars = first || rate_changed || pipeline_dirty || mesh_changed;
+            let colors = first || formats_changed || state.dirty.is_dirty(D::COLOR_OUTPUT);
+            let vertices = first || vertex_dirty || mesh_changed;
+            let profile = self.residency.device().profile();
+            state::refresh(
+                r,
+                &selection.formats,
+                profile,
+                rate_mode,
+                &mut selection.fixed,
+                &mut selection.shader,
+                scalars,
+                colors,
+                vertices,
+            )?;
+            if vertices {
+                crate::native::VertexInput::host(&selection.fixed).validate(profile)?;
+                selection.geometry = None;
+            }
+            if colors {
+                crate::native::Blending::host(&selection.fixed)
+                    .validate(profile, &selection.fixed)?;
+            }
+            self.state.statistics.ampere_raster_preparations += 1;
+        }
+        selection.scale = scale;
+        if first || target_changed || scale_changed || rate_changed {
+            state.dirty.mark(D::NATIVE_STATE);
+        }
+        if shader_dirty {
+            cache.delta.invalidate();
+            self.state.statistics.ampere_shader_only_refreshes += u64::from(!refresh);
+        }
+        if refresh
+            || shader_dirty
+            || scale_changed
+            || selection.key.as_ref().is_none_or(|key| key.space != space)
+        {
+            // Reuse the channel key's storage. Immutable keys are copied
+            // only when a new selection actually enters the cache.
+            let mut packed = selection.key.take().map_or_else(Vec::new, |old| old.state);
+            if refresh || first {
+                packed.clear();
+                self.compiler
+                    .normalize_graphics(selection.fixed.clone())
+                    .encode(&mut packed);
+            }
+            let key = SelectionKey::new(channel, r, space, scale, selection.shader, packed);
+            selection.current_matches = selection
+                .current
+                .as_ref()
+                .is_some_and(|current| current.key.as_ref() == &key);
+            selection.key = Some(key);
         }
         Ok(())
     }
@@ -504,7 +522,7 @@ impl NativeExecution<'_> {
             |aspect| {
                 Ok(crate::residency::execution::attachment_read_only(
                     aspect,
-                    &selection.raster.fixed,
+                    &selection.fixed,
                 ))
             },
             |residency| {
@@ -512,8 +530,8 @@ impl NativeExecution<'_> {
                 state::record_dynamic(
                     residency,
                     r,
-                    &selection.raster.fixed,
-                    &selection.raster.runtime,
+                    &selection.fixed,
+                    &selection.shader,
                     &pipeline.pipeline,
                     dirty,
                 )?;
@@ -532,52 +550,56 @@ impl NativeExecution<'_> {
         r: &Registers,
         state: &model::GraphicsState,
         memory: &mut impl RenderMemory,
-        scale: [u32; 3],
     ) -> Result<(Rc<Pipeline>, [Option<u8>; 5], Option<bool>), VulkanError> {
-        let resolution = self.residency.resolution();
         let mesh_enabled = mesh::enabled(r);
         let task = mesh_enabled && mesh::has_task(r);
         let selection = &cache.channels[&channel];
         let mut prepared_textures = None;
         let mut kept = None;
-        if let Some(current) = &selection.current
+        if let Some(current) = selection.current()
             && let Some(same) = current.prepare(self, memory, r, state)?
         {
             prepared_textures = Some((Rc::as_ptr(&current.pipeline), same));
             kept = Some((Rc::clone(&current.pipeline), current.groups));
             self.state.statistics.reuse.pipeline_hits += 1;
         }
-        let mut recent_hit = None;
+        let mut next = None;
         if kept.is_none() {
-            let key = selection.recent_key(
-                channel,
-                r,
-                memory.identity(),
-                [resolution.up_scale, resolution.down_shift],
-            );
-            self.state.statistics.ampere_recent_program_lookups += 1;
-            if let Some(candidate) = cache.recent_selections.get(&key).cloned()
-                && candidate.raster.compatible(&selection.raster)
-                && candidate.scale == scale
+            let key = selection.key.as_ref().expect("refreshed selection key");
+            self.state.statistics.ampere_selection_lookups += 1;
+            let transition = selection.current.as_ref().and_then(|previous| {
+                previous
+                    .transitions
+                    .borrow()
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .find(|candidate| candidate.key.as_ref() == key)
+            });
+            let source = if transition.is_some() {
+                SelectionSource::Transition
+            } else {
+                SelectionSource::Lookup
+            };
+            let candidate = transition.or_else(|| cache.selections.get(key).cloned());
+            if let Some(candidate) = candidate
                 && selection
                     .current
                     .as_ref()
                     .is_none_or(|current| !Rc::ptr_eq(current, &candidate))
                 && let Some(same) = candidate.prepare(self, memory, r, state)?
             {
-                cache.use_serial += 1;
-                candidate.last_use.set(cache.use_serial);
-                let current = &candidate;
-                prepared_textures = Some((Rc::as_ptr(&current.pipeline), same));
-                kept = Some((Rc::clone(&current.pipeline), current.groups));
-                recent_hit = Some(Rc::clone(current));
+                prepared_textures = Some((Rc::as_ptr(&candidate.pipeline), same));
+                kept = Some((Rc::clone(&candidate.pipeline), candidate.groups));
+                next = Some((candidate, source));
                 self.state.statistics.reuse.pipeline_hits += 1;
-                self.state.statistics.ampere_recent_program_hits += 1;
+                self.state.statistics.ampere_selection_hits += 1;
+                self.state.statistics.ampere_transition_hits +=
+                    u64::from(source == SelectionSource::Transition);
             }
         }
         let (pipeline, groups) = if let Some(kept) = kept {
-            if let Some(current) = recent_hit {
-                cache.channels.get_mut(&channel).unwrap().current = Some(current);
+            if let Some((current, source)) = next {
+                cache.choose(channel, current, source);
             }
             kept
         } else {
@@ -661,20 +683,13 @@ impl NativeExecution<'_> {
                     })
                     .map(|(_, _, g)| *g)
             });
-            let key =
-                selection.pipeline_key(r, hashes, [resolution.up_scale, resolution.down_shift]);
-            let raster = selection.raster.clone();
-            let selection_key = Rc::new(selection.recent_key(
-                channel,
-                r,
-                memory.identity(),
-                [resolution.up_scale, resolution.down_shift],
-            ));
+            let key = selection.pipeline_key(r, hashes, self.compiler);
+            let selection_key = Rc::new(selection.key.as_ref().unwrap().clone());
             cache.restore_deferred(
                 &key,
                 self.compiler,
                 self.residency.device().profile(),
-                resolution,
+                self.residency.resolution(),
             );
             let mut pipeline = None;
             if let Some(candidates) = cache.pipelines.get(&key) {
@@ -807,7 +822,7 @@ impl NativeExecution<'_> {
             let current = Rc::new(Current {
                 pipeline: Rc::clone(&pipeline),
                 key: selection_key,
-                registered: Cell::new(false),
+                transitions: RefCell::new(Vec::new()),
                 shaders: programs
                     .iter()
                     .map(|(program, _, _)| program.info.clone())
@@ -815,12 +830,10 @@ impl NativeExecution<'_> {
                     .collect(),
                 groups,
                 mapping,
-                raster,
-                scale,
                 mesh: mesh_enabled,
                 last_use: Cell::new(0),
             });
-            cache.channels.get_mut(&channel).unwrap().current = Some(current);
+            cache.choose(channel, current, SelectionSource::New);
             (pipeline, groups)
         };
         let prepared = prepared_textures
@@ -881,8 +894,17 @@ impl NativeExecution<'_> {
                 resolution.down_shift,
                 self.residency.is_rescaling() as u32,
             ];
-            self.select_draw_raster(cache, source.channel, r, state, &targets, scale, rate_mode)?;
-            let current = cache.channels[&source.channel].current.as_ref();
+            self.select_draw_raster(
+                cache,
+                source.channel,
+                r,
+                state,
+                &targets,
+                scale,
+                rate_mode,
+                memory.image_space_id(),
+            )?;
+            let current = cache.channels[&source.channel].current();
             let scope = self.sampled_scope(memory.identity(), false);
             let sync = self.residency.guest_memory_serial();
             let (retained, journal) = cache.delta.begin(
@@ -914,7 +936,7 @@ impl NativeExecution<'_> {
                 let device = self.residency.device_memory();
                 device.machine().observe_gpu_memory();
                 cache.constant_observation = Some([source.submission, sync, device.generation()]);
-                self.select_ampere_pipeline(cache, source.channel, r, state, memory, scale)?
+                self.select_ampere_pipeline(cache, source.channel, r, state, memory)?
             };
             let pipeline = &selected_pipeline;
             let selection = cache.channels.get_mut(&source.channel).unwrap();
@@ -924,7 +946,6 @@ impl NativeExecution<'_> {
                 mask
             } else {
                 let mask = selection
-                    .raster
                     .fixed
                     .vertex_attributes
                     .iter()
@@ -989,7 +1010,7 @@ impl NativeExecution<'_> {
                         disabled &= disabled - 1;
                         execution.residency.bind_vertex_buffer(slot, None)?;
                     }
-                    for binding in selection.raster.fixed.vertex_bindings.iter() {
+                    for binding in selection.fixed.vertex_bindings.iter() {
                         let slot = binding.binding;
                         if wanted & (1 << slot) == 0 {
                             continue;
@@ -1191,7 +1212,7 @@ impl NativeExecution<'_> {
             // Only the preceding completed draw may reuse the actual retained inputs.
             // Shading-rate selection, surface preparation and palette binding
             // run for every draw independently of ordinary resource reuse.
-            let current = selection.current.as_ref();
+            let current = selection.current();
             if !mesh_enabled
                 && !textures
                     .bindings
@@ -1217,7 +1238,6 @@ impl NativeExecution<'_> {
                 cache.delta.invalidate();
             }
             state.delta_binds = [0; 5];
-            cache.publish_current(source.channel);
 
             pipeline.used.store(true, Ordering::Relaxed);
             self.state.statistics.draws += 1;
@@ -1314,14 +1334,30 @@ mod selection_tests {
     fn selection_key_retains_actual_program_and_primitive_contract() {
         let regs = Registers::new(model::Class::ThreeD);
         let state = crate::cache::GraphicsState::color(vk::Format::R8G8B8A8_UNORM);
-        let runtime = GraphicsRuntimeState::default();
-        let key =
-            |r: &Registers, mapping| RecentKey::new(1, r, mapping, state.clone(), &runtime, [1, 0]);
-        let first = key(&regs, [1, 2, 3]);
+        let key = |r: &Registers, space| SelectionKey {
+            channel: 1,
+            space,
+            programs: [[0; 4]; 6],
+            mesh: [0; 4],
+            mesh_enabled: false,
+            linked: r.get(0x1234),
+            options: r.get(0x16a4),
+            primitive: r.get(0x1618) & 0xffff,
+            scale: [1, 0, 0],
+            passthrough: [0; 8],
+            viewport: 0,
+            shader: state::ShaderState::default(),
+            state: {
+                let mut bytes = Vec::new();
+                state.encode(&mut bytes);
+                bytes
+            },
+        };
+        let first = key(&regs, 1);
         // The address-space identity is part of the lookup; mapping epochs are
         // validated against the actual retained shader ranges at admission.
-        assert!(first == key(&regs, [1, 4, 5]));
-        assert!(first != key(&regs, [2, 2, 3]));
+        assert!(first == key(&regs, 1));
+        assert!(first != key(&regs, 2));
         let mut changed = first.clone();
         changed.linked ^= 1;
         assert!(first != changed);

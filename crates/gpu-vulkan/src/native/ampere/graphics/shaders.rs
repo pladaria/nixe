@@ -2,7 +2,7 @@
 use super::*;
 use crate::cache::{ShaderArtifact, archive::FileEnvironment};
 use nixe_gpu::shader_compilation::ShaderInputs;
-use nixe_shader_recompiler::Environment;
+use nixe_shader_recompiler::{Environment, passes::GraphicsRuntimeState};
 pub(super) type Artifacts = (Arc<ShaderArtifact>, Arc<ShaderInputs>);
 
 #[derive(Hash, PartialEq, Eq)]

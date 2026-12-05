@@ -1,9 +1,21 @@
 //! Expanded ordered methods; the transport owns the persistent word storage.
 use crate::*;
 use nixe_gpu::GpuMethodId;
-use nixe_gpu::ordered::{ENGINE, HOST, LOCATION, MACRO_END, METHOD, MULTI, ORIGIN, RAW};
+use nixe_gpu::ordered::{
+    ENGINE, HOST, LOCATION, MACRO_END, METHOD, MULTI, ORIGIN, RAW, WordEncoding,
+};
 #[cfg(feature = "performance-counters")]
 use std::time::Duration;
+
+/// Flat native record geometry, also used during ordered cancellation.
+pub fn record_words(header: u64) -> usize {
+    match header & 7 {
+        ORIGIN => 2,
+        HOST => 3,
+        MULTI => 1 + ((header >> 32) as usize).div_ceil(2),
+        _ => 1,
+    }
+}
 
 pub trait MaxwellMethodSink {
     fn fetch(
@@ -17,7 +29,9 @@ pub trait MaxwellMethodSink {
         payload: u32,
         operation: u8,
     ) -> Result<bool, MaxwellFrontendDispatchError>;
-    fn write(
+    /// # Safety
+    /// The supplied words must be fully encoded Maxwell records.
+    unsafe fn write(
         &mut self,
         prefix: &[u64],
         bytes: &[u8],
@@ -47,6 +61,15 @@ impl<'a, H: MaxwellMethodSink> Writer<'a, H> {
             engine: None,
         }
     }
+    fn write(
+        &mut self,
+        prefix: &[u64],
+        bytes: &[u8],
+    ) -> Result<(), MaxwellSubmissionExecutionError> {
+        // SAFETY: only this writer assembles the native records and their
+        // literal payloads, matching record_words above.
+        unsafe { self.host.write(prefix, bytes) }
+    }
     pub fn flush(&mut self) {
         self.host.flush();
     }
@@ -57,7 +80,7 @@ impl<'a, H: MaxwellMethodSink> Writer<'a, H> {
         let mut origin = source.location();
         origin.word_offset = 0;
         if self.origin != Some(origin) {
-            self.host.write(
+            self.write(
                 &[
                     ORIGIN | (u64::from(origin.entry_index) << 32),
                     origin.pushbuffer.get(),
@@ -69,7 +92,7 @@ impl<'a, H: MaxwellMethodSink> Writer<'a, H> {
         }
         if self.offset != source.location().word_offset {
             self.offset = source.location().word_offset;
-            self.host.write(&[LOCATION | (self.offset << 32)], &[])?;
+            self.write(&[LOCATION | (self.offset << 32)], &[])?;
         }
         Ok(())
     }
@@ -82,7 +105,7 @@ impl<'a, H: MaxwellMethodSink> Writer<'a, H> {
         let selected = (engine, source.subchannel());
         if bind || self.engine != Some(selected) {
             self.location(source)?;
-            self.host.write(
+            self.write(
                 &[ENGINE
                     | (u64::from(source.subchannel().get()) << 3)
                     | ((engine as u64) << 8)
@@ -119,7 +142,7 @@ impl<'a, H: MaxwellMethodSink> Writer<'a, H> {
             Effect::L2SysmemInvalidate { operand_high } => (5, u64::from(operand_high), 0),
             Effect::L2FlushDirty { operand_high } => (6, u64::from(operand_high), 0),
         };
-        self.host.write(
+        self.write(
             &[
                 HOST | (kind << 3)
                     | (u64::from(source.subchannel().get()) << 6)
@@ -138,7 +161,7 @@ impl<'a, H: MaxwellMethodSink> Writer<'a, H> {
         method: GpuMethodId,
         value: u32,
     ) -> Result<(), MaxwellSubmissionExecutionError> {
-        self.host.write(
+        self.write(
             &[RAW
                 | (u64::from(subchannel.get()) << 3)
                 | (u64::from(method.0) << 8)
@@ -151,7 +174,7 @@ impl<'a, H: MaxwellMethodSink> Writer<'a, H> {
         source: MaxwellMethodSource,
     ) -> Result<(), MaxwellSubmissionExecutionError> {
         self.location(source)?;
-        self.host.write(
+        self.write(
             &[METHOD
                 | (u64::from(source.subchannel().get()) << 3)
                 | (u64::from(source.method().0) << 8)
@@ -164,7 +187,7 @@ impl<'a, H: MaxwellMethodSink> Writer<'a, H> {
         source: MaxwellMethodSource,
     ) -> Result<(), MaxwellSubmissionExecutionError> {
         self.location(source)?;
-        self.host.write(&[MACRO_END], &[])
+        self.write(&[MACRO_END], &[])
     }
     pub fn multi(
         &mut self,
@@ -179,8 +202,7 @@ impl<'a, H: MaxwellMethodSink> Writer<'a, H> {
                 | (u64::from(source.subchannel().get()) << 3)
                 | (u64::from(source.method().0) << 8)
                 | ((count as u64) << 32)];
-            self.host
-                .write(&prefix, data.slice(cursor..cursor + count).bytes())?;
+            self.write(&prefix, data.slice(cursor..cursor + count).bytes())?;
             cursor += count;
         }
         Ok(())
@@ -255,19 +277,17 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> MaxwellMethodExecution<'a, L
             engine: &mut state.engine,
         }
     }
-    pub fn consume<T>(
+    pub fn consume<T: WordEncoding>(
         &mut self,
         batch: &mut nixe_gpu::ordered::Words<'_, T>,
     ) -> Result<(), MaxwellFrontendDispatchError> {
-        while !batch.remaining().is_empty() {
+        while let Some(mut record) = batch.next_record() {
             self.effects
                 .host
                 .service_progress()
                 .map_err(|e| MaxwellFrontendDispatchError::Execution(Box::new(e)))?;
-            let words = batch.remaining();
-            let mut cursor = 0;
-            let word = words[cursor];
-            cursor += 1;
+            let words = record.words();
+            let word = words[0];
             match word & 7 {
                 LOCATION => self.origin.word_offset = word >> 32,
                 ORIGIN => {
@@ -276,9 +296,8 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> MaxwellMethodExecution<'a, L
                         .effects
                         .address_space
                         .borrow()
-                        .address(words[cursor])
+                        .address(words[1])
                         .expect("admitted command address");
-                    cursor += 1;
                 }
                 MACRO_END => crate::engines::flush_macro(self.channel, &mut self.effects)
                     .map_err(dispatch_error)?,
@@ -314,9 +333,8 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> MaxwellMethodExecution<'a, L
                 HOST => {
                     self.effects.sync_guest_memory();
                     use crate::MaxwellHostSynchronizationKind as Effect;
-                    let a = words[cursor];
-                    let b = words[cursor + 1];
-                    cursor += 2;
+                    let a = words[1];
+                    let b = words[2];
                     let effect = match (word >> 3) & 7 {
                         0 => Effect::WaitForIdle { all: a != 0 },
                         1 => Effect::ReleaseFences,
@@ -372,42 +390,43 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> MaxwellMethodExecution<'a, L
                     if kind == METHOD
                         && *self.engine == Some(crate::engines::Engine::ThreeD)
                         && (0x2390..=0x23fc).contains(&method.0)
-                        && words.get(1).is_some_and(|next| {
+                    {
+                        record.extend_words(64, |next| {
                             next & 7 == METHOD
                                 && ((next >> 3) & 7) == u64::from(subchannel.get())
                                 && (0x2390..=0x23fc).contains(&(((next >> 8) & 0xffff) as u32))
-                        })
-                    {
+                        });
+                        let words = record.words();
                         let mut methods = [GpuMethodId(0); 64];
                         let mut arguments = [0u32; 64];
                         methods[0] = method;
                         arguments[0] = argument;
-                        let mut count = 1;
-                        while count < 64 && count < words.len() {
-                            let next = words[count];
-                            let method = GpuMethodId(((next >> 8) & 0xffff) as u32);
-                            if next & 7 != METHOD
-                                || ((next >> 3) & 7) != u64::from(subchannel.get())
-                                || !(0x2390..=0x23fc).contains(&method.0)
-                            {
-                                break;
-                            }
-                            methods[count] = method;
-                            arguments[count] = (next >> 32) as u32;
-                            count += 1;
+                        let count = words.len();
+                        for (i, &next) in words.iter().enumerate().skip(1) {
+                            methods[i] = GpuMethodId(((next >> 8) & 0xffff) as u32);
+                            arguments[i] = (next >> 32) as u32;
                         }
-                        crate::engines::threed::call_constant_buffer_words(
-                            self.channel,
-                            source,
-                            &methods[..count],
-                            &arguments[..count],
-                            &mut self.effects,
-                        )
-                        .map_err(dispatch_error)?;
-                        cursor = count;
+                        if count == 1 {
+                            crate::engines::execute_method(
+                                self.channel,
+                                self.engine.expect("selected engine"),
+                                source,
+                                &mut self.effects,
+                            )
+                            .map_err(dispatch_error)?;
+                        } else {
+                            crate::engines::threed::call_constant_buffer_words(
+                                self.channel,
+                                source,
+                                &methods[..count],
+                                &arguments[..count],
+                                &mut self.effects,
+                            )
+                            .map_err(dispatch_error)?;
+                        }
                     } else if kind == MULTI {
                         let count = argument as usize;
-                        let data = &words[cursor..cursor + count.div_ceil(2)];
+                        let data = &words[1..];
                         // The transport stores literal words in native little-endian order.
                         let bytes = unsafe {
                             std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), count * 4)
@@ -421,7 +440,6 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> MaxwellMethodExecution<'a, L
                             &mut self.effects,
                         )
                         .map_err(dispatch_error)?;
-                        cursor += count.div_ceil(2);
                     } else {
                         crate::engines::execute_method(
                             self.channel,
@@ -433,7 +451,7 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> MaxwellMethodExecution<'a, L
                     }
                 }
             }
-            batch.advance(cursor);
+            record.complete();
         }
         Ok(())
     }

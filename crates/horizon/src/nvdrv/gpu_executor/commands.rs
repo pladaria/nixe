@@ -17,7 +17,7 @@ pub(super) struct Statistics {
     pub read_ns: u64,
     pub read_count: u64,
     pub queue_ns: u64,
-    pub batches: u64,
+    pub reservations: u64,
     pub words: u64,
     pub occupancy: u64,
     pub peak: u64,
@@ -177,7 +177,7 @@ impl Link<'_> {
             occupancy: self.sender.occupancy,
             peak: self.sender.peak,
             entries: self.sender.publications,
-            batches: self.sender.batches,
+            reservations: self.sender.reservations,
             ..self.stats
         }
     }
@@ -252,7 +252,7 @@ impl MaxwellMethodSink for Link<'_> {
         };
         Ok(matches)
     }
-    fn write(
+    unsafe fn write(
         &mut self,
         prefix: &[u64],
         bytes: &[u8],
@@ -262,7 +262,8 @@ impl MaxwellMethodSink for Link<'_> {
             self.stats.words += prefix.len() as u64 + bytes.len().div_ceil(8) as u64;
         }
         self.select()?;
-        self.sender.write(prefix, bytes).map_err(|_| {
+        // SAFETY: the caller supplied complete Maxwell native records.
+        unsafe { self.sender.write(prefix, bytes) }.map_err(|_| {
             MaxwellSubmissionExecutionError::Native(
                 "graphics preparation owner disconnected".into(),
             )
@@ -657,6 +658,7 @@ pub(super) fn run(
             waiting_since = Instant::now();
             continue;
         }
+        link.sender.settle_idle();
         if pending.is_empty() {
             let start = Instant::now();
             // An ingress sender records a token after publishing its message.
@@ -696,19 +698,18 @@ pub(super) fn run(
                     })?;
             }
             if !ready {
-                wake.sleep(None);
+                if waiting_since.elapsed() < std::time::Duration::from_micros(500) {
+                    nixe_scheduler::wait_for_flag(
+                        wake.flag(),
+                        Instant::now() + std::time::Duration::from_micros(20),
+                    );
+                } else {
+                    wake.sleep(Some(std::time::Duration::from_micros(500)));
+                }
             }
         } else {
             // CPU semaphore writes do not have an ingress message. Poll
             // unresolved dependencies only, with bounded idle backoff.
-            if budget
-                .progress_requested
-                .load(std::sync::atomic::Ordering::Relaxed)
-                == 0
-                && link.sender.needs_idle_hook()
-            {
-                budget.request_hook(GpuWorkBudget::HOST_PROGRESS);
-            }
             if waiting_since.elapsed() < std::time::Duration::from_micros(500) {
                 std::thread::yield_now();
             } else {

@@ -191,12 +191,16 @@ pub(super) fn run(
                 }
                 let readiness = work.fetch.ready(&*commands, &mut writer, wake)?;
                 if readiness != Readiness::Ready {
+                    poll_needed |= readiness == Readiness::Poll;
                     continue;
                 }
                 selected = Some(index);
                 break;
             }
             let Some(index) = selected else {
+                // Like GpuSplit::SettleIdleBack, run the deferred submit
+                // once when the producer cannot feed the consumed prefix.
+                writer.settle_idle()?;
                 // CPU stores have no device notification; poll only while an
                 // acquire is outstanding. GPU writes and new jobs wake early.
                 if poll_needed {

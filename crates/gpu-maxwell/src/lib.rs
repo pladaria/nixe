@@ -10,7 +10,7 @@ mod execution;
 mod frontend;
 mod ordered;
 pub use frontend::MaxwellCommandProcessor;
-pub use ordered::{MaxwellMethodExecution, MaxwellMethodSink, MaxwellMethodState};
+pub use ordered::{MaxwellMethodExecution, MaxwellMethodSink, MaxwellMethodState, record_words};
 mod gpfifo;
 mod presentation;
 pub use presentation::{MissingGpuExecution, PresentationImageRequest};

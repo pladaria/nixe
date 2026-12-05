@@ -12,7 +12,6 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FenceFlushes {
-    TimelineOnly,
     None,
     All,
 }
@@ -203,9 +202,7 @@ impl FenceManager {
                                 }
                             }
                         }
-                        if fence.flushes != FenceFlushes::TimelineOnly
-                            && caches.nvn_report_work.load(Ordering::Acquire)
-                        {
+                        if caches.nvn_report_work.load(Ordering::Acquire) {
                             let mut buffers = caches.buffer_cache.lock().unwrap();
                             buffers
                                 .publish_nvn_samples(pending.completed())
@@ -231,11 +228,7 @@ impl FenceManager {
                         } else {
                             VecDeque::new()
                         };
-                        let wake = (fence.flushes != FenceFlushes::TimelineOnly
-                            || !cancelled.is_empty()
-                            || queue.failure.get().is_some())
-                        .then(|| state.wake.clone())
-                        .flatten();
+                        let wake = state.wake.clone();
                         queue.changed.notify_all();
                         (wake, cancelled)
                     };
@@ -294,26 +287,15 @@ impl FenceManager {
         if self.shared.stopping.load(Ordering::Acquire) {
             return Err(VulkanError::QueueStopped);
         }
-        let operations = if flushes == FenceFlushes::TimelineOnly {
-            // A command-page copy is already sealed. Observe its completion
-            // without publishing deferred guest fence actions or caches.
-            let ticket = work.expect("command copy completion has a native tick");
-            debug_assert!(action.is_none());
-            if ticket.tick() <= self.progress.completed() {
-                return Ok(());
-            }
-            Vec::new()
-        } else {
-            if let Some(action) = action {
-                self.uncommitted_operations.push(action);
-            }
-            if let Some(ticket) = work
-                && (flushes == FenceFlushes::All || !self.uncommitted_operations.is_empty())
-            {
-                self.last_ordered_tick = self.last_ordered_tick.max(ticket.tick());
-            }
-            std::mem::take(&mut self.uncommitted_operations)
-        };
+        if let Some(action) = action {
+            self.uncommitted_operations.push(action);
+        }
+        if let Some(ticket) = work
+            && (flushes == FenceFlushes::All || !self.uncommitted_operations.is_empty())
+        {
+            self.last_ordered_tick = self.last_ordered_tick.max(ticket.tick());
+        }
+        let operations = std::mem::take(&mut self.uncommitted_operations);
         state.pending.push_back(Fence {
             work,
             flushes,

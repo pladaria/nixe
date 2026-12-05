@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 pub trait CommandMemory: Send + Sync + std::fmt::Debug {
     fn must_flush_region(&self, address: u64, bytes: u64) -> bool;
-    /// Return true for completed work, otherwise arrange a frontend wakeup
-    /// when native completion becomes observable (or execution fails).
+    /// Refresh actual native completion and arm notifications from other
+    /// timeline observers. False also requires a bounded retry when no
+    /// observer runs; command copies never enqueue guest publication fences.
     fn command_tick_ready_or_notify(
         &self,
         tick: u64,

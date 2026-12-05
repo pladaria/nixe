@@ -82,7 +82,11 @@ impl Source {
 
 /// Native preparation consumes generation-specific state with static dispatch.
 /// Canonical memory, cache ownership and queue/fence execution stay shared.
+/// Completed report bytes in retained physical backing, after actual publication.
+pub type ReportPublication =
+    std::sync::Arc<dyn Fn(&[nixe_memory::AllocationRange], &[u8]) + Send + Sync>;
 pub trait Rasterizer: nixe_gpu::GpuExecution {
+    fn bind_report_publication(&mut self, observer: ReportPublication);
     fn command_memory(&self) -> std::sync::Arc<dyn nixe_gpu::command_memory::CommandMemory>;
     fn supports_indirect_grid(&self) -> bool;
     fn transfer_indirect(
