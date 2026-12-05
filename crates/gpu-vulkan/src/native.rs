@@ -1,13 +1,12 @@
 //! Concrete native execution selected at startup. Cold compilation is polled by
 //! the owner; prepared references bypass content hashes and descriptor updates.
 use crate::residency::Resource;
+use crate::residency::completion::FenceFlushes;
 use crate::{cache::*, *};
 use ash::vk;
 use nixe_gpu::{BackendRuntimeError, FrontendSubmissionId, GpuExecution, ResidentImage, native::*};
 use rustc_hash::FxHashMap as HashMap;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
-mod completion;
-use completion::FenceFlushes;
 mod nvn;
 mod pipeline_cache;
 pub(crate) mod pipeline_resources;
@@ -40,11 +39,14 @@ pub struct NativeExecutionStatistics {
     pub ampere_shader_only_refreshes: u64,
     pub ampere_recent_program_lookups: u64,
     pub ampere_recent_program_hits: u64,
+    #[cfg(feature = "performance-counters")]
+    pub ampere_delta_draws: u64,
+    #[cfg(feature = "performance-counters")]
+    pub ampere_equal_constant_writes: u64,
     pub ampere_coherent_constant_writes: u64,
     pub reuse: sampled::ReuseStatistics,
 }
 pub struct NativeGpuExecution {
-    // The fencing thread joins before the native timeline is destroyed.
     state: NativeState,
     compiler: Arc<PipelineCompiler>,
     residency: VulkanResidency,
@@ -62,9 +64,6 @@ struct NativeExecution<'a> {
     indirect: &'a mut crate::residency::IndirectPool,
 }
 struct NativeState {
-    // Drop/join before residency destroys the timeline semaphore, including
-    // failure paths that do not reach explicit teardown.
-    fences: completion::FenceManager,
     frames: crate::presentation::Frames,
     host: Option<crate::presentation::Host>,
     descriptors: DescriptorCache,
@@ -151,11 +150,8 @@ impl NativeGpuExecution {
             .memory()
             .enable_cpu_write_collection()
             .map_err(VulkanError::from)?;
-        let fences =
-            completion::FenceManager::new(residency.device(), Arc::clone(&residency.caches))?;
         Ok(Self {
             state: NativeState {
-                fences,
                 frames: crate::presentation::Frames::new(residency.device())?,
                 host: None,
                 descriptors,
@@ -472,7 +468,7 @@ impl NativeGpuExecution {
         {
             residency.flush()?;
         }
-        self.state.fences.queue(work, flushes, action)?;
+        residency.runtime.fences.queue(work, flushes, action)?;
         drop(residency);
         // SignalFence queues its committed prefix before InvalidateGPUCache.
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self).map_err(VulkanError::Memory)?;
@@ -505,6 +501,9 @@ impl NativeGpuExecution {
         );
     }
     fn bind_channel(&mut self, context: u64) {
+        if self.state.current_context == Some(context) {
+            return;
+        }
         self.residency.runtime.buffer_bindings.bind_channel(context);
         self.residency
             .caches
@@ -513,9 +512,6 @@ impl NativeGpuExecution {
             .unwrap()
             .bindings
             .bind_channel(context);
-        if self.state.current_context == Some(context) {
-            return;
-        }
         if let Some(index) = self.residency.runtime.device.submission.recording {
             self.residency.runtime.device.submission.slots[index]
                 .graphics_state
@@ -543,6 +539,7 @@ impl NativeGpuExecution {
 }
 impl Drop for NativeGpuExecution {
     fn drop(&mut self) {
+        self.residency.runtime.fences.stop();
         self.residency.memory().disable_cpu_write_collection();
     }
 }
@@ -552,7 +549,10 @@ impl NativeExecution<'_> {
         wake: Arc<dyn Fn() + Send + Sync>,
         submit: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<(), BackendRuntimeError> {
-        self.state.fences.bind_wakeup(Arc::clone(&wake), submit);
+        self.residency
+            .runtime
+            .fences
+            .bind_wakeup(Arc::clone(&wake), submit);
         if let Some(host) = &self.state.host {
             host.client.bind_wakeup(wake);
         }
@@ -580,7 +580,8 @@ impl NativeExecution<'_> {
     }
     fn submit(&mut self, action: Option<nixe_gpu::FenceAction>) -> Result<(), BackendRuntimeError> {
         let work = self.flush()?;
-        self.state
+        self.residency
+            .runtime
             .fences
             .queue(Some(work), FenceFlushes::None, action)
             .map_err(runtime)
@@ -617,7 +618,7 @@ impl NativeExecution<'_> {
         Ok(())
     }
     fn progress(&mut self) -> Result<(), BackendRuntimeError> {
-        self.state.fences.check().map_err(runtime)?;
+        self.residency.runtime.fences.check().map_err(runtime)?;
         self.residency.progress_native_work().map_err(runtime)?;
         self.service_host()
     }
@@ -919,7 +920,7 @@ impl GpuExecution for NativeGpuExecution {
         if fence {
             self.fence_caches(Some(action)).map_err(runtime)?;
         } else {
-            self.state.fences.sync_operation(action);
+            self.residency.runtime.fences.sync_operation(action);
         }
         Ok(())
     }
@@ -998,7 +999,11 @@ impl GpuExecution for NativeGpuExecution {
         // WaitPendingFences(true) commits a final cache prefix before waiting.
         self.fence_caches(None).map_err(runtime)?;
         self.execution().flush_deferred()?;
-        self.state.fences.wait_pending().map_err(runtime)?;
+        self.residency
+            .runtime
+            .fences
+            .wait_pending()
+            .map_err(runtime)?;
         self.state
             .ampere
             .save_pipeline_usage(self.residency.device().profile());
@@ -1117,7 +1122,8 @@ impl nixe_gpu::GpuPresentation for NativeGpuExecution {
             q.ticket(q.scheduled)
         };
         if action.is_some() {
-            n.state
+            n.residency
+                .runtime
                 .fences
                 .queue(
                     Some(work),
@@ -1145,7 +1151,8 @@ impl nixe_gpu::GpuPresentation for NativeGpuExecution {
         // sync observes that timeline without sealing another command buffer.
         let queue = &self.residency.runtime.device.submission;
         let work = queue.ticket(queue.scheduled);
-        self.state
+        self.residency
+            .runtime
             .fences
             .queue(Some(work), FenceFlushes::None, Some(action))
             .map_err(runtime)

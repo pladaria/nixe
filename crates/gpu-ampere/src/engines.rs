@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 pub struct GraphicsState {
     pub dirty: D,
-    pub uniform_dirty: [u32; 5],
+    /// Binding changes since the preceding completed draw.
+    pub delta_binds: [u32; 5],
     /// (defined bits, values) of retained privileged configuration writes.
     /// Unwritten bits have no invented reset value.
     pub privileged: std::collections::BTreeMap<u32, (u32, u32)>,
@@ -19,7 +20,7 @@ impl Default for GraphicsState {
     fn default() -> Self {
         Self {
             dirty: D::default(),
-            uniform_dirty: [u32::MAX; 5],
+            delta_binds: [u32::MAX; 5],
             privileged: Default::default(),
             roots: [[0; 64]; 8],
             constants: [[None; 32]; 5],
@@ -41,6 +42,7 @@ pub struct Draw {
 pub trait PreparationHost {
     fn copy(&mut self, operation: &nixe_gpu::native::MemoryCopy) -> Result<()>;
     fn read_into(&mut self, address: u64, destination: &mut [u8]) -> Result<()>;
+    fn read_qmd(&mut self, address: u64, destination: &mut [u8; 256]) -> Result<()>;
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<()>;
     fn write_deferred(
         &mut self,
@@ -75,6 +77,28 @@ pub trait PreparationHost {
         registers: &Registers,
         state: &mut GraphicsState,
     ) -> Result<()>;
+}
+// Real PCAS execution. The placement view calls the same scheduler but never
+// decodes shader state or performs a dispatch.
+struct QmdExecution<'a, H> {
+    regs: &'a Registers,
+    host: &'a mut H,
+}
+impl<H: PreparationHost> compute::ScheduleHost for QmdExecution<'_, H> {
+    fn descriptor(&mut self, address: u64) -> Result<compute::Descriptor> {
+        let mut bytes = [0; 256];
+        self.host.read_qmd(address, &mut bytes)?;
+        compute::Descriptor::from_ram(address, &bytes)
+    }
+    fn upload(&mut self, descriptor: &compute::Descriptor) -> Result<()> {
+        descriptor.write(self.host)
+    }
+    fn launch(&mut self, descriptor: &compute::Descriptor) -> Result<()> {
+        descriptor.launch(self.host)?.execute(self.regs, self.host)
+    }
+    fn stopped(&self) -> bool {
+        self.host.stopped()
+    }
 }
 /// Executable transfer with all launch registers consumed by its producer.
 /// Ordering and report timestamps remain on the preparation owner.
@@ -139,7 +163,6 @@ struct Upload {
 struct Engine {
     regs: Registers,
     upload: Upload,
-    grid_words: [Option<crate::IndirectWord>; 3],
     graphics: Option<Box<GraphicsState>>,
     root_table: usize,
     root_offset: usize,
@@ -158,7 +181,6 @@ impl Engine {
         Self {
             regs,
             upload: Upload::default(),
-            grid_words: [None, None, None],
             graphics: (class == Class::ThreeD).then(|| Box::new(GraphicsState::default())),
             root_table: 0,
             root_offset: 0,
@@ -242,11 +264,7 @@ impl Preparation {
     }
     pub fn reconcile(&mut self, source: Source, host: &mut impl PreparationHost) -> Result<()> {
         let class = Class::from_id(source.class)?;
-        let tagged = class == Class::Compute
-            && (0x350..=0x358).contains(&source.method)
-            && self.engines[class.index()].grid_words[((source.method - 0x350) / 4) as usize]
-                .is_some();
-        if !tagged && self.engines[class.index()].regs.get(source.method) == source.argument {
+        if self.engines[class.index()].regs.get(source.method) == source.argument {
             if class == Class::ThreeD {
                 self.track(source.method, source.argument);
             }
@@ -281,14 +299,6 @@ impl Preparation {
         self.engines[Class::ThreeD.index()].flush(host)?;
         let shadow = (class == Class::ThreeD).then_some(&*self.shadow);
         let engine = &mut self.engines[class.index()];
-        if class == Class::Compute {
-            for &write in writes {
-                let method = write as u32;
-                if (0x350..=0x358).contains(&method) {
-                    engine.grid_words[((method - 0x350) / 4) as usize] = None;
-                }
-            }
-        }
         engine.regs.store_state(writes, shadow);
         if let Some(graphics) = engine.graphics.as_mut() {
             graphics.dirty(dirty);
@@ -366,42 +376,37 @@ impl Preparation {
         }
         Ok(())
     }
-    pub fn execute(
-        &mut self,
-        source: Source,
-        scheduler: &mut compute::Scheduler,
-        host: &mut impl PreparationHost,
-    ) -> Result<()> {
-        self.execute_value(source, None, scheduler, host)
+    pub fn execute(&mut self, source: Source, host: &mut impl PreparationHost) -> Result<()> {
+        self.execute_value(source, None, host)
     }
     pub fn deferred_method(
         &mut self,
         source: Source,
         word: crate::IndirectWord,
-        scheduler: &mut compute::Scheduler,
         host: &mut impl PreparationHost,
     ) -> Result<()> {
         if source.class != Class::Compute as u32 {
             return Err("deferred word outside compute engine".into());
         }
-        if (0x350..=0x358).contains(&source.method) {
-            self.flush(host)?;
-            let engine = &mut self.engines[Class::Compute.index()];
-            engine.regs.set(source.method, 0);
-            engine.grid_words[((source.method - 0x350) / 4) as usize] = Some(word);
-            return Ok(());
-        }
         if source.method != 0x1b4 {
             return Err("unsupported deferred compute method".into());
         }
-        self.execute_value(source, Some(word), scheduler, host)
+        self.execute_value(source, Some(word), host)
     }
-    pub fn resolve_deferred_register(&mut self, source: Source) {
-        let engine = &mut self.engines[Class::Compute.index()];
-        engine.regs.set(source.method, source.argument);
-        if (0x350..=0x358).contains(&source.method) {
-            engine.grid_words[((source.method - 0x350) / 4) as usize] = None;
-        }
+    pub fn qmd(
+        &mut self,
+        command: &compute::Command,
+        scheduler: &mut compute::Scheduler,
+        host: &mut impl PreparationHost,
+    ) -> Result<()> {
+        self.flush(host)?;
+        scheduler.execute(
+            command,
+            &mut QmdExecution {
+                regs: &self.engines[Class::Compute.index()].regs,
+                host,
+            },
+        )
     }
     /// The primitive state machine is shared by scalar methods and direct
     /// runs. Consume effects in register order; no renderer state is guessed
@@ -526,7 +531,6 @@ impl Preparation {
         &mut self,
         source: Source,
         deferred: Option<crate::IndirectWord>,
-        scheduler: &mut compute::Scheduler,
         host: &mut impl PreparationHost,
     ) -> Result<()> {
         let m = source.method;
@@ -621,69 +625,8 @@ impl Preparation {
                     };
                     return host.report(address, bytes);
                 }
-                0x41c => {
-                    let address = regs
-                        .address(0x318, 0x31c)
-                        .checked_mul(256)
-                        .ok_or("inline QMD address overflow")?;
-                    let words: [u32; 64] = std::array::from_fn(|i| regs.get(0x320 + i as u32 * 4));
-                    let bytes = words.map(u32::to_le_bytes);
-                    let tagged: Vec<_> = engine
-                        .grid_words
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, word)| {
-                            word.as_ref().map(|word| ((12 + i) * 4, word.clone()))
-                        })
-                        .collect();
-                    let indirect = engine.grid_words[0]
-                        .as_ref()
-                        .filter(|first| {
-                            engine.grid_words.iter().enumerate().all(|(index, word)| {
-                                word.as_ref().is_some_and(|word| {
-                                    word.snapshot.id == first.snapshot.id
-                                        && word.index as usize == index
-                                })
-                            })
-                        })
-                        .map(|word| word.snapshot.clone());
-                    if tagged.is_empty() {
-                        host.write(address, bytes.as_flattened())?;
-                    } else {
-                        host.write_deferred(address, bytes.as_flattened(), &tagged)?;
-                    }
-                    if regs.get(0x29c) & (1 << 24) != 0 || regs.get(0x330) & (1 << 12) == 0 {
-                        // Inline launches already own the descriptor words.
-                        // A later dependency still reloads current guest RAM.
-                        // Incomplete deferred operands require the ordinary
-                        // coherent descriptor read.
-                        let inline = if tagged.is_empty() || indirect.is_some() {
-                            Some(compute::Launch::from_words(address, words, indirect)?)
-                        } else {
-                            None
-                        };
-                        scheduler.signal_inline(address, 3, regs, host, inline)?;
-                    }
-                    return Ok(());
-                }
-                0x2b8 => return Err("non-signaling PCAS queue operation not implemented".into()),
-                0x2bc => {
-                    if value & !3 != 0 {
-                        return Err("invalid signaling PCAS flags".into());
-                    }
-                    return scheduler.signal(
-                        u64::from(regs.get(0x2b4)) << 8,
-                        if value & 2 != 0 {
-                            if value & 1 != 0 { 3 } else { 2 }
-                        } else {
-                            value
-                        },
-                        regs,
-                        host,
-                    );
-                }
-                0x2c0 => {
-                    return scheduler.signal(u64::from(regs.get(0x2b4)) << 8, value, regs, host);
+                0x41c | 0x2b8..=0x2c0 => {
+                    return Err("QMD signal reached preparation before resolution".into());
                 }
                 _ => (),
             }
@@ -797,11 +740,14 @@ impl Preparation {
                     if value & !0x1f1 != 0 {
                         return Err("invalid constant-buffer binding".into());
                     }
-                    graphics.uniform_dirty[((m - 0x2410) / 32) as usize] |=
-                        1 << ((value >> 4) & 31);
-                    graphics.constants[((m - 0x2410) / 32) as usize]
-                        [((value >> 4) & 31) as usize] =
+                    let group = ((m - 0x2410) / 32) as usize;
+                    let slot = ((value >> 4) & 31) as usize;
+                    let binding =
                         (value & 1 != 0).then(|| (regs.address(0x2384, 0x2388), regs.get(0x2380)));
+                    if graphics.constants[group][slot] != binding {
+                        graphics.delta_binds[group] |= 1 << slot;
+                        graphics.constants[group][slot] = binding;
+                    }
                     return Ok(());
                 }
                 0x504 => {
@@ -1034,6 +980,10 @@ mod primitive_tests {
         fn read_into(&mut self, _: u64, _: &mut [u8]) -> Result<()> {
             unreachable!()
         }
+        fn read_qmd(&mut self, _: u64, _: &mut [u8; 256]) -> Result<()> {
+            unreachable!()
+        }
+
         fn write(&mut self, _: u64, _: &[u8]) -> Result<()> {
             unreachable!()
         }
@@ -1112,7 +1062,6 @@ mod primitive_tests {
     #[test]
     fn cache_invalidation_does_not_invent_an_idle_barrier() -> Result<()> {
         let mut preparation = Preparation::new(BackState::new(false));
-        let mut scheduler = compute::Scheduler::default();
         let mut host = Host::default();
         for (class, method) in [
             (Class::ThreeD, 0xda4),
@@ -1133,7 +1082,6 @@ mod primitive_tests {
                     method,
                     ..Source::default()
                 },
-                &mut scheduler,
                 &mut host,
             )?;
         }
@@ -1176,7 +1124,6 @@ mod primitive_tests {
         let mut compact_host = Host::default();
         scalar.engines[0].instance = u32::MAX - 1;
         compact.engines[0].instance = u32::MAX - 1;
-        let mut scheduler = compute::Scheduler::default();
         for run in cases {
             for i in 0..run.iterations {
                 scalar.execute(
@@ -1189,17 +1136,15 @@ mod primitive_tests {
                         },
                         ..run.count
                     },
-                    &mut scheduler,
                     &mut scalar_host,
                 )?;
-                scalar.execute(run.count, &mut scheduler, &mut scalar_host)?;
+                scalar.execute(run.count, &mut scalar_host)?;
                 scalar.execute(
                     Source {
                         method: 0x1614,
                         argument: run.end,
                         ..run.count
                     },
-                    &mut scheduler,
                     &mut scalar_host,
                 )?;
             }

@@ -29,6 +29,13 @@ pub trait FrontendHost {
     fn primitive_words(&mut self, source: Source, words: &[u64]) -> Result<()>;
     fn transfer(&mut self, source: Source, transfer: crate::Transfer) -> Result<()>;
     fn method(&mut self, source: Source, writes: crate::MemoryWrites) -> Result<()>;
+    fn inline_upload(
+        &mut self,
+        source: Source,
+        writes: crate::MemoryWrites,
+        address: u64,
+        bytes: &[u8],
+    ) -> Result<()>;
     /// Drain prior methods, including their memory effects, before coherent reads.
     fn barrier(&mut self) -> Result<()>;
     fn read(&mut self, address: u64, bytes: usize) -> Result<Vec<u8>>;
@@ -48,7 +55,7 @@ pub trait FrontendHost {
         word: crate::IndirectWord,
         writes: crate::MemoryWrites,
     ) -> Result<()>;
-    fn resolve_deferred_register(&mut self, source: Source) -> Result<()>;
+    fn compute(&mut self, source: Source, command: crate::compute::Command) -> Result<()>;
 }
 struct Engine {
     regs: Registers,
@@ -382,7 +389,7 @@ impl Channel {
             shadow: &mut engine.shadow,
             ownership: engine.ownership.as_mut(),
             upload_writes: &mut engine.upload_writes,
-            indirect: (class == Class::Compute).then_some(&mut self.indirect.registers),
+            indirect: (class == Class::Compute).then_some(&mut self.indirect),
             source,
             host,
         };
@@ -398,7 +405,7 @@ struct MacroHost<'a, H> {
     ownership: Option<&'a mut ownership::Ownership>,
     source: Source,
     upload_writes: &'a mut crate::writes::UploadWrites,
-    indirect: Option<&'a mut std::collections::BTreeMap<u32, mme::tagged::DeferredWord>>,
+    indirect: Option<&'a mut indirect::State>,
     host: &'a mut H,
 }
 impl<H: FrontendHost> MacroHost<'_, H> {
@@ -430,7 +437,7 @@ impl<H: FrontendHost> MacroHost<'_, H> {
         let mut force = self
             .indirect
             .as_mut()
-            .is_some_and(|tags| tags.remove(&m).is_some());
+            .is_some_and(|tags| tags.registers.remove(&m).is_some());
         let mut shadow_changed = false;
         if let Some(ownership) = self.ownership.as_mut() {
             force |= ownership.take_over(m, self.regs.get(0x124), self.shadow, self.host)?;
@@ -695,6 +702,9 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
             if !info.ordinary() {
                 return Err("nonordinary output in admission block".into());
             }
+            if self.regs.class == Class::Compute && crate::compute::frontend_only(m) {
+                continue;
+            }
             if force {
                 flush(self.host, &state, &mut count, &mut dirty)?;
                 self.host.reconcile(Source {
@@ -716,7 +726,9 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
         if info.ordinary() {
             // Transfer registers have one owner: only completed effects travel
             // to preparation. No backend copy of their state is consumed.
-            if matches!(class, Class::Copy | Class::TwoD) {
+            if matches!(class, Class::Copy | Class::TwoD)
+                || (class == Class::Compute && crate::compute::frontend_only(m))
+            {
                 return Ok(mme::Emission::Complete);
             }
             return if force {
@@ -738,6 +750,24 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
                 Ok(())
             }
             .map(|()| mme::Emission::Complete);
+        }
+        if class == Class::Compute && matches!(m, 0x41c | 0x2b8..=0x2c0) {
+            let grid = std::array::from_fn(|i| {
+                let tags = self.indirect.as_ref()?;
+                tags.registers
+                    .get(&(0x350 + i as u32 * 4))
+                    .map(|&tag| tags.word(tag))
+            });
+            let command = crate::compute::Command::decode(self.regs, m, grid)?;
+            self.host.compute(
+                Source {
+                    method: m,
+                    argument: value,
+                    ..self.source
+                },
+                command,
+            )?;
+            return Ok(mme::Emission::Complete);
         }
         if matches!((class, m), (Class::Copy, 0x300) | (Class::TwoD, 0x8dc)) {
             let transfer = crate::Transfer::decode(self.regs, value)?;
@@ -788,7 +818,7 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
             // when an asynchronously produced override is not yet known here.
             crate::MemoryWrites::Cache
         } else if m == 0x1b4 && matches!(class, Class::ThreeD | Class::Compute | Class::Inline) {
-            self.upload_writes.data(self.regs)
+            self.upload_writes.data(self.regs, Some(value))
         } else {
             crate::writes::method(self.regs, m)
         };
@@ -807,9 +837,14 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
             argument: value,
             ..self.source
         };
-        self.host
-            .method(source, writes)
-            .map(|()| mme::Emission::Complete)
+        if m == 0x1b4
+            && let Some((address, bytes)) = self.upload_writes.kept()
+        {
+            self.host.inline_upload(source, writes, address, bytes)
+        } else {
+            self.host.method(source, writes)
+        }
+        .map(|()| mme::Emission::Complete)
     }
     fn dma(&mut self, m: u32, dram: &mut [u32], fifo: &mut mme::Fifo<'_>) -> Result<()> {
         let value = self.regs.get(m);

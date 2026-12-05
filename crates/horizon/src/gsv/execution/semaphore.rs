@@ -1,6 +1,6 @@
 //! Channel acquires retain physical backing and latch matching GPU writes.
 //! https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/nx2.h
-use super::*;
+use super::{frontend::Readiness, *};
 use nixe_gpu::physical::Footprint;
 use nixe_memory::ArenaOffset;
 
@@ -9,13 +9,14 @@ pub(super) struct Wait {
     capture: Arc<GpuCapture>,
     physical: u64,
     latched: AtomicBool,
-    thread: thread::Thread,
+    host: Option<nixe_memory::HostAddress>,
 }
 /// A GPU acquire suspends only its channel, first for ordered admission of
 /// the relevant prefix and then, if necessary, for a coherent memory read.
 pub(super) struct PendingWait {
     pub wait: Arc<Wait>,
     target: u64,
+    seen: Option<u32>,
     read: Option<PendingAccess>,
 }
 impl PendingWait {
@@ -23,59 +24,89 @@ impl PendingWait {
         Self {
             wait,
             target,
+            seen: None,
             read: None,
         }
-    }
-    pub fn needs_poll(&self, progress: &super::renderer::Progress) -> bool {
-        // A CPU store to an already admitted semaphore has no dedicated
-        // notification. Admission and coherent reads each have a waker.
-        self.read.is_none() && progress.admitted(self.target)
     }
     pub fn ready(
         &mut self,
         memory: &Memory<'_>,
-        progress: &super::renderer::Progress,
-    ) -> Result<bool> {
+        writer: &mut ampere::ordered::Writer<Control>,
+        wake: &Arc<nixe_gpu::ordered::ProducerWake>,
+    ) -> Result<Readiness> {
         if self.wait.latched.load(Ordering::Acquire) {
-            return Ok(true);
+            return Ok(Readiness::Ready);
         }
-        if !progress.ready_or_notify(self.target)? {
-            return Ok(false);
+        if !writer.ready_or_notify(self.target)? {
+            return Ok(Readiness::Notified);
         }
         let bytes = if let Some(read) = &mut self.read {
             let Some(result) = read.poll() else {
-                return Ok(false);
+                return Ok(Readiness::Notified);
             };
             self.read = None;
             match result.map_err(|e| e.to_string().into_boxed_str())? {
-                AccessResult::Read(bytes) => bytes,
+                AccessResult::Read(bytes) => bytes
+                    .try_into()
+                    .map_err(|_| Box::<str>::from("invalid semaphore memory size"))?,
                 _ => return Err("invalid semaphore memory completion".into()),
             }
         } else {
+            let mut bytes = [0; 4];
             match memory
                 .machine
-                .read_captured_owned(&self.wait.capture.ranges, 0, vec![0; 4])
+                .read_captured_into(&self.wait.capture.ranges, 0, &mut bytes)
                 .map_err(|e| e.to_string().into_boxed_str())?
             {
-                Access::Ready(bytes) => bytes,
+                Access::Ready(()) => bytes,
                 Access::Pending(mut pending) => {
                     pending.retain_owner(self.wait.capture.clone());
-                    let frontend = self.wait.thread.clone();
-                    pending.set_waker(Arc::new(move || frontend.unpark()));
+                    let wake = wake.clone();
+                    pending.set_waker(Arc::new(move || wake.notify()));
                     self.read = Some(pending);
-                    return Ok(false);
+                    return Ok(Readiness::Notified);
                 }
             }
         };
-        Ok(self
-            .wait
-            .acquire
-            .matches(u32::from_le_bytes(bytes.try_into().unwrap()))
-            || self.wait.latched.load(Ordering::Acquire))
+        // Only an unmatched word in admitted memory can require polling:
+        // prefix admission and a pending coherent read have actual wakers.
+        Ok(
+            if self.wait.acquire.matches(u32::from_le_bytes(bytes))
+                || self.wait.latched.load(Ordering::Acquire)
+            {
+                Readiness::Ready
+            } else {
+                // A raw memory change is only a reason to repeat this coherent
+                // check, not evidence that the semaphore is satisfied.
+                self.seen = self.wait.host.map(|host| unsafe { host.read_u32(0) });
+                Readiness::Poll
+            },
+        )
+    }
+    pub(super) fn watch(&self) -> Option<WatchedWord> {
+        Some(WatchedWord {
+            wait: self.wait.clone(),
+            previous: self.seen?,
+        })
+    }
+}
+
+/// A short-lived view of an admitted, unsatisfied waiter. The same capture
+/// keeps its backing pinned during hardware polling, even across CPU remaps.
+pub(super) struct WatchedWord {
+    wait: Arc<Wait>,
+    previous: u32,
+}
+impl WatchedWord {
+    pub(super) fn changed(&self) -> bool {
+        // SAFETY: Wait retains the physical allocation and this aligned word.
+        // We only compare raw bytes, never consume an unflushed GPU value.
+        unsafe { self.wait.host.expect("watched semaphore word").read_u32(0) != self.previous }
     }
 }
 
 pub(super) struct Waiters {
+    pub(super) wake: Arc<nixe_gpu::ordered::ProducerWake>,
     active: AtomicBool,
     slots: Mutex<BTreeMap<u64, Arc<Wait>>>,
     pages: nixe_gpu::page_filter::PageFilter,
@@ -99,8 +130,9 @@ impl Drop for Waiters {
     }
 }
 impl Waiters {
-    pub fn new(physical_bits: u32) -> Self {
+    pub fn new(physical_bits: u32, wake: Arc<nixe_gpu::ordered::ProducerWake>) -> Self {
         Self {
+            wake,
             active: Default::default(),
             slots: Default::default(),
             pages: nixe_gpu::page_filter::PageFilter::new(physical_bits),
@@ -205,7 +237,15 @@ impl Waiters {
             capture,
             physical,
             latched: AtomicBool::new(false),
-            thread: thread::current(),
+            host: physical
+                .is_multiple_of(4)
+                .then(|| {
+                    memory
+                        .machine
+                        .arena()
+                        .host_address(ArenaOffset::new(physical), 4)
+                })
+                .flatten(),
         });
         // Publish the conservative membership before making this wait visible.
         // A concurrent registration still performs its initial coherent read.
@@ -257,7 +297,7 @@ impl Waiters {
                 };
                 if wait.acquire.matches(value) {
                     wait.latched.store(true, Ordering::Release);
-                    wait.thread.unpark();
+                    self.wake.notify();
                 }
             }
             at += extent.bytes as usize;
@@ -311,7 +351,7 @@ impl Waiters {
                 .matches(u32::from_le_bytes(bytes.try_into().unwrap()))
             {
                 wait.latched.store(true, Ordering::Release);
-                wait.thread.unpark();
+                self.wake.notify();
             }
         }
         Ok(())
@@ -342,7 +382,7 @@ mod tests {
         let physical = device.physical_address(address).unwrap().get();
         let space = RwLock::new(space);
         let memory = GpuMemory::new(&space);
-        let waits = Waiters::new(22);
+        let waits = Waiters::new(22, Arc::new(nixe_gpu::ordered::ProducerWake::default()));
         waits.pages.mark(physical, 4);
         assert!(!waits.constant_overlap(&memory, base + PAGE_SIZE, 4, None));
         waits.active.store(true, Ordering::Release);
@@ -369,7 +409,7 @@ mod tests {
         let target = Arc::new(memory.capture_mapped(base, 4).unwrap());
         let backing =
             nixe_memory::PhysicalMapping::new(&target.ranges.capture(0, 4).unwrap()).unwrap();
-        let waits = Waiters::new(22);
+        let waits = Waiters::new(22, Arc::new(nixe_gpu::ordered::ProducerWake::default()));
         // The copy is already admitted when these acquires become visible.
         assert!(!waits.may_intersect(&backing));
         let register = |channel: u64, address: u64| {
@@ -393,7 +433,7 @@ mod tests {
                 capture,
                 physical,
                 latched: AtomicBool::new(false),
-                thread: thread::current(),
+                host: None,
             });
             waits.pages.mark(physical, 4);
             waits.slots.lock().unwrap().insert(channel, waiter.clone());

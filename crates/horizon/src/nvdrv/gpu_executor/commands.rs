@@ -394,11 +394,14 @@ impl Link<'_> {
             unreachable!("native command read")
         };
         if let Some(pending) = tick {
-            if !memory.command_tick_done(pending).map_err(|error| {
-                MaxwellFrontendDispatchError::Execution(Box::new(
-                    MaxwellSubmissionExecutionError::Native(error.to_string().into()),
-                ))
-            })? {
+            if !memory
+                .command_tick_ready_or_notify(pending, &self.sender.producer_wake())
+                .map_err(|error| {
+                    MaxwellFrontendDispatchError::Execution(Box::new(
+                        MaxwellSubmissionExecutionError::Native(error.to_string().into()),
+                    ))
+                })?
+            {
                 return Ok(false);
             }
             tick = None;
@@ -663,9 +666,41 @@ pub(super) fn run(
                 end: Instant::now(),
             })
             .map_err(native_error)?;
+        } else if pending.iter().all(|id| {
+            let job = channels[id]
+                .job
+                .as_ref()
+                .expect("pending channel owns a job");
+            job.acquire.is_none() && matches!(job.fetch, FetchState::Native { tick: Some(_), .. })
+        }) {
+            // All channels are suspended on real GPU completion. Other link
+            // operations may have consumed a producer notification while
+            // visiting the channels; rearm and recheck before parking.
+            let wake = link.sender.producer_wake();
+            wake.arm();
+            let mut ready = false;
+            for id in &pending {
+                let job = channels[id].job.as_ref().unwrap();
+                let FetchState::Native {
+                    tick: Some(tick), ..
+                } = job.fetch
+                else {
+                    unreachable!("native command wait");
+                };
+                ready |= link.memories[&job.space]
+                    .command_tick_ready_or_notify(tick, &wake)
+                    .map_err(|error| {
+                        native_error(MaxwellSubmissionExecutionError::Native(
+                            error.to_string().into(),
+                        ))
+                    })?;
+            }
+            if !ready {
+                wake.sleep(None);
+            }
         } else {
-            // GPU completion and CPU semaphore writes do not have an ingress
-            // message. Poll pending channels only, with bounded idle backoff.
+            // CPU semaphore writes do not have an ingress message. Poll
+            // unresolved dependencies only, with bounded idle backoff.
             if budget
                 .progress_requested
                 .load(std::sync::atomic::Ordering::Relaxed)

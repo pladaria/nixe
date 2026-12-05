@@ -295,7 +295,7 @@ impl BufferCache {
             bytes,
             self.buffers[id].write_tick,
         );
-        self.note_uniform_gpu_write(address, bytes);
+        self.note_uniform_write(address, bytes);
         self.memory_tracker.gpu_write(address, bytes);
         self.note_command_write(id, address, bytes, copies);
         self.outdate_downloads(address, bytes);
@@ -541,7 +541,7 @@ impl BufferCache {
     // updates. Staging remains pinned until all of its borrowed bytes are used.
     fn write_download(&mut self, download: Download) -> Result<RangeSet, VulkanError> {
         for (address, bytes) in download.write_ranges.iter() {
-            self.note_uniform_gpu_write(address, bytes);
+            self.note_uniform_write(address, bytes);
         }
         #[cfg(feature = "performance-counters")]
         let _trace = nixe_gpu::trace::span("readback_publication", download.work().tick(), 0, 0);

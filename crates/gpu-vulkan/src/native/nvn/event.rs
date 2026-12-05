@@ -56,7 +56,7 @@ impl NativeExecution<'_> {
             let submission = &device.submission;
             submission.ticket(submission.scheduled)
         };
-        self.state.fences.queue(
+        self.residency.runtime.fences.queue(
             Some(work),
             FenceFlushes::None,
             Some(Box::new(move |result| {

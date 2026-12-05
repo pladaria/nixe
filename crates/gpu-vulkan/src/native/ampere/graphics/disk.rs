@@ -215,18 +215,13 @@ fn restore_record(
         if snapshot.metadata().isa != ShaderIsa::Ampere {
             return Err(compilation("non-native environment in native cache"));
         }
-        // Flow constants participate in the program identity and are checked
-        // with that capture; do not check them twice on every pipeline lookup.
         let mut recorded = RecordingEnvironment::new(snapshot);
         compiler::ampere::flow::analyze(&mut recorded).map_err(compilation)?;
         let flow = recorded.into_snapshot().into_observations().cbuf_words;
-        let mut dependency = shader::dependencies(snapshot);
-        dependency
-            .cbuf_words
-            .retain(|word, _| !flow.contains_key(word));
-        observations.push((
+        observations.push(shader::dependencies(
             nixe_gpu::shader_compilation::neutral_stage(snapshot.metadata().stage) as u8,
-            dependency,
+            snapshot,
+            flow,
         ));
     }
     let runtime = match &key {
@@ -242,12 +237,14 @@ fn restore_record(
             Ok(Loaded::Graphics(key, Box::new(pipeline)))
         }
         DiskKey::Compute(hash)
-            if shader.stages.len() == 1 && observations.len() == 1 && observations[0].0 == 5 =>
+            if shader.stages.len() == 1
+                && observations.len() == 1
+                && observations[0].index == 5 =>
         {
             let pipeline = super::super::compute::Pipeline::build(
                 compiler,
                 shader,
-                observations.remove(0).1,
+                observations.remove(0),
                 worker,
             )?;
             Ok(Loaded::Compute(hash, Box::new(pipeline)))
@@ -316,7 +313,7 @@ impl Cache {
                     .pipelines
                     .entry(key.clone())
                     .or_default()
-                    .push(Arc::from(pipeline)),
+                    .push(Rc::from(pipeline)),
                 Ok(Loaded::Compute(..)) => unreachable!("deferred graphics recipe"),
                 Err(e) => log::warn!("deferred native graphics pipeline: {e}"),
             }
@@ -378,13 +375,13 @@ impl Cache {
                         .pipelines
                         .entry(*key)
                         .or_default()
-                        .push(Arc::from(pipeline)),
+                        .push(Rc::from(pipeline)),
                     Loaded::Compute(hash, pipeline) => cache
                         .compute
                         .pipelines
                         .entry((hash, scale[0], scale[1]))
                         .or_default()
-                        .push(Arc::from(pipeline)),
+                        .push(Rc::from(pipeline)),
                 }
                 true
             },

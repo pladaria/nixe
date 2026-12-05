@@ -406,6 +406,20 @@ impl<T> Writer<T> {
             .send(control)
             .map_err(|_| "preparation owner stopped".into())
     }
+    pub fn append_control(&mut self, control: T) -> Result<()> {
+        self.flush_state()?;
+        self.ring
+            .append_control(control)
+            .map_err(|_| "preparation owner stopped".into())
+    }
+    pub fn admitted(&mut self, position: u64) -> bool {
+        self.ring.consumed(position)
+    }
+    pub fn ready_or_notify(&mut self, position: u64) -> Result<bool> {
+        self.ring
+            .ready_or_notify(position)
+            .map_err(|_| "preparation owner stopped".into())
+    }
     pub fn wait_until(&mut self, position: u64) -> Result<()> {
         self.flush_state()?;
         self.ring

@@ -223,11 +223,25 @@ pub(crate) unsafe fn capture(mut source: *const u8, destination: &mut [u8]) {
 }
 /// # Safety
 /// The retained ordinary RAM interval must cover all the expected words.
-pub(crate) unsafe fn matches_words(mut source: *const u8, mut expected: &[u64]) -> bool {
+pub(crate) unsafe fn matches_words(source: *const u8, expected: &[u64]) -> bool {
+    // SAFETY: the owned host words are initialized and this byte view has
+    // exactly the same extent. Guest RAM is only accessed by instructions.
+    let expected = unsafe {
+        std::slice::from_raw_parts(
+            expected.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(expected),
+        )
+    };
+    unsafe { matches_bytes(source, expected) }
+}
+
+/// # Safety
+/// The retained ordinary RAM interval must cover all the expected bytes.
+pub(crate) unsafe fn matches_bytes(mut source: *const u8, mut expected: &[u8]) -> bool {
     // Amortize the mask extraction and branch across a cache line. Each
     // unaligned load stays within the admitted interval.
     #[cfg(target_arch = "x86_64")]
-    while expected.len() >= 8 {
+    while expected.len() >= 64 {
         let mask: u32;
         unsafe {
             asm!(
@@ -256,10 +270,10 @@ pub(crate) unsafe fn matches_words(mut source: *const u8, mut expected: &[u64]) 
             return false;
         }
         source = unsafe { source.add(64) };
-        expected = &expected[8..];
+        expected = &expected[64..];
     }
     #[cfg(target_arch = "x86_64")]
-    while expected.len() >= 2 {
+    while expected.len() >= 16 {
         let mask: u32;
         unsafe {
             asm!("movdqu xmm0, [{src}]", "movdqu xmm1, [{dst}]", "pcmpeqb xmm0, xmm1",
@@ -270,13 +284,35 @@ pub(crate) unsafe fn matches_words(mut source: *const u8, mut expected: &[u64]) 
             return false;
         }
         source = unsafe { source.add(16) };
-        expected = &expected[2..];
+        expected = &expected[16..];
     }
-    for word in expected {
-        if unsafe { load(source, 8) } != *word {
+    while expected.len() >= 8 {
+        if unsafe { load(source, 8) } != u64::from_ne_bytes(expected[..8].try_into().unwrap()) {
             return false;
         }
         source = unsafe { source.add(8) };
+        expected = &expected[8..];
+    }
+    if expected.len() >= 4 {
+        if unsafe { load(source, 4) } as u32
+            != u32::from_ne_bytes(expected[..4].try_into().unwrap())
+        {
+            return false;
+        }
+        source = unsafe { source.add(4) };
+        expected = &expected[4..];
+    }
+    if expected.len() >= 2 {
+        if unsafe { load(source, 2) } as u16
+            != u16::from_ne_bytes(expected[..2].try_into().unwrap())
+        {
+            return false;
+        }
+        source = unsafe { source.add(2) };
+        expected = &expected[2..];
+    }
+    if let Some(&byte) = expected.first() {
+        return unsafe { load(source, 1) } as u8 == byte;
     }
     true
 }

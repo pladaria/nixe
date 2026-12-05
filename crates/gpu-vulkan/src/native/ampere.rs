@@ -1,9 +1,10 @@
 //! Ampere state consumption uses the common physical caches and native recorder.
+mod bindings;
 mod compute;
 mod constants;
 pub(super) mod graphics;
+mod inputs;
 mod reads;
-mod sampled;
 mod shader;
 mod state;
 mod storage;
@@ -47,6 +48,7 @@ impl model::Rasterizer for NativeGpuExecution {
         operation: &model::IndirectTransfer,
         backing: &Arc<nixe_memory::PhysicalMapping>,
     ) -> model::Result<()> {
+        self.state.ampere.delta.invalidate();
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
             .map_err(|e| e.to_string().into_boxed_str())?;
         self.execution()
@@ -63,6 +65,12 @@ impl model::Rasterizer for NativeGpuExecution {
             .indirect
             .read(&mut native.residency, snapshot)
             .map_err(|e| e.to_string().into())
+    }
+    fn invalidate_draw_reuse(&mut self, guest_sync: bool) {
+        self.state.ampere.delta.invalidate();
+        if guest_sync {
+            self.residency.caches.sync_guest_memory();
+        }
     }
     fn service_host_requests(&mut self) -> model::Result<()> {
         self.service_video_settings()
@@ -105,6 +113,7 @@ impl model::Rasterizer for NativeGpuExecution {
         address: u64,
         bytes: &[u8],
     ) -> model::Result<Option<u64>> {
+        self.state.ampere.delta.invalidate();
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
             .map_err(|e| e.to_string().into_boxed_str())?;
         let mut residency = self.residency.access();
@@ -134,6 +143,7 @@ impl model::Rasterizer for NativeGpuExecution {
         copy: &nixe_gpu::native::MemoryCopy,
         memory: &mut impl RenderMemory,
     ) -> model::Result<bool> {
+        self.state.ampere.delta.invalidate();
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
             .map_err(|e| e.to_string().into_boxed_str())?;
         self.execution()
@@ -151,6 +161,7 @@ impl model::Rasterizer for NativeGpuExecution {
         operation: u32,
         signed: bool,
     ) -> model::Result<()> {
+        self.state.ampere.delta.invalidate();
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
             .map_err(|e| e.to_string().into_boxed_str())?;
         let action = self
@@ -179,7 +190,7 @@ impl model::Rasterizer for NativeGpuExecution {
             })
             .map_err(|e| e.to_string().into_boxed_str())?;
         if let Some(action) = action {
-            self.state.fences.sync_operation(action);
+            self.residency.runtime.fences.sync_operation(action);
         }
         Ok(())
     }
@@ -190,6 +201,7 @@ impl model::Rasterizer for NativeGpuExecution {
         registers: &Registers,
         memory: &mut impl RenderMemory,
     ) -> model::Result<()> {
+        self.state.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.dispatch_ampere(launch, registers, memory)
@@ -197,6 +209,7 @@ impl model::Rasterizer for NativeGpuExecution {
             .map_err(|e| e.to_string().into())
     }
     fn reset_samples_passed(&mut self, source: model::Source) -> model::Result<()> {
+        self.state.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.flush_ampere_work()?;
@@ -211,6 +224,7 @@ impl model::Rasterizer for NativeGpuExecution {
         short: bool,
         timestamp: u64,
     ) -> model::Result<()> {
+        self.state.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.flush_ampere_work()?;
@@ -221,6 +235,7 @@ impl model::Rasterizer for NativeGpuExecution {
             .map_err(|e| e.to_string().into())
     }
     fn fragment_barrier(&mut self, source: model::Source, before_depth: bool) -> model::Result<()> {
+        self.state.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.flush_ampere_work()?;
@@ -259,6 +274,7 @@ impl model::Rasterizer for NativeGpuExecution {
         operation: &model::blit::Blit,
         memory: &mut impl RenderMemory,
     ) -> model::Result<bool> {
+        self.state.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.blit_ampere(operation, memory)
@@ -266,6 +282,7 @@ impl model::Rasterizer for NativeGpuExecution {
             .map_err(|e| e.to_string().into())
     }
     fn invalidate_space(&mut self, space: u64, address: u64, bytes: u64) {
+        self.state.ampere.delta.invalidate();
         self.residency
             .caches
             .texture_cache
@@ -278,6 +295,7 @@ impl model::Rasterizer for NativeGpuExecution {
         image: nixe_gpu::native::NativePresentationImage,
         swap_interval: u32,
     ) -> model::Result<nixe_gpu::ResidentImage> {
+        self.state.ampere.delta.invalidate();
         // Display pacing starts after composition, outside the CPU measurement.
         self.composite_image(image, swap_interval, None)
             .map_err(|e| e.to_string().into())
@@ -289,6 +307,7 @@ impl model::Rasterizer for NativeGpuExecution {
         state: &mut model::GraphicsState,
         memory: &mut impl RenderMemory,
     ) -> model::Result<()> {
+        self.state.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.clear_ampere(registers, state, memory)

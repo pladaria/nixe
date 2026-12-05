@@ -15,18 +15,9 @@ pub enum MemoryWrites {
         first: (u64, u64),
         second: (u64, u64),
     },
-    /// Inline QMD with a complete descriptor and no dependent QMD chain.
-    /// Its descriptor and release destinations are placed; shader writes
-    /// remain cache-owned and are command-list producers.
-    Qmd {
-        address: u64,
-        releases: [u64; 3],
-        sizes: [u8; 3],
-    },
     /// A cache operation (including coherent reads that publish results).
     Cache,
-    /// A destination not known until the operation executes, e.g. QMD
-    /// scheduler releases reached through a device-resident dependency chain.
+    /// A destination not known until the operation executes.
     Unplaced,
     /// Possibly deferred graphics primitives.
     Draw,
@@ -55,6 +46,8 @@ pub(crate) struct UploadWrites {
     remaining: u64,
     range: (u64, u64),
     flags: u32,
+    retained: Vec<u8>,
+    keep: bool,
 }
 impl UploadWrites {
     pub fn launch(&mut self, r: &Registers) {
@@ -66,11 +59,33 @@ impl UploadWrites {
             u64::from(r.get(0x190)) * rows.saturating_sub(1) + length,
         );
         self.flags = r.get(0x1b0);
+        self.retained.clear();
+        // Retain the reference's small linear compute uploads, not every
+        // graphics transfer. Unknown/deferred words cannot be predicted.
+        self.keep = r.class == Class::Compute
+            && rows == 1
+            && self.remaining > 0
+            && self.remaining <= 2048
+            && self.flags & 1 != 0
+            && self.flags & 0x30 != 0x20;
     }
-    pub fn data(&mut self, r: &Registers) -> MemoryWrites {
+    pub fn kept(&self) -> Option<(u64, &[u8])> {
+        (self.keep && self.remaining == 0 && !self.retained.is_empty())
+            .then_some((self.range.0, self.retained.as_slice()))
+    }
+    pub fn data(&mut self, r: &Registers, value: Option<u32>) -> MemoryWrites {
         if self.remaining == 0 {
             // Invalid DATA without LAUNCH_DMA is rejected by the engine.
+            self.keep = false;
             return MemoryWrites::Unplaced;
+        }
+        if self.keep {
+            if let Some(value) = value {
+                self.retained
+                    .extend_from_slice(&value.to_le_bytes()[..self.remaining.min(4) as usize]);
+            } else {
+                self.keep = false;
+            }
         }
         self.remaining = self.remaining.saturating_sub(4);
         if self.remaining != 0 {
@@ -125,40 +140,6 @@ pub(crate) fn method(r: &Registers, method: u32) -> MemoryWrites {
             Class::ThreeD,
             0x19d0 | 0x26c | 0x274 | 0x304 | 0x1214 | 0x1218 | 0x123c | 0x17e4..=0x17f8,
         ) => Cache,
-        (Class::Compute, 0x41c) => {
-            let Some(address) = r.address(0x318, 0x31c).checked_mul(256) else {
-                return Unplaced;
-            };
-            let word = |i: usize| r.get(0x320 + i as u32 * 4);
-            if r.get(0x29c) & (1 << 24) == 0 && word(4) & (1 << 12) != 0 {
-                return Range {
-                    address,
-                    bytes: 256,
-                };
-            }
-            // The actual scheduler owns dependency counts and determines
-            // whether to execute. This is a superset of its possible writes,
-            // not a second scheduler predicting releases or completion.
-            if word(16) & ((1 << 5) | 1) != 0 {
-                return Unplaced;
-            }
-            let mut releases = [0; 3];
-            let mut sizes = [0; 3];
-            for (i, base) in crate::compute::RELEASE_BASES.into_iter().enumerate() {
-                if let Some(release) = crate::compute::release(word, base) {
-                    releases[i] = release.destination;
-                    sizes[i] = release.bytes().unwrap_or(16);
-                }
-            }
-            Qmd {
-                address,
-                releases,
-                sizes,
-            }
-        }
-        // External PCAS operations can load device-authored descriptors and
-        // traverse a dependency chain. Their actual targets are not yet known.
-        (Class::Compute, 0x2b8..=0x2c0) => Unplaced,
         (Class::TwoD, 0x860 | 0x918) => Unplaced,
         _ => None,
     }
@@ -167,34 +148,6 @@ pub(crate) fn method(r: &Registers, method: u32) -> MemoryWrites {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn inline_qmd_places_releases_without_advancing_the_scheduler() {
-        let mut r = Registers::new(Class::Compute);
-        r.set(0x31c, 0x100);
-        r.set(0x320 + 24 * 4, 0x8000);
-        r.set(0x320 + 25 * 4, (1 << 23) | (1 << 30));
-        r.set(0x320 + 52 * 4, 0x9000);
-        r.set(0x320 + 53 * 4, (1 << 23) | (2 << 30));
-        assert_eq!(
-            method(&r, 0x41c),
-            MemoryWrites::Qmd {
-                address: 0x10000,
-                releases: [0x8000, 0, 0x9000],
-                sizes: [4, 0, 8],
-            }
-        );
-        r.set(0x320 + 16 * 4, 1);
-        assert_eq!(method(&r, 0x41c), MemoryWrites::Unplaced);
-        r.set(0x330, 1 << 12);
-        assert_eq!(
-            method(&r, 0x41c),
-            MemoryWrites::Range {
-                address: 0x10000,
-                bytes: 256
-            }
-        );
-    }
 
     #[test]
     fn inline_upload_places_only_the_final_data_and_live_report() {
@@ -207,11 +160,11 @@ mod tests {
         let mut upload = UploadWrites::default();
         upload.launch(&r);
         for _ in 0..3 {
-            assert_eq!(upload.data(&r), MemoryWrites::None);
+            assert_eq!(upload.data(&r, Some(0)), MemoryWrites::None);
         }
         r.set(0x1e0, 0x9000);
         assert_eq!(
-            upload.data(&r),
+            upload.data(&r, Some(0)),
             MemoryWrites::Pair {
                 first: (0x2000, 24),
                 second: (0x9000, 4),

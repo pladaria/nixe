@@ -82,6 +82,9 @@ pub(super) struct Dependencies {
     fine: Writers,
     coarse: Writers,
     unplaced: u64,
+    qmd_unplaced: u64,
+    qmd_space: u64,
+    qmd_previous_space: u64,
     cache: u64,
     command_cache: u64,
     placed: u64,
@@ -97,6 +100,9 @@ impl Default for Dependencies {
             fine: Writers::new(12),
             coarse: Writers::new(10),
             unplaced: 0,
+            qmd_unplaced: 0,
+            qmd_space: 0,
+            qmd_previous_space: 0,
             cache: 0,
             command_cache: 0,
             placed: 0,
@@ -158,6 +164,24 @@ impl Dependencies {
             self.untracked_placed = self.untracked_placed.max(position);
         }
     }
+    fn physical_target(&self, address: u64, bytes: u64) -> u64 {
+        if bytes == 0 {
+            return 0;
+        }
+        if bytes > FINE_LIMIT {
+            return self.placed;
+        }
+        let mut target = self.untracked_placed;
+        for (table, shift) in [(&self.fine, FINE_SHIFT), (&self.coarse, COARSE_SHIFT)] {
+            let Some(range) = granules(address, bytes, shift) else {
+                return self.placed;
+            };
+            for granule in range {
+                target = target.max(table.target(granule));
+            }
+        }
+        target
+    }
     fn placed_target(&self, space: &GpuAddressSpace, address: u64, bytes: u64) -> u64 {
         if bytes == 0 {
             return 0;
@@ -166,26 +190,38 @@ impl Dependencies {
             return self.placed;
         }
         let mut target = self.untracked_placed;
-        let mut valid = true;
         let mapped = space.for_each_physical(address, bytes, |address, bytes| {
-            for (table, shift) in [(&self.fine, FINE_SHIFT), (&self.coarse, COARSE_SHIFT)] {
-                if let Some(range) = granules(address, bytes, shift) {
-                    for granule in range {
-                        target = target.max(table.target(granule));
-                    }
-                } else {
-                    valid = false;
-                }
-            }
+            target = target.max(self.physical_target(address, bytes));
         });
-        if mapped && valid { target } else { self.placed }
+        if mapped { target } else { self.placed }
+    }
+    pub fn ram_physical_target(&self, physical: u64, bytes: u64) -> u64 {
+        self.physical_target(physical, bytes).max(self.unplaced)
     }
     /// Coherent reads must include cache writers: only their execution
     /// establishes the GPU-owned ranges.
     pub fn target(&self, space: &GpuAddressSpace, address: u64, bytes: u64) -> u64 {
-        self.placed_target(space, address, bytes)
-            .max(self.unplaced)
-            .max(self.cache)
+        self.ram_target(space, address, bytes).max(self.cache)
+    }
+    /// PCAS command RAM does not implicitly read the rendering caches.
+    pub fn ram_target(&self, space: &GpuAddressSpace, address: u64, bytes: u64) -> u64 {
+        self.placed_target(space, address, bytes).max(self.unplaced)
+    }
+    pub fn unplaced_qmd(&mut self, space: u64, position: u64) {
+        if self.qmd_space != space {
+            self.qmd_previous_space = self.qmd_unplaced;
+            self.qmd_space = space;
+        }
+        self.qmd_unplaced = self.qmd_unplaced.max(position);
+    }
+    // Pending signals within one space are valued in order. Other spaces
+    // can alias this command RAM, so their unknown writes also constrain it.
+    pub fn other_qmd_target(&self, space: u64) -> u64 {
+        if self.qmd_space == space {
+            self.qmd_previous_space
+        } else {
+            self.qmd_unplaced
+        }
     }
     /// GPFIFO fetches from RAM wait for placed writes and the synchronized
     /// command-producing prefix. GPU-authored lists also need the current

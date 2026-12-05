@@ -166,6 +166,15 @@ impl MemoryTracker {
     // WordManager collects count edges before updating device-memory tracking.
     // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/buffer_cache/word_manager.h#L118-L144
     pub fn cpu_write(&mut self, address: u64, size: u64) {
+        self.mark_ram_write(address, size, false);
+    }
+    /// An ordered GPU engine store dirties the resident copy but never needs
+    /// to let a guest CPU write through. Retain an existing page watch.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/word_manager.h#L168
+    pub fn engine_write(&mut self, address: u64, size: u64) {
+        self.mark_ram_write(address, size, true);
+    }
+    fn mark_ram_write(&mut self, address: u64, size: u64, keep_tracking: bool) {
         let mut ranges = Vec::new();
         Self::visit(
             &mut self.regions,
@@ -173,15 +182,17 @@ impl MemoryTracker {
             size,
             true,
             |base, region, word, mask| {
-                let changed = !region.words[Kind::Untracked as usize][word] & mask;
-                visit_bits(changed, |page, count| {
-                    push_range(
-                        &mut ranges,
-                        base + (u64::from(page) << PAGE_BITS),
-                        u64::from(count) << PAGE_BITS,
-                    );
-                });
-                region.words[Kind::Untracked as usize][word] |= mask;
+                if !keep_tracking {
+                    let changed = !region.words[Kind::Untracked as usize][word] & mask;
+                    visit_bits(changed, |page, count| {
+                        push_range(
+                            &mut ranges,
+                            base + (u64::from(page) << PAGE_BITS),
+                            u64::from(count) << PAGE_BITS,
+                        );
+                    });
+                    region.words[Kind::Untracked as usize][word] |= mask;
+                }
                 let cpu_word = &mut region.words[Kind::Cpu as usize][word];
                 if *cpu_word == 0 {
                     region.cpu_summary |= 1 << word;
@@ -304,6 +315,51 @@ impl Drop for MemoryTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_store_dirties_copy_without_removing_cpu_watch() {
+        use nixe_memory::{
+            AllocationRange, Machine, PAGE_SIZE,
+            device_memory::{ConstantWrite, DeviceMemory},
+        };
+        let machine = Machine::new(4 * PAGE_SIZE).unwrap();
+        let allocation = machine
+            .account(PAGE_SIZE)
+            .unwrap()
+            .allocate(PAGE_SIZE)
+            .unwrap();
+        let device = DeviceMemory::new(machine.clone(), 32);
+        let address = 0x10000;
+        let _mapping = device
+            .map(
+                address,
+                std::sync::Arc::from([
+                    AllocationRange::new(allocation.pin(), 0, PAGE_SIZE).unwrap()
+                ]),
+                true,
+            )
+            .unwrap();
+        let physical = device.physical_address(address).unwrap();
+        let data = [1, 2, 3, 4];
+        let write = || unsafe {
+            device
+                .write_bound_constant(address, physical, &data, || true)
+                .unwrap()
+        };
+        let mut tracker = MemoryTracker::new(device.clone());
+        assert_eq!(write(), ConstantWrite::Changed);
+        assert_eq!(tracker.take_uploads(address, 4), [(address, PAGE_SIZE)]);
+        machine.observe_gpu_memory();
+        assert_eq!(write(), ConstantWrite::Unchanged);
+        tracker.engine_write(address, 4);
+        assert!(tracker.cpu_modified(address, 4));
+        // Actual cache protection is maintained, even before a new upload.
+        assert_eq!(write(), ConstantWrite::Unchanged);
+        assert_eq!(tracker.take_uploads(address, 4), [(address, PAGE_SIZE)]);
+        tracker.cpu_write(address, 4);
+        machine.observe_gpu_memory();
+        assert_eq!(write(), ConstantWrite::Changed);
+    }
     use nixe_memory::{Machine, device_memory::DeviceMemory};
 
     #[test]

@@ -1,7 +1,7 @@
 //! Command fetches follow host synchronization, independently of MME data reads.
 //! Producer snapshots and asynchronous completion are shared with other engines.
 //! https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/video_core/dma_pusher.cpp
-use super::*;
+use super::{frontend::Readiness, *};
 use ampere::RenderMemory;
 use nixe_gpu::command_memory::{CommandMemory, CommandRead};
 
@@ -26,10 +26,7 @@ enum Phase {
         target: u64,
         next: AfterAdmission,
     },
-    Copy {
-        sync: Option<u64>,
-    },
-    Coherent,
+    Ready(AfterAdmission),
 }
 #[derive(Default)]
 pub(super) struct Fetch {
@@ -112,25 +109,39 @@ impl Fetch {
     pub fn started(&self) -> bool {
         !matches!(self.phase, Phase::Start)
     }
-    pub fn needs_poll(&self) -> bool {
-        self.tick.is_some()
+    fn admit(&mut self, writer: &mut ampere::ordered::Writer<Control>) -> Result<bool> {
+        if let Phase::Admit { target, next } = self.phase {
+            if !writer.ready_or_notify(target)? {
+                return Ok(false);
+            }
+            self.phase = Phase::Ready(next);
+        }
+        Ok(true)
     }
     pub fn ready(
         &mut self,
         commands: &dyn CommandMemory,
-        progress: &super::renderer::Progress,
-    ) -> Result<bool> {
-        if let Phase::Admit { target, .. } = self.phase {
-            return progress.ready_or_notify(target);
+        writer: &mut ampere::ordered::Writer<Control>,
+        wake: &Arc<nixe_gpu::ordered::ProducerWake>,
+    ) -> Result<Readiness> {
+        if !self.admit(writer)? {
+            return Ok(Readiness::Notified);
         }
         if let Some(tick) = self.tick {
             return commands
-                .command_tick_done(tick)
+                .command_tick_ready_or_notify(tick, wake)
+                .map(|done| {
+                    if done {
+                        Readiness::Ready
+                    } else {
+                        Readiness::Notified
+                    }
+                })
                 .map_err(|e| e.to_string().into());
         }
         if let Some(pending) = &mut self.pending {
             let Some(result) = pending.poll() else {
-                return Ok(false);
+                return Ok(Readiness::Notified);
             };
             let AccessResult::Read(bytes) = result.map_err(|e| e.to_string().into_boxed_str())?
             else {
@@ -139,7 +150,7 @@ impl Fetch {
             self.completed = Some(bytes);
             self.pending = None;
         }
-        Ok(true)
+        Ok(Readiness::Ready)
     }
 }
 impl Front<'_> {
@@ -184,14 +195,14 @@ impl Front<'_> {
                         AfterAdmission::Copy { sync: Some(sync) }
                     };
                     // Only publish an outstanding actual dependency.
-                    if !self.render_progress.admitted(target) {
+                    if !self.writer.admitted(target) {
                         self.writer.flush()?;
                     }
                     fetch.phase = Phase::Admit { target, next };
                     continue;
                 }
-                Phase::Admit { target, next } => {
-                    if !self.render_progress.ready_or_notify(target)? {
+                Phase::Admit { next, .. } => {
+                    if !fetch.admit(self.writer)? {
                         self.dependencies.command_waits[match next {
                             AfterAdmission::Check { .. }
                             | AfterAdmission::Copy { sync: Some(_) } => 0,
@@ -200,27 +211,24 @@ impl Front<'_> {
                         }] += 1;
                         return Ok(None);
                     }
-                    fetch.phase = match next {
-                        AfterAdmission::Check { writer, sync } => {
-                            if self.commands_written(fetch, address, size)? {
-                                if !self.render_progress.admitted(writer) {
-                                    self.writer.flush()?;
-                                }
-                                Phase::Admit {
-                                    target: writer,
-                                    next: AfterAdmission::Copy { sync: Some(sync) },
-                                }
-                            } else {
-                                Phase::Copy { sync: Some(sync) }
-                            }
+                    continue;
+                }
+                Phase::Ready(AfterAdmission::Check { writer, sync }) => {
+                    fetch.phase = if self.commands_written(fetch, address, size)? {
+                        if !self.writer.admitted(writer) {
+                            self.writer.flush()?;
                         }
-                        AfterAdmission::Copy { sync } => Phase::Copy { sync },
-                        AfterAdmission::Coherent => Phase::Coherent,
+                        Phase::Admit {
+                            target: writer,
+                            next: AfterAdmission::Copy { sync: Some(sync) },
+                        }
+                    } else {
+                        Phase::Ready(AfterAdmission::Copy { sync: Some(sync) })
                     };
                     continue;
                 }
-                Phase::Copy { sync } => sync,
-                Phase::Coherent => {
+                Phase::Ready(AfterAdmission::Copy { sync }) => sync,
+                Phase::Ready(AfterAdmission::Coherent) => {
                     let capture = Arc::new(
                         GpuMemory::new(self.memory.space)
                             .capture(address, size as u64)
@@ -238,8 +246,8 @@ impl Front<'_> {
                         }
                         Access::Pending(mut pending) => {
                             pending.retain_owner(capture);
-                            let thread = thread::current();
-                            pending.set_waker(Arc::new(move || thread.unpark()));
+                            let wake = self.wake.clone();
+                            pending.set_waker(Arc::new(move || wake.notify()));
                             fetch.pending = Some(pending);
                             return Ok(None);
                         }
@@ -321,7 +329,7 @@ impl Front<'_> {
                 CommandRead::Unknown => {
                     // Publish the actual producer prefix once and suspend
                     // this channel, rather than parking the entire frontend.
-                    self.finish_draws()?;
+                    self.finish_draws(false)?;
                     self.writer.flush()?;
                     fetch.phase = Phase::Admit {
                         target: self.writer.position(),

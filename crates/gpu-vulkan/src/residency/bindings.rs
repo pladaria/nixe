@@ -55,7 +55,11 @@ impl Default for BufferChannel {
     }
 }
 impl BufferChannel {
-    fn uniform_binding(&mut self, group: Option<u8>, slot: usize) -> &mut Option<UniformBuffer> {
+    pub(crate) fn uniform_binding(
+        &mut self,
+        group: Option<u8>,
+        slot: usize,
+    ) -> &mut Option<UniformBuffer> {
         match group {
             Some(group) => &mut self.uniform_buffers[group as usize][slot],
             None => &mut self.compute_uniform_buffers[slot],
@@ -65,10 +69,25 @@ impl BufferChannel {
 #[derive(Clone, Copy)]
 pub(crate) struct UniformBuffer {
     pub(crate) source: GuestBufferRange,
-    /// Shader coverage already resolved against the current guest mapping.
-    /// A hardware bank may declare more bytes than its backed extent.
-    pub(crate) resolved_size: u64,
+    /// Native virtual source, when the binding was resolved from an Ampere
+    /// constant-bank address; physical-only callers do not set this key.
+    pub(crate) selection: Option<UniformSelection>,
     pub(crate) native: Option<BufferRange>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct UniformSelection {
+    pub(crate) address: u64,
+    pub(crate) required: u64,
+    pub(crate) bank_bytes: u32,
+    pub(crate) mapping: [u64; 3],
+}
+impl UniformSelection {
+    pub(crate) fn covers(self, next: Self) -> bool {
+        self.address == next.address
+            && self.mapping == next.mapping
+            && self.bank_bytes == next.bank_bytes
+            && self.required >= next.required
+    }
 }
 #[derive(Clone, Copy)]
 pub(crate) struct TexelBuffer {
@@ -254,7 +273,7 @@ impl ChannelBanks<BufferChannel> {
             return;
         }
         *binding = source.map(|source| UniformBuffer {
-            resolved_size: source.size,
+            selection: None,
             source,
             native: None,
         });
@@ -573,6 +592,36 @@ mod tests {
     }
 
     #[test]
+    fn uniform_selection_never_keeps_a_smaller_bank_or_changed_mapping() {
+        let old = UniformSelection {
+            address: 0x1000,
+            required: 128,
+            bank_bytes: 256,
+            mapping: [1, 2, 3],
+        };
+        assert!(old.covers(UniformSelection {
+            required: 64,
+            ..old
+        }));
+        assert!(!old.covers(UniformSelection {
+            required: 256,
+            ..old
+        }));
+        assert!(!old.covers(UniformSelection {
+            required: 64,
+            bank_bytes: 64,
+            ..old
+        }));
+        assert!(!old.covers(UniformSelection {
+            address: 0x2000,
+            ..old
+        }));
+        assert!(!old.covers(UniformSelection {
+            mapping: [1, 3, 3],
+            ..old
+        }));
+    }
+    #[test]
     fn uniform_binding_retains_unchanged_source_in_both_banks() {
         let mut bindings = BufferBindings::default();
         bindings.create_channel(1, 0, 5, 32);
@@ -588,7 +637,12 @@ mod tests {
                 .uniform_binding(group, 0)
                 .as_mut()
                 .unwrap()
-                .resolved_size = 128;
+                .selection = Some(UniformSelection {
+                address: 0x2000,
+                required: 128,
+                bank_bytes: 256,
+                mapping: [1, 2, 3],
+            });
             bindings.channel.uniform_bind_changes[0] = 0;
             bindings.bind_uniform(group, 0, Some(source));
             assert_eq!(
@@ -596,8 +650,13 @@ mod tests {
                     .channel
                     .uniform_binding(group, 0)
                     .unwrap()
-                    .resolved_size,
-                128
+                    .selection,
+                Some(UniformSelection {
+                    address: 0x2000,
+                    required: 128,
+                    bank_bytes: 256,
+                    mapping: [1, 2, 3]
+                })
             );
             assert_eq!(bindings.channel.uniform_bind_changes[0], 0);
         }

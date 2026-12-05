@@ -40,11 +40,54 @@ impl StreamPolicy {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Location {
+    address: u64,
+    size: u64,
+    generation: u64,
+    physical: Option<WriteRange>,
+}
+impl Location {
+    fn update(
+        &mut self,
+        device: &nixe_memory::device_memory::DeviceMemory,
+        address: u64,
+        size: u64,
+    ) {
+        let generation = device.generation();
+        if self.address == address && self.size == size && self.generation == generation {
+            return;
+        }
+        let mut start = u64::MAX;
+        let mut end = 0;
+        let mut mapped = 0;
+        device.any_physical_run(address, size, |at, bytes| {
+            start = start.min(at);
+            end = end.max(at + bytes);
+            mapped += bytes;
+            false
+        });
+        // Fragmented uniform ranges use enclosing physical bounds. Gaps can
+        // cause additional invalidation but never a false clean result.
+        *self = Self {
+            address,
+            size,
+            generation,
+            physical: (mapped == size && start < end).then_some(WriteRange { start, end }),
+        };
+    }
+    fn modified(self, generation: u64, writes: &DrawWrites<'_>) -> bool {
+        self.generation != generation
+            || self
+                .physical
+                .is_none_or(|p| writes.touches_physical(p.start, p.end - p.start))
+    }
+}
+
 struct Slot {
     allocation: Option<crate::queue::Slice>,
     tick: u64,
-    address: u64,
-    size: usize,
+    location: Location,
     snapshot_valid: bool,
     policy: StreamPolicy,
     bytes: [u8; MAX_BYTES],
@@ -54,8 +97,7 @@ impl Default for Slot {
         Self {
             allocation: None,
             tick: 0,
-            address: 0,
-            size: 0,
+            location: Location::default(),
             snapshot_valid: false,
             policy: StreamPolicy::default(),
             bytes: [0; MAX_BYTES],
@@ -70,7 +112,7 @@ pub(super) struct HostUniformUpload {
     pub(super) immutable: Option<(Arc<[u8]>, u64, crate::queue::Slice)>,
     guest: Option<(u64, crate::queue::Slice)>,
     pub(super) bytes: Vec<u8>,
-    source: Option<(u64, u64)>,
+    source: Option<(u64, Location)>,
 }
 impl HostUniformUpload {
     pub(super) fn current(
@@ -89,8 +131,15 @@ impl HostUniformUpload {
         tick: u64,
         size: u64,
         alignment: u64,
+        generation: u64,
     ) -> Option<crate::queue::Slice> {
-        if source.is_some() && self.source == source {
+        let (epoch, address) = source?;
+        let (previous, location) = self.source?;
+        if previous == epoch
+            && location.address == address
+            && location.size == size
+            && location.generation == generation
+        {
             return self.current(tick, size, alignment);
         }
         None
@@ -106,8 +155,10 @@ pub(super) struct UniformStreams {
     host_epoch: u64,
     host_live: bool,
     // Half-open ranges for inline data and CPU/GPU notifications. Never spills.
-    writes: smallvec::SmallVec<[(u64, u64); MAX_WRITES]>,
-    writes_need_aliases: bool,
+    writes: smallvec::SmallVec<[WriteRange; MAX_WRITES]>,
+    uniform_cursor: usize,
+    draw_cursor: Option<usize>,
+    draw_epoch: u64,
     sync: Arc<AtomicU64>,
     seen_sync: u64,
     context: [u64; 4],
@@ -124,7 +175,9 @@ impl UniformStreams {
             host_epoch: 0,
             host_live: false,
             writes: Default::default(),
-            writes_need_aliases: false,
+            uniform_cursor: 0,
+            draw_cursor: None,
+            draw_epoch: 0,
             sync,
             seen_sync: 0,
             context: [0; 4],
@@ -135,7 +188,19 @@ impl UniformStreams {
         self.clean = [0; STAGES];
         self.invalidate_host();
         self.writes.clear();
-        self.writes_need_aliases = false;
+        self.uniform_cursor = 0;
+        self.draw_cursor = None;
+    }
+    // Context changes invalidate uniform slots, not writes already retained
+    // for the current draw's actual resource selection.
+    fn reset_uniforms(&mut self) {
+        self.clean = [0; STAGES];
+        self.invalidate_host();
+        self.uniform_cursor = self.writes.len();
+        if self.draw_cursor.is_none() {
+            self.writes.clear();
+            self.uniform_cursor = 0;
+        }
     }
     pub(super) fn invalidate_host(&mut self) {
         self.host_epoch += 1;
@@ -150,11 +215,16 @@ impl UniformStreams {
         tick: u64,
         slice: crate::queue::Slice,
         source: Option<(u64, u64)>,
+        device: &nixe_memory::device_memory::DeviceMemory,
     ) {
         let slot = &mut self.host[index];
         slot.guest = Some((tick, slice));
-        slot.source = source;
-        self.host_live |= source.is_some();
+        slot.source = source.map(|(epoch, address)| {
+            let mut location = slot.source.map_or_else(Location::default, |(_, loc)| loc);
+            location.update(device, address, slice.size);
+            (epoch, location)
+        });
+        self.host_live |= slot.source.is_some();
     }
     pub(super) fn begin(
         &mut self,
@@ -163,7 +233,7 @@ impl UniformStreams {
         binds: [u32; nixe_gpu_maxwell::MAXWELL_BIND_GROUP_COUNT],
     ) {
         if self.context != context {
-            self.invalidate();
+            self.reset_uniforms();
             self.context = context;
         }
         for (stage, &group) in groups.iter().enumerate() {
@@ -180,62 +250,108 @@ impl UniformStreams {
             self.clean[STAGE] &= !(1 << index);
         }
     }
-    fn note_write(&mut self, address: u64, size: u64, aliases: bool) {
-        if size == 0 || (!self.host_live && self.clean == [0; STAGES]) {
-            return;
-        }
-        let end = address + size;
-        self.writes_need_aliases |= aliases;
-        // AppendRange: contiguous CB uploads extend the last range directly;
-        // overlapping writes merge before consuming another bounded entry.
-        // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/nx2_fast_draw.h#L249-L285
-        if let Some(last) = self.writes.last_mut()
-            && last.1 == address
-        {
-            last.1 = end;
-            return;
-        }
-        if let Some(range) = self
-            .writes
-            .iter_mut()
-            .find(|range| address <= range.1 && range.0 <= end)
-        {
-            range.0 = range.0.min(address);
-            range.1 = range.1.max(end);
-            return;
-        }
-        if self.writes.len() == MAX_WRITES {
-            // A widened/lost range ends uniform keeps; no other consumer needs
-            // an approximation of the writes. Byte comparison remains available.
-            self.invalidate();
-        } else {
-            self.writes.push((address, end));
-        }
-    }
-    pub(super) fn apply_writes(
+    fn note_write(
         &mut self,
         device: &nixe_memory::device_memory::DeviceMemory,
-        tick: u64,
+        address: u64,
+        size: u64,
     ) {
-        // Query publication can run on the fence worker while preparation holds
-        // the buffer cache. Consume its serial before each attempted keep.
+        if size == 0 || (self.draw_cursor.is_none() && !self.host_live && self.clean == [0; STAGES])
+        {
+            return;
+        }
+        // Record physical memory once, including writes through other device
+        // mappings. Retained input locations already identify this memory.
+        // Never translate every input through the reverse alias table.
+        let lost = if size <= nixe_memory::PAGE_SIZE - address % nixe_memory::PAGE_SIZE {
+            device
+                .physical_address(address)
+                .is_none_or(|physical| !self.append_write(physical.get(), physical.get() + size))
+        } else {
+            device.any_physical_run(address, size, |start, size| {
+                !self.append_write(start, start + size)
+            })
+        };
+        if lost {
+            self.invalidate();
+        }
+    }
+
+    fn append_write(&mut self, start: u64, end: u64) -> bool {
+        // A merge must not modify a range already consumed by either owner.
+        let first = self.uniform_cursor.max(self.draw_cursor.unwrap_or(0));
+        let pending = &mut self.writes[first..];
+        if let Some(last) = pending.last_mut()
+            && last.end == start
+        {
+            last.end = end;
+            return true;
+        }
+        if let Some(range) = pending
+            .iter_mut()
+            .find(|r| start <= r.end && r.start <= end)
+        {
+            range.start = range.start.min(start);
+            range.end = range.end.max(end);
+            return true;
+        }
+        if self.writes.len() == MAX_WRITES {
+            // As in FastDraw, widening a pending interval preserves proof:
+            // only the exact gaps between writes become conservatively dirty.
+            // Never widen a prefix consumed by one of the two owners.
+            let Some(range) = self.writes[first..]
+                .iter_mut()
+                .min_by_key(|r| r.end.max(end) - r.start.min(start) - (r.end - r.start))
+            else {
+                return false;
+            };
+            range.start = range.start.min(start);
+            range.end = range.end.max(end);
+        } else {
+            self.writes.push(WriteRange { start, end });
+        }
+        true
+    }
+
+    fn check_sync(&mut self) {
         let sync = self.sync.load(Ordering::Acquire);
         if self.seen_sync != sync {
             self.invalidate();
             self.seen_sync = sync;
         }
-        if self.writes.is_empty() {
+    }
+
+    fn begin_draw(&mut self) -> u64 {
+        self.check_sync();
+        // Entries consumed by uniforms and the preceding draw can now retire.
+        self.writes.drain(..self.uniform_cursor);
+        self.uniform_cursor = 0;
+        self.draw_cursor = Some(self.writes.len());
+        self.draw_epoch = self.draw_epoch.wrapping_add(1);
+        self.draw_epoch
+    }
+    fn end_draw(&mut self) {
+        self.draw_cursor = None;
+        self.writes.drain(..self.uniform_cursor);
+        self.uniform_cursor = 0;
+    }
+    fn draw_writes(&self, epoch: u64) -> Option<DrawWrites<'_>> {
+        let start = self.draw_cursor.filter(|_| self.draw_epoch == epoch)?;
+        (self.seen_sync == self.sync.load(Ordering::Acquire))
+            .then_some(DrawWrites(&self.writes[start..]))
+    }
+
+    pub(super) fn apply_writes(
+        &mut self,
+        device: &nixe_memory::device_memory::DeviceMemory,
+        tick: u64,
+    ) {
+        self.check_sync();
+        let writes = DrawWrites(&self.writes[self.uniform_cursor..]);
+        if writes.is_empty() {
             return;
         }
-        let written = |address, size| {
-            Self::written(
-                &self.writes,
-                self.writes_need_aliases,
-                device,
-                address,
-                size,
-            )
-        };
+        let generation = device.generation();
         for stage in 0..STAGES {
             let mut mask = self.clean[stage];
             while mask != 0 {
@@ -246,7 +362,7 @@ impl UniformStreams {
                     self.clean[stage] &= !(1 << index);
                     continue;
                 }
-                if written(slot.address, slot.size as u64) {
+                if slot.location.modified(generation, &writes) {
                     self.clean[stage] &= !(1 << index);
                 }
             }
@@ -254,12 +370,12 @@ impl UniformStreams {
         if self.host_live {
             self.host_live = false;
             for slot in &mut self.host {
-                if let Some((epoch, address)) = slot.source
-                    && let Some((previous, slice)) = slot.guest
+                if let Some((epoch, location)) = slot.source
+                    && let Some((previous, _)) = slot.guest
                     && epoch == self.host_epoch
                     && previous == tick
                 {
-                    if written(address, slice.size) {
+                    if location.modified(generation, &writes) {
                         slot.source = None;
                     } else {
                         self.host_live = true;
@@ -267,39 +383,79 @@ impl UniformStreams {
                 }
             }
         }
-        self.writes.clear();
-        self.writes_need_aliases = false;
+        self.uniform_cursor = self.writes.len();
+        if self.draw_cursor.is_none() {
+            self.end_draw();
+        }
     }
-    fn written(
-        writes: &[(u64, u64)],
-        aliases: bool,
+}
+
+#[derive(Clone, Copy)]
+struct WriteRange {
+    start: u64,
+    end: u64,
+}
+/// One bounded journal of physical writes, consumed by both the uniform
+/// stream and the previous-draw proof. No observation/byte comparison.
+pub(crate) struct DrawWrites<'a>(&'a [WriteRange]);
+impl DrawWrites<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn touches_physical(&self, start: u64, size: u64) -> bool {
+        self.0
+            .iter()
+            .any(|r| start < r.end && r.start < start + size)
+    }
+    #[cfg(test)]
+    fn touches(
+        &self,
         device: &nixe_memory::device_memory::DeviceMemory,
         address: u64,
         size: u64,
     ) -> bool {
-        let overlaps = |begin: u64, size: u64| {
-            writes
-                .iter()
-                .any(|&(address, end)| address < begin + size && begin < end)
+        device.any_physical_run(address, size, |start, size| {
+            self.touches_physical(start, size)
+        })
+    }
+    pub(crate) fn touches_contiguous(
+        &self,
+        device: &nixe_memory::device_memory::DeviceMemory,
+        address: u64,
+        size: u64,
+    ) -> bool {
+        device
+            .physical_address(address)
+            .is_none_or(|physical| self.touches_physical(physical.get(), size))
+    }
+    pub(crate) fn touches_capture(&self, capture: &nixe_memory::CapturedMemory) -> bool {
+        let Ok(extents) = capture.physical_extents(0, capture.bytes()) else {
+            return true;
         };
-        let mut written = overlaps(address, size);
-        if !written && aliases {
-            // Resolve aliases of the small retained range, never every page of
-            // a large destination. CPU notifications already visit all aliases.
-            device.apply_device_aliases(address, size, |at, bytes| {
-                written = written || overlaps(at, bytes);
-            });
-        }
-        written
+        extents
+            .into_iter()
+            .any(|extent| self.touches_physical(extent.start.get(), extent.bytes))
+    }
+}
+impl BufferCache {
+    pub(crate) fn draw_writes(&self, epoch: u64) -> Option<DrawWrites<'_>> {
+        self.uniform_streams.draw_writes(epoch)
+    }
+    pub(crate) fn begin_draw_delta(&mut self) -> u64 {
+        self.uniform_streams.begin_draw()
+    }
+    pub(crate) fn end_draw_delta(&mut self) {
+        self.uniform_streams.end_draw()
+    }
+    pub(super) fn note_uniform_write(&mut self, address: u64, size: u64) {
+        self.uniform_streams
+            .note_write(&self.device_memory, address, size);
     }
 }
 
-impl BufferCache {
-    pub(super) fn note_uniform_write(&mut self, address: u64, size: u64) {
-        self.uniform_streams.note_write(address, size, false);
-    }
-    pub(super) fn note_uniform_gpu_write(&mut self, address: u64, size: u64) {
-        self.uniform_streams.note_write(address, size, true);
+impl Residency<'_> {
+    pub(crate) fn guest_memory_serial(&self) -> u64 {
+        self.caches.guest_memory_serial()
     }
 }
 
@@ -340,8 +496,9 @@ impl Residency<'_> {
         streams.apply_writes(&self.runtime.device_memory, tick);
         let slot = &streams.slots[STAGE * SLOTS + index];
         if streams.clean[STAGE] & (1 << index) != 0
-            && slot.address == address
-            && slot.size as u64 == size
+            && slot.location.address == address
+            && slot.location.size == size
+            && slot.location.generation == self.runtime.device_memory.generation()
             && slot.tick == tick
             && let Some(slice) = slot.allocation
         {
@@ -408,8 +565,8 @@ impl Residency<'_> {
                 let slot = &mut streams.slots[STAGE * SLOTS + index];
                 slot.allocation = Some(slice);
                 slot.tick = tick;
-                slot.address = address;
-                slot.size = size;
+                slot.location
+                    .update(&self.runtime.device_memory, address, bytes);
                 slot.snapshot_valid = false;
                 streams.clean[STAGE] |= 1 << index;
                 stats.uniform_read_bytes += bytes;
@@ -426,7 +583,9 @@ impl Residency<'_> {
             .read_block_unsafe(address, bytes)
             .map_err(memory_error)?;
         stats.uniform_read_bytes += size as u64;
-        let same_bytes = slot.snapshot_valid && slot.size == size && slot.bytes[..size] == *bytes;
+        let same_bytes = slot.snapshot_valid
+            && slot.location.size == size as u64
+            && slot.bytes[..size] == *bytes;
         slot.policy.observe(same_bytes);
         let slice = if same_bytes
             && slot.tick == tick
@@ -442,12 +601,12 @@ impl Residency<'_> {
             slot.tick = tick;
             if !same_bytes {
                 slot.bytes[..size].copy_from_slice(bytes);
-                slot.size = size;
                 slot.snapshot_valid = true;
             }
             slice
         };
-        slot.address = address;
+        slot.location
+            .update(&self.runtime.device_memory, address, size as u64);
         streams.clean[STAGE] |= 1 << index;
         submission.staging.retain_for_draw(&slice);
         Ok(slice)
@@ -484,6 +643,59 @@ mod tests {
         assert!(!policy.take_direct());
         policy.observe(true);
         assert!(!policy.take_direct());
+    }
+
+    #[test]
+    fn draw_write_proof_survives_uniform_consumption_and_widens_safely()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let machine = Machine::new(16 << 20)?;
+        let allocation = machine.account(4 << 20)?.allocate(PAGE_SIZE)?;
+        let device = DeviceMemory::new(machine, 32);
+        let backing = Arc::from([AllocationRange::new(allocation.pin(), 0, PAGE_SIZE)?]);
+        let _input = device.map(0x10000, Arc::clone(&backing), true)?;
+        let _alias = device.map(0x20000, backing.clone(), true)?;
+        let capture = nixe_memory::CapturedMemory::new(backing.iter().cloned())?;
+        let sync = Arc::new(AtomicU64::new(0));
+        let mut streams = UniformStreams::new(sync.clone());
+        let first = streams.begin_draw();
+        assert!(streams.draw_writes(first).unwrap().is_empty());
+        // No uniform keep has been armed. The draw must still see the write.
+        streams.note_write(&device, 0x20004, 8);
+        streams.apply_writes(&device, 1);
+        let writes = streams.draw_writes(first).unwrap();
+        assert!(writes.touches(&device, 0x10004, 4));
+        assert!(writes.touches_capture(&capture));
+        assert!(!writes.touches(&device, 0x10020, 4));
+        // A write after uniform consumption cannot merge into a consumed
+        // prefix or disappear from either consumer.
+        streams.note_write(&device, 0x2000c, 4);
+        assert!(
+            streams
+                .draw_writes(first)
+                .unwrap()
+                .touches(&device, 0x1000c, 4)
+        );
+        streams.apply_writes(&device, 1);
+        assert!(
+            streams
+                .draw_writes(first)
+                .unwrap()
+                .touches(&device, 0x10004, 4)
+        );
+        let second = streams.begin_draw();
+        assert!(streams.draw_writes(first).is_none());
+        assert!(streams.draw_writes(second).unwrap().is_empty());
+        sync.store(1, Ordering::Release);
+        assert!(streams.draw_writes(second).is_none());
+        let third = streams.begin_draw();
+        for i in 0..=MAX_WRITES {
+            streams.note_write(&device, 0x10000 + i as u64 * 8, 4);
+        }
+        let writes = streams.draw_writes(third).unwrap();
+        for i in 0..=MAX_WRITES {
+            assert!(writes.touches(&device, 0x10000 + i as u64 * 8, 4));
+        }
+        Ok(())
     }
 
     #[test]
@@ -527,7 +739,7 @@ mod tests {
         assert_eq!(r.statistics().uniform_read_bytes, 16);
 
         source.write_block_unsafe(0x20004, WriteSource::Bytes(&[1; 16]))?;
-        r.buffer_cache.note_uniform_gpu_write(0x20004, 16);
+        r.buffer_cache.note_uniform_write(0x20004, 16);
         let updated = load(&mut r)?;
         assert_ne!(first.offset, updated.offset);
         assert_eq!(r.statistics().uniform_read_bytes, 32);

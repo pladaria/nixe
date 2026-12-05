@@ -36,7 +36,7 @@ impl State {
     pub(super) fn active(&self) -> bool {
         !self.data.is_empty() || !self.registers.is_empty()
     }
-    fn word(&self, tag: DeferredWord) -> IndirectWord {
+    pub(super) fn word(&self, tag: DeferredWord) -> IndirectWord {
         IndirectWord {
             snapshot: self.snapshots[&tag.snapshot].clone(),
             index: tag.index,
@@ -196,7 +196,7 @@ impl Channel {
                         shadow: &mut engine.shadow,
                         ownership: engine.ownership.as_mut(),
                         upload_writes: &mut engine.upload_writes,
-                        indirect: Some(&mut self.indirect.registers),
+                        indirect: Some(&mut self.indirect),
                         source,
                         host,
                     };
@@ -208,12 +208,11 @@ impl Channel {
                     engine.regs.set(method, 0);
                     engine.shadow[method as usize / 4] = 0;
                     self.indirect.registers.insert(method, tag);
+                    if method != 0x1b4 {
+                        continue;
+                    }
                     let word = self.indirect.word(tag);
-                    let writes = if method == 0x1b4 {
-                        engine.upload_writes.data(&engine.regs)
-                    } else {
-                        crate::MemoryWrites::None
-                    };
+                    let writes = engine.upload_writes.data(&engine.regs, None);
                     host.deferred_method(
                         Source {
                             method,
@@ -260,7 +259,7 @@ impl Channel {
     }
     pub(super) fn materialize_indirect(
         &mut self,
-        source: Source,
+        _source: Source,
         host: &mut impl FrontendHost,
     ) -> Result<()> {
         if !self.indirect.active() {
@@ -278,12 +277,6 @@ impl Channel {
             let value = values[&tag.snapshot][tag.index as usize];
             engine.regs.set(method, value);
             engine.shadow[method as usize / 4] = value;
-            host.resolve_deferred_register(Source {
-                class: Class::Compute as u32,
-                method,
-                argument: value,
-                ..source
-            })?;
         }
         self.indirect.snapshots.clear();
         Ok(())

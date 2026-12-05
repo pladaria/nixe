@@ -1,6 +1,7 @@
 //! Actual native submission progress and notifications, shared with its worker.
 use crate::VulkanError;
 use ash::vk;
+use nixe_gpu::ordered::ProducerWake;
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -191,6 +192,9 @@ pub(crate) struct SubmissionProgress {
     scheduled: AtomicU64,
     submitted: AtomicU64,
     completed: AtomicU64,
+    // Earliest pending native command read, zero when no frontend is waiting.
+    wanted_tick: AtomicU64,
+    command_wake: OnceLock<Arc<ProducerWake>>,
     cancelled: AtomicBool,
     failure: OnceLock<SubmissionFailure>,
     notification: Mutex<Notification>,
@@ -246,6 +250,7 @@ impl SubmissionProgress {
     }
     pub fn cancel_pending(&self) {
         self.cancelled.store(true, Ordering::Release);
+        self.wake_command();
         let wake = {
             let mut state = self.notification.lock().unwrap();
             state.sequence = state.sequence.wrapping_add(1);
@@ -271,6 +276,7 @@ impl SubmissionProgress {
             _ => None,
         };
         if self.failure.set(SubmissionFailure { tick, cause }).is_ok() {
+            self.wake_command();
             let wake = {
                 let mut state = self.notification.lock().unwrap();
                 state.sequence = state.sequence.wrapping_add(1);
@@ -298,8 +304,64 @@ impl SubmissionProgress {
     pub fn completed(&self) -> u64 {
         self.completed.load(Ordering::Acquire)
     }
+    /// Nx2PendingWake: register the earliest suspended command read, then
+    /// recheck actual completion before sleeping. The same notification is
+    /// delivered by every observer of the native timeline.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/nx2.h#L491-L548
+    pub fn command_tick_ready_or_notify(
+        &self,
+        tick: u64,
+        wake: &Arc<ProducerWake>,
+    ) -> Result<bool, VulkanError> {
+        self.check(tick)?;
+        if self.completed() >= tick {
+            return Ok(true);
+        }
+        let registered = self.command_wake.get_or_init(|| Arc::clone(wake));
+        debug_assert!(
+            Arc::ptr_eq(registered, wake),
+            "one command frontend per timeline"
+        );
+        let _ = self
+            .wanted_tick
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |wanted| {
+                (wanted == 0 || tick < wanted).then_some(tick)
+            });
+        self.check(tick)?;
+        if self.completed.load(Ordering::SeqCst) >= tick {
+            return Ok(true);
+        }
+        if self.cancelled() {
+            return Err(VulkanError::QueueStopped);
+        }
+        Ok(false)
+    }
+    fn wake_command(&self) {
+        if let Some(wake) = self.command_wake.get() {
+            wake.notify();
+        }
+    }
     pub fn observe_completed(&self, tick: u64) {
-        self.completed.fetch_max(tick, Ordering::Release);
+        // Publication and registration are mutually ordered: either the
+        // reader observes this tick, or this observer sees its wanted tick.
+        if tick <= self.completed.fetch_max(tick, Ordering::SeqCst) {
+            return;
+        }
+        let mut wanted = self.wanted_tick.load(Ordering::SeqCst);
+        while wanted != 0 && tick >= wanted {
+            match self.wanted_tick.compare_exchange_weak(
+                wanted,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    self.wake_command();
+                    break;
+                }
+                Err(current) => wanted = current,
+            }
+        }
     }
     pub fn wait_submitted(
         &self,
@@ -456,6 +518,54 @@ mod tests {
             Err(VulkanError::QueueStopped)
         ));
         assert!(progress.wait_submitted(7, None).unwrap());
+    }
+
+    #[test]
+    fn command_wakeup_tracks_earliest_tick_and_rearms() {
+        let progress = SubmissionProgress::default();
+        let wake = Arc::new(ProducerWake::default());
+        wake.arm();
+        assert!(!progress.command_tick_ready_or_notify(9, &wake).unwrap());
+        assert!(!progress.command_tick_ready_or_notify(4, &wake).unwrap());
+        progress.observe_completed(3);
+        assert!(!wake.flag().load(Ordering::Acquire));
+        progress.observe_completed(4);
+        assert!(wake.flag().load(Ordering::Acquire));
+        wake.arm();
+        assert!(progress.command_tick_ready_or_notify(4, &wake).unwrap());
+        assert!(!progress.command_tick_ready_or_notify(9, &wake).unwrap());
+        progress.observe_completed(8);
+        assert!(!wake.flag().load(Ordering::Acquire));
+        progress.observe_completed(9);
+        assert!(wake.flag().load(Ordering::Acquire));
+        wake.arm();
+        assert!(progress.command_tick_ready_or_notify(9, &wake).unwrap());
+        assert!(!progress.command_tick_ready_or_notify(12, &wake).unwrap());
+        progress.fail(12, NativeFailure::Panicked);
+        assert!(wake.flag().load(Ordering::Acquire));
+        assert!(progress.command_tick_ready_or_notify(12, &wake).is_err());
+    }
+
+    #[test]
+    fn command_wakeup_survives_concurrent_registration() {
+        for _ in 0..128 {
+            let progress = Arc::new(SubmissionProgress::default());
+            let wake = Arc::new(ProducerWake::default());
+            wake.arm();
+            let worker = Arc::clone(&progress);
+            let complete = thread::spawn(move || worker.observe_completed(1));
+            let ready = progress.command_tick_ready_or_notify(1, &wake).unwrap();
+            if !ready {
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while !wake.flag().load(Ordering::Acquire) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(!remaining.is_zero(), "lost completion notification");
+                    wake.sleep(Some(remaining));
+                }
+            }
+            complete.join().unwrap();
+            assert!(progress.command_tick_ready_or_notify(1, &wake).unwrap());
+        }
     }
 
     #[test]

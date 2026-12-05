@@ -23,6 +23,7 @@ const SOURCES: &[&str] = &[
     "src/native/ampere/shader.rs",
     "src/native/ampere/compute.rs",
     "src/native/ampere/graphics.rs",
+    "src/native/ampere/inputs.rs",
     "src/native/ampere/graphics",
     "src/native/maxwell/fixed_state.rs",
     "src/native/maxwell/blending.rs",

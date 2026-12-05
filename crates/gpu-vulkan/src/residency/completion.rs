@@ -1,14 +1,18 @@
 //! Eden's asynchronous FenceManager: wait, publish caches, then run CPU actions.
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/fence_manager.h
-use super::*;
+use super::CacheOwners;
 use crate::queue::progress::{NativeFailure, SubmissionProgress, TimelineStall};
+use crate::{VulkanDevice, VulkanError, WorkTicket};
+use ash::vk;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FenceFlushes {
+pub(crate) enum FenceFlushes {
+    TimelineOnly,
     None,
     All,
 }
@@ -31,7 +35,7 @@ struct Shared {
     stopping: AtomicBool,
     changed: Condvar,
 }
-pub(super) struct FenceManager {
+pub(crate) struct FenceManager {
     shared: Arc<Shared>,
     progress: Arc<SubmissionProgress>,
     worker: Option<JoinHandle<()>>,
@@ -94,10 +98,7 @@ fn configure_fencing_thread() {
     }
 }
 impl FenceManager {
-    pub fn new(
-        device: &VulkanDevice,
-        caches: Arc<crate::residency::cache_owners::CacheOwners>,
-    ) -> Result<Self, VulkanError> {
+    pub fn new(device: &VulkanDevice, caches: Arc<CacheOwners>) -> Result<Self, VulkanError> {
         let shared = Arc::new(Shared::default());
         let queue = Arc::clone(&shared);
         let progress = Arc::clone(&device.submission.progress);
@@ -202,14 +203,16 @@ impl FenceManager {
                                 }
                             }
                         }
-                        if caches.nvn_report_work.load(Ordering::Acquire) {
+                        if fence.flushes != FenceFlushes::TimelineOnly
+                            && caches.nvn_report_work.load(Ordering::Acquire)
+                        {
                             let mut buffers = caches.buffer_cache.lock().unwrap();
                             buffers
                                 .publish_nvn_samples(pending.completed())
                                 .map_err(failure)?;
                             buffers.publish_nvn_timestamps(&pending).map_err(failure)?;
                         }
-                        if fence.flushes != FenceFlushes::None {
+                        if fence.flushes == FenceFlushes::All {
                             caches.pop_async_flushes().map_err(failure)?;
                         }
                         Ok(())
@@ -228,7 +231,11 @@ impl FenceManager {
                         } else {
                             VecDeque::new()
                         };
-                        let wake = state.wake.clone();
+                        let wake = (fence.flushes != FenceFlushes::TimelineOnly
+                            || !cancelled.is_empty()
+                            || queue.failure.get().is_some())
+                        .then(|| state.wake.clone())
+                        .flatten();
                         queue.changed.notify_all();
                         (wake, cancelled)
                     };
@@ -287,18 +294,30 @@ impl FenceManager {
         if self.shared.stopping.load(Ordering::Acquire) {
             return Err(VulkanError::QueueStopped);
         }
-        if let Some(action) = action {
-            self.uncommitted_operations.push(action);
-        }
-        if let Some(ticket) = work
-            && (flushes != FenceFlushes::None || !self.uncommitted_operations.is_empty())
-        {
-            self.last_ordered_tick = self.last_ordered_tick.max(ticket.tick());
-        }
+        let operations = if flushes == FenceFlushes::TimelineOnly {
+            // A command-page copy is already sealed. Observe its completion
+            // without publishing deferred guest fence actions or caches.
+            let ticket = work.expect("command copy completion has a native tick");
+            debug_assert!(action.is_none());
+            if ticket.tick() <= self.progress.completed() {
+                return Ok(());
+            }
+            Vec::new()
+        } else {
+            if let Some(action) = action {
+                self.uncommitted_operations.push(action);
+            }
+            if let Some(ticket) = work
+                && (flushes == FenceFlushes::All || !self.uncommitted_operations.is_empty())
+            {
+                self.last_ordered_tick = self.last_ordered_tick.max(ticket.tick());
+            }
+            std::mem::take(&mut self.uncommitted_operations)
+        };
         state.pending.push_back(Fence {
             work,
             flushes,
-            operations: std::mem::take(&mut self.uncommitted_operations),
+            operations,
         });
         self.shared.changed.notify_one();
         Ok(())
@@ -322,8 +341,11 @@ impl FenceManager {
         }
     }
 }
-impl Drop for FenceManager {
-    fn drop(&mut self) {
+impl FenceManager {
+    pub(crate) fn stop(&mut self) {
+        if self.worker.is_none() {
+            return;
+        }
         let pending = {
             let mut state = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.stopping.store(true, Ordering::Release);
@@ -348,5 +370,10 @@ impl Drop for FenceManager {
             self.progress
                 .fail(self.progress.completed() + 1, NativeFailure::Panicked);
         }
+    }
+}
+impl Drop for FenceManager {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

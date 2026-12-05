@@ -604,7 +604,13 @@ impl Residency<'_> {
         } else {
             None
         };
-        if let Some(slice) = streams.host[slot].keep(key, tick, request.size, request.alignment) {
+        if let Some(slice) = streams.host[slot].keep(
+            key,
+            tick,
+            request.size,
+            request.alignment,
+            self.runtime.device_memory.generation(),
+        ) {
             self.runtime.statistics.uniform_keeps += 1;
             self.touch(Resource::Buffer(request.id));
             return Ok(Some(slice));
@@ -668,7 +674,7 @@ impl Residency<'_> {
             runtime.statistics.uniform_uploads += 1;
             slice
         };
-        streams.remember_host(slot, tick, slice, key);
+        streams.remember_host(slot, tick, slice, key, &runtime.device_memory);
         self.touch(Resource::Buffer(request.id));
         Ok(Some(slice))
     }

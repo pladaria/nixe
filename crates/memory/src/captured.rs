@@ -68,7 +68,7 @@ impl CapturedMemory {
             }))
     }
     #[inline]
-    pub(crate) fn physical_extents(
+    pub fn physical_extents(
         &self,
         offset: u64,
         bytes: u64,

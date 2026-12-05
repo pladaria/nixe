@@ -9,6 +9,7 @@ pub(crate) mod cache_owners;
 mod channel_banks;
 use channel_banks::ChannelBanks;
 mod command_pages;
+pub(crate) mod completion;
 use command_pages::CommandCopyRequests;
 mod multi_range;
 mod nvn_samples;
@@ -17,6 +18,7 @@ pub(crate) mod predicate;
 mod quad_indices;
 pub(crate) mod query;
 mod uniform_stream;
+pub(crate) use uniform_stream::DrawWrites;
 mod virtual_range_cache;
 use cache_owners::{BufferCache, CacheOwners, TextureCache};
 pub(crate) mod commands;
@@ -350,7 +352,7 @@ mod bindings;
 mod texels;
 pub(crate) use bindings::{
     MAX_UNSIZED_STORAGE_BYTES, StorageBuffer, StorageBufferBinding, StorageBufferKey,
-    aligned_storage_pointer, storage_binding_size,
+    UniformSelection, aligned_storage_pointer, storage_binding_size,
 };
 pub(crate) mod texture_bindings;
 pub struct VulkanResidency {
@@ -375,6 +377,8 @@ pub struct Residency<'a> {
     pub(crate) runtime: &'a mut ResidencyRuntime,
 }
 pub(crate) struct ResidencyRuntime {
+    // One completion owner for guest fences and retained command-page copies.
+    pub(crate) fences: completion::FenceManager,
     // Ordered direct constant writes are ordinary RAM. Their native buffer
     // invalidation is admitted under the next consumer's existing cache guard.
     quad_indices: quad_indices::QuadIndices,
@@ -440,9 +444,11 @@ impl VulkanResidency {
             crate::cache::SamplerCache::new(&device),
             downloads,
         ));
+        let fences = completion::FenceManager::new(&device, Arc::clone(&caches))?;
         let mut cache = Self {
             caches,
             runtime: ResidencyRuntime {
+                fences,
                 quad_indices: Default::default(),
                 astc: Default::default(),
                 buffer_bindings: Default::default(),
@@ -567,7 +573,13 @@ impl Residency<'_> {
                     .device_memory
                     .may_be_gpu_written(address, bytes);
             if reaches_buffers && !self.upload_partial_write(address, bytes)? {
-                self.buffer_cache.memory_tracker.cpu_write(address, bytes);
+                if kind == RamWrite::Cpu {
+                    self.buffer_cache.memory_tracker.cpu_write(address, bytes);
+                } else {
+                    self.buffer_cache
+                        .memory_tracker
+                        .engine_write(address, bytes);
+                }
             }
             if kind != RamWrite::MirroredImage {
                 self.texture_cache.write_memory(address, bytes);
@@ -986,6 +998,7 @@ impl Residency<'_> {
 }
 impl Drop for VulkanResidency {
     fn drop(&mut self) {
+        self.runtime.fences.stop();
         // Drain accepted native uses before entries destroy their objects. The
         // queue's fatal/device-lost teardown policy remains the single authority.
         if let Err(error) = self.runtime.device.shutdown()

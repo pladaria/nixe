@@ -114,3 +114,71 @@ pub(super) fn read() -> u64 {
         ticks
     }
 }
+
+/// The host advertises MONITORX or WAITPKG and the existing TSC scale is
+/// qualified by Linux. The timer is bounded even without a notification.
+/// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/common/thread.cpp#L990-L1026
+pub(super) fn wait_for_flag(
+    flag: &std::sync::atomic::AtomicBool,
+    deadline: std::time::Instant,
+) -> Option<bool> {
+    use std::sync::atomic::Ordering;
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Monitorx,
+        Waitpkg,
+    }
+    static MODE: OnceLock<Option<(Mode, u64)>> = OnceLock::new();
+    let (mode, frequency) = (*MODE.get_or_init(|| {
+        let scale = Scale::host()?;
+        let mode = if __cpuid(0x8000_0000).eax >= 0x8000_0001
+            && __cpuid(0x8000_0001).ecx & (1 << 29) != 0
+        {
+            Mode::Monitorx
+        } else if __cpuid(0).eax >= 7 && __cpuid(7).ecx & (1 << 5) != 0 {
+            Mode::Waitpkg
+        } else {
+            return None;
+        };
+        Some((mode, scale.frequency))
+    }))?;
+    let line = flag.as_ptr();
+    loop {
+        // Arm before the acquire load. A store after the load ends the wait;
+        // spurious wakes/interrupts repeat until the deadline.
+        unsafe {
+            match mode {
+                Mode::Monitorx => {
+                    std::arch::asm!("monitorx", in("rax") line, in("ecx") 0u32, in("edx") 0u32, options(nostack))
+                }
+                Mode::Waitpkg => {
+                    std::arch::asm!("umonitor {line}", line=in(reg) line, options(nostack))
+                }
+            }
+        }
+        if flag.load(Ordering::Acquire) {
+            return Some(true);
+        }
+        let nanos = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_nanos();
+        let cycles = (nanos * u128::from(frequency) / u128::from(NANOS_PER_SECOND))
+            .min(u128::from(u32::MAX)) as u32;
+        if cycles == 0 {
+            return Some(false);
+        }
+        // SAFETY: capability and TSC scale were checked once; the monitored
+        // atomic lives through the call. Preserve RBX, reserved by LLVM.
+        unsafe {
+            match mode {
+                Mode::Monitorx => {
+                    std::arch::asm!("xchg {cycles:r}, rbx", "mwaitx", "xchg {cycles:r}, rbx", cycles=inout(reg) u64::from(cycles)=>_, in("eax") 0u32, in("ecx") 2u32, options(nostack))
+                }
+                Mode::Waitpkg => {
+                    let end = read().saturating_add(u64::from(cycles));
+                    std::arch::asm!("umwait ecx", in("eax") end as u32,in("edx") (end>>32) as u32,in("ecx") 0u32, options(nostack));
+                }
+            }
+        }
+    }
+}

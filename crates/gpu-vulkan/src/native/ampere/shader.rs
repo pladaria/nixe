@@ -123,32 +123,6 @@ pub(super) fn storage_pointer_type(
     Ok(pointer != 0 && memory.image_device_address(pointer)?.is_some())
 }
 
-pub(super) fn observations_match(
-    residency: &mut Residency<'_>,
-    memory: &mut impl RenderMemory,
-    constants: &[Option<(u64, u32)>],
-    observations: &Observations,
-) -> Result<bool, VulkanError> {
-    if !constants_match(residency, memory, constants, &observations.cbuf_words)? {
-        return Ok(false);
-    }
-    pointer_types_match(residency, memory, constants, observations)
-}
-
-fn pointer_types_match(
-    residency: &mut Residency<'_>,
-    memory: &mut impl RenderMemory,
-    constants: &[Option<(u64, u32)>],
-    observations: &Observations,
-) -> Result<bool, VulkanError> {
-    for (&key, &expected) in &observations.storage_pointer_types {
-        if storage_pointer_type(residency, memory, constants, key)? != expected {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 pub(super) fn constants_match(
     residency: &mut Residency<'_>,
     memory: &mut impl RenderMemory,
@@ -523,9 +497,13 @@ pub(super) fn capture_program(
 }
 
 /// Keep only compile dependencies in the live cache, not the captured code.
-pub(super) fn dependencies(snapshot: &SnapshotEnvironment) -> Observations {
+pub(super) fn dependencies(
+    index: u8,
+    snapshot: &SnapshotEnvironment,
+    flow: BTreeMap<CbufWordKey, u32>,
+) -> super::inputs::Stage {
     let source = snapshot.observations();
-    Observations {
+    let mut observations = Observations {
         instructions: Default::default(),
         cbuf_words: source.cbuf_words.clone(),
         storage_pointer_types: source.storage_pointer_types.clone(),
@@ -535,5 +513,13 @@ pub(super) fn dependencies(snapshot: &SnapshotEnvironment) -> Observations {
         texture_integer_formats: source.texture_integer_formats.clone(),
         viewport_transform_state: source.viewport_transform_state,
         replacements: source.replacements.clone(),
+    };
+    observations
+        .cbuf_words
+        .retain(|word, _| !flow.contains_key(word));
+    super::inputs::Stage {
+        index,
+        flow,
+        observations,
     }
 }

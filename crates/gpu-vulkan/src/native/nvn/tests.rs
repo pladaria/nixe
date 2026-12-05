@@ -722,7 +722,7 @@ fn early_nvn_prefix_keeps_pending_publication_on_its_original_batch()
 
     let pending = record_pass(&mut gpu, [1., 0., 0., 1.])?;
     let (send, done) = std::sync::mpsc::channel();
-    gpu.state.fences.queue(
+    gpu.residency.runtime.fences.queue(
         Some(pending),
         FenceFlushes::None,
         Some(Box::new(move |result| {

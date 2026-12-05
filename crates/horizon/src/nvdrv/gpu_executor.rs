@@ -520,14 +520,11 @@ impl NvDrvGpuExecutor {
                         };
                         owner_endpoint.stop(Arc::clone(&cause));
                         worker_budget.stop();
-                        while let Some(message) = back_receiver.try_recv() {
-                            if let nixe_gpu::ordered::Read::Control(GpuMessage::MemoryAccess(
-                                request,
-                            )) = message
-                            {
+                        back_receiver.cancel(|message| {
+                            if let GpuMessage::MemoryAccess(request) = message {
                                 request.finish(Err(Arc::clone(&cause)));
                             }
-                        }
+                        });
                         *worker_failure.lock().unwrap() = Some(GpuExecutorFailure {
                             memory_cause: Some(cause),
                             boundary: None,

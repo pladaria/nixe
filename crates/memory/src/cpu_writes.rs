@@ -74,6 +74,73 @@ pub(crate) struct CpuWrites {
     dirty: Arc<AtomicUsize>,
     applying: Mutex<Vec<WriteBatch>>,
     landing: Landing,
+    publication: Publication,
+}
+
+// CPU notifications precede their actual stores. A graphics resolve may
+// clear the change flag between those two operations, so a writer also
+// advertises its lifetime until the bytes have landed. Watch transitions
+// participate in the same protocol.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/nx2_fast_draw.h
+#[derive(Default)]
+struct Publication {
+    changed: AtomicBool,
+    writers: AtomicUsize,
+}
+
+#[must_use = "keep the publication guard until the memory change has landed"]
+pub(crate) struct MemoryChange<'a> {
+    publication: &'a Publication,
+    changed: bool,
+}
+
+impl MemoryChange<'_> {
+    pub(crate) fn mark_changed(&mut self) {
+        self.changed = true;
+    }
+}
+
+impl Drop for MemoryChange<'_> {
+    fn drop(&mut self) {
+        if self.changed {
+            // A concurrent resolve either observes the completed bytes or
+            // sees the flag raised again after clearing it.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if !self.publication.changed.load(Ordering::Relaxed) {
+                self.publication.changed.store(true, Ordering::Relaxed);
+            }
+        }
+        self.publication.writers.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl Machine {
+    pub(crate) fn begin_gpu_memory_change(&self, changed: bool) -> MemoryChange<'_> {
+        let publication = &self.cpu_writes().publication;
+        publication.writers.fetch_add(1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        MemoryChange {
+            publication,
+            changed,
+        }
+    }
+
+    /// The single graphics owner calls this before resolving actual inputs.
+    pub fn observe_gpu_memory(&self) {
+        self.cpu_writes()
+            .publication
+            .changed
+            .store(false, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
+    /// Call after comparing the watched RAM bytes, not before the comparison.
+    pub(crate) fn gpu_memory_unchanged(&self) -> bool {
+        std::sync::atomic::fence(Ordering::Acquire);
+        let publication = &self.cpu_writes().publication;
+        publication.writers.load(Ordering::Acquire) == 0
+            && !publication.changed.load(Ordering::Relaxed)
+    }
 }
 
 // Publication runs under the buffer cache lock, so only one landing is active.
@@ -429,6 +496,27 @@ mod tests {
         core.gather(&mut |address, size| ranges.push((address, size)));
         ranges
     }
+    #[test]
+    fn resolve_cannot_discard_an_in_flight_cpu_publication() {
+        let machine = Machine::new(4 * crate::PAGE_SIZE).unwrap();
+        let entered = std::sync::Barrier::new(2);
+        let resume = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _publication = machine.begin_gpu_memory_change(true);
+                entered.wait();
+                resume.wait();
+            });
+            entered.wait();
+            machine.observe_gpu_memory();
+            assert!(!machine.gpu_memory_unchanged());
+            resume.wait();
+        });
+        assert!(!machine.gpu_memory_unchanged());
+        machine.observe_gpu_memory();
+        assert!(machine.gpu_memory_unchanged());
+    }
+
     #[test]
     fn dirty_masks_round_to_64_bytes_and_keep_gaps() {
         let core = CpuWriteCollector::default();

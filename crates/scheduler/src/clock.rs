@@ -401,3 +401,36 @@ mod tests {
         assert!((before..=after.saturating_add(1)).contains(&clock.unix_seconds()));
     }
 }
+
+/// Short notification wait using the qualified host counter where available.
+/// On other hosts the caller supplies a small deadline, bounding CPU spinning.
+pub fn wait_for_flag(flag: &std::sync::atomic::AtomicBool, deadline: Instant) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if let Some(done) = tsc::wait_for_flag(flag, deadline) {
+        return done;
+    }
+    while !flag.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+    flag.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+#[test]
+fn short_notification_wait_is_bounded_and_observes_stores() {
+    let flag = std::sync::atomic::AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_micros(20);
+    assert!(!wait_for_flag(&flag, deadline));
+    // The fast path must handle a notification already present as well as one
+    // published by another thread during the hardware wait.
+    flag.store(true, Ordering::Release);
+    assert!(wait_for_flag(&flag, Instant::now()));
+    flag.store(false, Ordering::Relaxed);
+    std::thread::scope(|scope| {
+        scope.spawn(|| flag.store(true, Ordering::Release));
+        assert!(wait_for_flag(
+            &flag,
+            Instant::now() + Duration::from_secs(1)
+        ));
+    });
+}

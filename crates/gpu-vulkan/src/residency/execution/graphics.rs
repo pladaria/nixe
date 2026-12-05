@@ -359,7 +359,7 @@ impl Residency<'_> {
             .store(self.texture_cache.binding_revision, Ordering::Relaxed);
         true
     }
-    fn rendering_matches(&self, targets: &Arc<PreparedTargets>) -> bool {
+    pub(crate) fn rendering_matches(&self, targets: &Arc<PreparedTargets>) -> bool {
         self.runtime.device.render_pass_matches(targets)
     }
 

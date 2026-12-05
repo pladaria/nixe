@@ -293,9 +293,13 @@ impl NativeGpuExecution {
 }
 impl NativeExecution<'_> {
     fn submit_nvn_prefix_at_pass_end(&mut self) -> Result<(), BackendRuntimeError> {
-        let device = self.residency.device_mut();
+        let device = &mut self.residency.runtime.device;
         if !device.submission.nvn_at_pass_boundary(&device.dispatch)
-            || self.state.fences.has_publication_for(device.current_work())
+            || self
+                .residency
+                .runtime
+                .fences
+                .has_publication_for(device.current_work())
         {
             return Ok(());
         }

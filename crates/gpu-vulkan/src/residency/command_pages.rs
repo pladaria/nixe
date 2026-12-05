@@ -175,7 +175,12 @@ impl Residency<'_> {
             copied = true;
         }
         if copied {
-            self.flush()?;
+            let work = self.flush()?;
+            self.runtime.fences.queue(
+                Some(work),
+                super::completion::FenceFlushes::TimelineOnly,
+                None,
+            )?;
         }
         Ok(())
     }
@@ -234,6 +239,7 @@ mod tests {
             false,
         )?;
         let mut output = [0; 4];
+        let wake = Arc::new(nixe_gpu::ordered::ProducerWake::default());
         for word in [0x12345678u32, 0x87654321] {
             let handle = r.use_buffer(range.buffer, range.offset, 4)?;
             r.runtime.device.end_rendering()?;
@@ -260,15 +266,35 @@ mod tests {
             let previous = r.runtime.statistics.native_readback_bytes;
             r.copy_command_pages(requests)?;
             assert_eq!(r.runtime.statistics.native_readback_bytes - previous, PAGE);
-            let work = r.flush()?;
-            r.device_mut()
-                .wait_for_work(work, std::time::Duration::MAX)?;
-            assert_eq!(
-                r.caches
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                wake.arm();
+                match r
+                    .caches
                     .command_pages
-                    .read(&memory, alias, &mut output, false)?,
-                CommandRead::Copied
-            );
+                    .read(&memory, alias, &mut output, false)?
+                {
+                    CommandRead::Copied => break,
+                    CommandRead::Pending(tick) => {
+                        if !r
+                            .caches
+                            .progress
+                            .command_tick_ready_or_notify(tick, &wake)?
+                        {
+                            while !wake.flag().load(std::sync::atomic::Ordering::Acquire) {
+                                let remaining =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                assert!(
+                                    !remaining.is_zero(),
+                                    "native completion did not notify the frontend"
+                                );
+                                wake.sleep(Some(remaining));
+                            }
+                        }
+                    }
+                    other => panic!("unexpected command page state: {other:?}"),
+                }
+            }
             assert_eq!(u32::from_le_bytes(output), word);
         }
         drop(r);

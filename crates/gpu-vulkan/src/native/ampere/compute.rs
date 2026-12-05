@@ -4,7 +4,10 @@ use super::*;
 use crate::native::pipeline_resources::PipelineResources;
 use nixe_shader_recompiler::{environment::*, types::*};
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ComputeKey {
@@ -29,9 +32,9 @@ impl ComputeKey {
             program: launch.program,
             block: launch.block,
             shared: launch.shared_bytes,
-            local: launch.words[23] & 0xffffff,
+            local: launch.local_bytes,
             texture_bound: registers.get(0x2608),
-            linked: launch.words[11] & (1 << 30) != 0,
+            linked: launch.linked,
             scale,
         }
     }
@@ -40,19 +43,18 @@ impl ComputeKey {
 pub(super) struct Cache {
     recent: HashMap<ComputeKey, Rc<Selection>>,
     programs: HashMap<(u64, EnvironmentMetadata), Arc<shader::Program>>,
-    pub(super) pipelines: HashMap<(u64, u32, u32), Vec<Arc<Pipeline>>>,
+    pub(super) pipelines: HashMap<(u64, u32, u32), Vec<Rc<Pipeline>>>,
 }
 pub(super) struct Pipeline {
     native: NativePipeline,
     resources: PipelineResources,
-    pub(super) observations: Observations,
-    textures: std::sync::Mutex<super::sampled::SampledTextures>,
+    textures: RefCell<super::bindings::ResourceBindings>,
 }
 
 /// Most recent selection for a compute program and its launch environment.
 pub(super) struct Selection {
     pub(super) program: Arc<shader::Program>,
-    pub(super) pipeline: Arc<Pipeline>,
+    pub(super) pipeline: Rc<Pipeline>,
     verified_mapping: Cell<[u64; 2]>,
 }
 impl Selection {
@@ -99,28 +101,6 @@ impl Cache {
             }
         }
         self.recent.insert(key, selection);
-    }
-}
-
-impl Pipeline {
-    fn matches(
-        &self,
-        execution: &mut NativeExecution<'_>,
-        memory: &mut impl RenderMemory,
-        constants: &[Option<(u64, u32)>],
-        linked: bool,
-    ) -> Result<bool, VulkanError> {
-        Ok(shader::observations_match(
-            &mut execution.residency,
-            memory,
-            constants,
-            &self.observations,
-        )? && self
-            .textures
-            .lock()
-            .unwrap()
-            .prepare_compute(execution, memory, constants, &self.resources, linked)?
-            .is_some())
     }
 }
 
@@ -177,27 +157,32 @@ impl NativeExecution<'_> {
                     &self.residency.shader_cache,
                 )
             });
-        let warm_program = if let Some(selection) = &warm
+        if let Some(selection) = &warm
             && selection.program.info.is_valid()
-            && shader::constants_match(
-                &mut self.residency,
-                memory,
-                constants,
-                &selection.program.flow_constants,
-            )? {
-            Some(selection.program.clone())
-        } else {
-            None
-        };
-        let program = if let Some(program) = warm_program {
-            program
-        } else {
+            && selection
+                .pipeline
+                .textures
+                .borrow_mut()
+                .prepare_compute(
+                    self,
+                    memory,
+                    constants,
+                    &selection.pipeline.resources,
+                    linked,
+                    false,
+                )?
+                .is_some()
+        {
+            let prepared = !self.residency.texture_cache.has_deleted_images;
+            return Ok((selection.clone(), prepared, selection_key));
+        }
+        let program = {
             let metadata = EnvironmentMetadata {
                 isa: ShaderIsa::Ampere,
                 stage: Stage::Compute,
                 workgroup_size: launch.block,
                 shared_memory_size: launch.shared_bytes,
-                local_memory_size: launch.words[23] & 0xffffff,
+                local_memory_size: launch.local_bytes,
                 texture_bound_buffer: CbufIndex(registers.get(0x2608)),
                 is_proprietary_driver: true,
                 ..Default::default()
@@ -231,22 +216,22 @@ impl NativeExecution<'_> {
         let pipeline_key = (hash, resolution.up_scale, resolution.down_shift);
         let mut pipeline = None;
         let mut prepared = false;
-        if let Some(selection) = &warm
-            && Arc::ptr_eq(&program, &selection.program)
-            && selection
-                .pipeline
-                .matches(self, memory, constants, linked)?
-        {
-            prepared = !self.residency.texture_cache.has_deleted_images;
-            pipeline = Some(selection.pipeline.clone());
-        }
-        if pipeline.is_none()
-            && let Some(candidates) = cache.compute.pipelines.get(&pipeline_key)
-        {
+        if let Some(candidates) = cache.compute.pipelines.get(&pipeline_key) {
             for candidate in candidates {
-                if candidate.matches(self, memory, constants, linked)? {
+                if warm.as_ref().is_some_and(|selection| {
+                    Arc::ptr_eq(&program, &selection.program)
+                        && Rc::ptr_eq(candidate, &selection.pipeline)
+                }) {
+                    continue;
+                }
+                if candidate
+                    .textures
+                    .borrow_mut()
+                    .prepare_compute(self, memory, constants, &candidate.resources, linked, true)?
+                    .is_some()
+                {
                     prepared = !self.residency.texture_cache.has_deleted_images;
-                    pipeline = Some(Arc::clone(candidate));
+                    pipeline = Some(Rc::clone(candidate));
                     break;
                 }
             }
@@ -263,11 +248,9 @@ impl NativeExecution<'_> {
                 [0; 8],
                 None,
             )?;
-            let mut observations = shader::dependencies(&inputs.stages[0]);
-            observations
-                .cbuf_words
-                .retain(|word, _| !program.flow_constants.contains_key(word));
-            let pipeline = Arc::new(Pipeline::build(
+            let observations =
+                shader::dependencies(5, &inputs.stages[0], program.flow_constants.clone());
+            let pipeline = Rc::new(Pipeline::build(
                 self.compiler,
                 shader.clone(),
                 observations,
@@ -287,21 +270,15 @@ impl NativeExecution<'_> {
                 .pipelines
                 .entry(pipeline_key)
                 .or_default()
-                .push(Arc::clone(&pipeline));
+                .push(Rc::clone(&pipeline));
             log::debug!("compiled native compute pipeline: shader={hash:#x}");
             pipeline
         };
-        let selection = warm
-            .filter(|warm| {
-                Arc::ptr_eq(&warm.program, &program) && Arc::ptr_eq(&warm.pipeline, &pipeline)
-            })
-            .unwrap_or_else(|| {
-                Rc::new(Selection {
-                    program: program.clone(),
-                    pipeline: pipeline.clone(),
-                    verified_mapping: Cell::new([mapping[1], mapping[2]]),
-                })
-            });
+        let selection = Rc::new(Selection {
+            program,
+            pipeline,
+            verified_mapping: Cell::new([mapping[1], mapping[2]]),
+        });
         Ok((selection, prepared, selection_key))
     }
 
@@ -316,9 +293,9 @@ impl NativeExecution<'_> {
 
         'dispatch: loop {
             let constants = &launch.constants;
-            let linked = launch.words[11] & (1 << 30) != 0;
+            let linked = launch.linked;
             self.ampere_image_pools(memory.image_space_id(), registers, true, linked);
-            if launch.words[50] & 0xffffff != 0 {
+            if launch.high_local_bytes != 0 {
                 return Err(compilation(
                     "native compute high local-memory region is not implemented",
                 ));
@@ -327,12 +304,19 @@ impl NativeExecution<'_> {
                 self.select_ampere_compute(cache, launch, registers, memory, linked)?;
             let pipeline = &selection.pipeline;
             let resources = &pipeline.resources.stages[5];
-            let mut textures = pipeline.textures.lock().unwrap();
+            let mut textures = pipeline.textures.borrow_mut();
             'resources: loop {
                 self.residency.texture_cache.has_deleted_images = false;
                 if !prepared
                     && textures
-                        .prepare_compute(self, memory, constants, &pipeline.resources, linked)?
+                        .prepare_compute(
+                            self,
+                            memory,
+                            constants,
+                            &pipeline.resources,
+                            linked,
+                            false,
+                        )?
                         .is_none()
                 {
                     continue 'dispatch;
@@ -343,32 +327,15 @@ impl NativeExecution<'_> {
                 }
 
                 self.prepare_stable_buffers(|execution| {
-                    for uniform in &resources.uniforms {
-                        let binding = constants[uniform.slot];
-                        let required =
-                            binding.map_or(0, |(_, size)| u64::from(size.min(uniform.size)));
-                        execution.bind_ampere_uniform(
-                            memory,
-                            None,
-                            uniform.slot,
-                            binding,
-                            required,
-                        )?;
-                        execution.residency.update_uniform(None, uniform.slot)?;
-                    }
-                    for storage in &resources.storage {
-                        execution.ampere_storage(
-                            memory,
-                            constants,
-                            5,
-                            storage,
-                            storage.write_extent.resolve(
-                                launch.block,
-                                launch.indirect_grid.is_none().then_some(launch.grid),
-                            ),
-                        )?;
-                    }
-                    execution.ampere_stage_texels(memory, constants, resources, 5, linked)?;
+                    textures.bind_buffers(
+                        execution,
+                        memory,
+                        resources,
+                        5,
+                        None,
+                        constants,
+                        Some(launch),
+                    )?;
                     Ok(())
                 })?;
 
@@ -408,7 +375,7 @@ impl Pipeline {
     pub(super) fn build(
         compiler: &crate::cache::PipelineCompiler,
         shader: Arc<crate::cache::ShaderArtifact>,
-        observations: Observations,
+        observations: super::inputs::Stage,
         worker: Option<usize>,
     ) -> Result<Self, VulkanError> {
         let recipe = PipelineRecipe::Compute(Arc::clone(&shader));
@@ -423,12 +390,11 @@ impl Pipeline {
                 "native compute image resource class is not implemented",
             ));
         }
-        let textures = super::sampled::SampledTextures::new(&resources, [(5, &observations)])?;
+        let textures = super::bindings::ResourceBindings::new(&resources, &[observations])?;
         Ok(Self {
             native,
             resources,
-            observations,
-            textures: std::sync::Mutex::new(textures),
+            textures: RefCell::new(textures),
         })
     }
 }

@@ -2,7 +2,7 @@
 //! https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/class/clc797.h
 use super::*;
 use crate::{
-    native::pipeline_resources::{HandleSource, ImageHandle},
+    native::pipeline_resources::ImageHandle,
     residency::execution::ShaderImage,
     residency::texture_bindings::{
         BoundDescriptor, DescriptorMapping, DescriptorSource, ImageDescriptor,
@@ -66,17 +66,6 @@ pub(super) fn texture_words(
         u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
     }))
 }
-pub(super) fn constant_word(
-    residency: &mut Residency<'_>,
-    memory: &mut impl RenderMemory,
-    constants: &[Option<(u64, u32)>],
-    word: ImageHandle,
-) -> Result<u32, VulkanError> {
-    let address = constant_address(constants, word)?;
-    let bytes = shader::read::<4>(residency, memory, address)?;
-    Ok(u32::from_le_bytes(bytes) << word.shift)
-}
-
 pub(super) fn constant_address(
     constants: &[Option<(u64, u32)>],
     word: ImageHandle,
@@ -188,36 +177,5 @@ impl NativeExecution<'_> {
                 if linked { r.get(0x157c) } else { r.get(0x1564) },
             )),
         );
-    }
-}
-
-impl NativeExecution<'_> {
-    pub(super) fn ampere_stage_texels(
-        &mut self,
-        memory: &mut impl RenderMemory,
-        constants: &[Option<(u64, u32)>],
-        resources: &crate::native::pipeline_resources::StageResources,
-        stage: usize,
-        linked: bool,
-    ) -> Result<(), VulkanError> {
-        for slot in &resources.texels {
-            let HandleSource::Direct { primary, secondary } = slot.handle else {
-                return Err(compilation(
-                    "native computed texel handles are not implemented",
-                ));
-            };
-            let mut handle = constant_word(&mut self.residency, memory, constants, primary)?;
-            if let Some(secondary) = secondary {
-                handle |= constant_word(&mut self.residency, memory, constants, secondary)?;
-            }
-            let (index, _) = indices(linked, handle);
-            let (bytes, _) =
-                descriptor::<ImageDescriptor>(&mut self.residency, memory, stage == 5, index)?;
-            let bytes = *bytes;
-            self.bind_descriptor_texel(stage, slot, index, bytes, |execution, address, size| {
-                execution.ampere_address(memory, address, size)
-            })?;
-        }
-        self.residency.update_texel_buffers(stage, resources)
     }
 }

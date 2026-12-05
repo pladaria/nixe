@@ -300,8 +300,8 @@ impl AllocationRange {
     pub fn mapping(&self) -> Option<MappingVersion> {
         self.mapping
     }
-    /// The SMMU retains the original CPU process/address as well as RAM pins,
-    /// so cached-page count transitions can update its native page table.
+    /// The device-sharing lock retains the original CPU process and mapping
+    /// identity in addition to the pinned physical allocation.
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/core/device_memory_manager.inc#L206-L240
     pub fn cpu_backing(&self) -> Option<(Arc<AddressSpace>, GuestVirtualAddress)> {
         Some((self.cpu_space.upgrade()?, self.mapping?.start))
@@ -1296,6 +1296,7 @@ impl AddressSpace {
         // inputs invalidate through their actual owners before ordinary writes.
         // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/core/gpu_dirty_memory_manager.h
         if tracked {
+            let _publication = self.machine().begin_gpu_memory_change(true);
             let mut extents = smallvec::SmallVec::<[Extent; 2]>::new();
             for (index, page) in (first..end).step_by(PAGE_SIZE as usize).enumerate() {
                 let within = start.get().max(page) - page;
@@ -1680,35 +1681,8 @@ impl AddressSpace {
             self.set_entry(address, entry);
         }
     }
-    /// Change the process CPU page type only on an SMMU cached-count edge.
-    /// Mapping/protection writers serialize the atomic PTE updates; changing a
-    /// cache flag does not interrupt native execution or acquire RAM access.
-    /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/core/memory.cpp#L451-L527
-    pub(crate) fn refresh_cached_region(
-        &self,
-        start: GuestVirtualAddress,
-        bytes: u64,
-        device: &crate::device_memory::DeviceMemory,
-    ) -> Result<(), MemoryError> {
-        self.machine()
-            .refresh_cached_cpu_region(self, start, bytes, device)
-    }
-    /// Caller holds the machine alias index, which excludes VA remapping.
-    pub(crate) fn cached_physical_regions(
-        &self,
-        start: GuestVirtualAddress,
-        bytes: u64,
-    ) -> Result<crate::RangeSet, MemoryError> {
-        let end = self.pages(start, bytes)?;
-        let mut physical = crate::RangeSet::default();
-        for address in (start.get()..end).step_by(PAGE_SIZE as usize) {
-            let entry = unsafe { self.entry(address) };
-            if entry.present() {
-                physical.insert(u64::from(entry.physical_page) * PAGE_SIZE, PAGE_SIZE);
-            }
-        }
-        Ok(physical)
-    }
+    /// Publish CPU page types for the current physical alias index. The
+    /// caller holds the machine alias lock, excluding VA remapping.
     pub(crate) fn publish_cached_region(
         &self,
         start: GuestVirtualAddress,

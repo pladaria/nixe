@@ -1,6 +1,6 @@
 //! Native graphics pipelines retain stage programs and physical cache slots.
+pub(super) mod delta;
 mod disk;
-mod inputs;
 pub(super) mod mesh;
 mod shaders;
 pub(super) mod shading_rate;
@@ -11,10 +11,7 @@ use nixe_gpu::native::GraphicsDirty as D;
 use nixe_shader_recompiler::{
     self as compiler, environment::*, passes::GraphicsRuntimeState, types::*,
 };
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -57,7 +54,7 @@ pub(in crate::native) struct Cache {
     pub(super) compute: super::compute::Cache,
     pub(super) semaphore: Option<NativePipeline>,
     programs: HashMap<(u64, Stage, Option<u64>), Arc<shader::Program>>,
-    pipelines: HashMap<Key, Vec<Arc<Pipeline>>>,
+    pipelines: HashMap<Key, Vec<Rc<Pipeline>>>,
     deferred_pipelines: HashMap<Key, Vec<crate::cache::archive::FileEnvironment>>,
     recent_pipelines: disk::RecentPipelines,
     shaders: shaders::Variants,
@@ -65,9 +62,11 @@ pub(in crate::native) struct Cache {
     recent_selections: HashMap<Rc<RecentKey>, Rc<Current>>,
     use_serial: u64,
     pub(super) constant_writes: Vec<(u64, u64)>,
+    pub(super) constant_observation: Option<[u64; 3]>,
     pub(super) constants: HashMap<u64, super::constants::Binding>,
     pub(super) archive: Option<crate::cache::archive::EnvironmentArchive>,
     shading_rate: shading_rate::Cache,
+    pub(super) delta: delta::PreviousDraw,
 }
 struct Selection {
     raster: Arc<RasterContract>,
@@ -78,7 +77,7 @@ struct Selection {
 }
 /// A retained program selection with immutable shader and raster dependencies.
 struct Current {
-    pub(super) pipeline: Arc<Pipeline>,
+    pub(super) pipeline: Rc<Pipeline>,
     pub(super) key: Rc<RecentKey>,
     registered: Cell<bool>,
     shaders: smallvec::SmallVec<[Arc<nixe_gpu::shader_memory::ShaderInfo>; 7]>,
@@ -88,7 +87,6 @@ struct Current {
     pub(super) scale: [u32; 3],
     pub(super) mesh: bool,
     last_use: Cell<u64>,
-    inputs: RefCell<inputs::Inputs>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
@@ -217,34 +215,30 @@ impl Current {
         if self.mapping != memory.identity()
             || (!self.mesh && self.key.primitive != r.get(0x1618) & 0xffff)
             || !self.shaders_valid()
-            || !self.inputs.borrow_mut().matches(
-                &mut execution.residency,
-                memory,
-                &state.constants,
-            )?
         {
             return Ok(None);
         }
-        self.pipeline.textures.lock().unwrap().prepare(
+        self.pipeline.textures.borrow_mut().prepare(
             execution,
             memory,
             r,
             &state.constants,
             self.groups,
             &self.pipeline.resources,
+            false,
         )
     }
 }
 pub(super) struct Pipeline {
     pipeline: NativePipeline,
     resources: PipelineResources,
-    observations: Vec<(u8, Observations)>,
     pub(super) vertex_attributes: u32,
     used: AtomicBool,
-    textures: Mutex<super::sampled::SampledTextures>,
+    textures: RefCell<super::bindings::ResourceBindings>,
 }
 impl Cache {
     pub(in crate::native) fn close(&mut self, channel: u64) {
+        self.delta.invalidate();
         self.channels.remove(&channel);
         self.constants.remove(&channel);
         self.recent_selections
@@ -252,6 +246,7 @@ impl Cache {
     }
 
     pub(in crate::native) fn change_resolution(&mut self) {
+        self.delta.invalidate();
         self.channels.clear();
         self.recent_selections.clear();
         self.compute.clear_selections();
@@ -538,7 +533,7 @@ impl NativeExecution<'_> {
         state: &model::GraphicsState,
         memory: &mut impl RenderMemory,
         scale: [u32; 3],
-    ) -> Result<(Arc<Pipeline>, [Option<u8>; 5], Option<bool>), VulkanError> {
+    ) -> Result<(Rc<Pipeline>, [Option<u8>; 5], Option<bool>), VulkanError> {
         let resolution = self.residency.resolution();
         let mesh_enabled = mesh::enabled(r);
         let task = mesh_enabled && mesh::has_task(r);
@@ -548,8 +543,8 @@ impl NativeExecution<'_> {
         if let Some(current) = &selection.current
             && let Some(same) = current.prepare(self, memory, r, state)?
         {
-            prepared_textures = Some((Arc::as_ptr(&current.pipeline), same));
-            kept = Some((Arc::clone(&current.pipeline), current.groups));
+            prepared_textures = Some((Rc::as_ptr(&current.pipeline), same));
+            kept = Some((Rc::clone(&current.pipeline), current.groups));
             self.state.statistics.reuse.pipeline_hits += 1;
         }
         let mut recent_hit = None;
@@ -573,8 +568,8 @@ impl NativeExecution<'_> {
                 cache.use_serial += 1;
                 candidate.last_use.set(cache.use_serial);
                 let current = &candidate;
-                prepared_textures = Some((Arc::as_ptr(&current.pipeline), same));
-                kept = Some((Arc::clone(&current.pipeline), current.groups));
+                prepared_textures = Some((Rc::as_ptr(&current.pipeline), same));
+                kept = Some((Rc::clone(&current.pipeline), current.groups));
                 recent_hit = Some(Rc::clone(current));
                 self.state.statistics.reuse.pipeline_hits += 1;
                 self.state.statistics.ampere_recent_program_hits += 1;
@@ -684,31 +679,17 @@ impl NativeExecution<'_> {
             let mut pipeline = None;
             if let Some(candidates) = cache.pipelines.get(&key) {
                 for candidate in candidates {
-                    let mut matches = true;
-                    for (stage, observations) in &candidate.observations {
-                        let group = groups[*stage as usize].expect("active pipeline stage");
-                        matches = shader::observations_match(
-                            &mut self.residency,
-                            memory,
-                            &state.constants[group as usize],
-                            observations,
-                        )?;
-                        if !matches {
-                            break;
-                        }
-                    }
-                    if matches
-                        && let Some(same) = candidate.textures.lock().unwrap().prepare(
-                            self,
-                            memory,
-                            r,
-                            &state.constants,
-                            groups,
-                            &candidate.resources,
-                        )?
-                    {
-                        prepared_textures = Some((Arc::as_ptr(candidate), same));
-                        pipeline = Some(Arc::clone(candidate));
+                    if let Some(same) = candidate.textures.borrow_mut().prepare(
+                        self,
+                        memory,
+                        r,
+                        &state.constants,
+                        groups,
+                        &candidate.resources,
+                        true,
+                    )? {
+                        prepared_textures = Some((Rc::as_ptr(candidate), same));
+                        pipeline = Some(Rc::clone(candidate));
                         break;
                     }
                 }
@@ -777,20 +758,17 @@ impl NativeExecution<'_> {
                     .iter()
                     .zip(&programs)
                     .map(|(snapshot, (program, _, _))| {
-                        let mut dependencies = shader::dependencies(snapshot);
-                        dependencies
-                            .cbuf_words
-                            .retain(|word, _| !program.flow_constants.contains_key(word));
-                        (
+                        shader::dependencies(
                             hardware_resource_stage(
                                 nixe_gpu::shader_compilation::neutral_stage(program.metadata.stage),
                                 task,
                             ) as u8,
-                            dependencies,
+                            snapshot,
+                            program.flow_constants.clone(),
                         )
                     })
                     .collect();
-                let pipeline = Arc::new(Pipeline::build(
+                let pipeline = Rc::new(Pipeline::build(
                     self.compiler,
                     &key,
                     shader.clone(),
@@ -810,15 +788,14 @@ impl NativeExecution<'_> {
                 }
                 #[cfg(feature = "performance-counters")]
                 log::debug!(
-                    "Ampere pipeline preparation: elapsed_us={} dependencies={:?}",
-                    started.elapsed().as_micros(),
-                    pipeline.observations
+                    "Ampere pipeline preparation: elapsed_us={}",
+                    started.elapsed().as_micros()
                 );
                 cache
                     .pipelines
                     .entry(key)
                     .or_default()
-                    .push(Arc::clone(&pipeline));
+                    .push(Rc::clone(&pipeline));
                 log::debug!(
                     "compiled native graphics pipeline: vertex={:#x} fragment={:#x}",
                     hashes[1],
@@ -826,13 +803,11 @@ impl NativeExecution<'_> {
                 );
                 pipeline
             };
-            let inputs = inputs::Inputs::new(&programs, &pipeline, groups);
             let mapping = memory.identity();
             let current = Rc::new(Current {
-                pipeline: Arc::clone(&pipeline),
+                pipeline: Rc::clone(&pipeline),
                 key: selection_key,
                 registered: Cell::new(false),
-                inputs: RefCell::new(inputs),
                 shaders: programs
                     .iter()
                     .map(|(program, _, _)| program.info.clone())
@@ -849,7 +824,7 @@ impl NativeExecution<'_> {
             (pipeline, groups)
         };
         let prepared = prepared_textures
-            .filter(|(prepared, _)| *prepared == Arc::as_ptr(&pipeline))
+            .filter(|(prepared, _)| *prepared == Rc::as_ptr(&pipeline))
             .map(|(_, same)| same);
         Ok((pipeline, groups, prepared))
     }
@@ -869,6 +844,7 @@ impl NativeExecution<'_> {
         // Empty draws invoke no shaders and consume no index/vertex storage.
         // MME side effects have already executed before reaching this boundary.
         if draw.is_empty() {
+            cache.delta.invalidate();
             return Ok(());
         }
         let resolution = self.residency.resolution();
@@ -894,12 +870,8 @@ impl NativeExecution<'_> {
                 "native quad assembly with primitive restart is unsupported",
             ));
         }
-        self.ampere_image_pools(
-            memory.image_space_id(),
-            r,
-            false,
-            textures::graphics_linked(r)?,
-        );
+        let linked = textures::graphics_linked(r)?;
+        self.ampere_image_pools(memory.image_space_id(), r, false, linked);
         'draw: loop {
             self.refresh_draw_targets(r, state, memory)?;
             let targets = self.residency.current_framebuffer()?;
@@ -910,8 +882,40 @@ impl NativeExecution<'_> {
                 self.residency.is_rescaling() as u32,
             ];
             self.select_draw_raster(cache, source.channel, r, state, &targets, scale, rate_mode)?;
-            let (selected_pipeline, groups, prepared_textures) =
-                self.select_ampere_pipeline(cache, source.channel, r, state, memory, scale)?;
+            let current = cache.channels[&source.channel].current.as_ref();
+            let scope = self.sampled_scope(memory.identity(), false);
+            let sync = self.residency.guest_memory_serial();
+            let (retained, journal) = cache.delta.begin(
+                current,
+                !mesh_enabled,
+                &targets,
+                scope,
+                source.submission,
+                linked,
+                sync,
+                state,
+                [memory.image_space_id(), memory.mapping_generation()],
+                topology,
+                &mut self.residency,
+            );
+            let retained = current.filter(|_| retained);
+            let (selected_pipeline, groups, prepared_textures) = if let Some(current) = retained {
+                self.state.statistics.reuse.pipeline_hits += 1;
+                #[cfg(feature = "performance-counters")]
+                {
+                    self.state.statistics.ampere_delta_draws += 1;
+                }
+                (Rc::clone(&current.pipeline), current.groups, Some(true))
+            } else {
+                cache.delta.invalidate();
+                // Clear the CPU publication flag before reading the actual
+                // resources. The producer can elide an identical write only
+                // under this observation and the same guest sync/mapping.
+                let device = self.residency.device_memory();
+                device.machine().observe_gpu_memory();
+                cache.constant_observation = Some([source.submission, sync, device.generation()]);
+                self.select_ampere_pipeline(cache, source.channel, r, state, memory, scale)?
+            };
             let pipeline = &selected_pipeline;
             let selection = cache.channels.get_mut(&source.channel).unwrap();
             let wanted = if let Some((attributes, mask)) = selection.geometry
@@ -930,7 +934,7 @@ impl NativeExecution<'_> {
                 mask
             };
             let selection = &cache.channels[&source.channel];
-            let mut textures = pipeline.textures.lock().unwrap();
+            let mut textures = pipeline.textures.borrow_mut();
             self.state.statistics.reuse.texture_attempts += 1;
             let reused_textures = if let Some(same) = prepared_textures {
                 same
@@ -942,11 +946,13 @@ impl NativeExecution<'_> {
                     &state.constants,
                     groups,
                     &pipeline.resources,
+                    false,
                 )?
                 else {
                     // Guest descriptors changed while this pipeline was compiled.
                     cache.channels.get_mut(&source.channel).unwrap().current = None;
 
+                    cache.delta.invalidate();
                     continue 'draw;
                 };
                 same
@@ -956,8 +962,8 @@ impl NativeExecution<'_> {
             } else if let Some(reason) = textures.bindings.miss {
                 self.state.statistics.reuse.texture_misses[reason as usize] += 1;
             }
-            let images = &textures.bindings.images;
             if self.residency.texture_cache.has_deleted_images {
+                cache.delta.invalidate();
                 continue 'draw;
             }
             let mut draw = draw;
@@ -969,7 +975,6 @@ impl NativeExecution<'_> {
                     bank.address_space = Some(memory.image_space_id());
                     bank.mapping_generation = memory.mapping_generation();
                     state.dirty.mark(D::BUFFERS);
-                    state.uniform_dirty = [u32::MAX; 5];
                 }
                 self.prepare_stable_buffers(|execution| {
                     let mut disabled = execution
@@ -1069,63 +1074,20 @@ impl NativeExecution<'_> {
                         let Some(group) = group else {
                             continue;
                         };
-                        for uniform in &pipeline.resources.stages[stage].uniforms {
-                            let required = state.constants[group as usize][uniform.slot]
-                                .map_or(0, |(_, size)| u64::from(size.min(uniform.size)));
-                            let current = execution
-                                .residency
-                                .runtime
-                                .buffer_bindings
-                                .channel
-                                .uniform_buffers[group as usize][uniform.slot];
-                            if state.uniform_dirty[group as usize] & (1 << uniform.slot) != 0
-                                || (required != 0
-                                    && current
-                                        .is_none_or(|binding| binding.resolved_size < required))
-                            {
-                                execution.bind_ampere_uniform(
-                                    memory,
-                                    Some(group),
-                                    uniform.slot,
-                                    state.constants[group as usize][uniform.slot],
-                                    required,
-                                )?;
-                                if let Some(binding) = execution
-                                    .residency
-                                    .runtime
-                                    .buffer_bindings
-                                    .channel
-                                    .uniform_buffers[group as usize][uniform.slot]
-                                    .as_mut()
-                                {
-                                    binding.resolved_size = required;
-                                }
-                                state.uniform_dirty[group as usize] &= !(1 << uniform.slot);
-                            }
-                            execution
-                                .residency
-                                .update_uniform(Some(group), uniform.slot)?;
-                        }
-                        for storage in &pipeline.resources.stages[stage].storage {
-                            execution.ampere_storage(
-                                memory,
-                                &state.constants[group as usize],
-                                stage,
-                                storage,
-                                None,
-                            )?;
-                        }
-                        execution.ampere_stage_texels(
+                        textures.bind_buffers(
+                            execution,
                             memory,
-                            &state.constants[group as usize],
                             &pipeline.resources.stages[stage],
                             stage,
-                            textures::graphics_linked(r)?,
+                            Some(group),
+                            &state.constants[group as usize],
+                            None,
                         )?;
                     }
                     Ok(())
                 })?;
                 if self.residency.texture_cache.has_deleted_images {
+                    cache.delta.invalidate();
                     continue 'draw;
                 }
                 let (assembled, mut buffers) =
@@ -1149,12 +1111,13 @@ impl NativeExecution<'_> {
                 buffers
             };
             if self.residency.texture_cache.has_deleted_images {
+                cache.delta.invalidate();
                 continue 'draw;
             }
             self.residency.buffer_cache.release();
             let descriptors = self.residency.guest_descriptor_update();
             self.residency
-                .configure_guest_images(&pipeline.pipeline, images)?;
+                .configure_guest_images(&pipeline.pipeline, &textures.bindings.images)?;
             let mut push = textures
                 .bindings
                 .resource_constants(&pipeline.resources, &self.residency);
@@ -1166,6 +1129,7 @@ impl NativeExecution<'_> {
                 ));
             }
             if self.residency.texture_cache.has_deleted_images {
+                cache.delta.invalidate();
                 continue 'draw;
             }
             // Attachment writes participate in the same alias and CPU-publication
@@ -1184,6 +1148,7 @@ impl NativeExecution<'_> {
                 self.residency
                     .prepare_image(image, !draw.is_empty(), false)?;
                 if self.residency.texture_cache.has_deleted_images {
+                    cache.delta.invalidate();
                     continue 'draw;
                 }
             }
@@ -1191,6 +1156,7 @@ impl NativeExecution<'_> {
             let rate_view = if rate_enabled {
                 let view = cache.shading_rate.prepare(self, memory)?;
                 if self.residency.texture_cache.has_deleted_images {
+                    cache.delta.invalidate();
                     continue 'draw;
                 }
                 view
@@ -1222,6 +1188,35 @@ impl NativeExecution<'_> {
                 )?;
             }
 
+            // Only the preceding completed draw may reuse the actual retained inputs.
+            // Shading-rate selection, surface preparation and palette binding
+            // run for every draw independently of ordinary resource reuse.
+            let current = selection.current.as_ref();
+            if !mesh_enabled
+                && !textures
+                    .bindings
+                    .images
+                    .iter()
+                    .any(|image| pipeline.pipeline.resources[image.descriptor].writes())
+                && self.sampled_scope(memory.identity(), false) == scope
+                && self.residency.guest_memory_serial() == sync
+                && self.residency.rendering_matches(&targets)
+                && let (Some(current), Some(journal)) = (current, journal)
+            {
+                cache.delta.finish(
+                    current,
+                    scope,
+                    source.submission,
+                    linked,
+                    sync,
+                    topology,
+                    self.residency.device().current_work().tick(),
+                    journal,
+                );
+            } else {
+                cache.delta.invalidate();
+            }
+            state.delta_binds = [0; 5];
             cache.publish_current(source.channel);
 
             pipeline.used.store(true, Ordering::Relaxed);
@@ -1269,7 +1264,7 @@ impl Pipeline {
         compiler: &crate::cache::PipelineCompiler,
         key: &Key,
         shader: Arc<crate::cache::ShaderArtifact>,
-        observations: Vec<(u8, Observations)>,
+        observations: Vec<super::inputs::Stage>,
         worker: Option<usize>,
     ) -> Result<Self, VulkanError> {
         let mesh = shader
@@ -1300,19 +1295,13 @@ impl Pipeline {
                 "native shader resource class is not implemented",
             ));
         }
-        let textures = super::sampled::SampledTextures::new(
-            &resources,
-            observations
-                .iter()
-                .map(|(stage, observations)| (*stage, observations)),
-        )?;
+        let textures = super::bindings::ResourceBindings::new(&resources, &observations)?;
         Ok(Self {
             pipeline,
             resources,
-            observations,
             vertex_attributes,
             used: AtomicBool::new(false),
-            textures: Mutex::new(textures),
+            textures: RefCell::new(textures),
         })
     }
 }

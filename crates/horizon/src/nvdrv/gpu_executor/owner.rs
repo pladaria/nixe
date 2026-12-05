@@ -266,6 +266,7 @@ where
                 }
                 None => break,
             }
+            receiver.complete();
         }
         Ok(())
     }
@@ -767,21 +768,16 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cancel_guest_actions();
-        while let Some(message) = receiver.try_recv() {
-            let nixe_gpu::ordered::Read::Control(message) = message else {
-                continue;
-            };
-            match message {
-                GpuMessage::MemoryAccess(request) => request.finish(Err(Arc::clone(cause))),
-                GpuMessage::ConvertNv12 { reply, .. } => {
-                    let _ = reply.send(Err("GPU owner is shutting down".into()));
-                }
-                GpuMessage::RequestComposite { registration, .. } => {
-                    registration.complete(Err("GPU owner is shutting down".into()));
-                }
-                _ => {}
+        receiver.cancel(|message| match message {
+            GpuMessage::MemoryAccess(request) => request.finish(Err(Arc::clone(cause))),
+            GpuMessage::ConvertNv12 { reply, .. } => {
+                let _ = reply.send(Err("GPU owner is shutting down".into()));
             }
-        }
+            GpuMessage::RequestComposite { registration, .. } => {
+                registration.complete(Err("GPU owner is shutting down".into()));
+            }
+            _ => {}
+        });
     }
 }
 

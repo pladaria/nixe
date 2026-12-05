@@ -37,7 +37,6 @@ impl Preparation {
         source: Source,
         start: u32,
         parameters: &[u8],
-        scheduler: &mut compute::Scheduler,
         host: &mut impl PreparationHost,
     ) -> Result<()> {
         // Taking the execution context allows callbacks to borrow preparation
@@ -55,7 +54,6 @@ impl Preparation {
             let mut fifo = execution.fifo.invocation(parameters);
             let mut callback = Host {
                 preparation: self,
-                scheduler,
                 host,
                 source,
                 proof,
@@ -75,7 +73,6 @@ impl Preparation {
 }
 struct Host<'a, H> {
     preparation: &'a mut Preparation,
-    scheduler: &'a mut compute::Scheduler,
     host: &'a mut H,
     source: Source,
     proof: &'a mme::Effects,
@@ -214,7 +211,7 @@ impl<H: PreparationHost> mme::Host for Host<'_, H> {
             return Ok(mme::Emission::Dma);
         }
         self.preparation
-            .execute(source, self.scheduler, self.host)
+            .execute(source, self.host)
             .map(|()| mme::Emission::Complete)
     }
     fn dma(&mut self, method: u32, _dram: &mut [u32], fifo: &mut mme::Fifo<'_>) -> Result<()> {

@@ -3,13 +3,10 @@
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/core/device_memory_manager.h
 use super::*;
 use crate::SparseArray;
-const CPU_BITS: u32 = 39;
-const CPU_MASK: u64 = (1 << CPU_BITS) - 1;
 
 #[derive(Debug)]
 #[repr(C)]
 pub(super) struct TrackedEntry {
-    cpu_backing: AtomicU64,
     // Physical page + 1 and its CPU continuity are one publication. Zero is
     // unmapped. Atomic fields permit shared map handles without racing Rust data.
     mapping: AtomicU64,
@@ -41,20 +38,6 @@ impl TrackedEntry {
             })
             .unwrap();
     }
-    pub(super) fn cpu_backing(&self) -> (u32, u64) {
-        let value = self.cpu_backing.load(Ordering::Acquire);
-        ((value >> CPU_BITS) as u32, value & CPU_MASK)
-    }
-    pub(super) fn set_cpu_backing(&self, process: u32, address: u64) {
-        assert!(
-            address <= CPU_MASK && u64::from(process) <= (u64::MAX >> CPU_BITS),
-            "device CPU backing exceeds the hardware address/ASID fields"
-        );
-        self.cpu_backing.store(
-            address | (u64::from(process) << CPU_BITS),
-            Ordering::Release,
-        );
-    }
 }
 #[derive(Debug)]
 pub(super) struct TrackedTable {
@@ -62,7 +45,7 @@ pub(super) struct TrackedTable {
 }
 impl TrackedTable {
     pub(super) fn new(machine: &Machine, address_bits: u32) -> Self {
-        // SAFETY: TrackedEntry is two zero-valid atomic integers without Drop.
+        // SAFETY: TrackedEntry is a zero-valid atomic integer without Drop.
         Self {
             entries: unsafe { SparseArray::new(machine, 1usize << (address_bits - 12)) },
         }

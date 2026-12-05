@@ -2,7 +2,6 @@
 //! recorder remain independent workers; all native resource preparation uses
 //! one owner and the actual register bank, without a copied render view.
 use super::*;
-use std::sync::{Condvar, atomic::AtomicU64};
 type Space = Arc<RwLock<GpuAddressSpace>>;
 
 pub enum ReportValue {
@@ -14,92 +13,6 @@ pub enum ReportValue {
     },
 }
 
-/// The native owner publishes the consumed method position. Guest command
-/// dependencies wait for actual ordered rasterizer admission, not decoding.
-#[derive(Default)]
-pub(super) struct Progress {
-    position: AtomicU64,
-    waiters: AtomicUsize,
-    failure: Mutex<Option<Box<str>>>,
-    event: Condvar,
-    frontend: std::sync::OnceLock<thread::Thread>,
-    async_target: AtomicU64,
-}
-impl Progress {
-    fn reached(&self, position: u64) {
-        self.position.store(position, Ordering::SeqCst);
-        let target = self.async_target.load(Ordering::SeqCst);
-        if target != 0
-            && position >= target
-            && self
-                .async_target
-                .compare_exchange(target, 0, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-            && let Some(frontend) = self.frontend.get()
-        {
-            frontend.unpark();
-        }
-        if self.waiters.load(Ordering::SeqCst) != 0 {
-            let _lock = self.failure.lock().unwrap();
-            self.event.notify_all();
-        }
-    }
-    pub(super) fn fail(&self, error: Box<str>) {
-        let mut failure = self.failure.lock().unwrap();
-        if failure.is_none() {
-            *failure = Some(error);
-        }
-        self.event.notify_all();
-        if let Some(frontend) = self.frontend.get() {
-            frontend.unpark();
-        }
-    }
-    /// Register the next progress boundary without parking the command
-    /// frontend. Several suspended channels share this one wakeup target.
-    pub(super) fn admitted(&self, position: u64) -> bool {
-        self.position.load(Ordering::SeqCst) >= position
-    }
-    pub(super) fn ready_or_notify(&self, position: u64) -> Result<bool> {
-        if self.admitted(position) {
-            return Ok(true);
-        }
-        if let Some(error) = self.error() {
-            return Err(error);
-        }
-        self.frontend.get_or_init(thread::current);
-        self.async_target
-            .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |old| {
-                (old == 0 || position < old || self.admitted(old)).then_some(position)
-            })
-            .ok();
-        if self.admitted(position) {
-            return Ok(true);
-        }
-        Ok(false)
-    }
-    pub(super) fn wait(&self, position: u64) -> Result<()> {
-        if self.position.load(Ordering::SeqCst) >= position {
-            return Ok(());
-        }
-        self.waiters.fetch_add(1, Ordering::SeqCst);
-        let mut failure = self.failure.lock().unwrap();
-        let result = loop {
-            if let Some(error) = &*failure {
-                break Err(error.clone());
-            }
-            if self.position.load(Ordering::SeqCst) >= position {
-                break Ok(());
-            }
-            failure = self.event.wait(failure).unwrap();
-        };
-        self.waiters.fetch_sub(1, Ordering::SeqCst);
-        result
-    }
-    fn error(&self) -> Option<Box<str>> {
-        self.failure.lock().unwrap().clone()
-    }
-}
-
 pub(super) struct Ready {
     pub commands: Arc<dyn nixe_gpu::command_memory::CommandMemory>,
     pub indirect_grid: bool,
@@ -107,13 +20,11 @@ pub(super) struct Ready {
 }
 pub(super) struct Renderer<E: ampere::Rasterizer> {
     pub(super) gpu: E,
-    progress: Arc<Progress>,
     waiters: Arc<semaphore::Waiters>,
 }
 impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
     pub fn new(
         initialize: impl FnOnce() -> std::result::Result<E, nixe_gpu::BackendRuntimeError>,
-        progress: Arc<Progress>,
         endpoint: Arc<control::Endpoint>,
         waiters: Arc<semaphore::Waiters>,
     ) -> Result<(Self, Ready)> {
@@ -124,17 +35,7 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
             indirect_grid: gpu.supports_indirect_grid(),
             uuid: gpu.device_uuid(),
         };
-        Ok((
-            Self {
-                gpu,
-                progress,
-                waiters,
-            },
-            ready,
-        ))
-    }
-    pub fn marker(&self, position: u64) {
-        self.progress.reached(position);
+        Ok((Self { gpu, waiters }, ready))
     }
     pub fn end(&mut self, job: Arc<Submission>) -> Result<()> {
         self.gpu
@@ -382,57 +283,5 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
             .teardown()
             .map_err(|e| e.to_string().into_boxed_str());
         constants.and(finish)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn suspended_frontend_is_woken_by_its_admission_boundary() {
-        let progress = Arc::new(Progress::default());
-        let other = progress.clone();
-        let (tx, rx) = mpsc::channel();
-        let join = thread::spawn(move || {
-            assert!(!other.ready_or_notify(10).unwrap());
-            tx.send(()).unwrap();
-            loop {
-                if other.ready_or_notify(10).unwrap() {
-                    break;
-                }
-                thread::park();
-            }
-            tx.send(()).unwrap();
-        });
-        rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
-        progress.reached(9);
-        assert!(rx.try_recv().is_err());
-        progress.reached(10);
-        rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
-        join.join().unwrap();
-    }
-
-    #[test]
-    fn decoded_position_does_not_publish_render_admission() {
-        let progress = Arc::new(Progress::default());
-        let worker = progress.clone();
-        let (tx, rx) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            tx.send(worker.wait(12)).unwrap();
-        });
-        progress.reached(11);
-        assert!(rx.try_recv().is_err());
-        progress.reached(12);
-        assert!(rx.recv().unwrap().is_ok());
-        reader.join().unwrap();
-
-        let worker = progress.clone();
-        let reader = thread::spawn(move || worker.wait(20));
-        progress.fail("render failed".into());
-        assert_eq!(
-            reader.join().unwrap().unwrap_err().as_ref(),
-            "render failed"
-        );
     }
 }

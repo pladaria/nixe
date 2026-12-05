@@ -358,6 +358,8 @@ impl crate::NativeAdmission<'_> {
                 | crate::AccessOperation::Write(_)
                 | crate::AccessOperation::Publish { .. }
         );
+        let _publication =
+            (notify && binding.is_some()).then(|| machine.begin_gpu_memory_change(true));
         let collect = notify
             && binding.is_some_and(|binding| {
                 binding.notify_cached_write(
@@ -439,42 +441,49 @@ impl Machine {
             .and_then(Weak::upgrade)
             .map(crate::device_memory::DeviceMemory)
     }
-    pub(crate) fn refresh_cached_cpu_region(
+    pub(crate) fn refresh_cached_physical_regions(
         &self,
-        source: &AddressSpace,
-        start: crate::GuestVirtualAddress,
-        bytes: u64,
+        changed: &crate::RangeSet,
         device: &crate::device_memory::DeviceMemory,
     ) -> Result<(), MemoryError> {
-        let mut spaces = Vec::new();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let mut selected: Vec<(Arc<AddressSpace>, crate::RangeSet)> = Vec::new();
         let aliases = self.aliases();
-        let changed = source.cached_physical_regions(start, bytes)?;
         for (physical, bytes) in changed.iter() {
-            let mut selected = Vec::new();
             aliases
                 .index
                 .overlapping(physical, physical + bytes, |alias| {
                     if let Some(space) = alias.space.upgrade() {
                         let begin = physical.max(alias.physical);
                         let end = (physical + bytes).min(alias.physical + alias.bytes);
-                        selected.push((
-                            space,
-                            alias.virtual_address + begin - alias.physical,
-                            end - begin,
-                        ));
+                        let address = alias.virtual_address + begin - alias.physical;
+                        if let Some((_, ranges)) = selected
+                            .iter_mut()
+                            .find(|(owner, _)| Arc::ptr_eq(owner, &space))
+                        {
+                            ranges.insert(address, end - begin);
+                        } else {
+                            selected
+                                .push((space, crate::RangeSet::from_range(address, end - begin)));
+                        }
                     }
                 });
-            for (space, address, bytes) in selected {
+        }
+        // Coalesce in CPU coordinates as well; physically fragmented backing
+        // does not require one host-protection operation per page.
+        for (space, ranges) in &selected {
+            for (address, bytes) in ranges.iter() {
                 space.publish_cached_region(
                     crate::GuestVirtualAddress::new(address),
                     bytes,
                     device,
                 )?;
-                spaces.push(space);
             }
         }
         drop(aliases);
-        drop(spaces);
+        drop(selected);
         Ok(())
     }
 }
@@ -566,6 +575,13 @@ impl Machine {
         ranges: &[AllocationRange],
         operation: &mut crate::AccessOperation,
     ) -> Result<crate::AccessResult, MemoryError> {
+        let _publication = matches!(
+            operation,
+            crate::AccessOperation::Write(_)
+                | crate::AccessOperation::Publish { .. }
+                | crate::AccessOperation::Atomic(_)
+        )
+        .then(|| self.begin_gpu_memory_change(true));
         match operation {
             crate::AccessOperation::PrepareRead(_) => Err(MemoryError::Invalid(
                 "rasterizer flush requires the graphics owner",
@@ -598,13 +614,16 @@ impl Machine {
         }
     }
     /// Invalidate cached aliases of a retained word before ordered device publication.
-    pub fn notify_resolved_write(&self, range: &AllocationRange) {
+    #[must_use = "retain until the resolved write has landed"]
+    pub fn notify_resolved_write(&self, range: &AllocationRange) -> impl Drop + '_ {
+        let publication = self.begin_gpu_memory_change(true);
         if let Some(binding) = CpuBinding::resolve(self) {
             binding.notify_cached_write(
                 range.physical_extents(),
                 &std::cell::RefCell::new(Vec::new()),
             );
         }
+        publication
     }
     /// Complete an old captured operation after native admission ends. Physical
     /// protection may have changed since capture; routing and RAM execution are
@@ -615,13 +634,15 @@ impl Machine {
         operation: crate::AccessOperation,
     ) -> Result<crate::Access<crate::AccessResult>, MemoryError> {
         let binding = CpuBinding::resolve(self);
-        if matches!(
+        let writes = matches!(
             operation,
             crate::AccessOperation::Write(_)
                 | crate::AccessOperation::Publish { .. }
                 | crate::AccessOperation::Atomic(_)
-        ) && let Some(binding) = &binding
-        {
+        );
+        let _publication =
+            (writes && binding.is_some()).then(|| self.begin_gpu_memory_change(true));
+        if writes && let Some(binding) = &binding {
             binding.notify_write(
                 ranges.iter().flat_map(AllocationRange::physical_extents),
                 &std::cell::RefCell::new(Vec::new()),
@@ -1048,6 +1069,7 @@ impl Machine {
                 .ok_or(MemoryError::Invalid("publication size overflows"))?;
         }
         let binding = CpuBinding::resolve(self);
+        let _publication = binding.as_ref().map(|_| self.begin_gpu_memory_change(true));
         if let Some(binding) = &binding {
             binding.notify_write(
                 extents.iter().copied(),
@@ -1098,6 +1120,7 @@ impl Machine {
             .physical_extents(offset, source.len() as u64)?
             .collect();
         let binding = CpuBinding::resolve(self);
+        let _publication = binding.as_ref().map(|_| self.begin_gpu_memory_change(true));
         if let Some(binding) = &binding {
             binding.notify_write(
                 extents.iter().copied(),
@@ -1207,6 +1230,9 @@ impl crate::Allocation {
             .collect();
         let machine = self.machine();
         let binding = CpuBinding::resolve(machine);
+        let _publication = binding
+            .as_ref()
+            .map(|_| machine.begin_gpu_memory_change(true));
         if let Some(binding) = &binding {
             binding.notify_write(
                 extents.iter().copied(),

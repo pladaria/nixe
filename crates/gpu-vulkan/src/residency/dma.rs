@@ -204,7 +204,7 @@ impl Residency<'_> {
     ) -> Result<(), VulkanError> {
         if MIRROR {
             self.buffer_cache
-                .note_uniform_gpu_write(destination_address, bytes);
+                .note_uniform_write(destination_address, bytes);
         }
         let (source, destination) = loop {
             let src = self.device_buffer(

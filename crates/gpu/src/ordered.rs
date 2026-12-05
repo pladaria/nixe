@@ -37,8 +37,61 @@ impl SpinLimit {
 struct Cursor(AtomicU64);
 // These flags are written by opposite threads during sleep handshakes. Keep
 // their cache lines independent from each other and from the quiet transition.
+#[derive(Debug)]
 #[repr(align(128))]
 struct Flag(AtomicBool);
+/// One producer notification for ring admission, external work and device
+/// completions. Arm before inspecting the sources of work. A hardware poll
+/// and an OS sleep observe the same notification, never different cursors.
+/// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/nx2.h#L487-L545
+#[derive(Debug)]
+pub struct ProducerWake {
+    notified: Flag,
+    sleeping: Flag,
+    thread: OnceLock<Thread>,
+}
+impl Default for ProducerWake {
+    fn default() -> Self {
+        Self {
+            notified: Flag(AtomicBool::new(false)),
+            sleeping: Flag(AtomicBool::new(false)),
+            thread: OnceLock::new(),
+        }
+    }
+}
+impl ProducerWake {
+    fn bind(&self) {
+        self.thread.get_or_init(thread::current);
+    }
+    pub fn arm(&self) {
+        self.bind();
+        if self.notified.0.load(Ordering::Acquire) {
+            self.notified.0.swap(false, Ordering::AcqRel);
+        }
+    }
+    pub fn flag(&self) -> &AtomicBool {
+        &self.notified.0
+    }
+    pub fn notify(&self) {
+        if !self.notified.0.swap(true, Ordering::SeqCst)
+            && self.sleeping.0.load(Ordering::SeqCst)
+            && let Some(thread) = self.thread.get()
+        {
+            thread.unpark();
+        }
+    }
+    pub fn sleep(&self, timeout: Option<std::time::Duration>) {
+        self.sleeping.0.store(true, Ordering::SeqCst);
+        if !self.notified.0.load(Ordering::SeqCst) {
+            if let Some(timeout) = timeout {
+                thread::park_timeout(timeout);
+            } else {
+                thread::park();
+            }
+        }
+        self.sleeping.0.store(false, Ordering::Relaxed);
+    }
+}
 struct Shared<T> {
     words: Box<[UnsafeCell<MaybeUninit<u64>>]>,
     written: Cursor,
@@ -47,11 +100,13 @@ struct Shared<T> {
     wait_target: Cursor,
     producer_alive: AtomicBool,
     consumer_alive: AtomicBool,
-    producer_waiting: Flag,
     consumer_waiting: Flag,
     consumer_quiet: Flag,
-    producer: OnceLock<Thread>,
+    producer: Arc<ProducerWake>,
     consumer: OnceLock<Thread>,
+    // Written only during consumer teardown; ownership of moved controls
+    // may extend past the last successfully admitted position.
+    abandoned_at: AtomicU64,
     marker: std::marker::PhantomData<T>,
 }
 // Only one producer writes unpublished words. A consumer lease prevents their
@@ -65,16 +120,25 @@ impl<T> Shared<T> {
     }
     fn consumed(&self, position: u64) {
         self.read.0.store(position, Ordering::SeqCst);
-        if self.producer_waiting.0.load(Ordering::SeqCst)
-            && let Some(thread) = self.producer.get()
-        {
-            thread.unpark();
+        let target = self.wait_target.0.load(Ordering::SeqCst);
+        if position >= target {
+            let _ = self.wait_target.0.compare_exchange(
+                target,
+                u64::MAX,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            );
+            self.producer.notify();
         }
+    }
+    fn disconnect_consumer(&self) {
+        self.consumer_alive.store(false, Ordering::SeqCst);
+        self.producer.notify();
     }
 }
 impl<T> Drop for Shared<T> {
     fn drop(&mut self) {
-        let mut position = *self.read.0.get_mut();
+        let mut position = *self.abandoned_at.get_mut();
         let end = *self.written.0.get_mut();
         while position < end {
             // All headers below written are initialized, including wrap records.
@@ -137,14 +201,6 @@ impl<T> Words<'_, T> {
         self.receiver.release(false);
     }
 }
-impl<T> Drop for Words<'_, T> {
-    fn drop(&mut self) {
-        // On failure remaining methods are discarded, never interpreted as
-        // outer headers. No owned control values occur inside a word payload.
-        self.receiver.position = self.receiver.record_end;
-        self.receiver.release(false);
-    }
-}
 pub fn channel<T: Send>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     assert!(capacity.is_power_of_two() && capacity > 1 + size_of::<T>().div_ceil(8));
     let shared = Arc::new(Shared {
@@ -157,11 +213,11 @@ pub fn channel<T: Send>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         wait_target: Cursor(AtomicU64::new(u64::MAX)),
         producer_alive: AtomicBool::new(true),
         consumer_alive: AtomicBool::new(true),
-        producer_waiting: Flag(AtomicBool::new(false)),
         consumer_waiting: Flag(AtomicBool::new(false)),
         consumer_quiet: Flag(AtomicBool::new(true)),
-        producer: OnceLock::new(),
+        producer: Arc::new(ProducerWake::default()),
         consumer: OnceLock::new(),
+        abandoned_at: AtomicU64::new(0),
         marker: std::marker::PhantomData,
     });
     (
@@ -248,6 +304,9 @@ impl<T> Sender<T> {
         }
         result
     }
+    pub fn producer_wake(&self) -> Arc<ProducerWake> {
+        self.shared.producer.clone()
+    }
     pub fn consumed(&mut self, position: u64) -> bool {
         if self.read < position {
             self.read = self.shared.read.0.load(Ordering::Acquire);
@@ -259,53 +318,60 @@ impl<T> Sender<T> {
     pub fn needs_idle_hook(&mut self) -> bool {
         !self.shared.consumer_quiet.0.load(Ordering::Acquire) && self.consumed(self.position)
     }
-    pub fn wait_until(&mut self, position: u64) -> Result<(), Disconnected> {
+    /// Register the earliest outstanding admission target, for both suspended
+    /// channels and synchronous producer waits. The consumer publishes the
+    /// actual executed prefix at that target or at its next batch boundary.
+    /// Recheck after arming to close the publication/park race.
+    pub fn ready_or_notify(&mut self, position: u64) -> Result<bool, Disconnected> {
+        if self.consumed(position) {
+            return Ok(true);
+        }
+        let s = &self.shared;
+        s.producer.bind();
+        let _ = s
+            .wait_target
+            .0
+            .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |old| {
+                (old <= self.read || position < old).then_some(position)
+            });
+        self.read = s.read.0.load(Ordering::SeqCst);
         if self.read >= position {
-            return Ok(());
+            return Ok(true);
         }
-        self.read = self.shared.read.0.load(Ordering::Acquire);
-        if self.read >= position {
-            return Ok(());
+        if !s.consumer_alive.load(Ordering::SeqCst) {
+            return Err(Disconnected);
         }
-        self.shared.wait_target.0.store(position, Ordering::SeqCst);
-        self.flush();
-        if self.shared.consumer_waiting.0.load(Ordering::SeqCst)
-            && let Some(thread) = self.shared.consumer.get()
-        {
-            thread.unpark();
-        }
-        let result = self.wait_for_consumed(position);
-        self.shared.wait_target.0.store(u64::MAX, Ordering::Relaxed);
-        if result.is_ok() && self.read == self.position {
-            self.publish_every = EARLY_PUBLISH_WORDS;
-        }
-        result
+        Ok(false)
     }
-    fn wait_for_consumed(&mut self, position: u64) -> Result<(), Disconnected> {
+    pub fn wait_until(&mut self, position: u64) -> Result<(), Disconnected> {
+        if self.ready_or_notify(position)? {
+            return Ok(());
+        }
+        self.flush();
         for spins in 0..self.spins.0 {
-            self.read = self.shared.read.0.load(Ordering::Acquire);
-            if self.read >= position {
+            if self.consumed(position) {
                 self.spins.completed(spins);
+                if self.read == self.position {
+                    self.publish_every = EARLY_PUBLISH_WORDS;
+                }
                 return Ok(());
             }
             std::hint::spin_loop();
         }
         self.spins.expired();
-        let s = &self.shared;
-        s.producer.get_or_init(thread::current);
-        s.producer_waiting.0.store(true, Ordering::SeqCst);
-        let result = loop {
-            self.read = s.read.0.load(Ordering::SeqCst);
-            if self.read >= position {
-                break Ok(());
+        // An earlier asynchronous target may have been reached first.
+        // Re-arm the actual synchronous target after each wakeup.
+        loop {
+            self.shared.producer.arm();
+            if self.ready_or_notify(position)? {
+                break;
             }
-            if !s.consumer_alive.load(Ordering::SeqCst) {
-                break Err(Disconnected);
-            }
-            thread::park();
-        };
-        s.producer_waiting.0.store(false, Ordering::Relaxed);
-        result
+            self.shared.producer.sleep(None);
+        }
+        if self.read == self.position {
+            self.publish_every = EARLY_PUBLISH_WORDS;
+        }
+        Ok(())
     }
     fn reserve(&mut self, words: u64) -> Result<(), Disconnected> {
         assert!(words < self.shared.words.len() as u64);
@@ -323,6 +389,13 @@ impl<T> Sender<T> {
         self.space(words)
     }
     pub fn send(&mut self, value: T) -> Result<(), T> {
+        self.append_control(value)?;
+        self.flush();
+        Ok(())
+    }
+    /// Reserve an ordered control without making it visible yet. Its producer
+    /// can note the actual position's write ranges before publishing it.
+    pub fn append_control(&mut self, value: T) -> Result<(), T> {
         if !self.shared.consumer_alive.load(Ordering::Acquire) {
             return Err(value);
         }
@@ -341,7 +414,6 @@ impl<T> Sender<T> {
                 .write_unaligned(value);
         }
         self.position += words;
-        self.flush();
         Ok(())
     }
     /// Append a word header and an optional literal byte block directly into
@@ -417,10 +489,7 @@ impl<T> Receiver<T> {
         }
     }
     pub fn ready(&mut self) -> bool {
-        // Only callable without a live payload borrow. Also discard a forgotten
-        // lease so its remaining words cannot be mistaken for outer headers.
-        self.position = self.record_end;
-        self.release(false);
+        assert_eq!(self.position, self.record_end, "unfinished word record");
         loop {
             if self.position == self.published {
                 self.published = self.shared.written.0.load(Ordering::Acquire);
@@ -439,9 +508,28 @@ impl<T> Receiver<T> {
             self.release(false);
         }
     }
-    /// End position of the record most recently consumed by the decode owner.
-    pub fn position(&self) -> u64 {
-        self.position
+    /// Finish an executed control record. Word leases publish only after a
+    /// successful method, through advance; this also finalizes their boundary.
+    /// No failed or discarded record can satisfy a producer dependency.
+    pub fn complete(&mut self) {
+        assert_eq!(self.position, self.record_end, "unfinished word record");
+        self.release(false);
+    }
+    /// Cancel pending controls without publishing admission of discarded words.
+    /// The producer is disconnected before draining the retained requests.
+    pub fn cancel(&mut self, mut cancel: impl FnMut(T)) {
+        self.shared.disconnect_consumer();
+        self.position = self.record_end;
+        let end = self.shared.written.0.load(Ordering::Acquire);
+        while self.position < end {
+            let start = self.position;
+            let header = unsafe { self.shared.pointer(start).read() };
+            self.position += header >> 2;
+            self.record_end = self.position;
+            if header & 3 == CONTROL {
+                cancel(unsafe { self.shared.pointer(start + 1).cast::<T>().read_unaligned() });
+            }
+        }
     }
     pub fn try_recv(&mut self) -> Option<Read<'_, T>> {
         if !self.ready() {
@@ -479,6 +567,7 @@ impl<T> Receiver<T> {
         mut idle: impl FnMut() -> Result<Option<std::time::Duration>, E>,
     ) -> Result<bool, E> {
         self.shared.consumer.get_or_init(thread::current);
+        self.release(true);
         self.shared
             .idle_at
             .0
@@ -561,12 +650,10 @@ impl<T> Drop for Sender<T> {
 }
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        self.position = self.record_end;
-        self.release(true);
-        self.shared.consumer_alive.store(false, Ordering::SeqCst);
-        if let Some(thread) = self.shared.producer.get() {
-            thread.unpark();
-        }
+        self.shared.disconnect_consumer();
+        self.shared
+            .abandoned_at
+            .store(self.record_end, Ordering::Relaxed);
     }
 }
 pub const METHOD: u64 = 0;
@@ -577,3 +664,149 @@ pub const RAW: u64 = 4;
 pub const ORIGIN: u64 = 5;
 pub const ENGINE: u64 = 6;
 pub const HOST: u64 = 7;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn producer_notification_survives_the_transition_to_sleep() {
+        let wake = ProducerWake::default();
+        wake.arm();
+        wake.notify();
+        wake.sleep(Some(std::time::Duration::from_millis(10)));
+        assert!(wake.flag().load(Ordering::Acquire));
+        wake.arm();
+        assert!(!wake.flag().load(Ordering::Acquire));
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(std::time::Duration::from_millis(1));
+                wake.notify();
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while !wake.flag().load(Ordering::Acquire) {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!remaining.is_zero());
+                wake.sleep(Some(remaining));
+            }
+        });
+    }
+
+    #[test]
+    fn controls_publish_only_after_execution_and_words_at_their_target() {
+        let (mut producer, mut consumer) = channel::<u32>(128);
+        producer.send(7).unwrap();
+        let control = producer.position();
+        producer.write(&[10, 11], &[]).unwrap();
+        let first = producer.position();
+        producer.write(&[12, 13], &[]).unwrap();
+        let last = producer.position();
+        producer.flush();
+        assert!(!producer.ready_or_notify(control).unwrap());
+        assert!(matches!(consumer.try_recv(), Some(Read::Control(7))));
+        assert!(!producer.consumed(control));
+        consumer.complete();
+        assert!(producer.consumed(control));
+        assert!(!producer.ready_or_notify(first).unwrap());
+        let Some(Read::Words(mut words)) = consumer.try_recv() else {
+            panic!("missing methods");
+        };
+        assert_eq!(words.remaining(), &[10, 11, 12, 13]);
+        words.advance(2);
+        assert!(producer.consumed(first));
+        assert!(!producer.consumed(last));
+        assert!(!producer.ready_or_notify(last).unwrap());
+        words.advance(2);
+        consumer.complete();
+        assert!(producer.consumed(last));
+    }
+
+    #[test]
+    fn synchronous_wait_rearms_after_an_earlier_channel_target() {
+        let (mut producer, mut consumer) = channel::<u64>(128);
+        producer.send(1).unwrap();
+        let first = producer.position();
+        producer.send(2).unwrap();
+        let last = producer.position();
+        assert!(!producer.ready_or_notify(first).unwrap());
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                assert!(matches!(consumer.try_recv(), Some(Read::Control(1))));
+                consumer.complete();
+                assert!(matches!(consumer.try_recv(), Some(Read::Control(2))));
+                consumer.complete();
+            });
+            producer.wait_until(last).unwrap();
+        });
+    }
+
+    #[test]
+    fn stopped_consumer_does_not_publish_its_discarded_tail() {
+        let (mut producer, mut consumer) = channel::<u32>(64);
+        producer.write(&[3, 4], &[]).unwrap();
+        let failed = producer.position();
+        producer.send(7).unwrap();
+        let last = producer.position();
+        assert!(!producer.ready_or_notify(failed).unwrap());
+        let Some(Read::Words(mut words)) = consumer.try_recv() else {
+            panic!("missing methods");
+        };
+        words.advance(1);
+        drop(words);
+        let mut cancelled = Vec::new();
+        consumer.cancel(|control| cancelled.push(control));
+        assert_eq!(cancelled, [7]);
+        assert!(producer.wait_until(failed).is_err());
+        assert!(!producer.consumed(last));
+    }
+
+    #[test]
+    fn control_values_are_dropped_once_on_consumer_shutdown() {
+        struct Count(Arc<AtomicUsize>);
+        impl Drop for Count {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let (mut producer, mut consumer) = channel::<Count>(64);
+        for _ in 0..3 {
+            assert!(producer.send(Count(count.clone())).is_ok());
+        }
+        let Some(Read::Control(owned)) = consumer.try_recv() else {
+            panic!("missing control");
+        };
+        drop(owned);
+        // Even a failed control was moved out, but its position is not admitted.
+        drop(consumer);
+        drop(producer);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn ring_wraps_and_reuses_only_executed_storage() {
+        let (mut producer, mut consumer) = channel::<u64>(32);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                for expected in 0..4096 {
+                    if !consumer
+                        .wait(|| false, || false, || Ok::<_, ()>(None))
+                        .unwrap()
+                    {
+                        panic!("consumer stopped");
+                    }
+                    match consumer.try_recv().unwrap() {
+                        Read::Control(value) => assert_eq!(value, expected),
+                        Read::Words(_) => panic!("expected a control"),
+                    }
+                    consumer.complete();
+                }
+            });
+            for i in 0..4096 {
+                producer.send(i).unwrap();
+            }
+            producer.wait_until(producer.position()).unwrap();
+        });
+    }
+}

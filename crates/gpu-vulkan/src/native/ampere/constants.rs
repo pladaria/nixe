@@ -35,16 +35,40 @@ impl NativeGpuExecution {
             // The binding retains a complete contiguous range for the current
             // RenderMemory mapping. The ordered native rasterizer is its sole
             // GPU producer. Previously written pages take coherent fallback.
-            if unsafe {
-                device_memory
-                    .try_write_unwritten_physical(nixe_memory::ArenaOffset::new(physical), bytes)?
+            use nixe_memory::device_memory::ConstantWrite;
+            let observed = || {
+                self.state.ampere.constant_observation
+                    == Some([
+                        source.submission,
+                        self.residency.caches.guest_memory_serial(),
+                        device_memory.generation(),
+                    ])
+            };
+            match unsafe {
+                device_memory.write_bound_constant(
+                    address,
+                    nixe_memory::ArenaOffset::new(physical),
+                    bytes,
+                    observed,
+                )?
             } {
-                self.state.statistics.ampere_direct_constant_writes += 1;
-            } else {
-                self.residency
-                    .access()
-                    .write_constant_span(address, bytes)?;
-                self.state.statistics.ampere_coherent_constant_writes += 1;
+                ConstantWrite::Unchanged => {
+                    self.state.statistics.ampere_direct_constant_writes += 1;
+                    #[cfg(feature = "performance-counters")]
+                    {
+                        self.state.statistics.ampere_equal_constant_writes += 1;
+                    }
+                    return Ok(Some(physical));
+                }
+                ConstantWrite::Changed => {
+                    self.state.statistics.ampere_direct_constant_writes += 1;
+                }
+                ConstantWrite::Coherent => {
+                    self.residency
+                        .access()
+                        .write_constant_span(address, bytes)?;
+                    self.state.statistics.ampere_coherent_constant_writes += 1;
+                }
             }
             let pending = &mut self.state.ampere.constant_writes;
             let size = bytes.len() as u64;
@@ -88,7 +112,11 @@ impl NativeGpuExecution {
 }
 
 impl NativeExecution<'_> {
-    pub(super) fn bind_ampere_uniform(
+    // Both graphics and compute use the same retained physical binding.
+    // Rebinding selects a location; synchronization of mutable bytes remains
+    // in configure_guest_buffers, regardless of selection reuse.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h
+    pub(super) fn prepare_ampere_uniform(
         &mut self,
         memory: &mut impl RenderMemory,
         group: Option<u8>,
@@ -96,22 +124,53 @@ impl NativeExecution<'_> {
         binding: Option<(u64, u32)>,
         required: u64,
     ) -> Result<(), VulkanError> {
-        // Native bank size is an upper limit; code-adjacent constant tables
-        // can end at the mapping boundary.
-        // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/buffer_cache/buffer_cache.h#L2605-L2620
-        let source = binding
-            .map(|(address, _)| {
+        use crate::residency::UniformSelection;
+        if let Some((address, bank_bytes)) = binding {
+            let mut key = UniformSelection {
+                address,
+                required,
+                bank_bytes,
+                mapping: memory.identity(),
+            };
+            let current = self
+                .residency
+                .runtime
+                .buffer_bindings
+                .channel
+                .uniform_binding(group, slot);
+            if !current
+                .and_then(|binding| binding.selection)
+                .is_some_and(|old| old.covers(key))
+            {
+                // Native bank size is an upper limit; code-adjacent constant
+                // tables can end at the mapping boundary.
                 let size = memory
                     .buffer_layout_size(address, required)
                     .map_err(compilation)?;
-                self.ampere_address(memory, address, size)
-                    .map(|address| nixe_gpu::native::GuestBufferRange { address, size })
-            })
-            .transpose()?;
-        self.residency
-            .runtime
-            .buffer_bindings
-            .bind_uniform(group, slot, source);
-        Ok(())
+                let physical = self.ampere_address(memory, address, size)?;
+                key.mapping = memory.identity();
+                let bindings = &mut self.residency.runtime.buffer_bindings;
+                bindings.bind_uniform(
+                    group,
+                    slot,
+                    Some(nixe_gpu::native::GuestBufferRange {
+                        address: physical,
+                        size,
+                    }),
+                );
+                bindings
+                    .channel
+                    .uniform_binding(group, slot)
+                    .as_mut()
+                    .unwrap()
+                    .selection = Some(key);
+            }
+        } else {
+            self.residency
+                .runtime
+                .buffer_bindings
+                .bind_uniform(group, slot, None);
+        }
+        self.residency.update_uniform(group, slot)
     }
 }

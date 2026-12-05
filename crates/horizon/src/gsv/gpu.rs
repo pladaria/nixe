@@ -8,7 +8,7 @@ use nixe_memory::{CapturedMemory, MemoryError, PAGE_SIZE};
 use nixe_runtime::{EventObject, memory::GpuMemoryLease};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, RwLock, RwLockReadGuard},
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard},
 };
 
 // @SPECULATIVE: user VA partition limits follow the reference's observed SDK
@@ -53,6 +53,7 @@ impl GpuContext {
 #[derive(Debug)]
 pub(crate) struct GpuAddressSpace {
     pub memory: DeviceMemory,
+    pub(super) qmd: Arc<Mutex<nixe_gpu_ampere::compute::Scheduler>>,
     heap: DeviceHeapMemory,
     process: AddressSpaceId,
     id: u64,
@@ -127,6 +128,7 @@ impl GpuAddressSpace {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             memory: heap.device().clone(),
+            qmd: Default::default(),
             heap,
             process,
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),

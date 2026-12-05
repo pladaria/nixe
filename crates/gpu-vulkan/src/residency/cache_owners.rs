@@ -107,6 +107,9 @@ impl CacheOwners {
         }
         false
     }
+    pub(crate) fn guest_memory_serial(&self) -> u64 {
+        self.uniform_sync.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub(crate) fn guest_memory_sync(&self) -> Arc<std::sync::atomic::AtomicU64> {
         Arc::clone(&self.uniform_sync)
     }
@@ -345,6 +348,7 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
                 }
                 cache.write_memory(address, bytes);
             } else {
+                cache.note_uniform_write(address, bytes);
                 self.device_memory.write_command_pages(address, bytes);
             }
         }
@@ -666,9 +670,13 @@ impl nixe_gpu::command_memory::CommandMemory for CacheOwners {
         self.must_flush_ranges(&aliases, FlushConsumer::Command)
     }
 
-    fn command_tick_done(&self, tick: u64) -> Result<bool, Arc<nixe_memory::MemoryError>> {
-        self.timeline
-            .is_done(&self.progress, tick)
+    fn command_tick_ready_or_notify(
+        &self,
+        tick: u64,
+        wake: &Arc<nixe_gpu::ordered::ProducerWake>,
+    ) -> Result<bool, Arc<nixe_memory::MemoryError>> {
+        self.progress
+            .command_tick_ready_or_notify(tick, wake)
             .map_err(|e| Arc::new(nixe_memory::MemoryError::Execution(e.to_string().into())))
     }
     fn read_command(

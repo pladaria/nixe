@@ -198,7 +198,8 @@ impl EventSignals {
     pub fn publish(&self, word: EventWord, signal: Signal, payload: u32, serial: Option<u64>) {
         // The cache owners can be locked by a queue arming a wait. Notify
         // before taking the event lock, as for other physical RAM writes.
-        word.range
+        let _publication = word
+            .range
             .allocation()
             .machine()
             .notify_resolved_write(&word.range);

@@ -93,6 +93,7 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
     ) -> Result<()>;
     fn read_indirect(&mut self, snapshot: &IndirectSnapshot) -> Result<[u32; 3]>;
     fn service_host_requests(&mut self) -> Result<()>;
+    fn invalidate_draw_reuse(&mut self, guest_sync: bool);
     fn write_constants(
         &mut self,
         source: Source,

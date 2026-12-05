@@ -64,7 +64,7 @@ impl BufferCache {
         debug_assert!(!self.gpu_modified_ranges.intersects(address, bytes));
         self.note_uniform_write(address, bytes);
         if self.memory_tracker.ever_synchronized(address, bytes) {
-            self.memory_tracker.cpu_write(address, bytes);
+            self.memory_tracker.engine_write(address, bytes);
         }
     }
 }

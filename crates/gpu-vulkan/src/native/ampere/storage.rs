@@ -1,4 +1,5 @@
 //! Native global pointers use the shared physical buffer and descriptor owners.
+use super::reads::ReadSlot;
 use super::*;
 use crate::{
     native::pipeline_resources::StorageSlot,
@@ -59,10 +60,11 @@ impl NativeExecution<'_> {
         constants: &[Option<(u64, u32)>],
         stage: usize,
         slot: &StorageSlot,
+        input: &mut ReadSlot<16>,
         write_extent: Option<u64>,
     ) -> Result<(), VulkanError> {
         if slot.pointer_table.is_some() {
-            return self.ampere_pointer_table(memory, constants, stage, slot);
+            return self.ampere_pointer_table(memory, constants, stage, slot, input);
         }
         let (base, size) = constants
             .get(slot.cbuf as usize)
@@ -78,33 +80,18 @@ impl NativeExecution<'_> {
         let descriptor = base
             .checked_add(u64::from(slot.offset))
             .ok_or_else(|| compilation("native global descriptor address overflow"))?;
-        let (target, declared_size, read_hint) = if slot.has_declared_size {
-            let bytes = shader::read::<12>(&mut self.residency, memory, descriptor)?;
-            (
-                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
-                Some(u64::from(u32::from_le_bytes(
-                    bytes[8..].try_into().unwrap(),
-                ))),
-                None,
-            )
-        } else if can_hint_read_size(stage, slot, size) {
-            let bytes = shader::read::<16>(&mut self.residency, memory, descriptor)?;
-            let word = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-            let hint = u32::try_from(word)
-                .ok()
-                .filter(|&n| u64::from(n) > BARE_STORAGE_BYTES);
-            (
-                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
-                None,
-                hint,
-            )
-        } else {
-            (
-                u64::from_le_bytes(shader::read::<8>(&mut self.residency, memory, descriptor)?),
-                None,
-                None,
-            )
-        };
+        let hint = !slot.has_declared_size && can_hint_read_size(stage, slot, size);
+        let length = if hint { 16 } else { descriptor_bytes as usize };
+        input.update_prefix(&mut self.residency, memory, descriptor, length)?;
+        let bytes = &input.bytes;
+        let target = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let declared_size = slot
+            .has_declared_size
+            .then(|| u64::from(u32::from_le_bytes(bytes[8..12].try_into().unwrap())));
+        let read_hint = hint
+            .then(|| u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
+            .and_then(|word| u32::try_from(word).ok())
+            .filter(|&n| u64::from(n) > BARE_STORAGE_BYTES);
         if target == 0 || declared_size == Some(0) {
             self.residency
                 .runtime
@@ -211,6 +198,7 @@ impl NativeExecution<'_> {
         constants: &[Option<(u64, u32)>],
         stage: usize,
         slot: &StorageSlot,
+        input: &mut ReadSlot<16>,
     ) -> Result<(), VulkanError> {
         let span = slot.pointer_table.as_ref().unwrap();
         let (base, size) = constants
@@ -226,7 +214,8 @@ impl NativeExecution<'_> {
         let address = base
             .checked_add(u64::from(slot.offset))
             .ok_or_else(|| compilation("indirect pointer table descriptor address overflow"))?;
-        let descriptor = shader::read::<12>(&mut self.residency, memory, address)?;
+        input.update_prefix(&mut self.residency, memory, address, 12)?;
+        let descriptor = &input.bytes[..12];
         let target = u64::from_le_bytes(descriptor[..8].try_into().unwrap());
         let size = u32::from_le_bytes(descriptor[8..].try_into().unwrap()) as u64;
         if target == 0 || size == 0 {

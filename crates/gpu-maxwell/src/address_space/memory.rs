@@ -853,13 +853,22 @@ impl MaxwellCommandMemory {
             .map_err(|e| MaxwellGpuAccessError::Backing(Arc::new(e)))?;
         Ok(Some(u32::from_le_bytes(bytes)))
     }
-    pub fn command_tick_done(&self, tick: u64) -> Result<bool, Arc<nixe_memory::MemoryError>> {
+    pub fn command_tick_ready_or_notify(
+        &self,
+        tick: u64,
+        wake: &Arc<nixe_gpu::ordered::ProducerWake>,
+    ) -> Result<bool, Arc<nixe_memory::MemoryError>> {
         self.handle
             .inner
             .rasterizer
             .get()
             .and_then(|binding| binding.interface.upgrade())
-            .map_or(Ok(false), |cache| cache.command_tick_done(tick))
+            .ok_or_else(|| {
+                Arc::new(nixe_memory::MemoryError::Execution(
+                    "native command memory disconnected".into(),
+                ))
+            })?
+            .command_tick_ready_or_notify(tick, wake)
     }
     pub fn gpu_written(&self, request: &crate::MaxwellCommandFetch) -> bool {
         let inner = &self.handle.inner;
