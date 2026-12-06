@@ -585,12 +585,15 @@ fn constant_buffer_only_invalidation_tracks_physical_aliases() -> Result<(), Vul
         buffer
     };
     memory.write_contiguous(address, nixe_memory::WriteSource::Bytes(&[1, 2, 3, 4]))?;
-    cache.write_constant_regions(&[(address, 4)])?;
+    cache.write_constant_regions(&[nixe_memory::Extent {
+        start: memory.physical_address(address).unwrap(),
+        bytes: 4,
+    }])?;
     {
         let mut r = cache.access();
         assert!(r.buffer_cache.memory_tracker.cpu_modified(alias, 4));
-        assert_eq!(r.runtime.statistics.ampere_constant_buffer_invalidations, 1);
-        assert_eq!(r.runtime.statistics.ampere_constant_full_invalidations, 0);
+        assert_eq!(r.runtime.statistics.ampere_constant_cache_publications, 1);
+        assert_eq!(r.runtime.statistics.ampere_constant_stream_publications, 0);
         r.ensure_buffer_range(buffer.buffer, buffer.offset, 4096)?;
         assert!(!r.buffer_cache.memory_tracker.cpu_modified(alias, 4));
     }

@@ -297,12 +297,7 @@ impl CacheOwners {
     ) -> Self {
         let command_pages = Arc::new(command_pages::CommandPages::default());
         let uniform_sync = Arc::new(std::sync::atomic::AtomicU64::new(1));
-        let buffer_cache = BufferCache::new(
-            device.clone(),
-            Arc::clone(&command_pages),
-            Arc::clone(&uniform_sync),
-            downloads,
-        );
+        let buffer_cache = BufferCache::new(device.clone(), Arc::clone(&command_pages), downloads);
         let texture_pages = Arc::new(nixe_gpu::page_filter::PageFilter::new(
             device.address_bits(),
         ));
@@ -478,7 +473,7 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
 }
 pub(crate) struct BufferCache {
     pub(super) nvn_samples: nvn_samples::SampleReports,
-    pub(super) uniform_streams: uniform_stream::UniformStreams,
+    pub(super) uniform_writes: uniform_stream::ExternalWrites,
     pub(super) buffer_allocations: u64,
     pub(super) buffer_merges: u64,
     pub(super) command_pages: Arc<command_pages::CommandPages>,
@@ -522,7 +517,6 @@ pub(crate) struct BufferCache {
 }
 impl BufferCache {
     pub(super) fn claim_cpu_write(&mut self, address: u64, bytes: u64) {
-        self.note_uniform_write(address, bytes);
         // Include ordered host writes, even if they were already notified before
         // being deferred. Versions follow physical pages, including all aliases.
         // https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/buffer_cache/buffer_cache.h#L225
@@ -545,18 +539,18 @@ impl BufferCache {
         address: u64,
         bytes: u64,
     ) -> Option<nixe_gpu::memory_tracker::PageUntrack> {
+        self.note_uniform_write(address, bytes);
         self.claim_cpu_write(address, bytes);
         self.memory_tracker.cpu_write(address, bytes)
     }
     pub(super) fn new(
         device: nixe_memory::device_memory::DeviceMemory,
         command_pages: Arc<command_pages::CommandPages>,
-        uniform_sync: Arc<std::sync::atomic::AtomicU64>,
         download_policy: BufferDownloadPolicy,
     ) -> Self {
         Self {
             nvn_samples: Default::default(),
-            uniform_streams: uniform_stream::UniformStreams::new(uniform_sync),
+            uniform_writes: Default::default(),
             buffer_allocations: 0,
             buffer_merges: 0,
             command_pages,

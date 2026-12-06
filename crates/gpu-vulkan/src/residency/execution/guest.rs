@@ -121,7 +121,7 @@ impl Residency<'_> {
     ) -> Result<(), VulkanError> {
         for slot in &resources.uniforms {
             let Some((address, range)) = self.guest_uniform::<STAGE>(slot, group) else {
-                self.buffer_cache.uniform_streams.forget::<STAGE>(slot.slot);
+                self.runtime.uniform_streams.forget::<STAGE>(slot.slot);
                 if !self.runtime.device.profile().null_descriptor {
                     return Err(VulkanError::InvalidResource(
                         "disabled guest uniform requires nullDescriptor support",

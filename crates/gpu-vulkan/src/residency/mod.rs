@@ -246,8 +246,8 @@ pub struct ResidencyStatistics {
     pub cpu_uploaded_bytes: u64,
     pub cpu_streamed_bytes: u64,
     pub uniform_keeps: u64,
-    pub ampere_constant_full_invalidations: u64,
-    pub ampere_constant_buffer_invalidations: u64,
+    pub ampere_constant_cache_publications: u64,
+    pub ampere_constant_stream_publications: u64,
     pub uniform_reuses: u64,
     pub uniform_uploads: u64,
     pub uniform_read_bytes: u64,
@@ -385,8 +385,7 @@ pub struct Residency<'a> {
 pub(crate) struct ResidencyRuntime {
     // One completion owner for guest fences and retained command-page copies.
     pub(crate) fences: completion::FenceManager,
-    // Ordered direct constant writes are ordinary RAM. Their native buffer
-    // invalidation is admitted under the next consumer's existing cache guard.
+    pub(crate) uniform_streams: uniform_stream::UniformStreams,
     quad_indices: quad_indices::QuadIndices,
     astc: astc_gpu::AstcTranscode,
     pub(crate) buffer_bindings: bindings::BufferBindings,
@@ -451,10 +450,12 @@ impl VulkanResidency {
             downloads,
         ));
         let fences = completion::FenceManager::new(&device, Arc::clone(&caches))?;
+        let uniform_streams = uniform_stream::UniformStreams::new(caches.guest_memory_sync());
         let mut cache = Self {
             caches,
             runtime: ResidencyRuntime {
                 fences,
+                uniform_streams,
                 quad_indices: Default::default(),
                 astc: Default::default(),
                 buffer_bindings: Default::default(),
@@ -537,6 +538,8 @@ impl VulkanResidency {
 enum RamWrite {
     Cpu,
     Engine,
+    // The actual physical store was already published to the owner journal.
+    BoundConstant,
     MirroredImage,
 }
 
@@ -560,6 +563,9 @@ impl Residency<'_> {
         // ownership. Several CPU stores can together replace all dirty bytes.
         // https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L2640-L2650
         for (address, bytes) in ranges.clone() {
+            if kind != RamWrite::BoundConstant {
+                self.buffer_cache.note_uniform_write(address, bytes);
+            }
             self.buffer_cache.claim_cpu_write(address, bytes);
         }
         for (address, bytes) in ranges {
@@ -567,7 +573,7 @@ impl Residency<'_> {
             // buffer that has never synchronized these pages. Keep existing
             // watches, as the reference's MarkRegionAsWrittenTracked does.
             // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L260-L280
-            let reaches_buffers = kind != RamWrite::Engine
+            let reaches_buffers = !matches!(kind, RamWrite::Engine | RamWrite::BoundConstant)
                 || self
                     .buffer_cache
                     .memory_tracker
@@ -699,7 +705,7 @@ impl Residency<'_> {
         }
         match resource {
             Resource::Buffer(id) => {
-                self.buffer_cache.uniform_streams.invalidate();
+                self.runtime.uniform_streams.invalidate();
                 self.invalidate_bindings();
                 self.unlink_lru(resource);
                 self.drop_multi_range_owner(id)?;

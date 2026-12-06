@@ -238,7 +238,7 @@ impl BufferCache {
         self.buffers[id].growth = growth;
         self.buffer_index.insert(id, begin, bytes);
         if !overlaps.is_empty() {
-            self.uniform_streams.invalidate();
+            self.uniform_writes.invalidate();
         }
         for old in overlaps {
             self.lru.unlink(&mut self.buffers, old);
@@ -378,7 +378,7 @@ impl Residency<'_> {
             self.runtime.device.end_rendering()?;
         }
         let changed = self.runtime.device_memory.take_changes();
-        self.buffer_cache.uniform_streams.invalidate_host();
+        self.runtime.uniform_streams.invalidate_host();
         let mut seen = smallvec::SmallVec::<[SlotId; 16]>::new();
         for (address, bytes) in changed.iter() {
             drop(self.buffer_cache.write_memory(address, bytes));
@@ -594,11 +594,16 @@ impl Residency<'_> {
         request: BufferStreamRequest,
         nvn: bool,
     ) -> Result<Option<crate::queue::Slice>, VulkanError> {
+        let writes = self.collect_uniform_writes();
         let cache = &mut *self.buffer_cache;
         let entry = &cache.buffers[request.id];
         let address = entry.device_address.map(|address| address + request.offset);
         let tick = self.runtime.device.current_work().tick();
-        let streams = &mut cache.uniform_streams;
+        let runtime = &mut self.runtime;
+        let streams = &mut runtime.uniform_streams;
+        if nvn && writes {
+            streams.apply_writes(&runtime.device_memory, tick);
+        }
         let key = if nvn {
             address.map(|address| (streams.host_epoch(), address))
         } else {
@@ -609,7 +614,7 @@ impl Residency<'_> {
             tick,
             request.size,
             request.alignment,
-            self.runtime.device_memory.generation(),
+            runtime.device_memory.generation(),
         ) {
             self.runtime.statistics.uniform_keeps += 1;
             self.touch(Resource::Buffer(request.id));
@@ -640,7 +645,6 @@ impl Residency<'_> {
             // buffer-use path installs its dependency and retains it for the draw.
             return Ok(None);
         }
-        let runtime = &mut self.runtime;
         let data = &mut streams.host_scratch;
         let size = request.size as usize;
         if data.len() < size {

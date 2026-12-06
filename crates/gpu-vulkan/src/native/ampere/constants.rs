@@ -64,30 +64,33 @@ impl NativeGpuExecution {
                     self.state.statistics.ampere_direct_constant_writes += 1;
                 }
                 ConstantWrite::Coherent => {
+                    self.flush_ampere_constants()?;
                     self.residency
                         .access()
-                        .write_constant_span(address, bytes)?;
+                        .write_direct_memory(address, bytes)?;
                     self.state.statistics.ampere_coherent_constant_writes += 1;
+                    return Ok(Some(physical));
                 }
             }
             let pending = &mut self.state.ampere.constant_writes;
             let size = bytes.len() as u64;
-            if let Some((base, length)) = pending.last_mut()
-                && address <= *base + *length
-                && *base <= address + size
+            if let Some(last) = pending.last_mut()
+                && physical <= last.start.get() + last.bytes
+                && last.start.get() <= physical + size
             {
-                let end = (*base + *length).max(address + size);
-                *base = (*base).min(address);
-                *length = end - *base;
+                let end = (last.start.get() + last.bytes).max(physical + size);
+                last.start = nixe_memory::ArenaOffset::new(last.start.get().min(physical));
+                last.bytes = end - last.start.get();
             } else {
-                pending.push((address, size));
+                pending.push(nixe_memory::Extent {
+                    start: nixe_memory::ArenaOffset::new(physical),
+                    bytes: size,
+                });
             }
             return Ok(Some(physical));
         } else {
-            self.residency
-                .write_constant_regions(&self.state.ampere.constant_writes)?;
+            self.flush_ampere_constants()?;
             let mut residency = self.residency.access();
-            self.state.ampere.constant_writes.clear();
             // Fragmented destinations retain exact coherent writes.
             let address = target
                 .address

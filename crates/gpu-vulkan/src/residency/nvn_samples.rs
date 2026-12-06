@@ -270,6 +270,7 @@ impl Residency<'_> {
                 .collect())
         })?;
         for (alias, bytes) in aliases.iter() {
+            self.buffer_cache.note_uniform_write(alias, bytes);
             self.buffer_cache.claim_cpu_write(alias, bytes);
             self.texture_cache.write_memory(alias, bytes);
             self.shader_cache.invalidate_region(alias, bytes);

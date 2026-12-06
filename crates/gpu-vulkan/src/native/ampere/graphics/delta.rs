@@ -36,6 +36,7 @@ impl PreviousDraw {
         topology: u32,
         residency: &mut Residency<'_>,
     ) -> (bool, Option<u64>) {
+        residency.collect_uniform_writes();
         let retained = enabled
             && self
                 .last
@@ -59,7 +60,8 @@ impl PreviousDraw {
                     {
                         return false;
                     }
-                    let Some(writes) = residency.buffer_cache.draw_writes(last.journal) else {
+                    let Some(writes) = residency.runtime.uniform_streams.draw_writes(last.journal)
+                    else {
                         return false;
                     };
                     current.pipeline.textures.borrow().delta_untouched(
@@ -74,9 +76,9 @@ impl PreviousDraw {
         // Start the next actual draw's observation window before resource
         // resolution. Uniform streaming cannot erase the intervening writes.
         let journal = if enabled {
-            Some(residency.buffer_cache.begin_draw_delta())
+            Some(residency.runtime.uniform_streams.begin_draw())
         } else {
-            residency.buffer_cache.end_draw_delta();
+            residency.runtime.uniform_streams.end_draw();
             None
         };
         residency.buffer_cache.release();

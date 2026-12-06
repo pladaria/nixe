@@ -18,63 +18,39 @@ pub(super) struct CleanRead {
 impl VulkanResidency {
     pub(crate) fn write_constant_regions(
         &mut self,
-        writes: &[(u64, u64)],
+        writes: &[nixe_memory::Extent],
     ) -> Result<(), VulkanError> {
         if writes.is_empty() {
             return Ok(());
         }
-        let mut ranges = smallvec::SmallVec::<[(u64, u64); 16]>::new();
-        for &(address, bytes) in writes {
-            ranges.push((address, bytes));
-            self.runtime
-                .device_memory
-                .apply_device_aliases(address, bytes, |at, size| ranges.push((at, size)));
-        }
-        // Most constant data is ordinary RAM consumed only by streamed
-        // uniforms. Texture/query pages and GPU-written pages require the
-        // complete ordered invalidation and preservation path.
+        let mut ranges = RangeSet::default();
+        let memory = &self.runtime.device_memory;
+        // Constant data that is only streamed is not a native cache write.
+        // The producer already knows its physical location; do not acquire
+        // the buffer owner or walk SMMU aliases for the streaming journal.
         // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4554-L4597
-        if ranges.iter().any(|&(address, bytes)| {
-            self.caches.texture_pages.any(address, bytes)
-                || self.caches.query_pages.any(address, bytes)
-                || self
-                    .runtime
-                    .device_memory
-                    .may_be_gpu_written(address, bytes)
-        }) {
-            self.runtime.statistics.ampere_constant_full_invalidations += 1;
-            return self
-                .access()
-                .invalidate_cpu_ranges(ranges.iter().copied(), RamWrite::Engine);
+        for &extent in writes {
+            self.runtime
+                .uniform_streams
+                .note_physical(extent.start.get(), extent.bytes);
+            if memory.physical_write_reaches_cache(extent) {
+                for (address, bytes) in memory.device_ranges(extent) {
+                    ranges.insert(address, bytes);
+                }
+            }
         }
-        let mut cache = self.caches.buffer_cache.lock();
-        for (address, bytes) in ranges {
-            cache.invalidate_direct_constant(address, bytes);
-            self.caches.shader_cache.invalidate_region(address, bytes);
+        if ranges.is_empty() {
+            self.runtime.statistics.ampere_constant_stream_publications += 1;
+            return Ok(());
         }
-        self.runtime.statistics.ampere_constant_buffer_invalidations += 1;
-        Ok(())
-    }
-}
-
-impl BufferCache {
-    pub(super) fn invalidate_direct_constant(&mut self, address: u64, bytes: u64) {
-        // No page here had a GPU producer history. A pending native download
-        // or registered command-copy cannot overlap an ordinary direct store.
-        debug_assert!(!self.gpu_modified_ranges.intersects(address, bytes));
-        self.note_uniform_write(address, bytes);
-        if self.memory_tracker.ever_synchronized(address, bytes) {
-            self.memory_tracker.engine_write(address, bytes);
-        }
+        self.runtime.statistics.ampere_constant_cache_publications += 1;
+        self.access()
+            .invalidate_cpu_ranges(ranges.iter(), RamWrite::BoundConstant)
     }
 }
 
 impl Residency<'_> {
-    pub(crate) fn write_constant_span(
-        &mut self,
-        address: u64,
-        bytes: &[u8],
-    ) -> Result<(), VulkanError> {
+    fn write_constant_span(&mut self, address: u64, bytes: &[u8]) -> Result<(), VulkanError> {
         let memory = self.runtime.device_memory.clone();
         if memory.may_be_gpu_written(address, bytes.len() as u64) {
             let mut ranges = RangeSet::from_range(address, bytes.len() as u64);

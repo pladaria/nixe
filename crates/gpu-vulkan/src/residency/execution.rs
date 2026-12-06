@@ -645,7 +645,7 @@ impl Residency<'_> {
                 }
                 HostBinding::UniformBytes(bytes) => {
                     let tick = self.runtime.device.current_work().tick();
-                    let kept = &mut self.buffer_cache.uniform_streams.host[index].immutable;
+                    let kept = &mut self.runtime.uniform_streams.host[index].immutable;
                     let slice = if let Some((source, previous, slice)) = kept
                         && *previous == tick
                         && Arc::ptr_eq(source, bytes)

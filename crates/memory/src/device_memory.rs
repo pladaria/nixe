@@ -1170,6 +1170,28 @@ impl DeviceMemory {
     pub(crate) fn physical_cached(&self, physical: crate::ArenaOffset) -> bool {
         self.0.physical_watches[(physical.get() / PAGE_SIZE) as usize].load(Ordering::Acquire) != 0
     }
+    /// A bound RAM store can affect a native cache only if any physical
+    /// alias is watched (a valid CPU-backed copy) or has a GPU producer
+    /// history (including queries and retained command pages). Unwatched
+    /// buffer pages remain CPU-dirty; untracked CPU images are unsynchronized.
+    /// The ordered producer is the only owner that can register new copies
+    /// between a bound store and publication at its consuming operation.
+    pub fn physical_write_reaches_cache(&self, extent: crate::Extent) -> bool {
+        if extent.bytes == 0 {
+            return false;
+        }
+        if self.physical_may_be_gpu_written(extent) {
+            return true;
+        }
+        let Some(end) = extent.start.get().checked_add(extent.bytes) else {
+            return true;
+        };
+        let start = extent.start.get() / PAGE_SIZE;
+        let end = end.div_ceil(PAGE_SIZE);
+        end > self.0.physical_watches.len() as u64
+            || (start..end)
+                .any(|page| self.0.physical_watches[page as usize].load(Ordering::Acquire) != 0)
+    }
     /// Walk additional SMMU aliases using the same compressed reverse table as
     /// CPU write notifications. Called when cached GPU writes are invalidated,
     /// never as another admission step for each raw upload.
@@ -1441,6 +1463,20 @@ mod tests {
         let last = memory.physical_address(0x10000 + 64 * PAGE_SIZE).unwrap();
         assert_eq!(last.get(), start.get() + 64 * PAGE_SIZE);
         assert!(!memory.physical_may_be_gpu_written(range(start.get(), 65 * PAGE_SIZE)));
+        assert!(!memory.physical_write_reaches_cache(range(start.get(), 65 * PAGE_SIZE)));
+        // An imported copy through a different DAddr must make the original
+        // physical extent a cache write. Releasing the watch restores the
+        // ordinary RAM classification if there has been no GPU producer.
+        memory
+            .update_pages_cached_count(0x100000 + 64 * PAGE_SIZE, 1, 1)
+            .unwrap();
+        assert!(memory.physical_write_reaches_cache(range(last.get() - 1, 2)));
+        assert!(!memory.physical_write_reaches_cache(range(start.get(), 64 * PAGE_SIZE)));
+        memory
+            .update_pages_cached_count(0x100000 + 64 * PAGE_SIZE, 1, -1)
+            .unwrap();
+        assert!(!memory.physical_write_reaches_cache(range(last.get() - 1, 2)));
+
         let address = 0x10000 + 64 * PAGE_SIZE;
         let host = memory.span(address, 4).unwrap();
         assert!(matches!(
@@ -1448,6 +1484,7 @@ mod tests {
             OwnerReadSpan::Unwritten
         ));
         memory.mark_gpu_written(0x100000 + 64 * PAGE_SIZE, 1);
+        assert!(memory.physical_write_reaches_cache(range(last.get() - 1, 2)));
         // The directly admitted pointer observes producers through every
         // physical alias, just like the translated device-only read.
         for source in [None, Some(host)] {

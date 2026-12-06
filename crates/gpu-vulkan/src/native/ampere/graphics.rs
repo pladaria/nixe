@@ -28,7 +28,7 @@ pub(in crate::native) struct Cache {
     channels: HashMap<u64, Selection>,
     selections: HashMap<Rc<SelectionKey>, Rc<Current>>,
     use_serial: u64,
-    pub(super) constant_writes: Vec<(u64, u64)>,
+    pub(super) constant_writes: Vec<nixe_memory::Extent>,
     pub(super) constant_observation: Option<[u64; 3]>,
     pub(super) constants: HashMap<u64, super::constants::Binding>,
     pub(super) archive: Option<crate::cache::archive::EnvironmentArchive>,
