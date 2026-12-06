@@ -281,8 +281,8 @@ fn pending_buffer_read_preserves_clean_owner_reads_on_other_pages() -> Result<()
     };
 
     r.fill_buffer(buffer.buffer, buffer.offset, 4, 1)?;
-    r.flush_read_span(base, 4)?;
-    r.flush_read_span(base, 4)?;
+    r.flush_read_span(base, 4, None)?;
+    r.flush_read_span(base, 4, None)?;
     assert_eq!(ram(base)?, 1);
 
     r.fill_buffer(buffer.buffer, buffer.offset + page, 4, 2)?;
@@ -293,11 +293,11 @@ fn pending_buffer_read_preserves_clean_owner_reads_on_other_pages() -> Result<()
     );
     assert_eq!(ram(base + page)?, 0);
 
-    r.flush_read_span(alias, 4)?;
+    r.flush_read_span(alias, 4, None)?;
     assert_eq!(ram(alias)?, 1);
     assert!(r.buffer_cache.pending_read(base + page, 4).is_some());
 
-    r.flush_read_span(base + page, 4)?;
+    r.flush_read_span(base + page, 4, None)?;
     assert_eq!(ram(base + page)?, 2);
     assert!(r.buffer_cache.pending_read(alias + page, 4).is_none());
 
@@ -345,7 +345,7 @@ fn clean_reads_follow_physical_writers_and_partial_publication() -> Result<(), V
     )?;
     let reader = memory.reader();
     let read = |r: &mut Residency<'_>, address| -> Result<u32, VulkanError> {
-        r.flush_read_span(address, 4)?;
+        r.flush_read_span(address, 4, None)?;
         let mut word = [0; 4];
         reader.read_block_unsafe(address, &mut word)?;
         Ok(u32::from_le_bytes(word))
@@ -540,7 +540,7 @@ fn disjoint_publication_waits_for_the_owner_before_writing_any_plane() -> Result
     assert!(owned.upgrade().is_none());
     memory.reader().read_block_unsafe(base, &mut first)?;
     assert_eq!(first, *b"\0\0\0\x001234");
-    r.flush_read_span(base + PAGE_SIZE, 8)?;
+    r.flush_read_span(base + PAGE_SIZE, 8, None)?;
     let mut last = [0; 8];
     memory
         .reader()
@@ -622,7 +622,7 @@ fn direct_owner_stores_preserve_aliased_gpu_producer_order() -> Result<(), Vulka
     let reader = memory.reader();
     let mut r = cache.access();
     let read = |r: &mut Residency<'_>, at| -> Result<[u32; 2], VulkanError> {
-        r.flush_read_span(at, 8)?;
+        r.flush_read_span(at, 8, None)?;
         let mut bytes = [0; 8];
         reader.read_block_unsafe(at, &mut bytes)?;
         Ok(std::array::from_fn(|index| {

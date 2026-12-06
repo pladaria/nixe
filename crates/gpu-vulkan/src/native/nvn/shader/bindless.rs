@@ -287,7 +287,7 @@ fn read_device<const N: usize>(
     residency: &mut Residency<'_>,
     address: u64,
 ) -> Result<[u8; N], VulkanError> {
-    residency.flush_read_span(address, N as u64)?;
+    residency.flush_read_span(address, N as u64, None)?;
     let mut word = [0; N];
     residency
         .runtime

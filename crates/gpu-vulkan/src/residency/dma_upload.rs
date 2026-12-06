@@ -296,7 +296,7 @@ impl Residency<'_> {
                 // Some native layouts cannot accept the complete blocks that
                 // the copy writes. Preserve their existing authority first.
                 let bounds = upload.plane.bounds();
-                self.flush_read_span(address + bounds.start, bounds.end - bounds.start)?;
+                self.flush_read_span(address + bounds.start, bounds.end - bounds.start, None)?;
                 return self.publish_encoded_image(&upload, &writes, &[], &source);
             };
             if patch.bytes != 0 {

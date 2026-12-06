@@ -635,7 +635,7 @@ fn translate(
             }
             native
                 .residency
-                .flush_read_span(shader.address, shader.bytes.into())?;
+                .flush_read_span(shader.address, shader.bytes.into(), None)?;
             let mut code = vec![0; shader.bytes as usize];
             reader
                 .read_block_unsafe(shader.address, &mut code)

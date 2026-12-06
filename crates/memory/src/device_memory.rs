@@ -625,21 +625,45 @@ impl DeviceMemory {
         (self.0.gpu_written[page / 32].load(Ordering::Acquire) >> ((page % 32) * 2)) & 3
     }
     /// Classify a synchronous rasterizer read in physical coordinates. Reads
-    /// spanning pages keep the ordinary per-range publication order.
+    /// spanning pages keep the ordinary per-range publication order. A host
+    /// address must describe the exact device span admitted by the caller's
+    /// retained mapping; unadmitted/device-only ranges use None.
     #[inline]
-    pub fn owner_read_span(&self, address: u64, bytes: u64) -> OwnerReadSpan {
+    pub fn owner_read_span(
+        &self,
+        address: u64,
+        bytes: u64,
+        host: Option<crate::HostAddress>,
+    ) -> OwnerReadSpan {
         if bytes == 0 {
             return OwnerReadSpan::Unwritten;
         }
-        if address >= 1 << self.0.address_bits || bytes > PAGE_SIZE - address % PAGE_SIZE {
-            return if self.may_be_gpu_written(address, bytes) {
-                OwnerReadSpan::CheckRange
-            } else {
-                OwnerReadSpan::Unwritten
+        let physical = if let Some(host) = host {
+            // The caller already admitted this contiguous location. Use its
+            // physical producer history directly, not a second SMMU lookup.
+            let Some(extent) = self.host_extent(host, bytes) else {
+                return OwnerReadSpan::CheckRange;
             };
-        }
-        let Some(physical) = self.physical_address(address) else {
-            return OwnerReadSpan::Unwritten;
+            if bytes > PAGE_SIZE - extent.start.get() % PAGE_SIZE {
+                return if self.physical_may_be_gpu_written(extent) {
+                    OwnerReadSpan::CheckRange
+                } else {
+                    OwnerReadSpan::Unwritten
+                };
+            }
+            extent.start
+        } else {
+            if address >= 1 << self.0.address_bits || bytes > PAGE_SIZE - address % PAGE_SIZE {
+                return if self.may_be_gpu_written(address, bytes) {
+                    OwnerReadSpan::CheckRange
+                } else {
+                    OwnerReadSpan::Unwritten
+                };
+            }
+            let Some(physical) = self.physical_address(address) else {
+                return OwnerReadSpan::Unwritten;
+            };
+            physical
         };
         let page = (physical.get() / PAGE_SIZE) as usize;
         match self.gpu_page_state(page) {
@@ -667,13 +691,16 @@ impl DeviceMemory {
     /// physical producer history, without repeating its SMMU translation.
     #[inline]
     pub fn host_may_be_gpu_written(&self, host: crate::HostAddress, bytes: u64) -> bool {
+        self.host_extent(host, bytes)
+            .is_none_or(|extent| self.physical_may_be_gpu_written(extent))
+    }
+    #[inline]
+    fn host_extent(&self, host: crate::HostAddress, bytes: u64) -> Option<crate::Extent> {
         let arena = self.machine().arena();
         let base = arena.host_address(crate::ArenaOffset::new(0), 0).unwrap();
-        let Some(start) = (host.as_ptr() as usize).checked_sub(base.as_ptr() as usize) else {
-            return true;
-        };
-        self.physical_may_be_gpu_written(crate::Extent {
-            start: crate::ArenaOffset::new(start as u64),
+        let start = (host.as_ptr() as usize).checked_sub(base.as_ptr() as usize)? as u64;
+        (start.checked_add(bytes)? <= arena.capacity()).then_some(crate::Extent {
+            start: crate::ArenaOffset::new(start),
             bytes,
         })
     }
@@ -1414,7 +1441,26 @@ mod tests {
         let last = memory.physical_address(0x10000 + 64 * PAGE_SIZE).unwrap();
         assert_eq!(last.get(), start.get() + 64 * PAGE_SIZE);
         assert!(!memory.physical_may_be_gpu_written(range(start.get(), 65 * PAGE_SIZE)));
+        let address = 0x10000 + 64 * PAGE_SIZE;
+        let host = memory.span(address, 4).unwrap();
+        assert!(matches!(
+            memory.owner_read_span(address, 4, Some(host)),
+            OwnerReadSpan::Unwritten
+        ));
         memory.mark_gpu_written(0x100000 + 64 * PAGE_SIZE, 1);
+        // The directly admitted pointer observes producers through every
+        // physical alias, just like the translated device-only read.
+        for source in [None, Some(host)] {
+            assert!(matches!(
+                memory.owner_read_span(address, 4, source),
+                OwnerReadSpan::Page { physical, .. } if physical == last.get()
+            ));
+        }
+        let crossing = memory.span(address - 1, 2).unwrap();
+        assert!(matches!(
+            memory.owner_read_span(address - 1, 2, Some(crossing)),
+            OwnerReadSpan::CheckRange
+        ));
         assert!(memory.physical_may_be_gpu_written(range(last.get() - 1, 2)));
         assert!(memory.physical_may_be_gpu_written(range(start.get(), 65 * PAGE_SIZE)));
         assert!(!memory.physical_may_be_gpu_written(range(start.get(), 64 * PAGE_SIZE)));

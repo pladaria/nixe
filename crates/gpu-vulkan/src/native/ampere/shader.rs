@@ -194,7 +194,7 @@ pub(super) fn read_into(
         .read_span(address, count as u64)
         .map_err(compilation)?;
     if let Some((device, host)) = source.and_then(|span| span.at(address, count as u64)) {
-        residency.flush_read_span(device, count as u64)?;
+        residency.flush_read_span(device, count as u64, Some(host))?;
         // The active RenderMemory guard owns the translation and its physical backing.
         unsafe { host.read_into(bytes) };
         Ok(())

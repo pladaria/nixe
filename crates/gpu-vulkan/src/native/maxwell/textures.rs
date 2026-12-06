@@ -42,7 +42,7 @@ impl super::super::NativeExecution<'_> {
             },
             |residency, space, address, bytes| {
                 for range in space.image_mapped_ranges(address, 32)? {
-                    residency.flush_read_span(range.device, range.size)?;
+                    residency.flush_read_span(range.device, range.size, None)?;
                 }
                 space
                     .read_into_unsafe(space.address(address).map_err(failed)?, bytes)

@@ -147,8 +147,13 @@ impl Residency<'_> {
     }
 
     #[cfg_attr(feature = "performance-counters", track_caller)]
-    pub(crate) fn flush_read_span(&mut self, address: u64, bytes: u64) -> Result<(), VulkanError> {
-        if self.owner_read_is_clean(address, bytes) {
+    pub(crate) fn flush_read_span(
+        &mut self,
+        address: u64,
+        bytes: u64,
+        host: Option<nixe_memory::HostAddress>,
+    ) -> Result<(), VulkanError> {
+        if self.owner_read_is_clean(address, bytes, host) {
             return Ok(());
         }
         self.flush_owner_read(address, bytes)
@@ -159,7 +164,7 @@ impl Residency<'_> {
         ranges: impl Iterator<Item = (u64, u64)>,
     ) -> Result<(), VulkanError> {
         let pending: smallvec::SmallVec<[_; 4]> = ranges
-            .filter(|&(address, bytes)| !self.owner_read_is_clean(address, bytes))
+            .filter(|&(address, bytes)| !self.owner_read_is_clean(address, bytes, None))
             .collect();
         match pending.as_slice() {
             [] => return Ok(()),
@@ -209,9 +214,17 @@ impl Residency<'_> {
         aliased
     }
 
-    fn owner_read_is_clean(&mut self, address: u64, bytes: u64) -> bool {
+    fn owner_read_is_clean(
+        &mut self,
+        address: u64,
+        bytes: u64,
+        host: Option<nixe_memory::HostAddress>,
+    ) -> bool {
         use nixe_memory::device_memory::OwnerReadSpan;
-        let span = self.runtime.device_memory.owner_read_span(address, bytes);
+        let span = self
+            .runtime
+            .device_memory
+            .owner_read_span(address, bytes, host);
         if matches!(span, OwnerReadSpan::Unwritten) {
             return true;
         }

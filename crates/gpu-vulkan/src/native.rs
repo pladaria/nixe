@@ -1310,7 +1310,7 @@ mod conversion_tests {
             gpu.execution().record_conversion(&work)?;
             gpu.residency
                 .access()
-                .flush_read_span(address + offset, 4096)?;
+                .flush_read_span(address + offset, 4096, None)?;
             let mut pixels = [0; 4096];
             memory
                 .reader()

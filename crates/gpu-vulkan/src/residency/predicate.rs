@@ -141,7 +141,7 @@ impl Residency<'_> {
                     }
                     _ => {
                         let mut words = [0u64; 3];
-                        self.flush_read_span(address, 24)?;
+                        self.flush_read_span(address, 24, None)?;
                         self.runtime
                             .device_reader
                             .read_block_unsafe(address, bytemuck::bytes_of_mut(&mut words))?;

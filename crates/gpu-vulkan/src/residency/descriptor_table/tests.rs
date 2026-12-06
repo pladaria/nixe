@@ -105,7 +105,7 @@ fn live_descriptor_reads_follow_publication_and_concurrent_remaps() -> Result<()
             })
         },
         |r, g, addr, bytes| {
-            r.flush_read_span(addr, 32)?;
+            r.flush_read_span(addr, 32, None)?;
             bytes.fill(99);
             *g = 2;
             Ok(())

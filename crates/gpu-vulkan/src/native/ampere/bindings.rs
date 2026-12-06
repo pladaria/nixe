@@ -1,5 +1,8 @@
 //! Persistent pipeline input locations and binding slots consume channel-owned resource selections.
 //! Update changed selections and synchronize contents independently of bindings.
+//! Retain one live handle observation per expression and one dependency per table
+//! index, rather than reconstructing the same inputs for each descriptor slot.
+//! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L1898-L1948
 //! https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/video_core/texture_cache/texture_cache.h
 use super::inputs::{self, Inputs};
 use super::reads::ReadSlot;
@@ -23,27 +26,25 @@ enum Handle {
 struct Entry {
     stage: u8,
     expression: Handle,
-    sampler: bool,
-    changed: bool,
     primary: ReadSlot<4>,
     secondary: ReadSlot<4>,
-    tic_revision: u64,
-    tsc_revision: u64,
-    indices: (u32, u32),
+    key: SampledKey,
 }
 struct Check {
     entry: usize,
     texture: Option<TextureType>,
     format: Option<TexturePixelFormat>,
     integer: Option<bool>,
+    observed: Option<(u32, u64)>,
     matches: bool,
 }
 pub(super) struct ResourceBindings {
     inputs: Inputs,
     entries: Vec<Entry>,
+    image_entries: Vec<usize>,
     checks: Vec<Check>,
     pub bindings: ImageBindings,
-    texels: [std::ops::Range<usize>; 6],
+    texels: [Vec<usize>; 6],
     storage: [Vec<ReadSlot<16>>; 6],
     binds: [u32; 6],
     images: smallvec::SmallVec<[(u32, u64); 16]>,
@@ -58,9 +59,10 @@ impl ResourceBindings {
         let mut result = Self {
             inputs,
             entries: Vec::new(),
+            image_entries: Vec::with_capacity(resources.texture_count),
             checks: Vec::new(),
             bindings: ImageBindings::new(resources),
-            texels: std::array::from_fn(|_| 0..0),
+            texels: Default::default(),
             storage: std::array::from_fn(|stage| {
                 resources.stages[stage]
                     .storage
@@ -79,24 +81,25 @@ impl ResourceBindings {
                         "native computed texture handles are not implemented",
                     ));
                 };
-                result.add_entry(
+                let entry = result.add_entry(
                     stage as u8,
                     Handle::Constant { primary, secondary },
                     image.sampler,
                 );
+                result.image_entries.push(entry);
             }
         }
         for (stage, resources) in resources.stages.iter().enumerate() {
-            let start = result.entries.len();
             for texel in &resources.texels {
                 let HandleSource::Direct { primary, secondary } = texel.handle else {
                     return Err(compilation(
                         "native computed texel handles are not implemented",
                     ));
                 };
-                result.add_entry(stage as u8, Handle::Constant { primary, secondary }, false);
+                let entry =
+                    result.add_entry(stage as u8, Handle::Constant { primary, secondary }, false);
+                result.texels[stage].push(entry);
             }
-            result.texels[stage] = start..result.entries.len();
         }
         // Compilation can consume descriptors for instructions later eliminated by
         // optimization. Keep those dependencies even without a descriptor binding.
@@ -138,6 +141,17 @@ impl ResourceBindings {
         Ok(result)
     }
     fn add_entry(&mut self, stage: u8, handle: Handle, sampler: bool) -> usize {
+        // Different Vulkan slots (including format/type observations) can
+        // consume the same guest word. They share the actual input location.
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.stage == stage && entry.expression == handle)
+        {
+            self.entries[index].key.sampler =
+                self.entries[index].key.sampler.or(sampler.then_some(0));
+            return index;
+        }
         let index = self.entries.len();
         if let Handle::Constant { primary, secondary } = handle {
             self.binds[stage as usize] |= 1 << primary.cbuf;
@@ -148,13 +162,14 @@ impl ResourceBindings {
         self.entries.push(Entry {
             stage,
             expression: handle,
-            sampler,
-            changed: true,
             primary: Default::default(),
             secondary: Default::default(),
-            tic_revision: 0,
-            tsc_revision: 0,
-            indices: (0, 0),
+            key: SampledKey {
+                image: 0,
+                sampler: sampler.then_some(0),
+                image_revision: 0,
+                sampler_revision: 0,
+            },
         });
         index
     }
@@ -171,16 +186,13 @@ impl ResourceBindings {
         if texture.is_none() && format.is_none() && integer.is_none() {
             return;
         }
-        let entry = self
-            .entries
-            .iter()
-            .position(|entry| entry.stage == stage && entry.expression == handle)
-            .unwrap_or_else(|| self.add_entry(stage, handle, false));
+        let entry = self.add_entry(stage, handle, false);
         self.checks.push(Check {
             entry,
             texture,
             format,
             integer,
+            observed: None,
             matches: false,
         });
     }
@@ -188,19 +200,21 @@ impl ResourceBindings {
         &mut self,
         execution: &NativeExecution<'_>,
         compute: bool,
+        force: bool,
     ) -> Result<bool, VulkanError> {
         use nixe_gpu::nvidia::shader as classify;
         let mut compatible = true;
         for check in &mut self.checks {
-            let entry = &self.entries[check.entry];
-            if entry.changed {
+            let key = self.entries[check.entry].key;
+            let input = (key.image, key.image_revision);
+            if force || check.observed != Some(input) {
                 let bytes = &execution
                     .residency
                     .texture_cache
                     .bindings
                     .channel
                     .image_descriptors[usize::from(compute)]
-                .entries[entry.indices.0 as usize]
+                .entries[input.0 as usize]
                     .bytes;
                 let words = std::array::from_fn(|i| {
                     u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
@@ -217,6 +231,7 @@ impl ResourceBindings {
                             .integer
                             .is_none_or(|expected| classify::is_integer(actual) == expected);
                 }
+                check.observed = Some(input);
             }
             compatible &= check.matches;
         }
@@ -290,8 +305,8 @@ impl ResourceBindings {
         let identity = Self::identity(execution, memory, compute);
         let force = self.bindings.begin(identity);
         let mut same = !force;
-        // Entries sharing one index observe the same live table record in
-        // this draw. Reuse the revision, not another descriptor snapshot.
+        // Observe each input expression once. All bindings of one channel
+        // table index share the revision captured by this preparation.
         self.images.clear();
         self.samplers.clear();
         for entry in &mut self.entries {
@@ -317,53 +332,46 @@ impl ResourceBindings {
                 Handle::Immediate(handle) => handle,
             };
             let (tic, tsc) = textures::indices(linked, handle);
-            let revision =
-                if let Some(&(_, revision)) = self.images.iter().find(|entry| entry.0 == tic) {
-                    revision
-                } else {
-                    let (_, revision) = textures::descriptor::<ImageDescriptor>(
-                        &mut execution.residency,
-                        memory,
-                        compute,
-                        tic,
-                    )?;
-                    self.images.push((tic, revision));
-                    revision
-                };
-            entry.changed = force || entry.indices.0 != tic || entry.tic_revision != revision;
-            entry.tic_revision = revision;
-            if entry.sampler {
-                entry.tsc_revision = if let Some(&(_, revision)) =
-                    self.samplers.iter().find(|entry| entry.0 == tsc)
-                {
-                    revision
-                } else {
-                    let (_, revision) = textures::descriptor::<SamplerDescriptor>(
-                        &mut execution.residency,
+            let image_revision = Self::observe_descriptor::<ImageDescriptor>(
+                &mut self.images,
+                execution,
+                memory,
+                compute,
+                tic,
+            )?;
+            let (sampler, sampler_revision) = if entry.key.sampler.is_some() {
+                (
+                    Some(tsc),
+                    Self::observe_descriptor::<SamplerDescriptor>(
+                        &mut self.samplers,
+                        execution,
                         memory,
                         compute,
                         tsc,
-                    )?;
-                    self.samplers.push((tsc, revision));
-                    revision
-                };
-            }
-            entry.indices = (tic, tsc);
-        }
-        if !self.compatible(execution, compute)? {
-            return Ok(None);
+                    )?,
+                )
+            } else {
+                (None, 0)
+            };
+            entry.key = SampledKey {
+                image: tic,
+                sampler,
+                image_revision,
+                sampler_revision,
+            };
         }
         let force = force || identity != Self::identity(execution, memory, compute);
+        if !self.compatible(execution, compute, force)? {
+            return Ok(None);
+        }
         let mut index = 0;
         for stage in &resources.stages {
             for slot in &stage.images {
-                let entry = &self.entries[index];
-                let key = SampledKey {
-                    image: entry.indices.0,
-                    sampler: slot.sampler.then_some(entry.indices.1),
-                    image_revision: entry.tic_revision,
-                    sampler_revision: entry.tsc_revision,
-                };
+                let mut key = self.entries[self.image_entries[index]].key;
+                if !slot.sampler {
+                    key.sampler = None;
+                    key.sampler_revision = 0;
+                }
                 let Some(unchanged) =
                     self.bindings
                         .update(execution, index, key, force, |execution| {
@@ -385,6 +393,23 @@ impl ResourceBindings {
         debug_assert_eq!(index, self.bindings.images.len());
         let current = Self::identity(execution, memory, compute);
         Ok(Some(self.bindings.finish(identity, current, same)))
+    }
+
+    #[inline]
+    fn observe_descriptor<T: crate::residency::texture_bindings::BoundDescriptor>(
+        dependencies: &mut smallvec::SmallVec<[(u32, u64); 16]>,
+        execution: &mut NativeExecution<'_>,
+        memory: &mut impl RenderMemory,
+        compute: bool,
+        index: u32,
+    ) -> Result<u64, VulkanError> {
+        if let Some(&(_, revision)) = dependencies.iter().find(|entry| entry.0 == index) {
+            return Ok(revision);
+        }
+        let revision =
+            textures::descriptor::<T>(&mut execution.residency, memory, compute, index)?.1;
+        dependencies.push((index, revision));
+        Ok(revision)
     }
 
     pub(super) fn delta_untouched(
@@ -522,11 +547,8 @@ impl ResourceBindings {
         resources: &crate::native::pipeline_resources::StageResources,
         stage: usize,
     ) -> Result<(), VulkanError> {
-        for (entry, slot) in self.entries[self.texels[stage].clone()]
-            .iter()
-            .zip(&resources.texels)
-        {
-            let index = entry.indices.0;
+        for (&entry, slot) in self.texels[stage].iter().zip(&resources.texels) {
+            let index = self.entries[entry].key.image;
             let bytes = execution
                 .residency
                 .texture_cache
@@ -544,5 +566,56 @@ impl ResourceBindings {
             )?;
         }
         execution.residency.update_texel_buffers(stage, resources)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::pipeline_resources::{ImageSlot, StageResources, TexelSlot};
+    use nixe_gpu::nvidia::TextureDimension;
+
+    #[test]
+    fn resource_slots_share_observations_and_live_descriptor_dependencies() {
+        let handle = || HandleSource::Direct {
+            primary: ImageHandle {
+                cbuf: 1,
+                offset: 16,
+                shift: 0,
+            },
+            secondary: None,
+        };
+        let image = |descriptor, sampler| ImageSlot {
+            rescaling_index: descriptor,
+            descriptor,
+            handle: handle(),
+            dimension: TextureDimension::Two,
+            sampler,
+            depth: false,
+            storage_format: None,
+        };
+        let mut stages: [StageResources; 6] = Default::default();
+        stages[0].images = vec![image(0, false), image(1, true)].into_boxed_slice();
+        stages[0].texels = vec![TexelSlot {
+            slot: 0,
+            descriptor: 2,
+            handle: handle(),
+            storage_format: None,
+        }]
+        .into_boxed_slice();
+        stages[4].images = vec![image(3, true)].into_boxed_slice();
+        let resources = PipelineResources {
+            uses_render_area: false,
+            computed_handle_count: 0,
+            uses_tessellation_levels: false,
+            stages,
+            texture_count: 3,
+        };
+        let bindings = ResourceBindings::new(&resources, &[]).unwrap();
+        assert_eq!(bindings.entries.len(), 2);
+        assert_eq!(bindings.image_entries, [0, 0, 1]);
+        assert_eq!(bindings.texels[0], [0]);
+        assert!(bindings.entries[0].key.sampler.is_some());
+        assert_eq!(bindings.binds, [2, 0, 0, 0, 2, 0]);
     }
 }

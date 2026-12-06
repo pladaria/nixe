@@ -69,7 +69,7 @@ fn nvn_sample_publication_preserves_strided_records_and_exact_read_ranges()
         let residency = &mut native.residency;
         let work = residency.flush()?;
         residency.write_nvn_sample_report(address + 512, 94)?;
-        residency.flush_read_span(address, 16)?;
+        residency.flush_read_span(address, 16, None)?;
         assert_eq!(residency.device().scheduled_tick(), work.tick());
         let report = residency.device_buffer(
             alias + 512,
@@ -145,7 +145,7 @@ fn nvn2_sample_reports_keep_the_native_buffer_batch() -> Result<(), Box<dyn std:
             )?;
             assert!(native.residency.device().submission.has_sample_reports());
         }
-        native.residency.flush_read_span(address, 48)?;
+        native.residency.flush_read_span(address, 48, None)?;
     }
     let mut bytes = [0; 48];
     memory.reader().read_block_unsafe(address, &mut bytes)?;
@@ -237,7 +237,7 @@ fn nvn2_compute_spills_respect_private_memory_size() -> Result<(), Box<dyn std::
         native
             .residency
             .dispatch_bound(&program, crate::Dispatch::Direct([1; 3]), &[], false)?;
-        native.residency.flush_read_span(output, 4)?;
+        native.residency.flush_read_span(output, 4, None)?;
         let mut result = [0xff; 4];
         memory.reader().read_block_unsafe(output, &mut result)?;
         assert_eq!(
@@ -344,7 +344,7 @@ fn nvn2_unsized_storage_uses_null_for_an_unmapped_base() -> Result<(), Box<dyn s
     native
         .residency
         .dispatch_bound(&program, dispatch, &[], false)?;
-    native.residency.flush_read_span(output, 4)?;
+    native.residency.flush_read_span(output, 4, None)?;
     let mut result = [0xff; 4];
     memory.reader().read_block_unsafe(output, &mut result)?;
     assert_eq!(u32::from_le_bytes(result), 0);
@@ -373,7 +373,7 @@ fn nvn2_unsized_storage_uses_null_for_an_unmapped_base() -> Result<(), Box<dyn s
     native
         .residency
         .dispatch_bound(&program, dispatch, &[], false)?;
-    native.residency.flush_read_span(output, 4)?;
+    native.residency.flush_read_span(output, 4, None)?;
     memory.reader().read_block_unsafe(output, &mut result)?;
     assert_eq!(u32::from_le_bytes(result), 7);
     drop(program);
@@ -549,7 +549,9 @@ fn counter_comparison_snapshots_device_writes_in_queue_order()
     for i in 0..2 {
         assert_eq!(done.recv_timeout(Duration::from_secs(5))?, i);
     }
-    gpu.residency.access().flush_read_span(framebuffer, 128)?;
+    gpu.residency
+        .access()
+        .flush_read_span(framebuffer, 128, None)?;
     let mut pixels = [0; 128];
     memory
         .reader()
@@ -634,7 +636,7 @@ fn fragment_barrier_defers_attachment_publication_until_pass_end()
                 .active_render_pass
                 .is_none()
         );
-        native.residency.flush_read_span(address, 128)?;
+        native.residency.flush_read_span(address, 128, None)?;
     }
     let mut pixels = [0; 128];
     memory.reader().read_block_unsafe(address, &mut pixels)?;

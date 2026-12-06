@@ -145,7 +145,7 @@ impl Residency<'_> {
                     let sample = self.runtime.statistics.descriptor_kind_reads[T::DIAGNOSTIC_INDEX]
                         .is_multiple_of(256)
                         .then(std::time::Instant::now);
-                    self.flush_read_span(device, 32)?;
+                    self.flush_read_span(device, 32, Some(host))?;
                     #[cfg(feature = "performance-counters")]
                     if let Some(start) = sample {
                         self.runtime.statistics.descriptor_coherence_samples

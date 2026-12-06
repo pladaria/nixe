@@ -48,7 +48,7 @@ impl<const N: usize> ReadSlot<N> {
         residency.note_input_read();
         let (direct, relocated) = self.locate(residency, memory, address, length)?;
         let bytes = if let Some((device, host)) = direct {
-            residency.flush_read_span(device, length as u64)?;
+            residency.flush_read_span(device, length as u64, Some(host))?;
             // Coherence only publishes contents under the retained mapping.
             unsafe { read_prefix::<N>(host, length) }
         } else {

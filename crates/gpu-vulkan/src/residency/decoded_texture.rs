@@ -284,7 +284,11 @@ impl Residency<'_> {
         let source_pages = source
             .mapping()
             .pin(bounds.start, bounds.end - bounds.start)?;
-        self.flush_read_span(source_address + bounds.start, bounds.end - bounds.start)?;
+        self.flush_read_span(
+            source_address + bounds.start,
+            bounds.end - bounds.start,
+            None,
+        )?;
         self.runtime
             .memory
             .read_resources(&source_pages, |reader| {

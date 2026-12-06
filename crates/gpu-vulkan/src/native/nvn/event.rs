@@ -14,7 +14,7 @@ impl NativeExecution<'_> {
         mode: u32,
         expected: u32,
     ) -> Result<Option<EventWait>, VulkanError> {
-        self.residency.flush_read_span(address, 4)?;
+        self.residency.flush_read_span(address, 4, None)?;
         let word = EventWord::capture(self.residency.device_memory(), address).map_err(error)?;
         let wait = self
             .state
@@ -42,7 +42,7 @@ impl NativeExecution<'_> {
             )));
         }
         let signal = Signal::decode(mode).map_err(error)?;
-        self.residency.flush_read_span(address, 4)?;
+        self.residency.flush_read_span(address, 4, None)?;
         let word = EventWord::capture(self.residency.device_memory(), address).map_err(error)?;
         let events = self.state.nvn.events.clone();
         let uniform_sync = self.residency.uniform_sync();

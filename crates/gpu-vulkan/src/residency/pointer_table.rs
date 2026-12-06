@@ -136,7 +136,7 @@ impl Residency<'_> {
                 "invalid NVN pointer table range",
             ));
         }
-        self.flush_read_span(range.address, range.size)?;
+        self.flush_read_span(range.address, range.size, None)?;
         let mut words = smallvec::SmallVec::<[u64; 32]>::from_elem(0, range.size as usize / 8);
         self.runtime
             .device_reader
