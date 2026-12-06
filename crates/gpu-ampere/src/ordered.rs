@@ -33,8 +33,8 @@ const STATE_DIRTY_LOW: u32 = 64 - STATE_DIRTY_SHIFT;
 const _: () = assert!(MAX_STATE_WRITES <= 0xff);
 // The high word carries the class above the remaining dirty bits.
 const _: () = assert!(nixe_gpu::native::GraphicsDirty::ALL >> (STATE_DIRTY_LOW + 32) == 0);
-/// Count the words in a complete Ampere entry. The transport uses the same
-/// layout when executing and when releasing abandoned controls.
+/// Count the words in a complete Ampere entry when releasing abandoned
+/// controls. Execution advances its own decoded record.
 pub fn record_words(header: u64) -> usize {
     match header & 7 {
         ORIGIN => 2,
@@ -570,99 +570,126 @@ impl Preparation {
         source: &mut Source,
         host: &mut impl PreparationHost,
     ) -> Result<()> {
-        while let Some(mut record) = words.next_record() {
-            let batch = record.words();
-            let value = batch[0];
-            match value & 7 {
-                ORIGIN => {
-                    source.entry = (value >> 32) as u32;
-                    source.pushbuffer = batch[1];
+        // SAFETY: the admitted Ampere records have the layouts used below.
+        // Literal slices are consumed before advancing the ring cursor.
+        while let Some(value) = words.header() {
+            let count = unsafe {
+                match value & 7 {
+                    ORIGIN => {
+                        source.entry = (value >> 32) as u32;
+                        source.pushbuffer = words.word(1);
+                        2
+                    }
+                    LOCATION => {
+                        source.offset = (value >> 32) as u32;
+                        1
+                    }
+                    ENGINE => {
+                        source.class = (value >> 32) as u32;
+                        source.subchannel = ((value >> 3) & 7) as u8;
+                        1
+                    }
+                    STATE => {
+                        let count = ((value >> 3) & 0xff) as usize;
+                        let batch = words.words(2 + count);
+                        let engine = (batch[1] >> 32) as usize;
+                        let flags = DirtyFlags(
+                            u128::from(value >> STATE_DIRTY_SHIFT)
+                                | (u128::from(batch[1] as u32) << STATE_DIRTY_LOW),
+                        );
+                        self.state(engine, flags, &batch[2..2 + count], host)?;
+                        2 + count
+                    }
+                    RECONCILE => {
+                        source.method = ((value >> 8) & 0xffff) as u32;
+                        source.argument = (value >> 32) as u32;
+                        host.set_source(*source);
+                        self.reconcile(*source, host)?;
+                        1
+                    }
+                    MACRO => {
+                        let count = (value >> 40) as usize;
+                        let start = ((value >> 8) & 0xffff) as u32;
+                        source.method = ((value >> 24) & 0xffff) as u32;
+                        let record_words = 1 + count.div_ceil(2);
+                        let storage = &words.words(record_words)[1..];
+                        let parameters =
+                            std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), count * 4);
+                        source.argument = parameters
+                            .get(..4)
+                            .map_or(0, |word| u32::from_le_bytes(word.try_into().unwrap()));
+                        host.set_source(*source);
+                        self.run_macro(*source, start, parameters, host)?;
+                        record_words
+                    }
+                    METHOD => {
+                        source.method = ((value >> 8) & 0xffff) as u32;
+                        source.argument = (value >> 32) as u32;
+                        source.subchannel = ((value >> 3) & 7) as u8;
+                        host.set_source(*source);
+                        self.execute(*source, host).map_err(|e| source.error(e))?;
+                        1
+                    }
+                    MACRO_END if is_constant(value) => {
+                        // Same executable contract for bulk and scalar uploads:
+                        // combine adjacent packets before resolving the target.
+                        let mut count = constant_count(value);
+                        while count < 64 && count < words.remaining() {
+                            // The head of every following entry is initialized,
+                            // including a transport sentinel. Never inspect its
+                            // payload unless it belongs to this constant run.
+                            let next = words.word(count);
+                            if !is_constant(next) {
+                                break;
+                            }
+                            let length = constant_count(next);
+                            if count + length > 64 {
+                                break;
+                            }
+                            count += length;
+                        }
+                        let run = ConstantRun::new(words.words(count), source.offset);
+                        let first = run.clone().next().unwrap();
+                        source.method = first.method;
+                        source.argument = first.value;
+                        source.offset = first.offset;
+                        host.set_source(*source);
+                        let last = self
+                            .constants(*source, run, host)
+                            .map_err(|e| source.error(e))?;
+                        source.method = last.method;
+                        source.argument = last.value;
+                        source.offset = last.offset;
+                        count
+                    }
+                    MACRO_END if value & (1 << 3) != 0 => {
+                        let count = Source {
+                            method: if value & (1 << 4) != 0 { 0x17e0 } else { 0xd78 },
+                            argument: words.word(1) as u32,
+                            ..*source
+                        };
+                        let run = PrimitiveRun {
+                            count,
+                            begin: (value >> 32) as u32,
+                            end: ((value >> 5) & 1) as u32,
+                            iterations: ((value >> 6) & 0xff) as u32,
+                        };
+                        assert!((1..=MAX_PRIMITIVES).contains(&run.iterations));
+                        host.set_source(count);
+                        self.primitive_run(run, host)?;
+                        source.method = 0x1614;
+                        source.argument = run.end;
+                        2
+                    }
+                    MACRO_END => {
+                        self.flush(host)?;
+                        host.invalidate_draw_reuse();
+                        1
+                    }
+                    _ => unreachable!("admitted ordered method record"),
                 }
-                LOCATION => source.offset = (value >> 32) as u32,
-                ENGINE => {
-                    source.class = (value >> 32) as u32;
-                    source.subchannel = ((value >> 3) & 7) as u8;
-                }
-                STATE => {
-                    let count = ((value >> 3) & 0xff) as usize;
-                    let engine = (batch[1] >> 32) as usize;
-                    let flags = DirtyFlags(
-                        u128::from(value >> STATE_DIRTY_SHIFT)
-                            | (u128::from(batch[1] as u32) << STATE_DIRTY_LOW),
-                    );
-                    self.state(engine, flags, &batch[2..2 + count], host)?;
-                }
-                RECONCILE => {
-                    source.method = ((value >> 8) & 0xffff) as u32;
-                    source.argument = (value >> 32) as u32;
-                    host.set_source(*source);
-                    self.reconcile(*source, host)?;
-                }
-                MACRO => {
-                    let count = (value >> 40) as usize;
-                    let start = ((value >> 8) & 0xffff) as u32;
-                    source.method = ((value >> 24) & 0xffff) as u32;
-                    let storage = &batch[1..1 + count.div_ceil(2)];
-                    // SAFETY: the ring retains the initialized parameter words
-                    // until this operation finishes.
-                    let parameters = unsafe {
-                        std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), count * 4)
-                    };
-                    source.argument = parameters
-                        .get(..4)
-                        .map_or(0, |word| u32::from_le_bytes(word.try_into().unwrap()));
-                    host.set_source(*source);
-                    self.run_macro(*source, start, parameters, host)?;
-                }
-                METHOD => {
-                    source.method = ((value >> 8) & 0xffff) as u32;
-                    source.argument = (value >> 32) as u32;
-                    source.subchannel = ((value >> 3) & 7) as u8;
-                    host.set_source(*source);
-                    self.execute(*source, host).map_err(|e| source.error(e))?;
-                }
-                MACRO_END if is_constant(value) => {
-                    // Same executable contract for bulk and scalar uploads:
-                    // combine adjacent packets before resolving the target.
-                    record.extend_words(64, is_constant);
-                    let run = ConstantRun::new(record.words(), source.offset);
-                    let first = run.clone().next().unwrap();
-                    source.method = first.method;
-                    source.argument = first.value;
-                    source.offset = first.offset;
-                    host.set_source(*source);
-                    let last = self
-                        .constants(*source, run, host)
-                        .map_err(|e| source.error(e))?;
-                    source.method = last.method;
-                    source.argument = last.value;
-                    source.offset = last.offset;
-                }
-                MACRO_END if value & (1 << 3) != 0 => {
-                    let count = Source {
-                        method: if value & (1 << 4) != 0 { 0x17e0 } else { 0xd78 },
-                        argument: batch[1] as u32,
-                        ..*source
-                    };
-                    let run = PrimitiveRun {
-                        count,
-                        begin: (value >> 32) as u32,
-                        end: ((value >> 5) & 1) as u32,
-                        iterations: ((value >> 6) & 0xff) as u32,
-                    };
-                    assert!((1..=MAX_PRIMITIVES).contains(&run.iterations));
-                    host.set_source(count);
-                    self.primitive_run(run, host)?;
-                    source.method = 0x1614;
-                    source.argument = run.end;
-                }
-                MACRO_END => {
-                    self.flush(host)?;
-                    host.invalidate_draw_reuse();
-                }
-                _ => unreachable!("admitted ordered method record"),
-            }
-            record.complete();
+            };
+            unsafe { words.advance(count) };
         }
         Ok(())
     }

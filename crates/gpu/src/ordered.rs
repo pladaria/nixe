@@ -18,7 +18,7 @@ use std::time::Instant;
 const WRAP: u64 = u64::MAX;
 const CONTROL: u64 = u64::MAX - 1;
 
-/// Record length for a particular engine's native ordered stream.
+/// Record length for abandoning a particular engine's native ordered stream.
 ///
 /// # Safety
 /// For every header admitted by a matching producer, this must return the
@@ -132,9 +132,10 @@ struct Shared<T: WordEncoding> {
 unsafe impl<T: WordEncoding + Send> Sync for Shared<T> {}
 impl<T: WordEncoding> Shared<T> {
     fn pointer(&self, position: u64) -> *mut u64 {
-        self.words[position as usize & (self.words.len() - 1)]
-            .get()
-            .cast()
+        let index = position as usize & (self.words.len() - 1);
+        // Derive from the backing allocation, not a reference to one cell:
+        // records and the direct consumer cursor span multiple cells.
+        unsafe { UnsafeCell::raw_get(self.words.as_ptr().add(index)).cast() }
     }
     fn consumed(&self, position: u64) {
         self.read.0.store(position, Ordering::SeqCst);
@@ -206,73 +207,57 @@ pub enum Read<'a, T: WordEncoding> {
     Words(Words<'a, T>),
 }
 /// A lexical lease over the currently published, physically contiguous
-/// prefix. Like GpuSplit::BackLoop, execute native records directly until a
-/// control or the ring boundary, rather than decoding publication envelopes.
-/// Only the current initialized record (or a run of single-word methods) is
-/// borrowed; releasing it cannot invalidate a live Rust slice.
+/// prefix. The native decoder advances the cursor by the number of words it
+/// consumes, without a record wrapper or a second opcode decode.
+/// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/gpu_split.cpp#L1763-L1808
 pub struct Words<'a, T: WordEncoding> {
     receiver: &'a mut Receiver<T>,
-    end: u64,
+    cursor: *const u64,
+    remaining: usize,
 }
 impl<T: WordEncoding> Words<'_, T> {
-    pub fn next_record(&mut self) -> Option<Record<'_, T>> {
-        let position = self.receiver.position;
-        if position >= self.end {
+    /// Stop at a control or the physical publication boundary.
+    #[inline]
+    pub fn header(&self) -> Option<u64> {
+        if self.remaining == 0 {
             return None;
         }
-        let header = unsafe { self.receiver.shared.pointer(position).read() };
-        if matches!(header, WRAP | CONTROL) {
-            return None;
-        }
-        let count = T::record_words(header);
-        assert!(count != 0 && position + count as u64 <= self.end);
-        Some(Record {
-            receiver: self.receiver,
-            end: self.end,
-            count,
-        })
+        let header = unsafe { self.cursor.read() };
+        (!matches!(header, WRAP | CONTROL)).then_some(header)
     }
-}
-/// A finished record is the only way to advance the consumer. Its length is
-/// decoded once from the engine header, not reconstructed by each executor.
-pub struct Record<'a, T: WordEncoding> {
-    receiver: &'a mut Receiver<T>,
-    end: u64,
-    count: usize,
-}
-impl<T: WordEncoding> Record<'_, T> {
-    pub fn words(&self) -> &[u64] {
-        // SAFETY: the admitted native encoding describes initialized words,
-        // and this lease retains storage until complete consumes it.
-        unsafe {
-            std::slice::from_raw_parts(
-                self.receiver.shared.pointer(self.receiver.position),
-                self.count,
-            )
-        }
+
+    #[inline]
+    pub fn remaining(&self) -> usize {
+        self.remaining
     }
-    /// Join consecutive records of one executable kind. The caller chooses
-    /// the semantic run; the encoding still determines each record's length.
-    pub fn extend_words(&mut self, max: usize, accepts: impl Fn(u64) -> bool) {
-        while self.count < max {
-            let at = self.receiver.position + self.count as u64;
-            if at >= self.end {
-                break;
-            }
-            let header = unsafe { self.receiver.shared.pointer(at).read() };
-            if matches!(header, WRAP | CONTROL) || !accepts(header) {
-                break;
-            }
-            let next = T::record_words(header);
-            assert!(next != 0 && at + next as u64 <= self.end);
-            if self.count + next > max {
-                break;
-            }
-            self.count += next;
-        }
+
+    /// # Safety
+    /// The word at this offset must belong to an initialized native record or
+    /// be the initialized header of the succeeding transport control.
+    #[inline]
+    pub unsafe fn word(&self, offset: usize) -> u64 {
+        assert!(offset < self.remaining);
+        unsafe { self.cursor.add(offset).read() }
     }
-    pub fn complete(self) {
-        self.receiver.position += self.count as u64;
+
+    /// # Safety
+    /// The prefix must consist entirely of initialized native record words.
+    /// A typed control may contain uninitialized padding.
+    #[inline]
+    pub unsafe fn words(&self, count: usize) -> &[u64] {
+        assert!(count <= self.remaining);
+        unsafe { std::slice::from_raw_parts(self.cursor, count) }
+    }
+
+    /// # Safety
+    /// Advance exactly the complete native records that executed successfully;
+    /// never cross a transport sentinel or retain any borrow of its payload.
+    #[inline]
+    pub unsafe fn advance(&mut self, count: usize) {
+        assert!(count != 0 && count <= self.remaining);
+        self.receiver.position += count as u64;
+        self.remaining -= count;
+        self.cursor = unsafe { self.cursor.add(count) };
         self.receiver.release(false);
     }
 }
@@ -537,31 +522,35 @@ impl<T: WordEncoding> Sender<T> {
 pub struct Disconnected;
 impl<T: WordEncoding> Receiver<T> {
     fn release(&mut self, force: bool) {
-        if self.position != self.released
+        let position = self.position;
+        if position != self.released
             && (force
-                || self.position == self.published
-                || self.position - self.released >= 4096
-                || self.position >= self.shared.wait_target.0.load(Ordering::Relaxed))
+                || position == self.published
+                || position - self.released >= 4096
+                || position >= self.shared.wait_target.0.load(Ordering::Relaxed))
         {
-            self.shared.consumed(self.position);
-            self.released = self.position;
+            self.shared.consumed(position);
+            self.released = position;
         }
     }
-    pub fn ready(&mut self) -> bool {
+    fn peek(&mut self) -> Option<u64> {
         loop {
             if self.position == self.published {
                 self.published = self.shared.written.0.load(Ordering::Acquire);
                 if self.position == self.published {
-                    return false;
+                    return None;
                 }
             }
             let header = unsafe { self.shared.pointer(self.position).read() };
             if header != WRAP {
-                return true;
+                return Some(header);
             }
             self.position += self.shared.entry_words(self.position, header);
             self.release(false);
         }
+    }
+    pub fn ready(&mut self) -> bool {
+        self.peek().is_some()
     }
     /// Publish completion only after an executed entry.
     pub fn complete(&mut self) {
@@ -583,14 +572,11 @@ impl<T: WordEncoding> Receiver<T> {
         }
     }
     pub fn try_recv(&mut self) -> Option<Read<'_, T>> {
-        if !self.ready() {
-            return None;
-        }
+        let header = self.peek()?;
         if self.shared.consumer_quiet.0.load(Ordering::Relaxed) {
             self.shared.consumer_quiet.0.store(false, Ordering::SeqCst);
         }
         let start = self.position;
-        let header = unsafe { self.shared.pointer(start).read() };
         if header == CONTROL {
             self.position += self.shared.entry_words(start, header);
             Some(Read::Control(unsafe {
@@ -603,8 +589,9 @@ impl<T: WordEncoding> Receiver<T> {
                         as u64,
             );
             Some(Read::Words(Words {
+                cursor: self.shared.pointer(start),
+                remaining: (end - start) as usize,
                 receiver: self,
-                end,
             }))
         }
     }
@@ -624,14 +611,21 @@ impl<T: WordEncoding> Receiver<T> {
             .store(self.position, Ordering::Relaxed);
         // Poll the producer cursor, not the parser, and stop immediately
         // when the frontend says its runnable prefix is exhausted.
+        let mut position = self.position;
         for _ in 0..CONSUMER_SPINS {
-            self.published = self.shared.written.0.load(Ordering::Acquire);
-            if self.position != self.published && self.ready() {
-                return Ok(true);
+            // Keep the executed position local while the ring is empty.
+            // Only update the publication snapshot when new work arrives.
+            let published = self.shared.written.0.load(Ordering::Acquire);
+            if position != published {
+                self.published = published;
+                if self.ready() {
+                    return Ok(true);
+                }
+                // ready can consume the physical tail (a WRAP), even if
+                // the following prefix has not been published yet.
+                position = self.position;
             }
-            if requested()
-                || self.shared.producer_idle_at.0.load(Ordering::Acquire) == self.position
-            {
+            if requested() || self.shared.producer_idle_at.0.load(Ordering::Acquire) == position {
                 break;
             }
             std::hint::spin_loop();
@@ -772,21 +766,19 @@ mod tests {
         let Some(Read::Words(mut words)) = consumer.try_recv() else {
             panic!("missing methods");
         };
-        let entry = words.next_record().unwrap();
-        assert_eq!(entry.words(), &[10]);
-        entry.complete();
-        let entry = words.next_record().unwrap();
-        assert_eq!(entry.words(), &[11]);
-        entry.complete();
-        assert!(producer.consumed(first));
-        assert!(!producer.consumed(last));
-        assert!(!producer.ready_or_notify(last).unwrap());
-        let entry = words.next_record().unwrap();
-        assert_eq!(entry.words(), &[12]);
-        entry.complete();
-        let entry = words.next_record().unwrap();
-        assert_eq!(entry.words(), &[13]);
-        entry.complete();
+        // SAFETY: every admitted method in this test has one word.
+        let mut expected = 10;
+        while let Some(header) = words.header() {
+            assert_eq!(header, expected);
+            if header == 12 {
+                assert!(producer.consumed(first));
+                assert!(!producer.consumed(last));
+                assert!(!producer.ready_or_notify(last).unwrap());
+            }
+            expected += 1;
+            unsafe { words.advance(1) };
+        }
+        assert_eq!(expected, 14);
         consumer.complete();
         assert!(producer.consumed(last));
     }
@@ -821,10 +813,11 @@ mod tests {
         let Some(Read::Words(mut words)) = consumer.try_recv() else {
             panic!("missing methods");
         };
-        let entry = words.next_record().unwrap();
-        assert_eq!(entry.words(), &[3]);
-        entry.complete();
-        drop(words);
+        // SAFETY: each test method occupies one word. Failure deliberately
+        // leaves the second method unexecuted.
+        assert_eq!(words.header(), Some(3));
+        unsafe { words.advance(1) };
+        assert_eq!(words.header(), Some(4));
         let mut cancelled = Vec::new();
         consumer.cancel(|control| cancelled.push(control));
         assert_eq!(cancelled, [7]);
@@ -879,24 +872,24 @@ mod tests {
         let Some(Read::Words(mut words)) = consumer.try_recv() else {
             panic!("missing records")
         };
-        let entry = words.next_record().unwrap();
-        assert_eq!(entry.words(), &[42, CONTROL, WRAP]);
-        entry.complete();
-        let entry = words.next_record().unwrap();
-        assert_eq!(entry.words(), &[7]);
-        entry.complete();
-        assert!(words.next_record().is_none());
+        assert_eq!(words.header(), Some(42));
+        // SAFETY: 42 admits exactly three initialized words; 7 one.
+        assert_eq!(unsafe { words.words(3) }, &[42, CONTROL, WRAP]);
+        unsafe { words.advance(3) };
+        assert_eq!(words.header(), Some(7));
+        unsafe { words.advance(1) };
+        assert_eq!(words.header(), None);
         consumer.complete();
         assert!(matches!(
             consumer.try_recv(),
             Some(Read::Control(Message(5)))
         ));
         consumer.complete();
-        let Some(Read::Words(mut words)) = consumer.try_recv() else {
+        let Some(Read::Words(words)) = consumer.try_recv() else {
             panic!("missing final record")
         };
-        assert_eq!(words.next_record().unwrap().words(), &[42, WRAP, CONTROL]);
-        drop(words);
+        assert_eq!(words.header(), Some(42));
+        assert_eq!(unsafe { words.words(3) }, &[42, WRAP, CONTROL]);
         let mut cancelled = Vec::new();
         consumer.cancel(|value| cancelled.push(value));
         assert_eq!(cancelled, [Message(6)]);
@@ -919,8 +912,9 @@ mod tests {
                 let Some(Read::Words(mut words)) = consumer.try_recv() else {
                     panic!("missing prefix")
                 };
-                while let Some(record) = words.next_record() {
-                    record.complete();
+                // SAFETY: the prefix consists of one-word test methods.
+                while words.header().is_some() {
+                    unsafe { words.advance(1) };
                 }
                 consumer.complete();
                 let mut calls = 0;
@@ -966,10 +960,11 @@ mod tests {
                     );
                     match consumer.try_recv().unwrap() {
                         Read::Words(mut data) => {
-                            while let Some(entry) = data.next_record() {
-                                assert_eq!(entry.words(), &[next]);
-                                entry.complete();
+                            // SAFETY: each admitted test method has one word.
+                            while let Some(header) = data.header() {
+                                assert_eq!(header, next);
                                 next += 1;
+                                unsafe { data.advance(1) };
                             }
                         }
                         Read::Control(_) => panic!("unexpected control"),
