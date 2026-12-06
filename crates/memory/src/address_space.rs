@@ -29,6 +29,8 @@ pub(crate) struct MappedPage {
 impl MappedPage {
     pub(crate) const RAM: u8 = 1;
     pub(crate) const CACHED: u8 = 8;
+    /// A cached page that may contain a newer GPU-produced value.
+    const GPU_READ: u8 = 16;
     const EMPTY: Self = Self {
         physical_page: 0,
         permissions: MemoryPermissions::NONE,
@@ -50,9 +52,24 @@ impl MappedPage {
         }
         Ok(())
     }
+    fn cache_tracking(mut self, device: &crate::device_memory::DeviceMemory) -> Self {
+        self.kind &= !(Self::CACHED | Self::GPU_READ);
+        if self.present() {
+            let physical = ArenaOffset::new(u64::from(self.physical_page) * PAGE_SIZE);
+            if device.physical_cached(physical) {
+                self.kind |= Self::CACHED;
+                if device.physical_gpu_written(physical) {
+                    self.kind |= Self::GPU_READ;
+                }
+            }
+        }
+        self
+    }
     fn direct_permissions(self) -> MemoryPermissions {
-        let permissions = if self.kind & (Self::CACHED) != 0 {
+        let permissions = if self.kind & Self::GPU_READ != 0 {
             MemoryPermissions::NONE
+        } else if self.kind & Self::CACHED != 0 {
+            self.permissions.intersection(MemoryPermissions::READ)
         } else {
             self.permissions
         };
@@ -79,6 +96,9 @@ impl PageEntry {
 // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/common/page_table.h
 const MARKED: u64 = 1;
 const READ_MARKED: u64 = 1 << PageEntry::READ_MARKED_BIT;
+// READ_MARKED also encodes guest permission denial. Retain GPU read tracking
+// independently so a later permission edit cannot lose or invent a trap.
+const GPU_READ_TRACKED: u64 = 1 << 7;
 const PAGE_TYPE_SHIFT: u32 = 1;
 const MEMORY: u64 = 1;
 const CHECKED: u64 = 2;
@@ -618,6 +638,11 @@ impl AddressSpace {
                     MappedPage::CACHED
                 } else {
                     0
+                }
+                | if raw & GPU_READ_TRACKED != 0 {
+                    MappedPage::GPU_READ
+                } else {
+                    0
                 },
         }
     }
@@ -647,7 +672,12 @@ impl AddressSpace {
             | (u64::from(entry.permissions.bits()) << PERMISSION_SHIFT)
             | (page_type << PAGE_TYPE_SHIFT)
             | if page_type == MEMORY { 0 } else { MARKED }
-            | if page_type == RASTERIZER_CACHED
+            | if entry.kind & MappedPage::GPU_READ != 0 {
+                GPU_READ_TRACKED
+            } else {
+                0
+            }
+            | if entry.kind & MappedPage::GPU_READ != 0
                 || !entry.permissions.contains(MemoryPermissions::READ)
             {
                 READ_MARKED
@@ -703,7 +733,7 @@ impl AddressSpace {
         self.check_native_access(native, address, MemoryPermissions::EXECUTE)?;
         let entry = unsafe { self.entry(address.get()) };
         let start = address.get() & !(PAGE_SIZE - 1);
-        if entry.kind & (MappedPage::CACHED) == 0 {
+        if entry.kind & MappedPage::GPU_READ == 0 {
             let source = self
                 .machine()
                 .arena()
@@ -877,18 +907,14 @@ impl AddressSpace {
                 let page = u32::try_from(page).map_err(|_| {
                     MemoryError::Invalid("physical page exceeds translation entry capacity")
                 })?;
-                let entry = MappedPage {
-                    kind: MappedPage::RAM
-                        | if self.machine().gpu_device_memory().is_some_and(|device| {
-                            device.physical_cached(ArenaOffset::new(u64::from(page) * PAGE_SIZE))
-                        }) {
-                            MappedPage::CACHED
-                        } else {
-                            0
-                        },
+                let mut entry = MappedPage {
+                    kind: MappedPage::RAM,
                     physical_page: page,
                     permissions,
                 };
+                if let Some(device) = self.machine().gpu_device_memory() {
+                    entry = entry.cache_tracking(&device);
+                }
                 let direct = entry.direct_permissions();
                 if let Some((base, previous)) = run.filter(|(_, previous)| *previous != direct) {
                     unsafe {
@@ -1116,7 +1142,7 @@ impl AddressSpace {
         let end = self.range(start, destination.len() as u64)?;
         let access = self.quiescence.enter_host()?;
         let kinds = self.validate_access(start.get(), end, MemoryPermissions::READ)?;
-        if kinds & MappedPage::CACHED != 0 {
+        if kinds & MappedPage::GPU_READ != 0 {
             let ranges =
                 unsafe { self.capture_admitted(start.get(), end, MemoryPermissions::READ) }?;
             drop(access);
@@ -1367,7 +1393,7 @@ impl AddressSpace {
         entry.require(start, MemoryPermissions::READ)?;
         let physical =
             ArenaOffset::new(u64::from(entry.physical_page) * PAGE_SIZE + start.get() % PAGE_SIZE);
-        if entry.kind & MappedPage::CACHED != 0 {
+        if entry.kind & MappedPage::GPU_READ != 0 {
             drop(access);
             let mut value = [0u8; 16];
             return match self.read_into(start, &mut value[..bytes])? {
@@ -1460,7 +1486,8 @@ impl AddressSpace {
             .unwrap()
             .as_ptr() as usize;
         for &(address, count, raw) in &entries {
-            if entry_cached(raw)
+            if raw & READ_MARKED != 0
+                && entry_cached(raw)
                 && !native.prepare_read(Extent {
                     start: ArenaOffset::new((entry_pointer(raw, address) as usize - base) as u64),
                     bytes: count as u64,
@@ -1692,17 +1719,8 @@ impl AddressSpace {
         let end = self.pages(start, bytes)?;
         let _writer = self.quiescence.writer.lock().unwrap();
         unsafe {
-            self.update_tracking_flags(start.get(), end - start.get(), |mut entry| {
-                if entry.present() {
-                    if device.physical_cached(ArenaOffset::new(
-                        u64::from(entry.physical_page) * PAGE_SIZE,
-                    )) {
-                        entry.kind |= MappedPage::CACHED;
-                    } else {
-                        entry.kind &= !MappedPage::CACHED;
-                    }
-                }
-                entry
+            self.update_tracking_flags(start.get(), end - start.get(), |entry| {
+                entry.cache_tracking(device)
             })
         }
     }

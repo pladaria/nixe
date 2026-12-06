@@ -440,8 +440,9 @@ impl DeviceMemory {
     /// turn a written page into a false clean result. History is never cleared.
     #[inline]
     pub fn mark_gpu_written(&self, address: u64, bytes: u64) {
+        let mut first_writes = crate::RangeSet::default();
         self.visit_physical_pages(address, bytes, |page| {
-            self.mark_owner_page_written(page);
+            self.mark_owner_page_written(page, &mut first_writes);
             if let Some(versions) = self.0.command_versions[page / 64].get() {
                 let version = &versions.versions[page % 64];
                 if version.load(Ordering::Relaxed) != 0 {
@@ -452,19 +453,22 @@ impl DeviceMemory {
             }
             false
         });
+        self.publish_first_producers(&first_writes);
     }
     /// A pending readback may publish to these pinned pages. Revoke their
     /// clean-read proofs even when the copy represents an older GPU write.
     pub fn invalidate_owner_reads(&self, destination: &AllocationRange) {
+        let mut first_writes = crate::RangeSet::default();
         for extent in destination.physical_extents() {
             let start = extent.start.get();
             for page in start / PAGE_SIZE..(start + extent.bytes).div_ceil(PAGE_SIZE) {
-                self.mark_owner_page_written(page as usize);
+                self.mark_owner_page_written(page as usize, &mut first_writes);
             }
         }
+        self.publish_first_producers(&first_writes);
     }
     #[inline]
-    fn mark_owner_page_written(&self, page: usize) {
+    fn mark_owner_page_written(&self, page: usize, first_writes: &mut crate::RangeSet) {
         let word = &self.0.gpu_written[page / 32];
         let mask = 3 << ((page % 32) * 2);
         let state = word.load(Ordering::Relaxed) & mask;
@@ -475,7 +479,24 @@ impl DeviceMemory {
                     .owner_read_invalidations
                     .fetch_add(1, Ordering::Relaxed);
             }
-            word.fetch_or(mask, Ordering::Release);
+            let previous = word.fetch_or(mask, Ordering::AcqRel);
+            if previous & (1 << ((page % 32) * 2)) == 0 {
+                first_writes.insert(page as u64 * PAGE_SIZE, PAGE_SIZE);
+            }
+        }
+    }
+
+    /// A CPU-only cached page previously allowed direct reads. The ordered
+    /// producer must arm read protection on all its CPU aliases before any
+    /// GPU result becomes observable. Reuse the existing tagged PTE and
+    /// fastmem protection publication; no second CPU page table.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4338-L4386
+    fn publish_first_producers(&self, pages: &crate::RangeSet) {
+        if !pages.is_empty() {
+            self.invalidate_read_areas();
+            self.machine()
+                .refresh_cached_physical_regions(pages, self)
+                .expect("GPU producer read protection publication");
         }
     }
     /// Physical identity and producer versions survive SMMU aliases. Allocate
@@ -707,7 +728,7 @@ impl DeviceMemory {
     /// Use the same producer history in the CPU's physical coordinates,
     /// without a reverse SMMU lookup or a rendezvous with either cache owner.
     #[inline]
-    fn physical_may_be_gpu_written(&self, extent: crate::Extent) -> bool {
+    pub(crate) fn physical_may_be_gpu_written(&self, extent: crate::Extent) -> bool {
         if extent.bytes == 0 {
             return false;
         }
@@ -1170,6 +1191,10 @@ impl DeviceMemory {
     pub(crate) fn physical_cached(&self, physical: crate::ArenaOffset) -> bool {
         self.0.physical_watches[(physical.get() / PAGE_SIZE) as usize].load(Ordering::Acquire) != 0
     }
+    #[inline]
+    pub(crate) fn physical_gpu_written(&self, physical: crate::ArenaOffset) -> bool {
+        self.gpu_page_state((physical.get() / PAGE_SIZE) as usize) & 1 != 0
+    }
     /// A bound RAM store can affect a native cache only if any physical
     /// alias is watched (a valid CPU-backed copy) or has a GPU producer
     /// history (including queries and retained command pages). Unwatched
@@ -1408,11 +1433,27 @@ mod tests {
     }
 
     #[test]
-    fn scatter_reads_leave_gpu_cached_words_for_the_coherency_owner() {
-        let machine = Machine::new(2 * PAGE_SIZE).unwrap();
-        let (space, input) = cpu_pages(&machine, 0x10000, 2 * PAGE_SIZE);
-        let first = crate::GuestVirtualAddress::new(0x10000);
+    fn cpu_only_cached_pages_allow_reads_until_first_gpu_producer() {
+        use crate::{
+            AddressSpace, AddressWidth, GuestVirtualAddress as Va, MemoryPermissions as P,
+        };
+        let machine = Machine::new(4 * PAGE_SIZE).unwrap();
+        let allocation = machine
+            .account(2 * PAGE_SIZE)
+            .unwrap()
+            .allocate(2 * PAGE_SIZE)
+            .unwrap();
+        let mirror = allocation.view(0, 2 * PAGE_SIZE).unwrap();
+        let space = AddressSpace::new(machine.clone(), AddressWidth::Bits32).unwrap();
+        let first = Va::new(0x10000);
         let second = first.checked_add(PAGE_SIZE).unwrap();
+        let alias = Va::new(0x20000);
+        space
+            .map(first, allocation, 0, 2 * PAGE_SIZE, P::READ_WRITE)
+            .unwrap();
+        space
+            .map(alias, mirror, 0, 2 * PAGE_SIZE, P::READ_WRITE)
+            .unwrap();
         space
             .write_value(first, 4, 17)
             .unwrap()
@@ -1423,29 +1464,68 @@ mod tests {
             .unwrap()
             .into_ready()
             .unwrap();
-        let device = DeviceMemory::new(machine, 34);
-        let reservation = device.reserve(PAGE_SIZE * 2, PAGE_SIZE).unwrap();
-        let _mapping = device.map(reservation.address(), input, true).unwrap();
-        let cached = reservation.address() + PAGE_SIZE;
+        let input: Arc<[AllocationRange]> = space
+            .capture(first, 2 * PAGE_SIZE, P::READ_WRITE)
+            .unwrap()
+            .into();
+        let device = DeviceMemory::new(machine.clone(), 34);
+        let _primary = device.map(0x10000, input.clone(), true).unwrap();
+        let _alias = device.map(0x30000, input, true).unwrap();
+        let cached = 0x10000 + PAGE_SIZE;
         device
             .update_pages_cached_count(cached, PAGE_SIZE, 1)
             .unwrap();
         let mut words = [(first, 0), (second, 0), (first, 0)];
-        let mut batch = space.read_batch();
-        let mut header = [0; 4];
-        batch
-            .read_into(first, &mut header)
-            .unwrap()
-            .into_ready()
-            .unwrap();
-        assert_eq!(u32::from_ne_bytes(header), 17);
-        assert_eq!(batch.read_direct_words(&mut words).unwrap(), 1);
-        assert_eq!(words.map(|(_, word)| word), [17, 0, 0]);
+        assert_eq!(space.read_direct_words(&mut words).unwrap(), 3);
+        assert_eq!(words.map(|(_, word)| word), [17, 42, 17]);
+        let core = space.register_core(Arc::new(|| {}));
+        let mirrored = alias.checked_add(PAGE_SIZE).unwrap();
+        let native = core.enter_native().unwrap();
+        assert_eq!(space.read_native(&native, second, 4).unwrap(), Some(42));
+        assert_eq!(space.read_native(&native, mirrored, 4).unwrap(), Some(42));
+        assert!(!space.write_native(&native, second, &[9]).unwrap());
+        assert!(!space.write_native(&native, mirrored, &[9]).unwrap());
+        let protection_calls = machine.tracking_statistics().protection_calls;
+
+        // A first producer through a different DAddr must arm all CPU aliases
+        // before publishing its result, even though the page was already held
+        // by a write-only cache watch and a native core is admitted.
+        device.mark_gpu_written(0x30000 + PAGE_SIZE, 4);
+        assert_eq!(
+            machine.tracking_statistics().protection_calls,
+            protection_calls + 2
+        );
+        assert!(space.read_native(&native, second, 4).unwrap().is_none());
+        assert!(space.read_native(&native, mirrored, 4).unwrap().is_none());
+        assert_eq!(space.read_native(&native, first, 4).unwrap(), Some(17));
+        assert!(
+            space
+                .read_native(&native, Va::new(second.get() - 2), 4)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!space.write_native(&native, second, &[9]).unwrap());
+        drop(native);
+        assert_eq!(space.read_direct_words(&mut words).unwrap(), 1);
+
+        device.mark_gpu_written(cached, 4);
+        assert_eq!(
+            machine.tracking_statistics().protection_calls,
+            protection_calls + 2
+        );
+        space.protect(second, PAGE_SIZE, P::NONE).unwrap();
+        space.protect(second, PAGE_SIZE, P::READ_WRITE).unwrap();
+        let native = core.enter_native().unwrap();
+        assert!(space.read_native(&native, second, 4).unwrap().is_none());
+        drop(native);
+
         device
             .update_pages_cached_count(cached, PAGE_SIZE, -1)
             .unwrap();
-        assert_eq!(space.read_direct_words(&mut words[1..]).unwrap(), 2);
-        assert_eq!(words.map(|(_, word)| word), [17, 42, 17]);
+        assert_eq!(space.read_direct_words(&mut words).unwrap(), 3);
+        let native = core.enter_native().unwrap();
+        assert!(space.write_native(&native, mirrored, &[9]).unwrap());
+        assert_eq!(space.read_native(&native, second, 1).unwrap(), Some(9));
     }
 
     #[test]

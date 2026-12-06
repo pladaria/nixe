@@ -426,6 +426,9 @@ impl NativeAdmission<'_> {
                 .iter()
                 .flat_map(crate::AllocationRange::physical_extents)
             {
+                if !device.physical_may_be_gpu_written(extent) {
+                    continue;
+                }
                 let mut result = Ok(());
                 device.apply_on_physical(
                     extent,
