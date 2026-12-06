@@ -261,7 +261,7 @@ impl BufferCache {
             self.buffer_merges += 1;
         }
         for (at, bytes) in fresh.iter() {
-            self.memory_tracker.cpu_write(at, bytes);
+            drop(self.memory_tracker.cpu_write(at, bytes));
         }
         self.buffer_allocations += 1;
         id
@@ -381,7 +381,7 @@ impl Residency<'_> {
         self.buffer_cache.uniform_streams.invalidate_host();
         let mut seen = smallvec::SmallVec::<[SlotId; 16]>::new();
         for (address, bytes) in changed.iter() {
-            self.buffer_cache.write_memory(address, bytes);
+            drop(self.buffer_cache.write_memory(address, bytes));
         }
         self.refresh_nvn_image_mappings(&changed)?;
         for (address, bytes) in changed.iter() {
@@ -409,7 +409,7 @@ impl Residency<'_> {
                 // Publish the still-mapped bytes before losing their indexed
                 // producer; changed ranges were already disowned above.
                 self.read_buffer_memory(base, size)?;
-                self.buffer_cache.memory_tracker.cpu_write(base, size);
+                drop(self.buffer_cache.memory_tracker.cpu_write(base, size));
                 self.buffer_cache.clear_download(base, size);
                 self.buffer_cache.buffer_index.remove(slot, base, size);
                 let id = slot;

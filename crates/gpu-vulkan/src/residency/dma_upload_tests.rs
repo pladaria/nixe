@@ -71,6 +71,19 @@ fn flush_verdict_skips_irrelevant_owners_and_preserves_alias_writes()
             assert_eq!(answer.unwrap(), (false, false));
         });
     }
+    // CPU buffer writes should not queue behind a graphics draw when no
+    // image has ever been registered on the written device page.
+    std::thread::scope(|scope| {
+        let textures = caches.texture_cache.lock();
+        let (reply, result) = std::sync::mpsc::channel();
+        let cache = &*caches;
+        scope.spawn(move || {
+            reply.send(cache.on_cpu_write(address, 4)).unwrap();
+        });
+        let answer = result.recv_timeout(std::time::Duration::from_secs(2));
+        drop(textures);
+        assert!(!answer.unwrap());
+    });
     {
         let mut r = residency.access();
         let range = r.device_buffer(
@@ -2056,8 +2069,8 @@ fn cpu_uploads_preserve_gpu_owned_holes() -> Result<(), Box<dyn std::error::Erro
         memory.write_contiguous(address + 2048, WriteSource::Bytes(&[0x33; 2048]))?;
         {
             let mut r = cache.access();
-            r.buffer_cache.write_memory(address, 1024);
-            r.buffer_cache.write_memory(address + 2048, 2048);
+            drop(r.buffer_cache.write_memory(address, 1024));
+            drop(r.buffer_cache.write_memory(address + 2048, 2048));
         }
 
         cache

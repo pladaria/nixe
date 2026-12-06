@@ -269,11 +269,13 @@ impl CacheOwners {
     fn unmap_memory(&self, address: u64, bytes: u64) {
         self.device_memory.invalidate_command_pages(address, bytes);
         self.texture_cache.lock().unmap_memory(address, bytes);
-        {
+        let untrack = {
             let mut buffers = self.buffer_cache.lock();
-            buffers.write_memory(address, bytes);
+            let untrack = buffers.write_memory(address, bytes);
             buffers.cpu_read_ranges.subtract(address, bytes);
-        }
+            untrack
+        };
+        drop(untrack);
         self.query_cache
             .lock()
             .unwrap()
@@ -383,7 +385,7 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
             .any(extent.start.get(), extent.bytes)
     }
     fn on_cpu_write(&self, address: u64, bytes: u64) -> bool {
-        {
+        let untrack = {
             use std::sync::atomic::Ordering;
             let mut cache = match self.buffer_cache.try_lock() {
                 Some(cache) => cache,
@@ -407,15 +409,25 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
                     self.device_memory.write_command_pages(address, bytes);
                     return true;
                 }
-                cache.write_memory(address, bytes);
+                cache.write_memory(address, bytes)
             } else {
                 cache.note_uniform_write(address, bytes);
                 self.device_memory.write_command_pages(address, bytes);
+                None
             }
+        };
+        // The dirty state is already published under the buffer lock. Retire
+        // its old watch outside that critical section; retaining read-only
+        // protection briefly is safe, whereas delaying new watches is not.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4619-L4658
+        drop(untrack);
+        // Image registration marks the monotonic filter before protection
+        // or upload. Negative pages have no resident image to invalidate.
+        if self.texture_pages.any(address, bytes) {
+            self.texture_cache
+                .lock()
+                .invalidate_cpu_images::<true>(address, bytes, &[]);
         }
-        self.texture_cache
-            .lock()
-            .invalidate_cpu_images::<true>(address, bytes, &[]);
         self.query_cache
             .lock()
             .unwrap()
@@ -431,7 +443,8 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
             .invalidate_region(address, bytes);
         self.shader_cache.invalidate_region(address, bytes);
         self.texture_cache.lock().write_memory(address, bytes);
-        self.buffer_cache.lock().write_memory(address, bytes);
+        let untrack = self.buffer_cache.lock().write_memory(address, bytes);
+        drop(untrack);
     }
 }
 pub(crate) struct BufferCache {
@@ -498,9 +511,13 @@ impl BufferCache {
             self.release_clean_read_traps(address, bytes);
         }
     }
-    pub(super) fn write_memory(&mut self, address: u64, bytes: u64) {
+    pub(super) fn write_memory(
+        &mut self,
+        address: u64,
+        bytes: u64,
+    ) -> Option<nixe_gpu::memory_tracker::PageUntrack> {
         self.claim_cpu_write(address, bytes);
-        self.memory_tracker.cpu_write(address, bytes);
+        self.memory_tracker.cpu_write(address, bytes)
     }
     pub(super) fn new(
         device: nixe_memory::device_memory::DeviceMemory,

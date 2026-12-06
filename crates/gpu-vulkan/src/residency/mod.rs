@@ -578,7 +578,7 @@ impl Residency<'_> {
                     .may_be_gpu_written(address, bytes);
             if reaches_buffers && !self.upload_partial_write(address, bytes)? {
                 if kind == RamWrite::Cpu {
-                    self.buffer_cache.memory_tracker.cpu_write(address, bytes);
+                    drop(self.buffer_cache.memory_tracker.cpu_write(address, bytes));
                 } else {
                     self.buffer_cache
                         .memory_tracker
@@ -708,7 +708,7 @@ impl Residency<'_> {
                     && self.buffer_cache.buffer_index.at(address) == Some(id)
                 {
                     let bytes = self.buffer_cache.get(id).native.size();
-                    self.buffer_cache.write_memory(address, bytes);
+                    drop(self.buffer_cache.write_memory(address, bytes));
                     self.buffer_cache.cpu_read_ranges.subtract(address, bytes);
                 }
                 let entry = self.buffer_cache.buffers.erase(id);

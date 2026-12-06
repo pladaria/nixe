@@ -71,6 +71,26 @@ pub struct MemoryTracker {
     device: nixe_memory::device_memory::DeviceMemory,
     regions: Box<[Option<Box<Region>>]>,
 }
+
+/// Retires the old CPU watch references after the cache has made the pages
+/// dirty. A caller may release its cache guard before dropping this value.
+/// Only untracking can be deferred: acquiring new watches must complete before
+/// uploading, or intervening CPU stores could go unobserved.
+/// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/word_manager.h
+pub struct PageUntrack {
+    device: nixe_memory::device_memory::DeviceMemory,
+    ranges: Vec<(u64, u64)>,
+}
+impl Drop for PageUntrack {
+    fn drop(&mut self) {
+        // Logical device-page references survive holes and remaps. If a new
+        // upload has acquired another reference in the meantime, releasing
+        // this one cannot remove the new watch.
+        self.device
+            .update_pages_cached_batch(&self.ranges, -1)
+            .expect("buffer cached-page protection update");
+    }
+}
 impl MemoryTracker {
     pub fn new(device: nixe_memory::device_memory::DeviceMemory) -> Self {
         let address_bits = device.address_bits();
@@ -165,16 +185,21 @@ impl MemoryTracker {
     }
     // WordManager collects count edges before updating device-memory tracking.
     // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/buffer_cache/word_manager.h#L118-L144
-    pub fn cpu_write(&mut self, address: u64, size: u64) {
-        self.mark_ram_write(address, size, false);
+    pub fn cpu_write(&mut self, address: u64, size: u64) -> Option<PageUntrack> {
+        self.mark_ram_write(address, size, false)
     }
     /// An ordered GPU engine store dirties the resident copy but never needs
     /// to let a guest CPU write through. Retain an existing page watch.
     /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/word_manager.h#L168
     pub fn engine_write(&mut self, address: u64, size: u64) {
-        self.mark_ram_write(address, size, true);
+        drop(self.mark_ram_write(address, size, true));
     }
-    fn mark_ram_write(&mut self, address: u64, size: u64, keep_tracking: bool) {
+    fn mark_ram_write(
+        &mut self,
+        address: u64,
+        size: u64,
+        keep_tracking: bool,
+    ) -> Option<PageUntrack> {
         let mut ranges = Vec::new();
         Self::visit(
             &mut self.regions,
@@ -200,11 +225,10 @@ impl MemoryTracker {
                 *cpu_word |= mask;
             },
         );
-        if !ranges.is_empty() {
-            self.device
-                .update_pages_cached_batch(&ranges, -1)
-                .expect("buffer cached-page protection update");
-        }
+        (!ranges.is_empty()).then(|| PageUntrack {
+            device: self.device.clone(),
+            ranges,
+        })
     }
     pub fn gpu_write(&mut self, address: u64, size: u64) {
         self.device.mark_gpu_written(address, size);
@@ -356,7 +380,64 @@ mod tests {
         // Actual cache protection is maintained, even before a new upload.
         assert_eq!(write(), ConstantWrite::Unchanged);
         assert_eq!(tracker.take_uploads(address, 4), [(address, PAGE_SIZE)]);
-        tracker.cpu_write(address, 4);
+        drop(tracker.cpu_write(address, 4));
+        machine.observe_gpu_memory();
+        assert_eq!(write(), ConstantWrite::Changed);
+    }
+
+    #[test]
+    fn deferred_untracking_preserves_a_new_watch_across_remapping() {
+        use nixe_memory::{AllocationRange, PAGE_SIZE, device_memory::ConstantWrite};
+        let machine = Machine::new(4 * PAGE_SIZE).unwrap();
+        let allocation = machine
+            .account(2 * PAGE_SIZE)
+            .unwrap()
+            .allocate(2 * PAGE_SIZE)
+            .unwrap();
+        let device = DeviceMemory::new(machine.clone(), 32);
+        let address = 0x10000;
+        let map = |offset| {
+            device
+                .map(
+                    address,
+                    std::sync::Arc::from([AllocationRange::new(
+                        allocation.pin(),
+                        offset,
+                        PAGE_SIZE,
+                    )
+                    .unwrap()]),
+                    true,
+                )
+                .unwrap()
+        };
+        let write = || unsafe {
+            device
+                .write_bound_constant(
+                    address,
+                    device.physical_address(address).unwrap(),
+                    &[1, 2, 3, 4],
+                    || true,
+                )
+                .unwrap()
+        };
+
+        let first = map(0);
+        let mut tracker = MemoryTracker::new(device.clone());
+        assert_eq!(write(), ConstantWrite::Changed);
+        tracker.take_uploads(address, 4);
+        let old_watch = tracker.cpu_write(address, 4).unwrap();
+        assert!(tracker.cpu_modified(address, 4));
+        // A second trap before the first unprotect does not acquire another
+        // release for the same watch.
+        assert!(tracker.cpu_write(address, 4).is_none());
+        drop(first);
+        let _new = map(PAGE_SIZE);
+        write();
+        tracker.take_uploads(address, 4);
+        drop(old_watch);
+        machine.observe_gpu_memory();
+        assert_eq!(write(), ConstantWrite::Unchanged);
+        drop(tracker.cpu_write(address, 4));
         machine.observe_gpu_memory();
         assert_eq!(write(), ConstantWrite::Changed);
     }
@@ -420,7 +501,7 @@ mod tests {
         ] {
             let pages = page_bounds(start, size);
             if write {
-                tracker.cpu_write(start, size);
+                drop(tracker.cpu_write(start, size));
                 dirty[pages].fill(true);
             } else {
                 let mut uploads = Vec::new();
