@@ -270,6 +270,8 @@ pub(crate) struct QueueState {
     /// Storage writes are not covered by the attachment barriers that end
     /// a render pass. Remember them until an explicit fragment dependency.
     pub(crate) fragment_shader_writes: bool,
+    /// Native compute writes become visible to the next graphics pass.
+    pub(crate) compute_writes_pending: bool,
     next_slot: usize,
     pub scheduled: u64,
     submitted_serial: u64,
@@ -329,6 +331,7 @@ impl QueueState {
             recording: None,
             deferred_clear: None,
             fragment_shader_writes: false,
+            compute_writes_pending: false,
             next_slot: 0,
             statistics: Default::default(),
             #[cfg(feature = "performance-counters")]

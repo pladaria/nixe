@@ -268,13 +268,13 @@ fn decode_releases(address: u64, words: &[u32; 64]) -> Result<[Option<Release>; 
 }
 impl Launch {
     pub(crate) fn execute(&self, regs: &Registers, host: &mut impl PreparationHost) -> Result<()> {
-        if self.grid.iter().all(|&n| n != 0) {
-            if self.block.contains(&0) {
-                return Err("QMD has an empty thread block".into());
-            }
-            host.dispatch(self, regs)?;
+        if self.grid.iter().all(|&n| n != 0) && self.block.contains(&0) {
+            return Err("QMD has an empty thread block".into());
         }
-        host.barrier()?;
+        // The backend owns dispatch dependencies and query synchronization,
+        // including an empty grid. Completion releases follow that ordered
+        // work; a QMD launch is not an explicit guest WFI.
+        host.dispatch(self, regs)?;
         // Never publish releases after a failed/unsupported dispatch.
         for release in self.releases.iter().flatten() {
             match release.kind {

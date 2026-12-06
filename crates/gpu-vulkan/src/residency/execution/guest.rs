@@ -514,6 +514,7 @@ impl Residency<'_> {
                     .cmd_dispatch(groups[0], groups[1], groups[2]);
             }
         }
+        self.runtime.device.submission.compute_writes_pending = true;
         let work = self.runtime.device.current_work();
         self.finish_guest_uniforms(work);
         let mut copies = super::super::command_pages::CommandCopyRequests::default();

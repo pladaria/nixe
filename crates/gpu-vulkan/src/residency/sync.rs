@@ -186,6 +186,9 @@ impl Residency<'_> {
             );
         }
         barriers.clear();
+        if full {
+            self.runtime.device.submission.compute_writes_pending = false;
+        }
         Ok(())
     }
     /// Order pixel producers without submitting or waiting on the host. Memory
@@ -260,6 +263,7 @@ impl Residency<'_> {
             );
         }
         self.runtime.device.submission.fragment_shader_writes = false;
+        self.runtime.device.submission.compute_writes_pending = false;
         Ok(())
     }
     /// Clear new storage and merge the retained native ranges before first use.

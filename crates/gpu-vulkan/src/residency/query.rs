@@ -314,7 +314,7 @@ impl Residency<'_> {
             .caches
             .report_action(query, report_noted, target.retention))
     }
-    pub(super) fn sync_query_values(&mut self) -> Result<(), VulkanError> {
+    pub(crate) fn sync_query_values(&mut self) -> Result<(), VulkanError> {
         let pending = std::mem::take(&mut self.caches.query_cache.lock().unwrap().pending_sync);
         for query in pending {
             let Some(value) = query.sync_value() else {

@@ -27,6 +27,25 @@ pub(super) fn copy_dependency(after: bool) -> vk::MemoryBarrier2<'static> {
             .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)
     }
 }
+// Earlier graphics/compute/transfer writes feed the dispatch and indirect
+// argument fetch, as RecordDispatchBarrier does in the native renderer.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L398-L410
+unsafe fn dispatch_dependency(context: &worker::Context) {
+    let barrier = vk::MemoryBarrier2::default()
+        .src_stage_mask(GRAPHICS_COMPUTE_TRANSFER)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::DRAW_INDIRECT,
+        )
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ);
+    unsafe {
+        (context.functions.barrier)(
+            context.command,
+            &vk::DependencyInfo::default().memory_barriers(&[barrier]),
+        );
+    }
+}
+
 unsafe fn copy_barrier(context: &worker::Context, after: bool) {
     let barrier = copy_dependency(after);
     unsafe {
@@ -626,17 +645,7 @@ impl Dispatch {
         self.recorder.record(move |context| {
             let command = context.command;
             let device = &context.device;
-            let barriers = [vk::MemoryBarrier2::default()
-                .src_stage_mask(GRAPHICS_COMPUTE_TRANSFER)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::MEMORY_READ)];
-            unsafe {
-                (context.functions.barrier)(
-                    command,
-                    &vk::DependencyInfo::default().memory_barriers(&barriers),
-                );
-            }
+            unsafe { dispatch_dependency(context) };
             unsafe { device.cmd_dispatch(command, x, y, z) };
             Ok(())
         });
@@ -645,17 +654,7 @@ impl Dispatch {
         self.recorder.record(move |context| {
             let command = context.command;
             let device = &context.device;
-            let barriers = [vk::MemoryBarrier2::default()
-                .src_stage_mask(GRAPHICS_COMPUTE_TRANSFER)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::MEMORY_READ)];
-            unsafe {
-                (context.functions.barrier)(
-                    command,
-                    &vk::DependencyInfo::default().memory_barriers(&barriers),
-                );
-            }
+            unsafe { dispatch_dependency(context) };
             unsafe { device.cmd_dispatch_indirect(command, buffer, offset) };
             Ok(())
         });

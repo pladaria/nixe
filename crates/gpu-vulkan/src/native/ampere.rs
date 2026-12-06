@@ -218,7 +218,12 @@ impl model::Rasterizer for NativeGpuExecution {
         self.state.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                native.dispatch_ampere(launch, registers, memory)
+                if !launch.grid.contains(&0) || launch.indirect_grid.is_some() {
+                    native.dispatch_ampere(launch, registers, memory)?;
+                }
+                // Preserve publication of earlier query values at the QMD
+                // boundary without issuing a device-wide WFI.
+                native.residency.sync_query_values()
             })
             .map_err(|e| e.to_string().into())
     }

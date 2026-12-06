@@ -976,6 +976,7 @@ mod primitive_tests {
         cache_invalidations: Vec<bool>,
         fragment_barriers: Vec<bool>,
         idle_barriers: usize,
+        dispatches: Vec<[u32; 3]>,
         source: Source,
         constant_uploads: Vec<(Source, u32, Vec<u8>)>,
     }
@@ -1049,8 +1050,9 @@ mod primitive_tests {
         fn blit(&mut self, _: Source, _: &crate::blit::Blit) -> Result<()> {
             unreachable!()
         }
-        fn dispatch(&mut self, _: &compute::Launch, _: &Registers) -> Result<()> {
-            unreachable!()
+        fn dispatch(&mut self, launch: &compute::Launch, _: &Registers) -> Result<()> {
+            self.dispatches.push(launch.grid);
+            Ok(())
         }
         fn draw(&mut self, draw: Draw, regs: &Registers, _: &mut GraphicsState) -> Result<()> {
             self.draws.push((
@@ -1069,6 +1071,21 @@ mod primitive_tests {
         fn clear(&mut self, _: Source, _: &Registers, _: &mut GraphicsState) -> Result<()> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn qmd_dispatch_delegates_dependencies_without_an_idle_barrier() -> Result<()> {
+        let mut words = [0; 64];
+        words[18] = 0x0001_0030;
+        words[19] = 0x0001_0001;
+        let regs = Registers::new(Class::Compute);
+        let mut host = Host::default();
+        for grid in [[4, 1, 2], [0, 1, 2]] {
+            compute::Launch::from_words(0x1000, &words, grid, None)?.execute(&regs, &mut host)?;
+        }
+        assert_eq!(host.dispatches, [[4, 1, 2], [0, 1, 2]]);
+        assert_eq!(host.idle_barriers, 0);
+        Ok(())
     }
 
     #[test]
