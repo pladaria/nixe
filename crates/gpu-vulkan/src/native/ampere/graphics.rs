@@ -351,36 +351,6 @@ impl NativeExecution<'_> {
         Ok(draw)
     }
 
-    fn refresh_draw_targets(
-        &mut self,
-        r: &Registers,
-        state: &mut model::GraphicsState,
-        memory: &mut impl RenderMemory,
-    ) -> Result<(), VulkanError> {
-        loop {
-            self.residency.texture_cache.has_deleted_images = false;
-            self.resolve_ampere_targets(r, state, memory)?;
-            let views = self
-                .residency
-                .texture_cache
-                .bindings
-                .channel
-                .render_targets
-                .views;
-            for view in views.into_iter().flatten() {
-                let image = self.residency.texture_cache.views[view].image;
-                self.residency.prepare_image(image, false, false)?;
-                if self.residency.texture_cache.has_deleted_images {
-                    break;
-                }
-            }
-            if !self.residency.texture_cache.has_deleted_images {
-                break;
-            }
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn select_draw_raster(
         &mut self,
@@ -886,7 +856,17 @@ impl NativeExecution<'_> {
         let linked = textures::graphics_linked(r)?;
         self.ampere_image_pools(memory.image_space_id(), r, false, linked);
         'draw: loop {
-            self.refresh_draw_targets(r, state, memory)?;
+            // Select the framebuffer's views without importing their contents.
+            // As in the Maxwell owner and UpdateRenderTargets, attachments
+            // are prepared once, after resolving the draw's resources. Any
+            // scale/view replacement restarts this same selection.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp#L1395-L1460
+            self.residency.texture_cache.has_deleted_images = false;
+            self.resolve_ampere_targets(r, state, memory)?;
+            if self.residency.texture_cache.has_deleted_images {
+                cache.delta.invalidate();
+                continue 'draw;
+            }
             let targets = self.residency.current_framebuffer()?;
             let resolution = self.residency.resolution();
             let scale = [

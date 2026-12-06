@@ -332,51 +332,58 @@ impl Residency<'_> {
         is_modification: bool,
         invalidate: bool,
     ) -> Result<(), VulkanError> {
-        self.runtime.constructing.push(Resource::Image(id));
-        let result = (|| {
-            if self
-                .caches
-                .nvn_sample_pending
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                let maps = self.texture_cache.get(id).maps.clone();
-                for &(address, bytes) in &maps {
-                    self.resolve_nvn_sample_access(address, bytes)?;
+        let sample_pending = self
+            .caches
+            .nvn_sample_pending
+            .load(std::sync::atomic::Ordering::Acquire);
+        let image = self.texture_cache.get(id);
+        // A current image needs no allocation or cache import. Keep actual
+        // modification publication and LRU ownership outside the import
+        // scope; only operations that can replace or allocate storage pin it.
+        if sample_pending || invalidate || !image.current() || !image.aliases_current {
+            self.runtime.constructing.push(Resource::Image(id));
+            let result: Result<(), VulkanError> = (|| {
+                if sample_pending {
+                    let maps = self.texture_cache.get(id).maps.clone();
+                    for &(address, bytes) in &maps {
+                        self.resolve_nvn_sample_access(address, bytes)?;
+                    }
                 }
-            }
-            if invalidate {
-                if self
-                    .texture_cache
-                    .get(id)
-                    .sparse
-                    .as_ref()
-                    .is_some_and(|sparse| !sparse.added.is_empty())
-                {
-                    self.refresh_sparse_image(id)?;
-                }
-                let entry = &mut self.texture_cache.images[id];
-                entry.dma.discard(dma_upload::DmaUse::Clear);
-                entry.synchronized = true;
-                entry.gpu_modified = false;
-                self.texture_cache.track_image_cpu(id)?;
-            } else {
-                if !self.texture_cache.get(id).synchronized {
+                if invalidate {
+                    if self
+                        .texture_cache
+                        .get(id)
+                        .sparse
+                        .as_ref()
+                        .is_some_and(|sparse| !sparse.added.is_empty())
+                    {
+                        self.refresh_sparse_image(id)?;
+                    }
+                    let entry = &mut self.texture_cache.images[id];
+                    entry.dma.discard(dma_upload::DmaUse::Clear);
+                    entry.synchronized = true;
+                    entry.gpu_modified = false;
                     self.texture_cache.track_image_cpu(id)?;
-                    self.refresh_image(id)?;
+                } else {
+                    if !self.texture_cache.get(id).synchronized {
+                        self.texture_cache.track_image_cpu(id)?;
+                        self.refresh_image(id)?;
+                    }
+                    self.apply_dma_patches(id, dma_upload::DmaUse::Graphics)?;
+                    if !self.texture_cache.get(id).aliases_current {
+                        self.synchronize_image_aliases(id)?;
+                    }
                 }
-                self.apply_dma_patches(id, dma_upload::DmaUse::Graphics)?;
-                if !self.texture_cache.get(id).aliases_current {
-                    self.synchronize_image_aliases(id)?;
-                }
-            }
-            if is_modification {
-                self.mark_image_modified(id)?;
-            }
-            self.touch(Resource::Image(id));
-            Ok(())
-        })();
-        self.unpin(Resource::Image(id));
-        result
+                Ok(())
+            })();
+            self.unpin(Resource::Image(id));
+            result?;
+        }
+        if is_modification {
+            self.mark_image_modified(id)?;
+        }
+        self.touch(Resource::Image(id));
+        Ok(())
     }
     pub(crate) fn prepare_shading_rate_view(
         &mut self,
