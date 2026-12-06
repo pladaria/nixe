@@ -422,7 +422,7 @@ pub(crate) struct BufferCache {
     // interleaved images. A buffer prefix must not consume these entries.
     pub(super) dma_downloads:
         std::collections::VecDeque<(buffer_download::DownloadEnd, buffer_download::ReadDownload)>,
-    pub(super) buffer_downloads: std::collections::VecDeque<Option<buffer_download::Download>>,
+    pub(super) buffer_downloads: std::collections::VecDeque<buffer_download::Download>,
 }
 impl BufferCache {
     pub(super) fn claim_cpu_write(&mut self, address: u64, bytes: u64) {
@@ -539,6 +539,9 @@ pub(crate) struct TextureCache {
     pub(super) pending_downloads: Vec<texture_download::PendingDownload>,
     pub(super) nvn_readbacks: Vec<texture_download::NvnReadback>,
     pub(super) downloads: std::collections::VecDeque<texture_download::Download>,
+    // Retiring an image may capture a prefix before the next fence. That fence
+    // owns all captures since the previous fence, rather than an empty marker.
+    pub(super) unassigned_downloads: usize,
     pub(super) mixed_download_planes: usize,
     pub(super) decoder: nixe_gpu::texture_decode::BlockDecoder,
     pub(super) sample_conversion: Option<sample_readback::SampleConversion>,
@@ -595,6 +598,7 @@ impl TextureCache {
             pending_downloads: Default::default(),
             nvn_readbacks: Default::default(),
             downloads: Default::default(),
+            unassigned_downloads: 0,
             mixed_download_planes: 0,
             decoder: Default::default(),
             sample_conversion: Default::default(),
@@ -646,13 +650,31 @@ impl Drop for TextureCache {
 }
 
 impl CacheOwners {
-    /// FenceManager::PopAsyncFlushes runs after the native fence, under the
-    /// actual cache locks, and consumes exactly one committed prefix per cache.
-    pub(crate) fn pop_async_flushes(&self) -> Result<(), VulkanError> {
-        let mut textures = self.texture_cache.lock().unwrap();
-        let mut buffers = BufferGuard::new(&self.buffer_cache);
-        textures.pop_async_flush(&mut buffers)?;
-        buffers.pop_async_flush()?;
+    /// Publish only real captured prefixes. BufferGuard stays unlocked for
+    /// ordinary image copies; only interleaved DMA staging needs both owners.
+    pub(crate) fn pop_async_flushes(
+        &self,
+        flushes: completion::FenceFlushes,
+    ) -> Result<(), VulkanError> {
+        if flushes.textures != 0 {
+            let mut textures = self.texture_cache.lock().unwrap();
+            let mut buffers = BufferGuard::new(&self.buffer_cache);
+            for _ in 0..flushes.textures {
+                textures.pop_async_flush(&mut buffers)?;
+            }
+        }
+        if flushes.buffers {
+            self.buffer_cache.lock().unwrap().pop_async_flush()?;
+        } else if self
+            .pending_buffer_reads
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+        {
+            self.buffer_cache
+                .lock()
+                .unwrap()
+                .publish_completed_reads()?;
+        }
         Ok(())
     }
 }

@@ -724,7 +724,7 @@ fn early_nvn_prefix_keeps_pending_publication_on_its_original_batch()
     let (send, done) = std::sync::mpsc::channel();
     gpu.residency.runtime.fences.queue(
         Some(pending),
-        FenceFlushes::None,
+        None,
         Some(Box::new(move |result| {
             let _ = send.send(result.is_ok());
             result

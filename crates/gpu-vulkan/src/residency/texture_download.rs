@@ -538,6 +538,9 @@ impl Residency<'_> {
         Ok(())
     }
     pub(crate) fn commit_texture_downloads(&mut self) -> Result<(), VulkanError> {
+        if self.texture_cache.pending_downloads.is_empty() {
+            return Ok(());
+        }
         let mut pending = std::mem::take(&mut self.texture_cache.pending_downloads);
         let ids: Vec<_> = pending
             .iter()
@@ -566,18 +569,39 @@ impl Residency<'_> {
             publications,
         });
         self.texture_cache.pending_downloads = pending;
+        self.texture_cache.unassigned_downloads += 1;
         Ok(())
     }
-    pub(crate) fn visibility_work(&self) -> Option<WorkTicket> {
-        self.buffer_cache
-            .visibility_work()
+    // SignalFence commits only real cache work, including snapshots captured
+    // early by image retirement. The consumer needs neither placeholder
+    // downloads nor a lock on an unrelated cache.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/fence_manager.h
+    pub(crate) fn commit_fence_downloads(
+        &mut self,
+    ) -> Result<(completion::FenceFlushes, Option<WorkTicket>), VulkanError> {
+        self.commit_texture_downloads()?;
+        let texture_work = self.texture_visibility_work();
+        let textures = std::mem::take(&mut self.texture_cache.unassigned_downloads);
+        let buffer_work = self.commit_buffer_downloads()?;
+        let flushes = completion::FenceFlushes {
+            textures,
+            buffers: buffer_work.is_some(),
+        };
+        let work = texture_work
             .into_iter()
-            .chain(self.texture_visibility_work())
-            .max_by_key(|work| work.tick())
+            .chain(buffer_work)
+            .max_by_key(|work| work.tick());
+        Ok((flushes, work))
     }
 
     pub(crate) fn texture_visibility_work(&self) -> Option<WorkTicket> {
-        self.texture_cache.downloads.back().and_then(Download::work)
+        self.texture_cache
+            .downloads
+            .iter()
+            .rev()
+            .take(self.texture_cache.unassigned_downloads)
+            .filter_map(Download::work)
+            .max_by_key(|work| work.tick())
     }
     pub(super) fn download_texture_memory(
         &mut self,

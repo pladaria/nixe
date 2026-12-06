@@ -10,14 +10,16 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FenceFlushes {
-    None,
-    All,
+/// Actual cache prefixes owned by a CPU-visibility fence. Ordinary
+/// native-timeline fences do not own any cache publication.
+#[derive(Clone, Copy)]
+pub(crate) struct FenceFlushes {
+    pub textures: usize,
+    pub buffers: bool,
 }
 struct Fence {
     work: Option<WorkTicket>,
-    flushes: FenceFlushes,
+    flushes: Option<FenceFlushes>,
     operations: Vec<nixe_gpu::FenceAction>,
 }
 #[derive(Default)]
@@ -209,8 +211,8 @@ impl FenceManager {
                                 .map_err(failure)?;
                             buffers.publish_nvn_timestamps(&pending).map_err(failure)?;
                         }
-                        if fence.flushes == FenceFlushes::All {
-                            caches.pop_async_flushes().map_err(failure)?;
+                        if let Some(flushes) = fence.flushes {
+                            caches.pop_async_flushes(flushes).map_err(failure)?;
                         }
                         Ok(())
                     })();
@@ -277,7 +279,7 @@ impl FenceManager {
     pub fn queue(
         &mut self,
         work: Option<WorkTicket>,
-        flushes: FenceFlushes,
+        flushes: Option<FenceFlushes>,
         action: Option<nixe_gpu::FenceAction>,
     ) -> Result<(), VulkanError> {
         let mut state = self.shared.queue.lock().unwrap();
@@ -291,7 +293,7 @@ impl FenceManager {
             self.uncommitted_operations.push(action);
         }
         if let Some(ticket) = work
-            && (flushes == FenceFlushes::All || !self.uncommitted_operations.is_empty())
+            && (flushes.is_some() || !self.uncommitted_operations.is_empty())
         {
             self.last_ordered_tick = self.last_ordered_tick.max(ticket.tick());
         }

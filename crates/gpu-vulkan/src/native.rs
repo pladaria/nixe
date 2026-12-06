@@ -1,7 +1,6 @@
 //! Concrete native execution selected at startup. Cold compilation is polled by
 //! the owner; prepared references bypass content hashes and descriptor updates.
 use crate::residency::Resource;
-use crate::residency::completion::FenceFlushes;
 use crate::{cache::*, *};
 use ash::vk;
 use nixe_gpu::{BackendRuntimeError, FrontendSubmissionId, GpuExecution, ResidentImage, native::*};
@@ -460,14 +459,14 @@ impl NativeGpuExecution {
     fn fence_caches(&mut self, action: Option<nixe_gpu::FenceAction>) -> Result<(), VulkanError> {
         self.residency.caches.sync_guest_memory();
         let mut residency = self.residency.access();
-        residency.commit_texture_downloads()?;
-        residency.commit_buffer_downloads()?;
-        let flushes = FenceFlushes::All;
-        let work = residency.visibility_work();
+        let (flushes, work) = residency.commit_fence_downloads()?;
         if work.is_some_and(|work| work.tick() > residency.device().scheduled_tick()) {
             residency.flush()?;
         }
-        residency.runtime.fences.queue(work, flushes, action)?;
+        residency
+            .runtime
+            .fences
+            .queue(work, Some(flushes), action)?;
         drop(residency);
         // SignalFence queues its committed prefix before InvalidateGPUCache.
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self).map_err(VulkanError::Memory)?;
@@ -582,7 +581,7 @@ impl NativeExecution<'_> {
         self.residency
             .runtime
             .fences
-            .queue(Some(work), FenceFlushes::None, action)
+            .queue(Some(work), None, action)
             .map_err(runtime)
     }
     fn flush_region(&mut self, address: u64, bytes: u64) -> Result<(), BackendRuntimeError> {
@@ -1101,10 +1100,12 @@ impl nixe_gpu::GpuPresentation for NativeGpuExecution {
             self.residency.caches.sync_guest_memory();
         }
         let mut n = self.execution();
-        if flush_for_cpu {
-            n.residency.commit_texture_downloads().map_err(runtime)?;
-            n.residency.commit_buffer_downloads().map_err(runtime)?;
-        }
+        let (flushes, visibility) = if flush_for_cpu {
+            let (flushes, work) = n.residency.commit_fence_downloads().map_err(runtime)?;
+            (Some(flushes), work)
+        } else {
+            (None, None)
+        };
         let work = if n.residency.has_recorded_work() {
             if action.is_some() {
                 n.residency.stage_nvn_readbacks(false).map_err(runtime)?;
@@ -1120,19 +1121,14 @@ impl nixe_gpu::GpuPresentation for NativeGpuExecution {
             let q = &n.residency.device().submission;
             q.ticket(q.scheduled)
         };
-        if action.is_some() {
+        if action.is_some() || flushes.is_some_and(|f| f.textures != 0 || f.buffers) {
+            let work = visibility
+                .filter(|ticket| ticket.tick() > work.tick())
+                .unwrap_or(work);
             n.residency
                 .runtime
                 .fences
-                .queue(
-                    Some(work),
-                    if flush_for_cpu {
-                        FenceFlushes::All
-                    } else {
-                        FenceFlushes::None
-                    },
-                    action,
-                )
+                .queue(Some(work), flushes, action)
                 .map_err(runtime)?;
         }
         drop(n);
@@ -1153,7 +1149,7 @@ impl nixe_gpu::GpuPresentation for NativeGpuExecution {
         self.residency
             .runtime
             .fences
-            .queue(Some(work), FenceFlushes::None, Some(action))
+            .queue(Some(work), None, Some(action))
             .map_err(runtime)
     }
     type Conversion = NativeNv12Conversion;

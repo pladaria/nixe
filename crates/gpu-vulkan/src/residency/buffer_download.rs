@@ -307,7 +307,7 @@ impl BufferCache {
         self.forget_timestamp_writes(address, bytes);
         // A later GPU producer supersedes ordinary fence publications. Reactive
         // readers still receive their captured bytes, but cannot clean this write.
-        for download in self.buffer_downloads.iter_mut().flatten() {
+        for download in self.buffer_downloads.iter_mut() {
             download.write_ranges.subtract(address, bytes);
         }
         for (_, download) in self
@@ -334,7 +334,7 @@ impl BufferCache {
         }
     }
     fn clear_fence_downloads(&mut self, address: u64, bytes: u64) {
-        for download in self.buffer_downloads.iter_mut().flatten() {
+        for download in self.buffer_downloads.iter_mut() {
             download.write_ranges.subtract(address, bytes);
         }
         self.pending_download_ranges.subtract(address, bytes);
@@ -407,12 +407,6 @@ impl BufferCache {
             ))?;
         let (_, download) = self.dma_downloads.remove(index).unwrap();
         self.publish_read_download(download)
-    }
-    pub(crate) fn visibility_work(&self) -> Option<WorkTicket> {
-        self.buffer_downloads
-            .back()
-            .and_then(Option::as_ref)
-            .map(Download::work)
     }
     /// Only reactive reads participate here. Ordinary fence publication retains
     /// its existing preemptive CPU-read policy.
@@ -532,7 +526,7 @@ impl BufferCache {
 
     pub(crate) fn pop_async_flush(&mut self) -> Result<(), VulkanError> {
         self.publish_completed_reads()?;
-        if let Some(Some(download)) = self.buffer_downloads.pop_front() {
+        if let Some(download) = self.buffer_downloads.pop_front() {
             self.publish_fence_download(download)?;
         }
         Ok(())
@@ -1075,10 +1069,17 @@ impl Residency<'_> {
         }
         Ok(())
     }
-    pub(crate) fn commit_buffer_downloads(&mut self) -> Result<(), VulkanError> {
+    pub(super) fn commit_buffer_downloads(&mut self) -> Result<Option<WorkTicket>, VulkanError> {
+        if self.buffer_cache.pending_download_ranges.is_empty() {
+            return Ok(None);
+        }
         let ranges = std::mem::take(&mut self.buffer_cache.pending_download_ranges);
-        let download = self.record_buffer_downloads(ranges.iter(), DownloadKind::Fence)?;
+        let Some(download) = self.record_buffer_downloads(ranges.iter(), DownloadKind::Fence)?
+        else {
+            return Ok(None);
+        };
+        let work = download.work();
         self.buffer_cache.buffer_downloads.push_back(download);
-        Ok(())
+        Ok(Some(work))
     }
 }
