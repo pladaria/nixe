@@ -454,29 +454,30 @@ impl GpuAddressSpace {
         bytes: u64,
         mut visit: impl FnMut(u64, u64),
     ) -> bool {
-        self.visit_mapped(address, bytes, |map, low, bytes, _| {
-            let stop = low + bytes;
-            let spans = map.physical().spans();
-            let first = spans.partition_point(|s| s.logical + s.bytes <= low);
-            let mut covered = low;
-            for span in &spans[first..] {
-                if span.logical >= stop {
-                    break;
-                }
-                let begin = low.max(span.logical);
-                let finish = stop.min(span.logical + span.bytes);
-                if begin != covered {
-                    break;
-                }
-                visit(span.start.get() + begin - span.logical, finish - begin);
-                covered = finish;
+        let Some(end) = address.checked_add(bytes).filter(|&end| end <= VA_END) else {
+            return false;
+        };
+        // Resolve the live GPU PTE then the canonical device PTE, as in
+        // GpuSplit::ForEachDeviceRange. Mapping leases are needed only by
+        // escaping captures, not a dependency inspection under the map guard.
+        let mut at = address;
+        while at < end {
+            let Some(range) = self.runs.prefix(at, end) else {
+                return false;
+            };
+            let mut covered = 0;
+            self.memory
+                .any_physical_run(range.device, range.size, |physical, bytes| {
+                    visit(physical, bytes);
+                    covered += bytes;
+                    false
+                });
+            if covered != range.size {
+                return false;
             }
-            if covered != stop {
-                return Err(MemoryError::Invalid("GPU physical span contains holes"));
-            }
-            Ok(())
-        })
-        .is_ok()
+            at += range.size;
+        }
+        true
     }
 
     /// Retain physical bytes and CPU sharing independently of the virtual map.
@@ -655,10 +656,7 @@ impl<'a> GpuMemory<'a> {
             .filter(|&end| end <= VA_END)
             .ok_or(MemoryError::Invalid("invalid GPU memory access"))?;
         let mut covered = address;
-        for range in self.runs.segments(address, end) {
-            if range.gpu != covered {
-                break;
-            }
+        while let Some(range) = self.runs.prefix(covered, end) {
             covered += range.size;
         }
         if covered == end {
