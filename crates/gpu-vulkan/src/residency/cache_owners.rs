@@ -136,6 +136,85 @@ enum FlushConsumer {
     Command,
 }
 impl CacheOwners {
+    /// Resolve the caches independently, as GetFlushArea does. A never-written
+    /// physical page cannot owe a buffer download or have an armed buffer read
+    /// trap; texture registration is checked separately (including sparse
+    /// images with changed backing). Neither lock is needed for ordinary RAM.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4338-L4386
+    fn cpu_read_area<const REACTIVE: bool>(
+        &self,
+        address: u64,
+        bytes: u64,
+    ) -> Option<nixe_memory::NativeReadArea> {
+        use nixe_memory::NativeReadArea;
+        let mut area = if self.texture_pages.any(address, bytes) {
+            // An admitted core must not block on an owner that can wait for
+            // its native quiescence. Only a suspended read may acquire slowly.
+            let mut textures = if REACTIVE {
+                self.texture_cache.lock()
+            } else {
+                self.texture_cache.try_lock()?
+            };
+            textures.flush_area::<REACTIVE>(address, bytes)?
+        } else {
+            NativeReadArea::pages(address, bytes)
+        };
+        // Do not retain texture ownership while resolving the buffer side.
+        // The core's pre-read generation also invalidates cached areas when
+        // a producer or mapping change races this lookup.
+        if area.preemptive
+            && !self
+                .device_memory
+                .may_be_gpu_written(area.start, area.end - area.start)
+        {
+            return Some(area);
+        }
+        let mut buffers = if REACTIVE {
+            self.buffer_cache.lock()
+        } else {
+            self.buffer_cache.try_lock()?
+        };
+        area.preemptive &= !buffers.read_needs_download(area.start, area.end - area.start);
+        if !REACTIVE && !area.preemptive {
+            return None;
+        }
+        if area.preemptive {
+            let sample = buffers.nvn_sample_producer(address, bytes).is_some();
+            if sample
+                || buffers
+                    .nvn_sample_producer(area.start, area.end - area.start)
+                    .is_some()
+            {
+                if !REACTIVE && sample {
+                    return None;
+                }
+                // An NVN sample report can share a page with ordinary data.
+                // Do not make the neighboring report readable prematurely.
+                area = NativeReadArea {
+                    start: address,
+                    end: address + bytes,
+                    preemptive: !sample,
+                };
+                if REACTIVE {
+                    return Some(area);
+                }
+            }
+        }
+        buffers
+            .read_armed_ranges
+            .subtract(area.start, area.end - area.start);
+        if !area.preemptive {
+            buffers.note_read_back(address, bytes);
+            if buffers.download_policy == BufferDownloadPolicy::OnRead {
+                buffers
+                    .cpu_read_ranges
+                    .insert(area.start, area.end - area.start);
+                buffers.download_cpu_read_ranges = true;
+            }
+        }
+        Some(area)
+    }
+
     /// A negative history verdict requires no cache lock. For written pages,
     /// each cache retains its actual dirty-state decision; registration
     /// filters exclude owners that cannot have a producer in these ranges.
@@ -322,61 +401,11 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
             && self.must_flush_ranges(&[(address, bytes)], FlushConsumer::Cpu)
     }
     fn try_on_cpu_read(&self, address: u64, bytes: u64) -> Option<nixe_memory::NativeReadArea> {
-        // The graphics owner can hold this mutex while waiting for native
-        // quiescence. An admitted vCPU must never block on that mutex.
-        let mut textures = self.texture_cache.try_lock()?;
-        let mut buffers = self.buffer_cache.try_lock()?;
-        let mut area = textures.flush_area::<false>(address, bytes)?;
-        if buffers.read_needs_download(area.start, area.end - area.start)
-            || buffers.nvn_sample_producer(address, bytes).is_some()
-        {
-            return None;
-        }
-        if buffers
-            .nvn_sample_producer(area.start, area.end - area.start)
-            .is_some()
-        {
-            area.start = address;
-            area.end = address + bytes;
-        }
-        buffers
-            .read_armed_ranges
-            .subtract(area.start, area.end - area.start);
-        Some(area)
+        self.cpu_read_area::<false>(address, bytes)
     }
     fn on_cpu_read(&self, address: u64, bytes: u64) -> nixe_memory::NativeReadArea {
-        let mut textures = self.texture_cache.lock();
-        let mut buffers = self.buffer_cache.lock();
-        let mut area = textures
-            .flush_area::<true>(address, bytes)
-            .expect("reactive reads always resolve an area");
-        area.preemptive &= !buffers.read_needs_download(area.start, area.end - area.start);
-        if area.preemptive {
-            let sample = buffers.nvn_sample_producer(address, bytes).is_some();
-            if sample
-                || buffers
-                    .nvn_sample_producer(area.start, area.end - area.start)
-                    .is_some()
-            {
-                area.start = address;
-                area.end = address + bytes;
-                area.preemptive = !sample;
-                return area;
-            }
-        }
-        buffers
-            .read_armed_ranges
-            .subtract(area.start, area.end - area.start);
-        if !area.preemptive {
-            buffers.note_read_back(address, bytes);
-            if buffers.download_policy == BufferDownloadPolicy::OnRead {
-                buffers
-                    .cpu_read_ranges
-                    .insert(area.start, area.end - area.start);
-                buffers.download_cpu_read_ranges = true;
-            }
-        }
-        area
+        self.cpu_read_area::<true>(address, bytes)
+            .expect("reactive reads always resolve an area")
     }
 
     fn can_collect_cpu_write(&self, extent: nixe_memory::Extent) -> bool {

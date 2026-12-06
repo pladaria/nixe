@@ -200,8 +200,7 @@ impl TextureCache {
             }
         }
         if !found && !exact_read {
-            area.start = address / 4096 * 4096;
-            area.end = end.div_ceil(4096) * 4096;
+            area = nixe_memory::NativeReadArea::pages(address, bytes);
         }
         Some(area)
     }

@@ -191,6 +191,13 @@ pub struct NativeReadArea {
     pub preemptive: bool,
 }
 impl NativeReadArea {
+    pub fn pages(address: u64, bytes: u64) -> Self {
+        Self {
+            start: address / crate::PAGE_SIZE * crate::PAGE_SIZE,
+            end: (address + bytes).div_ceil(crate::PAGE_SIZE) * crate::PAGE_SIZE,
+            preemptive: true,
+        }
+    }
     #[inline]
     pub fn contains(self, address: u64, bytes: u64) -> bool {
         self.start <= address && address + bytes <= self.end

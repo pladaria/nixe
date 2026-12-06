@@ -246,6 +246,14 @@ impl Residency<'_> {
                 .gpu_modified_ranges
                 .subtract(destination_address, bytes);
             modified = !ranges.is_empty();
+            if modified {
+                // Publish physical producer history before arming the read
+                // traps. Clean CPU reads can reject the buffer cache without
+                // waiting for this owner to finish recording the copy.
+                self.buffer_cache
+                    .memory_tracker
+                    .gpu_write(destination_address, bytes);
+            }
             for (address, size) in ranges {
                 self.buffer_cache.outdate_downloads(address, size);
                 self.buffer_cache.gpu_modified_ranges.insert(address, size);
@@ -305,11 +313,6 @@ impl Residency<'_> {
                 bytes,
                 None,
             );
-        }
-        if modified {
-            self.buffer_cache
-                .memory_tracker
-                .gpu_write(destination_address, bytes);
         }
         // Eden also mirrors RAM with UnsafeReadWrite, without invalidating the
         // native destination or downloading the GPU-produced source intervals.

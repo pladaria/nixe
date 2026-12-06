@@ -64,11 +64,16 @@ fn flush_verdict_skips_irrelevant_owners_and_preserves_alias_writes()
             scope.spawn(move || {
                 let cpu = DeviceMemoryInterface::must_flush_region(cache, address, 4);
                 let gpu = CommandMemory::must_flush_region(cache, alias, 4);
-                reply.send((cpu, gpu)).unwrap();
+                // Never-written RAM needs neither cache. Written physical
+                // pages need only the buffer side here, not the image owner.
+                let admitted = cache.try_on_cpu_read(address + 4, 4);
+                let reactive = cache.on_cpu_read(address + 4, 4);
+                reply.send((cpu, gpu, admitted, reactive)).unwrap();
             });
             let answer = result.recv_timeout(std::time::Duration::from_secs(2));
             drop((buffers, textures, queries));
-            assert_eq!(answer.unwrap(), (false, false));
+            let area = nixe_memory::NativeReadArea::pages(address + 4, 4);
+            assert_eq!(answer.unwrap(), (false, false, Some(area), area));
         });
     }
     // CPU buffer writes should not queue behind a graphics draw when no
@@ -99,7 +104,107 @@ fn flush_verdict_skips_irrelevant_owners_and_preserves_alias_writes()
         &*caches, address, 4
     ));
     assert!(CommandMemory::must_flush_region(&*caches, alias, 4));
+    std::thread::scope(|scope| {
+        let textures = caches.texture_cache.lock();
+        let (reply, result) = std::sync::mpsc::channel();
+        let cache = &*caches;
+        scope.spawn(move || {
+            reply
+                .send((
+                    cache.try_on_cpu_read(address, 4),
+                    cache.on_cpu_read(address, 4),
+                ))
+                .unwrap();
+        });
+        let answer = result.recv_timeout(std::time::Duration::from_secs(2));
+        drop(textures);
+        let mut area = nixe_memory::NativeReadArea::pages(address, 4);
+        area.preemptive = false;
+        assert_eq!(answer.unwrap(), (None, area));
+    });
     drop(residency);
+    validation.check()?;
+    Ok(())
+}
+
+#[test]
+fn mirrored_dma_destinations_require_native_readback() -> Result<(), VulkanError> {
+    use nixe_memory::device_memory::DeviceMemoryInterface;
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(8192)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let (source, destination) = (0x10000, 0x20000);
+    let _source = memory.map(
+        source,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+        true,
+    )?;
+    let _destination = memory.map(
+        destination,
+        Arc::from([AllocationRange::new(allocation.pin(), 4096, 4096)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let value = 0x1234_5678u32.to_le_bytes();
+    let layout = ImageFootprint {
+        depth_slice: 0,
+        base: 0,
+        columns: 4,
+        rows: 1,
+        packed_bytes: 1,
+        aspect_offset: 0,
+        aspect_bytes: 1,
+        storage: ImageStorage::Pitch { row_pitch: 4 },
+        native_base: 0,
+        native_element_bytes: 1,
+        native_row_pitch: 4,
+        rect: ByteRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 1,
+        },
+    };
+    {
+        let mut r = cache.access();
+        let src = r.device_buffer(source, 4, vk::BufferUsageFlags::TRANSFER_SRC, true, false)?;
+        r.write_buffer(src.buffer, src.offset, &value)?;
+        assert!(r.accelerate_dma(
+            &MemoryCopy {
+                source: MemoryCopySurface {
+                    address: source,
+                    bytes: 4,
+                    layout
+                },
+                destination: MemoryCopySurface {
+                    address: destination,
+                    bytes: 4,
+                    layout
+                },
+            },
+            &SPACE
+        )?);
+    }
+    assert!(memory.may_be_gpu_written(destination, 4));
+    assert!(cache.caches.try_on_cpu_read(destination, 4).is_none());
+    let area = cache.caches.on_cpu_read(destination, 4);
+    assert!(!area.preemptive);
+    cache.access().read_buffer_memory(destination, 4)?;
+    let mut result = [0; 4];
+    memory
+        .reader()
+        .read_block_unsafe(destination, &mut result)?;
+    assert_eq!(result, value);
+    drop(cache);
     validation.check()?;
     Ok(())
 }
@@ -470,6 +575,7 @@ fn image_budget_reclaims_unused_original_storage() -> Result<(), VulkanError> {
 
 #[test]
 fn explicit_render_targets_publish_each_gpu_version_on_demand() -> Result<(), VulkanError> {
+    use nixe_memory::device_memory::DeviceMemoryInterface;
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());
     };
@@ -489,8 +595,7 @@ fn explicit_render_targets_publish_each_gpu_version_on_demand() -> Result<(), Vu
         64 << 20,
         BufferDownloadPolicy::OnRead,
     )?;
-    let mut r = cache.access();
-    let render_target = r.insert_guest_image(
+    let render_target = cache.access().insert_guest_image(
         &info(
             address,
             ImageFormat::R32Uint,
@@ -504,22 +609,23 @@ fn explicit_render_targets_publish_each_gpu_version_on_demand() -> Result<(), Vu
         &Space(crate::native::NVN_IMAGE_SPACE_ID),
     )?;
     for value in [0x1020_3040u32, 0x5060_7080] {
-        r.clear_color_image(
+        cache.access().clear_color_image(
             render_target,
             0,
             vk::ClearColorValue {
                 uint32: [value, 0, 0, 0],
             },
         )?;
-        assert!(r.texture_cache.flush_area::<false>(address, 4).is_none());
-        let area = r.texture_cache.flush_area::<true>(address, 4).unwrap();
+        assert!(cache.caches.try_on_cpu_read(address, 4).is_none());
+        let area = cache.caches.on_cpu_read(address, 4);
         assert!(!area.preemptive);
-        r.download_texture_memory(area.start, area.end - area.start, true)?;
+        cache
+            .access()
+            .download_texture_memory(area.start, area.end - area.start, true)?;
         let mut word = [0; 4];
         memory.reader().read_block_unsafe(address, &mut word)?;
         assert_eq!(u32::from_le_bytes(word), value);
     }
-    drop(r);
     validation.check()?;
     Ok(())
 }
