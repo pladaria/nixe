@@ -71,7 +71,7 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
                     self.gpu
                         .report_memory(
                             submission,
-                            target,
+                            nixe_gpu::ReportTarget::physical(target),
                             Arc::from(value.value().get().to_le_bytes()),
                             false,
                         )
@@ -85,7 +85,7 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
                     self.gpu
                         .report_memory(
                             submission,
-                            target,
+                            nixe_gpu::ReportTarget::physical(target),
                             Arc::from(wide_value.to_le_bytes()),
                             false,
                         )
@@ -134,12 +134,8 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
                 4
             }
         };
-        let capture = GpuMemory::new(space)
-            .capture(address, size)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        let target = capture
-            .ranges
-            .capture(0, size)
+        let target = GpuMemory::new(space)
+            .report_target(address, size)
             .map_err(|e| e.to_string().into_boxed_str())?;
         match value {
             ReportValue::Payload(bytes) => self
@@ -148,23 +144,17 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
                     nixe_gpu::FrontendSubmissionId::new(source.submission),
                     target,
                     bytes,
-                    false,
+                    true,
                 )
-                .map_err(|e| e.to_string().into_boxed_str())?,
+                .map_err(|e| e.to_string().into_boxed_str()),
             ReportValue::Reduction {
                 payload,
                 operation,
                 signed,
             } => self
                 .gpu
-                .reduce_report(source, &target, payload, operation, signed)?,
+                .reduce_report(source, target, payload, operation, signed),
         }
-        self.gpu
-            .signal_fence(Some(Box::new(move |result| {
-                drop(capture);
-                result
-            })))
-            .map_err(|e| e.to_string().into())
     }
     pub fn idle(
         &mut self,

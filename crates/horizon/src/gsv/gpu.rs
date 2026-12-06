@@ -675,6 +675,26 @@ impl<'a> GpuMemory<'a> {
         self.commit(address, bytes)?;
         self.capture_mapped(address, bytes)
     }
+    pub(super) fn report_target(
+        &mut self,
+        address: u64,
+        bytes: u64,
+    ) -> Result<nixe_gpu::ReportTarget, MemoryError> {
+        let capture = self.capture(address, bytes)?;
+        // Both the report address and the retained backing were resolved
+        // under the same live GSV mapping guard on the graphics owner.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/kepler_compute.cpp#L400-L450
+        let device_address = self
+            .runs
+            .prefix(address, address + bytes)
+            .filter(|range| range.size == bytes)
+            .map(|range| range.device);
+        Ok(nixe_gpu::ReportTarget {
+            device_address,
+            ranges: capture.ranges.into_ranges(),
+            retention: Some(Box::new(capture._leases)),
+        })
+    }
     /// Retain already mapped bytes beyond this guard's lifetime. Native-only
     /// operations keep the guard instead and need no temporary pins or leases.
     pub(super) fn capture_mapped(

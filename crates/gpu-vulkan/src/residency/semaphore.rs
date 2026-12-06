@@ -38,18 +38,17 @@ impl Residency<'_> {
     /// query publication path. Actual device-produced operands retain the
     /// atomic compute implementation.
     /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/front_qmd.h
-    pub(crate) fn try_reduce_query(
+    pub(crate) fn reduce_query_value(
         &mut self,
-        target: &[nixe_memory::AllocationRange],
-        mapping: &PhysicalMapping,
+        target: &mut nixe_gpu::ReportTarget,
         payload: u32,
         operation: u32,
         signed: bool,
-    ) -> Result<Option<nixe_gpu::FenceAction>, VulkanError> {
-        if operation > 7 || mapping.bytes() != 4 {
+    ) -> Result<Option<u32>, VulkanError> {
+        if operation > 7 {
             return Err(VulkanError::InvalidResource("invalid semaphore reduction"));
         }
-        let Some(address) = self.runtime.device_memory.find_address(mapping, 0..4)? else {
+        let Some(address) = self.caches.query_address(target, 4)? else {
             return Ok(None);
         };
         if address & 3 != 0 {
@@ -85,7 +84,9 @@ impl Residency<'_> {
                 Ok(Some(word)) => word,
                 Ok(None) => {
                     let mut bytes = [0; 4];
-                    self.runtime.memory.capture_stream(target, &mut bytes)?;
+                    self.runtime
+                        .memory
+                        .capture_stream(&target.ranges, &mut bytes)?;
                     u32::from_le_bytes(bytes)
                 }
                 Err(()) => return Ok(None),
@@ -100,8 +101,7 @@ impl Residency<'_> {
             u64::from(reduced),
         );
         self.runtime.statistics.host_semaphore_reductions += 1;
-        self.report_query(target.to_vec(), Arc::from(reduced.to_le_bytes()))
-            .map(Some)
+        Ok(Some(reduced))
     }
 
     pub(crate) fn reduce_semaphore(

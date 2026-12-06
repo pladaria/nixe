@@ -129,7 +129,7 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
     fn reduce_report(
         &mut self,
         source: Source,
-        target: &[nixe_memory::AllocationRange],
+        target: nixe_gpu::ReportTarget,
         payload: u32,
         operation: u32,
         signed: bool,

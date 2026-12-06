@@ -885,7 +885,7 @@ impl<
     fn report_memory(
         &mut self,
         frontend: FrontendSubmissionId,
-        target: Vec<nixe_memory::AllocationRange>,
+        target: nixe_gpu::ReportTarget,
         bytes: Arc<[u8]>,
         fence: bool,
     ) -> Result<(), nixe_gpu_maxwell::MaxwellSubmissionExecutionError> {

@@ -25,7 +25,6 @@ fn semaphore_reductions_chain_pending_reports_and_defer_cpu_publication() -> Res
     let _primary = memory.map(address, Arc::from([backing.clone()]), true)?;
     let _alias = memory.map(alias, Arc::from([backing]), true)?;
     let target = [AllocationRange::new(allocation.pin(), 0, 4)?];
-    let mapping = PhysicalMapping::new(&target)?;
     let mut cache = VulkanResidency::new(
         memory.clone(),
         device,
@@ -39,12 +38,37 @@ fn semaphore_reductions_chain_pending_reports_and_defer_cpu_publication() -> Res
         Ok(u32::from_le_bytes(bytes))
     };
     let mut r = cache.access();
-    let first = r.try_reduce_query(&target, &mapping, 8, 0, false)?.unwrap();
+    struct Hold(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut first_target = nixe_gpu::ReportTarget {
+        device_address: Some(address),
+        ranges: target.to_vec(),
+        retention: Some(Box::new(Hold(released.clone()))),
+    };
+    let value = r
+        .reduce_query_value(&mut first_target, 8, 0, false)?
+        .unwrap();
+    let first = r.report_query(first_target, Arc::from(value.to_le_bytes()))?;
     r.order_device()?;
-    let second = r.try_reduce_query(&target, &mapping, 5, 0, false)?.unwrap();
+    let mut second_target = nixe_gpu::ReportTarget {
+        device_address: Some(address),
+        ranges: target.to_vec(),
+        retention: None,
+    };
+    let value = r
+        .reduce_query_value(&mut second_target, 5, 0, false)?
+        .unwrap();
+    let second = r.report_query(second_target, Arc::from(value.to_le_bytes()))?;
     assert_eq!(ram()?, 0);
+    assert!(!released.load(std::sync::atomic::Ordering::Relaxed));
     drop(r);
     first(Ok(())).unwrap();
+    assert!(released.load(std::sync::atomic::Ordering::Relaxed));
     assert_eq!(ram()?, 8);
     second(Ok(())).unwrap();
     assert_eq!(ram()?, 13);
@@ -54,8 +78,13 @@ fn semaphore_reductions_chain_pending_reports_and_defer_cpu_publication() -> Res
     let buffer = r.device_buffer(alias, 4, vk::BufferUsageFlags::TRANSFER_DST, false, false)?;
     r.fill_buffer(buffer.buffer, buffer.offset, 4, 19)?;
     assert!(
-        r.try_reduce_query(&target, &mapping, 1, 0, false)?
-            .is_none()
+        r.reduce_query_value(
+            &mut nixe_gpu::ReportTarget::physical(target.to_vec()),
+            1,
+            0,
+            false
+        )?
+        .is_none()
     );
     r.read_buffer_memory(alias, 4)?;
     assert_eq!(ram()?, 19);
@@ -322,7 +351,7 @@ fn clean_reads_follow_physical_writers_and_partial_publication() -> Result<(), V
         Ok(u32::from_le_bytes(word))
     };
     let neighbor = r.report_query(
-        vec![AllocationRange::new(allocation.pin(), 128, 4)?],
+        nixe_gpu::ReportTarget::physical(vec![AllocationRange::new(allocation.pin(), 128, 4)?]),
         Arc::from(2u32.to_le_bytes()),
     )?;
     r.fill_buffer(buffer.buffer, buffer.offset, 4, 1)?;
@@ -354,7 +383,7 @@ fn clean_reads_follow_physical_writers_and_partial_publication() -> Result<(), V
     assert_eq!(read(&mut r, base)?, 3);
     assert!(memory.register_command_pages(base, 4));
     let fence = r.report_query(
-        vec![AllocationRange::new(allocation.pin(), 0, 4)?],
+        nixe_gpu::ReportTarget::physical(vec![AllocationRange::new(allocation.pin(), 0, 4)?]),
         Arc::from(4u32.to_le_bytes()),
     )?;
     assert_eq!(read(&mut r, alias)?, 4);

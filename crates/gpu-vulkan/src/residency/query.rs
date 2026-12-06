@@ -213,7 +213,7 @@ impl QueryCache {
 impl cache_owners::CacheOwners {
     pub(crate) fn query_address(
         &self,
-        target: &[nixe_memory::AllocationRange],
+        target: &mut nixe_gpu::ReportTarget,
         bytes: usize,
     ) -> Result<Option<u64>, VulkanError> {
         if !matches!(bytes, 4 | 8 | 16) {
@@ -221,15 +221,20 @@ impl cache_owners::CacheOwners {
                 "report requires four, eight or sixteen bytes",
             ));
         }
-        let mapping = PhysicalMapping::new(target)?;
-        if mapping.bytes() != bytes as u64 {
+        if target.ranges.iter().map(|range| range.bytes()).sum::<u64>() != bytes as u64 {
             return Err(VulkanError::InvalidResource(
                 "query payload differs from retained destination",
             ));
         }
-        Ok(self
-            .device_memory
-            .find_address(&mapping, 0..mapping.bytes())?)
+        if target.device_address.is_none() {
+            // Physical-only service reports may not name a device address.
+            // Native GPU reports keep the DAddr resolved during admission.
+            let mapping = PhysicalMapping::new(&target.ranges)?;
+            target.device_address = self
+                .device_memory
+                .find_address(&mapping, 0..mapping.bytes())?;
+        }
+        Ok(target.device_address)
     }
 
     fn mark_query(&self, query: &Query) {
@@ -245,9 +250,11 @@ impl cache_owners::CacheOwners {
         self: &Arc<Self>,
         query: Arc<Query>,
         report_noted: bool,
+        retention: Option<Box<dyn Send>>,
     ) -> nixe_gpu::FenceAction {
         let caches = self.clone();
         Box::new(move |result| {
+            let _retention = retention;
             // A report must land after overlapping reactive copies. The wait
             // uses only the shared timeline, with no cache lock held.
             // https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/query_cache/query_cache.h#L684-L694
@@ -287,15 +294,15 @@ impl cache_owners::CacheOwners {
 impl Residency<'_> {
     pub(crate) fn report_query(
         &mut self,
-        target: Vec<nixe_memory::AllocationRange>,
+        mut target: nixe_gpu::ReportTarget,
         bytes: Arc<[u8]>,
     ) -> Result<nixe_gpu::FenceAction, VulkanError> {
-        let address = self.caches.query_address(&target, bytes.len())?.ok_or(
+        let address = self.caches.query_address(&mut target, bytes.len())?.ok_or(
             VulkanError::InvalidResource("query destination has no device address"),
         )?;
         self.caches.sync_guest_memory();
         self.resolve_nvn_sample_access(address, bytes.len() as u64)?;
-        let query = Query::new(self.runtime.memory.clone(), address, target, bytes);
+        let query = Query::new(self.runtime.memory.clone(), address, target.ranges, bytes);
         self.caches.mark_query(&query);
         let report_noted = self.buffer_cache.note_report_pending(address, &query);
         self.caches
@@ -303,7 +310,9 @@ impl Residency<'_> {
             .lock()
             .unwrap()
             .activate(query.clone());
-        Ok(self.caches.report_action(query, report_noted))
+        Ok(self
+            .caches
+            .report_action(query, report_noted, target.retention))
     }
     pub(super) fn sync_query_values(&mut self) -> Result<(), VulkanError> {
         let pending = std::mem::take(&mut self.caches.query_cache.lock().unwrap().pending_sync);

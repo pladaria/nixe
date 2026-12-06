@@ -81,6 +81,11 @@ impl CapturedMemory {
                     .physical_extents(range.offset() + offset, bytes)
             }))
     }
+    /// Consume the accepted input without acquiring the same pins again.
+    pub fn into_ranges(self) -> Vec<AllocationRange> {
+        self.spans.into_iter().map(|span| span.range).collect()
+    }
+
     /// Independent exact leases for an operation that escapes the input owner.
     pub fn capture(&self, offset: u64, bytes: u64) -> Result<Vec<AllocationRange>, MemoryError> {
         let mut ranges = Vec::new();

@@ -12,7 +12,7 @@ use nixe_gpu::{
     CacheMaintenanceOperation, FrontendSubmissionId, GuestSyncpointId, GuestTimelinePoint,
     ReservedTimelinePoint,
 };
-use nixe_memory::{AllocationRange, MemoryError};
+use nixe_memory::MemoryError;
 use std::{
     fmt::{Display, Formatter},
     sync::Arc,
@@ -164,7 +164,7 @@ pub trait MaxwellCommandHost: nixe_gpu::OwnerMemory + Sized {
     fn report_memory(
         &mut self,
         frontend: FrontendSubmissionId,
-        target: Vec<AllocationRange>,
+        target: nixe_gpu::ReportTarget,
         bytes: Arc<[u8]>,
         fence: bool,
     ) -> Result<(), MaxwellSubmissionExecutionError>;
@@ -298,7 +298,7 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'a, L, H> {
             }
         }
         let bytes = &bytes[..if short { 4 } else { 16 }];
-        let target = physical_subrange(target, 0, bytes.len()).map_err(|error| {
+        let target = report_target(target, bytes.len() as u64).map_err(|error| {
             canonical(MaxwellCanonicalExecutionError::InlineWrite { source, error })
         })?;
         self.host
@@ -438,40 +438,37 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'a, L, H> {
 fn canonical(error: MaxwellCanonicalExecutionError) -> MaxwellSubmissionExecutionError {
     MaxwellSubmissionExecutionError::Canonical(Box::new(error))
 }
-fn memory_copy_segments(
+fn report_target(
     range: &MaxwellResolvedRange,
-    offset: usize,
-    size: usize,
-) -> impl Iterator<Item = (&crate::MaxwellResolvedMapping, u64, std::ops::Range<usize>)> {
-    let begin = offset as u64;
-    let end = begin + size as u64;
-    range.segments().iter().filter_map(move |segment| {
-        let segment_begin = segment.gpu_offset().get() - range.offset().get();
-        let start = begin.max(segment_begin);
-        let stop = end.min(segment_begin + segment.size());
-        (start < stop).then(|| {
-            (
-                segment,
-                segment.backing_offset() + start - segment_begin,
-                (start - begin) as usize..(stop - begin) as usize,
-            )
-        })
-    })
-}
-
-fn physical_subrange(
-    range: &MaxwellResolvedRange,
-    offset: usize,
-    size: usize,
-) -> Result<Vec<AllocationRange>, Arc<MemoryError>> {
-    let mut ranges = Vec::new();
-    for (segment, backing_offset, indices) in memory_copy_segments(range, offset, size) {
-        segment
+    size: u64,
+) -> Result<nixe_gpu::ReportTarget, Arc<MemoryError>> {
+    let mut target = nixe_gpu::ReportTarget::physical(Vec::new());
+    let mut covered = 0;
+    for segment in range.segments() {
+        let bytes = segment.size().min(size - covered);
+        if bytes == 0 {
+            break;
+        }
+        let address = segment
             .mapping()
-            .capture_into(backing_offset, indices.len() as u64, &mut ranges)
+            .capture_into(segment.backing_offset(), bytes, &mut target.ranges)
             .map_err(Arc::new)?;
+        if covered == 0 {
+            target.device_address = Some(address);
+        } else if target
+            .device_address
+            .is_some_and(|first| first + covered != address)
+        {
+            target.device_address = None;
+        }
+        covered += bytes;
     }
-    Ok(ranges)
+    if covered != size {
+        return Err(Arc::new(MemoryError::Invalid(
+            "report destination is incomplete",
+        )));
+    }
+    Ok(target)
 }
 
 fn memory_copy_buffer(

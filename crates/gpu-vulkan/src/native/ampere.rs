@@ -164,7 +164,7 @@ impl model::Rasterizer for NativeGpuExecution {
     fn reduce_report(
         &mut self,
         source: model::Source,
-        target: &[nixe_memory::AllocationRange],
+        mut target: nixe_gpu::ReportTarget,
         payload: u32,
         operation: u32,
         signed: bool,
@@ -175,13 +175,18 @@ impl model::Rasterizer for NativeGpuExecution {
         let action = self
             .execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                let mapping = nixe_memory::PhysicalMapping::new(target)?;
-                if let Some(action) = native
-                    .residency
-                    .try_reduce_query(target, &mapping, payload, operation, signed)?
+                if let Some(value) =
+                    native
+                        .residency
+                        .reduce_query_value(&mut target, payload, operation, signed)?
                 {
-                    return Ok(Some(action));
+                    return native
+                        .residency
+                        .report_query(target, Arc::from(value.to_le_bytes()));
                 }
+                // A device-produced operand needs the native atomic path.
+                // Only that path requires a physical mapping.
+                let mapping = nixe_memory::PhysicalMapping::new(&target.ranges)?;
                 native.flush_ampere_work()?;
                 if native.state.ampere.semaphore.is_none() {
                     native.state.ampere.semaphore =
@@ -194,13 +199,14 @@ impl model::Rasterizer for NativeGpuExecution {
                     operation,
                     signed,
                 )?;
-                Ok(None)
+                Ok(Box::new(move |result| {
+                    drop(target);
+                    result
+                }) as nixe_gpu::FenceAction)
             })
             .map_err(|e| e.to_string().into_boxed_str())?;
-        if let Some(action) = action {
-            self.residency.runtime.fences.sync_operation(action);
-        }
-        Ok(())
+        self.fence_caches(Some(action))
+            .map_err(|e| e.to_string().into_boxed_str())
     }
     fn dispatch(
         &mut self,

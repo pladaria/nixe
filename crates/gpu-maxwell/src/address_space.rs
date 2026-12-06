@@ -298,12 +298,13 @@ impl MaxwellGpuMapping {
         offset: u64,
         bytes: u64,
         ranges: &mut Vec<AllocationRange>,
-    ) -> Result<(), MemoryError> {
+    ) -> Result<u64, MemoryError> {
         let device = self
             .device
             .upgrade()
             .ok_or(MemoryError::Invalid("GPU mapping's SMMU pin has retired"))?;
-        device.pin_into(offset, bytes, ranges)
+        device.pin_into(offset, bytes, ranges)?;
+        Ok(device.address() + offset)
     }
 
     #[must_use]

@@ -327,15 +327,11 @@ impl<L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'_, L, H> {
                             error,
                         })?;
                     if control.is_samples_passed() {
-                        let target =
-                            physical_subrange(&target, 0, bytes as usize).map_err(|error| {
-                                canonical(MaxwellCanonicalExecutionError::InlineWrite {
-                                    source,
-                                    error,
-                                })
-                            })?;
+                        let target = report_target(&target, bytes).map_err(|error| {
+                            canonical(MaxwellCanonicalExecutionError::InlineWrite { source, error })
+                        })?;
                         self.cache.borrow_mut().report_samples_passed(
-                            target,
+                            target.ranges,
                             short,
                             self.host.timestamp(),
                             self.frontend,

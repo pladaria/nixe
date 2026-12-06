@@ -40,7 +40,7 @@ impl GpuExecution for MissingGpuExecution {
     fn report_memory(
         &mut self,
         _: nixe_gpu::FrontendSubmissionId,
-        _: Vec<nixe_memory::AllocationRange>,
+        _: nixe_gpu::ReportTarget,
         _: Arc<[u8]>,
         _: bool,
     ) -> Result<(), BackendRuntimeError> {

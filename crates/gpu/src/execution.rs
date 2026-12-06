@@ -42,6 +42,24 @@ pub trait OwnerMemory {
     ) -> Result<AccessResult, Arc<nixe_memory::MemoryError>>;
 }
 
+/// An accepted report destination. Engines retain the device address resolved
+/// by their live mapping; a physical-only service capture is resolved by the
+/// cache owner. The optional sharing lease lasts through fence publication.
+pub struct ReportTarget {
+    pub device_address: Option<u64>,
+    pub ranges: Vec<AllocationRange>,
+    pub retention: Option<Box<dyn Send>>,
+}
+impl ReportTarget {
+    pub fn physical(ranges: Vec<AllocationRange>) -> Self {
+        Self {
+            device_address: None,
+            ranges,
+            retention: None,
+        }
+    }
+}
+
 /// CPU action owned by the native fence until publication succeeds or fails.
 pub type FenceAction = Box<
     dyn FnOnce(
@@ -114,7 +132,7 @@ pub trait GpuExecution: OwnerMemory + 'static {
     fn report_memory(
         &mut self,
         frontend: crate::FrontendSubmissionId,
-        target: Vec<AllocationRange>,
+        target: ReportTarget,
         bytes: Arc<[u8]>,
         fence: bool,
     ) -> Result<(), BackendRuntimeError>;
