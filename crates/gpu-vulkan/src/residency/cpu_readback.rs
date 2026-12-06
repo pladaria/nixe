@@ -45,7 +45,7 @@ impl VulkanResidency {
             self.runtime.statistics.ampere_constant_full_invalidations += 1;
             return self
                 .access()
-                .invalidate_cpu_ranges(ranges.iter().copied(), RamWrite::Constant);
+                .invalidate_cpu_ranges(ranges.iter().copied(), RamWrite::Engine);
         }
         let mut cache = self.caches.buffer_cache.lock().unwrap();
         for (address, bytes) in ranges {
@@ -322,7 +322,7 @@ impl Residency<'_> {
             .apply_device_aliases(address, bytes.len() as u64, |at, size| {
                 ranges.insert(at, size);
             });
-        self.write_cpu_ranges(ranges.iter())
+        self.invalidate_cpu_ranges(ranges.iter(), RamWrite::Engine)
     }
 
     /// Synchronous owner writes borrow the upload and its physical leases.
@@ -368,7 +368,7 @@ impl Residency<'_> {
                 .write_resolved(std::slice::from_ref(&capture[i]), &bytes[offset..end])?;
             offset = end;
         }
-        self.write_cpu_ranges(ranges.iter())
+        self.invalidate_cpu_ranges(ranges.iter(), RamWrite::Engine)
     }
     /// Read directly into owner-provided storage after resolving GPU authority.
     /// The capture retains every physical span for the complete access.

@@ -1344,7 +1344,7 @@ fn inline_upload_preserves_gpu_texels_and_supersedes_an_earlier_fence() -> Resul
     let tail = alias + 4092;
     r.prepare_inline_write(tail, 4)?;
     memory.write_block_unsafe(tail, WriteSource::Bytes(&[1, 2, 3, 4]))?;
-    r.write_regions(&[nixe_gpu::native::GuestBufferRange {
+    r.write_engine_regions(&[nixe_gpu::native::GuestBufferRange {
         address: tail,
         size: 4,
     }])?;

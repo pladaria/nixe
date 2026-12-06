@@ -1039,7 +1039,7 @@ impl nixe_gpu::OwnerMemory for NativeGpuExecution {
     ) -> Result<(), Arc<nixe_memory::MemoryError>> {
         self.residency
             .access()
-            .write_regions(regions)
+            .write_engine_regions(regions)
             .map_err(|error| owner_memory_error(runtime(error)))
     }
     fn prepare_inline_write(

@@ -242,6 +242,10 @@ pub(crate) struct Inner {
     interface: RwLock<Option<Weak<dyn DeviceMemoryInterface>>>,
     generation: AtomicU64,
     counts: Box<[OnceLock<Box<[AtomicU8; LEAF_PAGES]>>]>,
+    // Number of live, watched device mappings of each canonical RAM page.
+    // Device counts retain logical cache ownership across unmapped holes;
+    // the physical count owns CPU protection, not a second reverse walk.
+    physical_watches: Box<[AtomicU32]>,
     counter_guard: CachedRangeMutex,
 }
 #[derive(Debug)]
@@ -338,7 +342,8 @@ impl Drop for DeviceMapping {
                 changed = true;
                 if self.memory.cached_count(at) != 0 {
                     publication.mark_changed();
-                    refresh.insert(physical as u64 * PAGE_SIZE, PAGE_SIZE);
+                    self.memory
+                        .change_physical_watch(physical, -1, &mut refresh);
                 }
                 self.memory.0.tracked.entry(at).set_physical(0);
                 state.remove_reverse(&self.memory.0.reverse, physical, at);
@@ -412,6 +417,7 @@ impl DeviceMemory {
             counts: (0..1usize << (address_bits - LEAF_SHIFT))
                 .map(|_| OnceLock::new())
                 .collect(),
+            physical_watches: (0..physical_pages).map(|_| AtomicU32::new(0)).collect(),
             counter_guard: CachedRangeMutex::default(),
             pin_guard: Mutex::new(()),
             interface: RwLock::new(None),
@@ -1008,7 +1014,11 @@ impl DeviceMemory {
                         state.changed.insert(at, PAGE_SIZE);
                         if self.cached_count(at) != 0 {
                             publication.mark_changed();
-                            refresh.insert(extent.start.get() + p, PAGE_SIZE);
+                            self.change_physical_watch(
+                                ((extent.start.get() + p) / PAGE_SIZE) as usize,
+                                1,
+                                &mut refresh,
+                            );
                         }
                     }
                     at += PAGE_SIZE;
@@ -1062,108 +1072,76 @@ impl DeviceMemory {
             .ok_or(MemoryError::Invalid("cached-page range exceeds SMMU"))?;
         let first = address & !(PAGE_SIZE - 1);
         let end = end.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        let _counter = self.0.counter_guard.lock(first, end);
-        self.update_pages_cached_count_no_lock(first, end, delta)
+        self.update_pages_cached_batch(&[(first, end - first)], delta)
     }
-    /// Apply the union of changed page ranges under one range lock, as Eden's
-    /// DeviceMemoryManager::UpdatePagesCachedBatch. Each page changes once.
-    /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/core/device_memory_manager.inc#L624-L658
+
+    /// The buffer tracker supplies sorted, disjoint page runs. Update the
+    /// complete physical ownership batch before publishing CPU protections.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/device_memory_manager.inc#L828-L997
     pub fn update_pages_cached_batch(
         &self,
         ranges: &[(u64, u64)],
         delta: i8,
     ) -> Result<(), MemoryError> {
         assert!(delta == 1 || delta == -1);
-        let mut ranges: Vec<_> = ranges
-            .iter()
-            .copied()
-            .filter(|&(_, bytes)| bytes != 0)
-            .collect();
-        if ranges.is_empty() {
+        let Some(&(first, _)) = ranges.first() else {
             return Ok(());
-        }
-        ranges.sort_unstable_by_key(|&(address, _)| address);
-        let mut coalesced: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-        for (address, bytes) in ranges {
-            let end = address
+        };
+        let mut end = first;
+        for &(address, bytes) in ranges {
+            if address < end || bytes == 0 || !(address | bytes).is_multiple_of(PAGE_SIZE) {
+                return Err(MemoryError::Invalid("invalid ordered cached-page runs"));
+            }
+            end = address
                 .checked_add(bytes)
                 .filter(|&end| end <= 1 << self.0.address_bits)
                 .ok_or(MemoryError::Invalid("cached-page range exceeds SMMU"))?;
-            let first = address & !(PAGE_SIZE - 1);
-            let end = end.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-            if let Some((_, previous_end)) = coalesced.last_mut()
-                && *previous_end >= first
-            {
-                *previous_end = (*previous_end).max(end);
-            } else {
-                coalesced.push((first, end));
-            }
         }
-        let _counter = self
-            .0
-            .counter_guard
-            .lock(coalesced[0].0, coalesced.last().unwrap().1);
-        for (first, end) in coalesced {
-            self.update_pages_cached_count_no_lock(first, end, delta)?;
-        }
-        Ok(())
-    }
-    fn update_pages_cached_count_no_lock(
-        &self,
-        first: u64,
-        end: u64,
-        delta: i8,
-    ) -> Result<(), MemoryError> {
+        let _counter = self.0.counter_guard.lock(first, end);
         let mut publication = self.machine().begin_gpu_memory_change(false);
         let state = self.0.state.read().unwrap();
         let mut refresh = crate::RangeSet::default();
-        for at in (first..end).step_by(PAGE_SIZE as usize) {
-            // Count the cache's logical reference even through a device hole.
-            // Skipping acquisition here but releasing after the page is mapped
-            // would subtract a reference that was never counted.
-            let counts = self.0.counts[(at >> LEAF_SHIFT) as usize]
-                .get_or_init(|| Box::new(std::array::from_fn(|_| AtomicU8::new(0))));
-            let count = &counts[((at >> 12) as usize) & (LEAF_PAGES - 1)];
-            let previous = count.fetch_add(delta as u8, Ordering::Release);
-            assert!(
-                (delta > 0 && previous < u8::MAX) || (delta < 0 && previous > 0),
-                "unbalanced SMMU cached-page references at {at:#x}: previous={previous}, delta={delta}, range={first:#x}..{end:#x}"
-            );
-            let changed = if delta > 0 {
-                previous == 0
-            } else {
-                previous == 1
-            };
-            if changed {
-                publication.mark_changed();
-                let physical = self.0.tracked.entry(at).page().physical;
-                if physical != 0 {
-                    refresh.insert(u64::from(physical - 1) * PAGE_SIZE, PAGE_SIZE);
+        for &(address, bytes) in ranges {
+            for at in (address..address + bytes).step_by(PAGE_SIZE as usize) {
+                // The logical watch survives a device hole. Mapping and
+                // unmapping transfer its physical ownership exactly once.
+                let counts = self.0.counts[(at >> LEAF_SHIFT) as usize]
+                    .get_or_init(|| Box::new(std::array::from_fn(|_| AtomicU8::new(0))));
+                let count = &counts[((at >> 12) as usize) & (LEAF_PAGES - 1)];
+                let previous = count.fetch_add(delta as u8, Ordering::Release);
+                assert!(
+                    (delta > 0 && previous < u8::MAX) || (delta < 0 && previous > 0),
+                    "unbalanced SMMU cached-page references at {at:#x}: previous={previous}, delta={delta}"
+                );
+                if previous == if delta > 0 { 0 } else { 1 } {
+                    publication.mark_changed();
+                    let physical = self.0.tracked.entry(at).page().physical;
+                    if physical != 0 {
+                        self.change_physical_watch((physical - 1) as usize, delta, &mut refresh);
+                    }
                 }
             }
         }
         drop(state);
-        // The reverse SMMU table and the machine's physical alias index are
-        // authoritative. Protect all existing CPU mappings of these pages,
-        // including GPU mappings made without an original CPU VA capture.
-        // Release the SMMU guard before publishing CPU page flags.
         self.machine()
             .refresh_cached_physical_regions(&refresh, self)
     }
+
+    fn change_physical_watch(&self, page: usize, delta: i8, refresh: &mut crate::RangeSet) {
+        let count = &self.0.physical_watches[page];
+        if delta > 0 {
+            let previous = count.fetch_add(1, Ordering::Release);
+            assert_ne!(previous, u32::MAX);
+        } else {
+            let previous = count.fetch_sub(1, Ordering::Release);
+            assert_ne!(previous, 0);
+        }
+        // Even a nonzero-to-nonzero transition must join publication: a
+        // concurrent alias may not have finished installing CPU protection.
+        refresh.insert(page as u64 * PAGE_SIZE, PAGE_SIZE);
+    }
     pub(crate) fn physical_cached(&self, physical: crate::ArenaOffset) -> bool {
-        let scratch = RefCell::new(Vec::new());
-        let mut cached = false;
-        self.apply_on_physical(
-            crate::Extent {
-                start: physical,
-                bytes: 1,
-            },
-            &scratch,
-            |address, _| {
-                cached |= self.cached_count(address) != 0;
-            },
-        );
-        cached
+        self.0.physical_watches[(physical.get() / PAGE_SIZE) as usize].load(Ordering::Acquire) != 0
     }
     /// Walk additional SMMU aliases using the same compressed reverse table as
     /// CPU write notifications. Called when cached GPU writes are invalidated,
@@ -1509,6 +1487,39 @@ mod tests {
             .unwrap();
         assert!(!machine.gpu_memory_unchanged());
         assert!(write(4));
+    }
+
+    #[test]
+    fn physical_watch_ownership_follows_aliases_and_unmapped_references() {
+        let machine = Machine::new(4 * PAGE_SIZE).unwrap();
+        let (_space, input) = cpu_pages(&machine, 0x10000, PAGE_SIZE);
+        let memory = DeviceMemory::new(machine.clone(), 34);
+        let physical = input[0].physical_extents().next().unwrap().start;
+        let a = 0x20000;
+        let b = 0x40000;
+        let calls = machine.tracking_statistics().protection_calls;
+        memory
+            .update_pages_cached_batch(&[(a, PAGE_SIZE), (b, PAGE_SIZE)], 1)
+            .unwrap();
+        assert!(!memory.physical_cached(physical));
+        let first = memory.map(a, input.clone(), true).unwrap();
+        let second = memory.map(b, input.clone(), true).unwrap();
+        assert!(memory.physical_cached(physical));
+        assert_eq!(machine.tracking_statistics().protection_calls, calls + 1);
+
+        drop(first);
+        assert!(memory.physical_cached(physical));
+        memory.update_pages_cached_count(a, PAGE_SIZE, -1).unwrap();
+        assert_eq!(machine.tracking_statistics().protection_calls, calls + 1);
+        drop(second);
+        assert!(!memory.physical_cached(physical));
+        assert_eq!(machine.tracking_statistics().protection_calls, calls + 2);
+
+        let _remapped = memory.map(b, input, true).unwrap();
+        assert!(memory.physical_cached(physical));
+        memory.update_pages_cached_count(b, PAGE_SIZE, -1).unwrap();
+        assert!(!memory.physical_cached(physical));
+        assert_eq!(machine.tracking_statistics().protection_calls, calls + 4);
     }
 
     #[test]

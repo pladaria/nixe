@@ -536,7 +536,7 @@ impl VulkanResidency {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RamWrite {
     Cpu,
-    Constant,
+    Engine,
     MirroredImage,
 }
 
@@ -544,9 +544,6 @@ impl Residency<'_> {
     /// Apply a completed RAM store without discarding GPU-owned bytes elsewhere
     /// on its pages. Partial uploads keep those pages resident on the GPU.
     /// https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/buffer_cache/buffer_cache.h#L225-L296
-    pub(crate) fn write_memory(&mut self, address: u64, bytes: u64) -> Result<(), VulkanError> {
-        self.write_cpu_ranges(std::iter::once((address, bytes)))
-    }
     pub(crate) fn write_cpu_ranges(
         &mut self,
         ranges: impl Iterator<Item = (u64, u64)> + Clone,
@@ -566,10 +563,11 @@ impl Residency<'_> {
             self.buffer_cache.claim_cpu_write(address, bytes);
         }
         for (address, bytes) in ranges {
-            // Streamed uniforms do not clean buffer-tracker pages. Their RAM
-            // writes only need the uniform/command versions claimed above until
-            // a resident buffer has actually synchronized those pages.
-            let reaches_buffers = kind != RamWrite::Constant
+            // Ordered engine stores cannot require another CPU watch for a
+            // buffer that has never synchronized these pages. Keep existing
+            // watches, as the reference's MarkRegionAsWrittenTracked does.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L260-L280
+            let reaches_buffers = kind != RamWrite::Engine
                 || self
                     .buffer_cache
                     .memory_tracker
@@ -601,24 +599,20 @@ impl Residency<'_> {
         }
         Ok(())
     }
-    pub(crate) fn write_regions(
+    pub(crate) fn write_engine_regions(
         &mut self,
         regions: &[nixe_gpu::native::GuestBufferRange],
     ) -> Result<(), VulkanError> {
-        let device = self.runtime.device_memory.clone();
+        let mut ranges = RangeSet::default();
         for range in regions {
-            self.write_memory(range.address, range.size)?;
-            // GPU virtual stores name one device mapping. Other mappings of
-            // the same RAM must receive the same content invalidation.
-            let mut result = Ok(());
-            device.apply_device_aliases(range.address, range.size, |alias, bytes| {
-                if result.is_ok() {
-                    result = self.write_memory(alias, bytes);
-                }
-            });
-            result?;
+            ranges.insert(range.address, range.size);
+            self.runtime.device_memory.apply_device_aliases(
+                range.address,
+                range.size,
+                |address, bytes| ranges.insert(address, bytes),
+            );
         }
-        Ok(())
+        self.invalidate_cpu_ranges(ranges.iter(), RamWrite::Engine)
     }
     pub fn device_memory(&self) -> &nixe_memory::device_memory::DeviceMemory {
         &self.runtime.device_memory
