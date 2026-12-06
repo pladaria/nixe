@@ -47,7 +47,7 @@ impl VulkanResidency {
                 .access()
                 .invalidate_cpu_ranges(ranges.iter().copied(), RamWrite::Engine);
         }
-        let mut cache = self.caches.buffer_cache.lock().unwrap();
+        let mut cache = self.caches.buffer_cache.lock();
         for (address, bytes) in ranges {
             cache.invalidate_direct_constant(address, bytes);
             self.caches.shader_cache.invalidate_region(address, bytes);
@@ -583,11 +583,7 @@ impl nixe_memory::PreparedRead for ReadCompletion {
                 self.caches
                     .timeline
                     .wait(&self.caches.progress, end.work().tick())?;
-                self.caches
-                    .buffer_cache
-                    .lock()
-                    .unwrap()
-                    .publish_reads_through(end)?;
+                self.caches.buffer_cache.lock().publish_reads_through(end)?;
             }
             Ok(())
         };

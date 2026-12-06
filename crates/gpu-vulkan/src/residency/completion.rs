@@ -205,7 +205,7 @@ impl FenceManager {
                             }
                         }
                         if caches.nvn_report_work.load(Ordering::Acquire) {
-                            let mut buffers = caches.buffer_cache.lock().unwrap();
+                            let mut buffers = caches.buffer_cache.lock();
                             buffers
                                 .publish_nvn_samples(pending.completed())
                                 .map_err(failure)?;

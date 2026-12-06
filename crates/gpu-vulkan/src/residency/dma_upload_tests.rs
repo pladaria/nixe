@@ -56,8 +56,8 @@ fn flush_verdict_skips_irrelevant_owners_and_preserves_alias_writes()
             memory.mark_gpu_written(address, 4);
         }
         std::thread::scope(|scope| {
-            let buffers = (!written).then(|| caches.buffer_cache.lock().unwrap());
-            let textures = caches.texture_cache.lock().unwrap();
+            let buffers = (!written).then(|| caches.buffer_cache.lock());
+            let textures = caches.texture_cache.lock();
             let queries = caches.query_cache.lock().unwrap();
             let (reply, result) = std::sync::mpsc::channel();
             let cache = &*caches;

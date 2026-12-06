@@ -306,7 +306,6 @@ impl model::Rasterizer for NativeGpuExecution {
             .caches
             .texture_cache
             .lock()
-            .unwrap()
             .modify_gpu_memory(space, address, bytes);
     }
     fn add_space_mappings(

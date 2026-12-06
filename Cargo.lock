@@ -1480,6 +1480,7 @@ dependencies = [
  "nixe-nvn",
  "nixe-shader-recompiler",
  "nixe-video",
+ "parking_lot",
  "raw-window-handle",
  "rspirv",
  "rustc-hash",

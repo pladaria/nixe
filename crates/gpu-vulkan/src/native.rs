@@ -488,7 +488,6 @@ impl NativeGpuExecution {
             .caches
             .texture_cache
             .lock()
-            .unwrap()
             .bindings
             .insert_channel(channel, Default::default());
         self.residency.runtime.buffer_bindings.create_channel(
@@ -507,7 +506,6 @@ impl NativeGpuExecution {
             .caches
             .texture_cache
             .lock()
-            .unwrap()
             .bindings
             .bind_channel(context);
         if let Some(index) = self.residency.runtime.device.submission.recording {
@@ -527,7 +525,6 @@ impl NativeGpuExecution {
             .caches
             .texture_cache
             .lock()
-            .unwrap()
             .bindings
             .close_channel(context);
         if self.state.current_context == Some(context) {

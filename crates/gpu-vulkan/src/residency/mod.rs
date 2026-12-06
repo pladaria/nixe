@@ -379,7 +379,7 @@ pub struct Residency<'a> {
     caches: &'a Arc<CacheOwners>,
     pub(crate) shader_cache: &'a nixe_gpu::shader_memory::ShaderCache,
     pub(crate) buffer_cache: cache_owners::BufferGuard<'a>,
-    pub(crate) texture_cache: std::sync::MutexGuard<'a, TextureCache>,
+    pub(crate) texture_cache: cache_owners::CacheGuard<'a, TextureCache>,
     pub(crate) runtime: &'a mut ResidencyRuntime,
 }
 pub(crate) struct ResidencyRuntime {
@@ -420,7 +420,7 @@ impl VulkanResidency {
     }
 
     pub fn access(&mut self) -> Residency<'_> {
-        let texture_cache = self.caches.texture_cache.lock().unwrap();
+        let texture_cache = self.caches.texture_cache.lock();
         let buffers = cache_owners::BufferGuard::new(&self.caches.buffer_cache);
         Residency {
             caches: &self.caches,
@@ -512,8 +512,8 @@ impl VulkanResidency {
         self.runtime.descriptors.cache_counters()
     }
     pub fn statistics(&self) -> ResidencyStatistics {
-        let texture = self.caches.texture_cache.lock().unwrap();
-        let buffer = self.caches.buffer_cache.lock().unwrap();
+        let texture = self.caches.texture_cache.lock();
+        let buffer = self.caches.buffer_cache.lock();
         let mut statistics = self.runtime.statistics;
         statistics.buffer_allocations += buffer.buffer_allocations;
         statistics.buffer_merges += buffer.buffer_merges;

@@ -269,7 +269,7 @@ impl cache_owners::CacheOwners {
             });
             // Only learned readback pages need a buffer-cache lock at report
             // publication. Keep that lock before the query lock, as on the owner.
-            let mut buffers = report_noted.then(|| caches.buffer_cache.lock().unwrap());
+            let mut buffers = report_noted.then(|| caches.buffer_cache.lock());
             let result = caches.query_cache.lock().unwrap().publish(&query, result);
             if let Some(buffers) = buffers.as_mut() {
                 if let Some((address, bytes)) = query.pending_overwrite()

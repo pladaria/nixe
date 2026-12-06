@@ -2,20 +2,93 @@
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/buffer_cache/buffer_cache_base.h
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache_base.h
 use super::*;
+use lock_api::RawMutex as _;
+use parking_lot::{RawMutex, lock_api};
 use std::{
     cell::OnceCell,
     ops::{Deref, DerefMut},
-    sync::{Mutex, MutexGuard},
 };
+
+/// Cache ownership transfers between preparation, CPU coherence and fence
+/// publication are normally short. Spin before entering the OS wait queue,
+/// as in the reference's SpinRecursiveMutex; Rust's exclusive guards do not
+/// need recursive acquisition.
+/// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/common/spin_recursive_mutex.h
+pub(crate) struct RawCacheMutex(RawMutex);
+
+// SAFETY: all successful acquisitions and releases use the same underlying
+// raw mutex, preserving its exclusive ownership and guard marker.
+unsafe impl lock_api::RawMutex for RawCacheMutex {
+    const INIT: Self = Self(RawMutex::INIT);
+    type GuardMarker = <RawMutex as lock_api::RawMutex>::GuardMarker;
+
+    #[inline]
+    fn lock(&self) {
+        if !self.0.try_lock() {
+            self.lock_contended();
+        }
+    }
+
+    #[inline]
+    fn try_lock(&self) -> bool {
+        self.0.try_lock()
+    }
+
+    #[inline]
+    unsafe fn unlock(&self) {
+        unsafe { self.0.unlock() }
+    }
+}
+
+impl RawCacheMutex {
+    #[cold]
+    fn lock_contended(&self) {
+        for _ in 0..1024 {
+            std::hint::spin_loop();
+            if self.0.try_lock() {
+                return;
+            }
+        }
+        self.0.lock();
+    }
+}
+
+pub(crate) type CacheMutex<T> = lock_api::Mutex<RawCacheMutex, T>;
+pub(crate) type CacheGuard<'a, T> = lock_api::MutexGuard<'a, RawCacheMutex, T>;
+
+#[cfg(test)]
+#[test]
+fn cache_mutex_transfers_exclusive_ownership_to_waiters() {
+    let cache = CacheMutex::new(0);
+    let waiting = std::sync::Barrier::new(5);
+    std::thread::scope(|scope| {
+        let held = cache.lock();
+        for _ in 0..4 {
+            let (cache, waiting) = (&cache, &waiting);
+            scope.spawn(move || {
+                assert!(cache.try_lock().is_none());
+                waiting.wait();
+                for _ in 0..1000 {
+                    *cache.lock() += 1;
+                }
+            });
+        }
+        waiting.wait();
+        // Also exercise a wait that outlasts the short spin window.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        drop(held);
+    });
+    assert_eq!(*cache.lock(), 4000);
+}
 
 /// Lock the buffer cache only when a native operation actually needs it.
 /// Combined locking follows texture -> buffer, including CPU coherence.
 pub(crate) struct BufferGuard<'a> {
-    owner: &'a Mutex<BufferCache>,
-    guard: OnceCell<MutexGuard<'a, BufferCache>>,
+    owner: &'a CacheMutex<BufferCache>,
+    guard: OnceCell<CacheGuard<'a, BufferCache>>,
 }
 impl<'a> BufferGuard<'a> {
-    pub fn new(owner: &'a Mutex<BufferCache>) -> Self {
+    pub fn new(owner: &'a CacheMutex<BufferCache>) -> Self {
         Self {
             owner,
             guard: OnceCell::new(),
@@ -28,12 +101,12 @@ impl<'a> BufferGuard<'a> {
 impl Deref for BufferGuard<'_> {
     type Target = BufferCache;
     fn deref(&self) -> &BufferCache {
-        self.guard.get_or_init(|| self.owner.lock().unwrap())
+        self.guard.get_or_init(|| self.owner.lock())
     }
 }
 impl DerefMut for BufferGuard<'_> {
     fn deref_mut(&mut self) -> &mut BufferCache {
-        self.guard.get_or_init(|| self.owner.lock().unwrap());
+        self.guard.get_or_init(|| self.owner.lock());
         self.guard.get_mut().unwrap()
     }
 }
@@ -51,10 +124,10 @@ pub(crate) struct CacheOwners {
     pub(super) progress: Arc<crate::queue::progress::SubmissionProgress>,
     pub(super) timeline: Arc<crate::queue::progress::Timeline>,
     pub(crate) query_cache: std::sync::Mutex<query::QueryCache>,
-    pub(crate) buffer_cache: std::sync::Mutex<BufferCache>,
+    pub(crate) buffer_cache: CacheMutex<BufferCache>,
     pub(crate) waiting_cpu_writers: std::sync::atomic::AtomicUsize,
     pending_buffer_reads: Arc<std::sync::atomic::AtomicUsize>,
-    pub(crate) texture_cache: std::sync::Mutex<TextureCache>,
+    pub(crate) texture_cache: CacheMutex<TextureCache>,
     gpu_invalidations: Arc<virtual_range_cache::Invalidations>,
 }
 #[derive(Clone, Copy)]
@@ -69,7 +142,7 @@ impl CacheOwners {
     /// https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/renderer_vulkan/vk_rasterizer.cpp
     fn must_flush_ranges(&self, ranges: &[(u64, u64)], consumer: FlushConsumer) -> bool {
         {
-            let buffers = self.buffer_cache.lock().unwrap();
+            let buffers = self.buffer_cache.lock();
             let samples = matches!(consumer, FlushConsumer::Cpu)
                 && self
                     .nvn_sample_pending
@@ -85,7 +158,7 @@ impl CacheOwners {
             .iter()
             .any(|&(at, size)| self.texture_pages.any(at, size))
         {
-            let textures = self.texture_cache.lock().unwrap();
+            let textures = self.texture_cache.lock();
             if ranges
                 .iter()
                 .any(|&(at, size)| textures.region_gpu_modified(at, size))
@@ -129,17 +202,10 @@ impl CacheOwners {
         {
             return Ok(());
         }
-        let end = self
-            .buffer_cache
-            .lock()
-            .unwrap()
-            .pending_read(address, bytes);
+        let end = self.buffer_cache.lock().pending_read(address, bytes);
         if let Some(end) = end {
             self.timeline.wait(&self.progress, end.work().tick())?;
-            self.buffer_cache
-                .lock()
-                .unwrap()
-                .publish_reads_through(end)?;
+            self.buffer_cache.lock().publish_reads_through(end)?;
         }
         Ok(())
     }
@@ -182,10 +248,10 @@ impl CacheOwners {
             shader_cache: nixe_gpu::shader_memory::ShaderCache::new(device.clone()),
             device_memory: device.clone(),
             query_cache: std::sync::Mutex::new(query::QueryCache::new(Arc::clone(&uniform_sync))),
-            buffer_cache: std::sync::Mutex::new(buffer_cache),
+            buffer_cache: CacheMutex::new(buffer_cache),
             waiting_cpu_writers: Default::default(),
             pending_buffer_reads,
-            texture_cache: std::sync::Mutex::new(TextureCache::new(
+            texture_cache: CacheMutex::new(TextureCache::new(
                 device,
                 progress,
                 samplers,
@@ -202,12 +268,9 @@ impl CacheOwners {
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_rasterizer.cpp
     fn unmap_memory(&self, address: u64, bytes: u64) {
         self.device_memory.invalidate_command_pages(address, bytes);
-        self.texture_cache
-            .lock()
-            .unwrap()
-            .unmap_memory(address, bytes);
+        self.texture_cache.lock().unmap_memory(address, bytes);
         {
-            let mut buffers = self.buffer_cache.lock().unwrap();
+            let mut buffers = self.buffer_cache.lock();
             buffers.write_memory(address, bytes);
             buffers.cpu_read_ranges.subtract(address, bytes);
         }
@@ -237,7 +300,6 @@ impl nixe_gpu_maxwell::MaxwellGpuMemoryInterface for CacheOwners {
     ) {
         self.texture_cache
             .lock()
-            .unwrap()
             .modify_gpu_memory(address_space.get(), address, bytes);
         // UnmapGPUMemory only takes VirtualRangeCache's deferred mutex; the
         // caller does not lock BufferCache or mutate its GPU-owned entries.
@@ -260,8 +322,8 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
     fn try_on_cpu_read(&self, address: u64, bytes: u64) -> Option<nixe_memory::NativeReadArea> {
         // The graphics owner can hold this mutex while waiting for native
         // quiescence. An admitted vCPU must never block on that mutex.
-        let mut textures = self.texture_cache.try_lock().ok()?;
-        let mut buffers = self.buffer_cache.try_lock().ok()?;
+        let mut textures = self.texture_cache.try_lock()?;
+        let mut buffers = self.buffer_cache.try_lock()?;
         let mut area = textures.flush_area::<false>(address, bytes)?;
         if buffers.read_needs_download(area.start, area.end - area.start)
             || buffers.nvn_sample_producer(address, bytes).is_some()
@@ -281,8 +343,8 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
         Some(area)
     }
     fn on_cpu_read(&self, address: u64, bytes: u64) -> nixe_memory::NativeReadArea {
-        let mut textures = self.texture_cache.lock().unwrap();
-        let mut buffers = self.buffer_cache.lock().unwrap();
+        let mut textures = self.texture_cache.lock();
+        let mut buffers = self.buffer_cache.lock();
         let mut area = textures
             .flush_area::<true>(address, bytes)
             .expect("reactive reads always resolve an area");
@@ -322,16 +384,15 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
     }
     fn on_cpu_write(&self, address: u64, bytes: u64) -> bool {
         {
-            use std::sync::{TryLockError, atomic::Ordering};
+            use std::sync::atomic::Ordering;
             let mut cache = match self.buffer_cache.try_lock() {
-                Ok(cache) => cache,
-                Err(TryLockError::WouldBlock) => {
+                Some(cache) => cache,
+                None => {
                     self.waiting_cpu_writers.fetch_add(1, Ordering::Relaxed);
                     let cache = self.buffer_cache.lock();
                     self.waiting_cpu_writers.fetch_sub(1, Ordering::Relaxed);
-                    cache.unwrap()
+                    cache
                 }
-                Err(TryLockError::Poisoned(error)) => panic!("buffer cache lock poisoned: {error}"),
             };
             if cache.nvn_sample_producer(address, bytes).is_some() {
                 return true;
@@ -354,7 +415,6 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
         }
         self.texture_cache
             .lock()
-            .unwrap()
             .invalidate_cpu_images::<true>(address, bytes, &[]);
         self.query_cache
             .lock()
@@ -370,14 +430,8 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
             .unwrap()
             .invalidate_region(address, bytes);
         self.shader_cache.invalidate_region(address, bytes);
-        self.texture_cache
-            .lock()
-            .unwrap()
-            .write_memory(address, bytes);
-        self.buffer_cache
-            .lock()
-            .unwrap()
-            .write_memory(address, bytes);
+        self.texture_cache.lock().write_memory(address, bytes);
+        self.buffer_cache.lock().write_memory(address, bytes);
     }
 }
 pub(crate) struct BufferCache {
@@ -657,23 +711,20 @@ impl CacheOwners {
         flushes: completion::FenceFlushes,
     ) -> Result<(), VulkanError> {
         if flushes.textures != 0 {
-            let mut textures = self.texture_cache.lock().unwrap();
+            let mut textures = self.texture_cache.lock();
             let mut buffers = BufferGuard::new(&self.buffer_cache);
             for _ in 0..flushes.textures {
                 textures.pop_async_flush(&mut buffers)?;
             }
         }
         if flushes.buffers {
-            self.buffer_cache.lock().unwrap().pop_async_flush()?;
+            self.buffer_cache.lock().pop_async_flush()?;
         } else if self
             .pending_buffer_reads
             .load(std::sync::atomic::Ordering::Acquire)
             != 0
         {
-            self.buffer_cache
-                .lock()
-                .unwrap()
-                .publish_completed_reads()?;
+            self.buffer_cache.lock().publish_completed_reads()?;
         }
         Ok(())
     }
