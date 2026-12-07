@@ -5,7 +5,9 @@ pub(super) mod mesh;
 mod shaders;
 pub(super) mod shading_rate;
 use super::super::pipeline_resources::{PipelineResources, hardware_resource_stage};
+use super::inputs::Observation;
 use super::*;
+use delta::Reuse;
 pub(super) use disk::compute_key;
 use nixe_gpu::native::GraphicsDirty as D;
 use nixe_shader_recompiler::{self as compiler, environment::*, types::*};
@@ -183,6 +185,7 @@ impl Current {
         memory: &mut impl RenderMemory,
         r: &Registers,
         state: &model::GraphicsState,
+        observation: Observation,
     ) -> Result<Option<bool>, VulkanError> {
         if self.mapping != memory.identity()
             || (!self.mesh && self.key.primitive != r.get(0x1618) & 0xffff)
@@ -197,7 +200,7 @@ impl Current {
             &state.constants,
             self.groups,
             &self.pipeline.resources,
-            false,
+            observation,
         )
     }
 }
@@ -520,6 +523,7 @@ impl NativeExecution<'_> {
         r: &Registers,
         state: &model::GraphicsState,
         memory: &mut impl RenderMemory,
+        observation: Observation,
     ) -> Result<(Rc<Pipeline>, [Option<u8>; 5], Option<bool>), VulkanError> {
         let mesh_enabled = mesh::enabled(r);
         let task = mesh_enabled && mesh::has_task(r);
@@ -527,7 +531,7 @@ impl NativeExecution<'_> {
         let mut prepared_textures = None;
         let mut kept = None;
         if let Some(current) = selection.current()
-            && let Some(same) = current.prepare(self, memory, r, state)?
+            && let Some(same) = current.prepare(self, memory, r, state, observation)?
         {
             prepared_textures = Some((Rc::as_ptr(&current.pipeline), same));
             kept = Some((Rc::clone(&current.pipeline), current.groups));
@@ -556,7 +560,7 @@ impl NativeExecution<'_> {
                     .current
                     .as_ref()
                     .is_none_or(|current| !Rc::ptr_eq(current, &candidate))
-                && let Some(same) = candidate.prepare(self, memory, r, state)?
+                && let Some(same) = candidate.prepare(self, memory, r, state, Observation::Live)?
             {
                 prepared_textures = Some((Rc::as_ptr(&candidate.pipeline), same));
                 kept = Some((Rc::clone(&candidate.pipeline), candidate.groups));
@@ -671,7 +675,7 @@ impl NativeExecution<'_> {
                         &state.constants,
                         groups,
                         &candidate.resources,
-                        true,
+                        Observation::FlowProven,
                     )? {
                         prepared_textures = Some((Rc::as_ptr(candidate), same));
                         pipeline = Some(Rc::clone(candidate));
@@ -900,8 +904,8 @@ impl NativeExecution<'_> {
                 topology,
                 &mut self.residency,
             );
-            let retained = current.filter(|_| retained);
-            let (selected_pipeline, groups, prepared_textures) = if let Some(current) = retained {
+            let (selected_pipeline, groups, prepared_textures) = if retained == Reuse::Ready {
+                let current = current.expect("admitted previous draw");
                 self.state.statistics.reuse.pipeline_hits += 1;
                 #[cfg(feature = "performance-counters")]
                 {
@@ -910,13 +914,18 @@ impl NativeExecution<'_> {
                 (Rc::clone(&current.pipeline), current.groups, Some(true))
             } else {
                 cache.delta.invalidate();
-                // Clear the CPU publication flag before reading the actual
-                // resources. The producer can elide an identical write only
-                // under this observation and the same guest sync/mapping.
-                let device = self.residency.device_memory();
-                device.machine().observe_gpu_memory();
-                cache.constant_observation = Some([source.submission, sync, device.generation()]);
-                self.select_ampere_pipeline(cache, source.channel, r, state, memory)?
+                let observation = if retained == Reuse::Partial {
+                    // A partial observation must not clear notifications
+                    // for other CPU writes as though all RAM had been read.
+                    Observation::Retained
+                } else {
+                    let device = self.residency.device_memory();
+                    device.machine().observe_gpu_memory();
+                    cache.constant_observation =
+                        Some([source.submission, sync, device.generation()]);
+                    Observation::Live
+                };
+                self.select_ampere_pipeline(cache, source.channel, r, state, memory, observation)?
             };
             let pipeline = &selected_pipeline;
             let selection = cache.channels.get_mut(&source.channel).unwrap();
@@ -947,7 +956,7 @@ impl NativeExecution<'_> {
                     &state.constants,
                     groups,
                     &pipeline.resources,
-                    false,
+                    Observation::Live,
                 )?
                 else {
                     // Guest descriptors changed while this pipeline was compiled.

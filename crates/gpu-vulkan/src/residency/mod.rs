@@ -386,11 +386,12 @@ pub(crate) struct ResidencyRuntime {
     // One completion owner for guest fences and retained command-page copies.
     pub(crate) fences: completion::FenceManager,
     pub(crate) uniform_streams: uniform_stream::UniformStreams,
+    pub(crate) descriptor_observation_epoch: u64,
     quad_indices: quad_indices::QuadIndices,
     astc: astc_gpu::AstcTranscode,
     pub(crate) buffer_bindings: bindings::BufferBindings,
     pub(crate) device: VulkanDevice,
-    device_memory: nixe_memory::device_memory::DeviceMemory,
+    pub(crate) device_memory: nixe_memory::device_memory::DeviceMemory,
     device_mapping_generation: u64,
     pub(crate) device_reader: nixe_memory::device_memory::DeviceMemoryReader,
     epoch: u64,
@@ -456,6 +457,7 @@ impl VulkanResidency {
             runtime: ResidencyRuntime {
                 fences,
                 uniform_streams,
+                descriptor_observation_epoch: 0,
                 quad_indices: Default::default(),
                 astc: Default::default(),
                 buffer_bindings: Default::default(),

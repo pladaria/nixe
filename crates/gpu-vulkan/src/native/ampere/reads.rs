@@ -9,6 +9,7 @@ pub(super) struct ReadSlot<const N: usize> {
     pointer: Option<nixe_gpu::native::ReadSpan>,
     capture: Option<nixe_memory::CapturedMemory>,
     pub bytes: [u8; N],
+    retained: bool,
 }
 impl<const N: usize> Default for ReadSlot<N> {
     fn default() -> Self {
@@ -19,6 +20,7 @@ impl<const N: usize> Default for ReadSlot<N> {
             pointer: None,
             capture: None,
             bytes: [0; N],
+            retained: false,
         }
     }
 }
@@ -61,6 +63,7 @@ impl<const N: usize> ReadSlot<N> {
         };
         let changed = relocated || self.bytes != bytes;
         self.bytes = bytes;
+        self.retained = true;
         Ok(changed)
     }
 }
@@ -128,28 +131,37 @@ impl<const N: usize> ReadSlot<N> {
         self.locate(residency, memory, address, expected.len())?;
         self.bytes.fill(0);
         self.bytes[..expected.len()].copy_from_slice(expected);
+        self.retained = true;
         Ok(())
     }
 
-    pub(super) fn untouched(
-        &self,
+    // The preceding completed draw owns these observed bytes. A write
+    // invalidates their contents, not the already admitted read location.
+    pub(super) fn retain(
+        &mut self,
         memory: &nixe_memory::device_memory::DeviceMemory,
         identity: [u64; 2],
         writes: &crate::residency::DrawWrites<'_>,
     ) -> bool {
-        if self.mapping != Some(identity) || self.length == 0 {
-            return false;
-        }
-        if let Some((device, _)) = self
-            .pointer
-            .and_then(|span| span.at(self.address, self.length as u64))
-        {
-            !writes.touches_contiguous(memory, device, self.length as u64)
-        } else {
-            self.capture
-                .as_ref()
-                .is_some_and(|capture| !writes.touches_capture(capture))
-        }
+        self.retained = self.retained
+            && self.mapping == Some(identity)
+            && self.length != 0
+            && if let Some((_, host)) = self
+                .pointer
+                .and_then(|span| span.at(self.address, self.length as u64))
+            {
+                !writes.touches_host(memory, host, self.length as u64)
+            } else {
+                self.capture
+                    .as_ref()
+                    .is_some_and(|capture| !writes.touches_capture(capture))
+            };
+        self.retained
+    }
+
+    pub(super) fn retained(&self, memory: &impl RenderMemory) -> bool {
+        self.retained
+            && self.mapping == Some([memory.image_space_id(), memory.mapping_generation()])
     }
 }
 
@@ -162,5 +174,91 @@ unsafe fn read_prefix<const N: usize>(host: nixe_memory::HostAddress, length: us
             host.read_into(&mut bytes[..length]);
         }
         bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::residency::{BufferDownloadPolicy, VulkanResidency};
+    use nixe_memory::{
+        AllocationRange, CapturedMemory, Extent, Machine, PAGE_SIZE, device_memory::DeviceMemory,
+    };
+
+    mod support {
+        use crate as nixe_gpu_vulkan;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/device.rs"
+        ));
+    }
+
+    #[test]
+    fn producer_delta_retires_only_the_affected_observed_input()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(vulkan) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let machine = Machine::new(16 << 20)?;
+        let allocation = machine.account(4 << 20)?.allocate(PAGE_SIZE)?;
+        let range = AllocationRange::new(allocation.pin(), 0, PAGE_SIZE)?;
+        let device = DeviceMemory::new(machine.clone(), 32);
+        let backing: Arc<[AllocationRange]> = Arc::from([range.clone()]);
+        let _first = device.map(0x10000, backing.clone(), true)?;
+        let _alias = device.map(0x20000, backing, true)?;
+        let physical = device.physical_address(0x10000).unwrap();
+        let host = machine.arena().host_address(physical, PAGE_SIZE).unwrap();
+        let identity = [17, device.generation()];
+        let mut direct = ReadSlot::<4> {
+            address: 0x40000,
+            length: 4,
+            mapping: Some(identity),
+            pointer: Some(nixe_gpu::native::ReadSpan {
+                address: 0x40000,
+                bytes: PAGE_SIZE,
+                device: 0x10000,
+                host,
+            }),
+            retained: true,
+            bytes: [1; 4],
+            ..Default::default()
+        };
+        let mut captured = ReadSlot::<4> {
+            address: 0x50000,
+            length: 4,
+            mapping: Some(identity),
+            capture: Some(CapturedMemory::new([range.slice(16, 4)?])?),
+            retained: true,
+            bytes: [2; 4],
+            ..Default::default()
+        };
+        let mut cache = VulkanResidency::new(
+            device.clone(),
+            vulkan,
+            64 << 20,
+            BufferDownloadPolicy::OnRead,
+        )?;
+        let epoch = cache.runtime.uniform_streams.begin_draw();
+        cache.write_constant_regions(&[Extent {
+            start: device.physical_address(0x20001).unwrap(),
+            bytes: 2,
+        }])?;
+        let writes = cache.runtime.uniform_streams.draw_writes(epoch).unwrap();
+        assert!(!direct.retain(&device, identity, &writes));
+        assert!(captured.retain(&device, identity, &writes));
+        assert_eq!(direct.bytes, [1; 4]);
+        assert_eq!(captured.bytes, [2; 4]);
+        // An unrelated write must not resurrect a stale input. Its location
+        // may remain admitted until its actual bytes are observed again.
+        let epoch = cache.runtime.uniform_streams.begin_draw();
+        cache.write_constant_regions(&[Extent {
+            start: device.physical_address(0x20040).unwrap(),
+            bytes: 4,
+        }])?;
+        let writes = cache.runtime.uniform_streams.draw_writes(epoch).unwrap();
+        assert!(!direct.retain(&device, identity, &writes));
+        assert!(captured.retain(&device, identity, &writes));
+        assert!(!captured.retain(&device, [17, identity[1] + 1], &writes));
+        Ok(())
     }
 }

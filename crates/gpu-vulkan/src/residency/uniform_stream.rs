@@ -437,7 +437,7 @@ impl DrawWrites<'_> {
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    fn touches_physical(&self, start: u64, size: u64) -> bool {
+    pub(crate) fn touches_physical(&self, start: u64, size: u64) -> bool {
         self.0
             .iter()
             .any(|r| start < r.end && r.start < start + size)
@@ -453,15 +453,15 @@ impl DrawWrites<'_> {
             self.touches_physical(start, size)
         })
     }
-    pub(crate) fn touches_contiguous(
+    pub(crate) fn touches_host(
         &self,
         device: &nixe_memory::device_memory::DeviceMemory,
-        address: u64,
+        host: nixe_memory::HostAddress,
         size: u64,
     ) -> bool {
         device
-            .physical_address(address)
-            .is_none_or(|physical| self.touches_physical(physical.get(), size))
+            .host_extent(host, size)
+            .is_none_or(|extent| self.touches_physical(extent.start.get(), extent.bytes))
     }
     pub(crate) fn touches_capture(&self, capture: &nixe_memory::CapturedMemory) -> bool {
         let Ok(extents) = capture.physical_extents(0, capture.bytes()) else {

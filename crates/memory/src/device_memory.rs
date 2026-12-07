@@ -759,7 +759,7 @@ impl DeviceMemory {
             .is_none_or(|extent| self.physical_may_be_gpu_written(extent))
     }
     #[inline]
-    fn host_extent(&self, host: crate::HostAddress, bytes: u64) -> Option<crate::Extent> {
+    pub fn host_extent(&self, host: crate::HostAddress, bytes: u64) -> Option<crate::Extent> {
         let arena = self.machine().arena();
         let base = arena.host_address(crate::ArenaOffset::new(0), 0).unwrap();
         let start = (host.as_ptr() as usize).checked_sub(base.as_ptr() as usize)? as u64;

@@ -61,6 +61,7 @@ impl<T: BoundDescriptor> DescriptorTable<T> {
                 .expect("descriptor revision exhausted");
             entry.revision = self.next_revision;
             entry.changes = self.changes;
+            entry.observation_epoch = 0;
         }
         entry.value.as_mut()
     }
@@ -72,6 +73,9 @@ pub(crate) struct DescriptorRecord<T> {
     pub(crate) mapping: DescriptorMapping,
     pub(crate) changes: u64,
     pub(crate) revision: u64,
+    // Actual observation within a compatible graphics sequence. Its owner
+    // retires the epoch on header writes or a new resource resolve.
+    pub(crate) observation_epoch: u64,
     pub(crate) bytes: [u8; 32],
     pub(crate) value: Option<T>,
 }
@@ -82,6 +86,7 @@ impl<T> Default for DescriptorRecord<T> {
             mapping: DescriptorMapping::Guarded(0),
             changes: 0,
             revision: 0,
+            observation_epoch: 0,
             bytes: [0; 32],
             value: None,
         }

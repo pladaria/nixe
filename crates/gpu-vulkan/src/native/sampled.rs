@@ -84,7 +84,10 @@ impl ImageBindings {
                 id: view,
                 revision: old.unwrap().view_revision,
             };
-            let ready = execution.residency.sampled_selection_ready(selection);
+            let ready = execution
+                .residency
+                .texture_cache
+                .sampled_selection_ready(selection);
             if ready.is_none() {
                 self.miss.get_or_insert(TextureMiss::Image);
                 keep = false;

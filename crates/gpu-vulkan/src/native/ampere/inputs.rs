@@ -5,6 +5,15 @@ use super::*;
 use nixe_shader_recompiler::environment::{CbufWordKey, Observations};
 use std::collections::BTreeMap;
 
+/// Actual input observation required by this selection. Retained bytes
+/// belong only to an admitted preceding draw, never an unrelated pipeline.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Observation {
+    Live,
+    FlowProven,
+    Retained,
+}
+
 pub(super) struct Stage {
     pub index: u8,
     pub flow: BTreeMap<CbufWordKey, u32>,
@@ -110,20 +119,23 @@ impl Inputs {
         )
     }
 
-    pub(super) fn untouched<'b>(
-        &self,
+    pub(super) fn retain<'b>(
+        &mut self,
         memory: &nixe_memory::device_memory::DeviceMemory,
         identity: [u64; 2],
         constants: &impl Fn(u8) -> &'b [Option<(u64, u32)>],
         writes: &crate::residency::DrawWrites<'_>,
     ) -> bool {
-        self.words
-            .iter()
-            .all(|word| word.slot.untouched(memory, identity, writes))
-            && self.pointers.iter().all(|pointer| {
-                bound_address(constants(pointer.stage), pointer.key, 8).is_none()
-                    || pointer.slot.untouched(memory, identity, writes)
-            })
+        let mut clean = true;
+        for word in &mut self.words {
+            clean &= word.slot.retain(memory, identity, writes);
+        }
+        for pointer in &mut self.pointers {
+            if bound_address(constants(pointer.stage), pointer.key, 8).is_some() {
+                clean &= pointer.slot.retain(memory, identity, writes);
+            }
+        }
+        clean
     }
 
     pub fn matches<'b>(
@@ -131,7 +143,7 @@ impl Inputs {
         residency: &mut Residency<'_>,
         memory: &mut impl RenderMemory,
         constants: &impl Fn(u8) -> &'b [Option<(u64, u32)>],
-        flow_proven: bool,
+        observation: Observation,
     ) -> Result<bool, VulkanError> {
         if !self.consistent {
             return Ok(false);
@@ -143,13 +155,16 @@ impl Inputs {
             let Some(address) = bound_address(constants(word.stage), word.key, len as u64) else {
                 return Ok(false);
             };
-            if flow_proven && word.flow {
+            if observation == Observation::FlowProven && word.flow {
                 // The program capture proved this datum. Retain its actual
                 // range for the graphics write proof, without reading it twice.
                 if word.stage < 5 {
                     word.slot
                         .prove_prefix(residency, memory, address, &word.expected)?;
                 }
+                continue;
+            }
+            if observation == Observation::Retained && word.slot.retained(memory) {
                 continue;
             }
             word.slot.update_prefix(residency, memory, address, len)?;
@@ -161,10 +176,13 @@ impl Inputs {
             let actual = if let Some(address) =
                 bound_address(constants(pointer.stage), pointer.key, 8)
             {
-                if pointer.slot.update(residency, memory, address)? || pointer.mapped.is_none() {
-                    let target = u64::from_le_bytes(pointer.slot.bytes);
-                    pointer.mapped =
-                        Some(target != 0 && memory.image_device_address(target)?.is_some());
+                if observation != Observation::Retained || !pointer.slot.retained(memory) {
+                    if pointer.slot.update(residency, memory, address)? || pointer.mapped.is_none()
+                    {
+                        let target = u64::from_le_bytes(pointer.slot.bytes);
+                        pointer.mapped =
+                            Some(target != 0 && memory.image_device_address(target)?.is_some());
+                    }
                 }
                 pointer.mapped.unwrap()
             } else {

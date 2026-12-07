@@ -312,16 +312,6 @@ impl Residency<'_> {
         let image = cache.get(view.image);
         Some(image.current() && image.aliases_current)
     }
-    pub(crate) fn sampled_selection_ready(&self, selection: ViewSelection) -> Option<bool> {
-        let cache = &self.texture_cache;
-        let view = cache.views.get(selection.id)?;
-        if view.revision == 0 || view.revision != selection.revision {
-            return None;
-        }
-        let image = cache.get(view.image);
-        Some(image.current() && image.aliases_current)
-    }
-
     /// Refresh CPU contents and aliases before consumption, or discard them
     /// for a full clear. Image versions order alias copies. Sparse transfer
     /// writes can also record the tiles that need publication on eviction.
@@ -1046,5 +1036,16 @@ impl Residency<'_> {
         id: ImageViewId,
     ) -> Result<Arc<crate::AllocatedImageView>, VulkanError> {
         Ok(Arc::clone(&self.texture_cache.views[id].native))
+    }
+}
+
+impl TextureCache {
+    pub(crate) fn sampled_selection_ready(&self, selection: ViewSelection) -> Option<bool> {
+        let view = self.views.get(selection.id)?;
+        if view.revision == 0 || view.revision != selection.revision {
+            return None;
+        }
+        let image = self.get(view.image);
+        Some(image.current() && image.aliases_current)
     }
 }

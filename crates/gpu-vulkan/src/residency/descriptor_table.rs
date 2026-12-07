@@ -43,6 +43,7 @@ impl<T: BoundDescriptor> DescriptorTable<T> {
             entry.revision = self.next_revision;
         }
         entry.changes = changes;
+        entry.observation_epoch = 0;
         entry
     }
 }

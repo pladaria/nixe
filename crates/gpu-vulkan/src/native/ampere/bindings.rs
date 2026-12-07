@@ -4,12 +4,16 @@
 //! index, rather than reconstructing the same inputs for each descriptor slot.
 //! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L1898-L1948
 //! https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/video_core/texture_cache/texture_cache.h
-use super::inputs::{self, Inputs};
+use super::graphics::delta::Reuse;
+use super::inputs::{self, Inputs, Observation};
 use super::reads::ReadSlot;
 use super::*;
 use crate::native::pipeline_resources::{HandleSource, ImageHandle, PipelineResources};
 use crate::native::sampled::{ImageBindings, SampledKey};
-use crate::residency::texture_bindings::{ImageDescriptor, SamplerDescriptor};
+use crate::residency::texture_bindings::{
+    BoundDescriptor, DescriptorMapping, DescriptorRecord, DescriptorSource, ImageDescriptor,
+    SamplerDescriptor,
+};
 use nixe_shader_recompiler::{
     environment::Observations,
     types::{TexturePixelFormat, TextureType},
@@ -38,6 +42,52 @@ struct Check {
     observed: Option<(u32, u64)>,
     matches: bool,
 }
+/// Header observations live for a compatible sequence of draws, not one
+/// draw. An enclosing physical extent cheaply excludes unrelated writes;
+/// unknown backing conservatively expires the observation on a write.
+#[derive(Default)]
+enum HeaderBounds {
+    #[default]
+    Empty,
+    Known {
+        start: u64,
+        end: u64,
+    },
+    Unknown,
+}
+impl HeaderBounds {
+    fn include<T>(
+        &mut self,
+        record: &DescriptorRecord<T>,
+        device: &nixe_memory::device_memory::DeviceMemory,
+    ) {
+        let extent = match record.source.as_ref() {
+            Some(DescriptorSource::Contiguous { host, .. }) => device.host_extent(*host, 32),
+            _ => None,
+        };
+        *self = match (&*self, extent) {
+            (Self::Empty, Some(extent)) => Self::Known {
+                start: extent.start.get(),
+                end: extent.start.get() + extent.bytes,
+            },
+            (Self::Known { start, end }, Some(extent)) => Self::Known {
+                start: (*start).min(extent.start.get()),
+                end: (*end).max(extent.start.get() + extent.bytes),
+            },
+            _ => Self::Unknown,
+        };
+    }
+
+    fn disjoint(&self, writes: &crate::residency::DrawWrites<'_>) -> bool {
+        writes.is_empty()
+            || match self {
+                Self::Empty => true,
+                Self::Known { start, end } => !writes.touches_physical(*start, end - start),
+                Self::Unknown => false,
+            }
+    }
+}
+
 pub(super) struct ResourceBindings {
     inputs: Inputs,
     entries: Vec<Entry>,
@@ -47,8 +97,9 @@ pub(super) struct ResourceBindings {
     texels: [Vec<usize>; 6],
     storage: [Vec<ReadSlot<16>>; 6],
     binds: [u32; 6],
-    images: smallvec::SmallVec<[(u32, u64); 16]>,
-    samplers: smallvec::SmallVec<[(u32, u64); 16]>,
+    image_headers: HeaderBounds,
+    sampler_headers: HeaderBounds,
+    descriptor_epoch: u64,
 }
 impl ResourceBindings {
     pub fn new(
@@ -71,8 +122,9 @@ impl ResourceBindings {
                     .collect()
             }),
             binds,
-            images: Default::default(),
-            samplers: Default::default(),
+            image_headers: Default::default(),
+            sampler_headers: Default::default(),
+            descriptor_epoch: 0,
         };
         for (stage, resources) in resources.stages.iter().enumerate() {
             for image in &resources.images {
@@ -254,7 +306,7 @@ impl ResourceBindings {
         constants: &[[Option<(u64, u32)>; 32]; 5],
         groups: [Option<u8>; 5],
         resources: &PipelineResources,
-        flow_proven: bool,
+        observation: Observation,
     ) -> Result<Option<bool>, VulkanError> {
         self.prepare_bindings(
             execution,
@@ -263,7 +315,7 @@ impl ResourceBindings {
             resources,
             textures::graphics_linked(r)?,
             false,
-            flow_proven,
+            observation,
         )
     }
     pub fn prepare_compute(
@@ -282,7 +334,11 @@ impl ResourceBindings {
             resources,
             linked,
             true,
-            flow_proven,
+            if flow_proven {
+                Observation::FlowProven
+            } else {
+                Observation::Live
+            },
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -294,37 +350,55 @@ impl ResourceBindings {
         resources: &PipelineResources,
         linked: bool,
         compute: bool,
-        flow_proven: bool,
+        mut observation: Observation,
     ) -> Result<Option<bool>, VulkanError> {
+        let identity = Self::identity(execution, memory, compute);
+        let force = self.bindings.begin(identity);
+        if force && observation == Observation::Retained {
+            observation = Observation::Live;
+        }
         if !self
             .inputs
-            .matches(&mut execution.residency, memory, &constants, flow_proven)?
+            .matches(&mut execution.residency, memory, &constants, observation)?
         {
             return Ok(None);
         }
-        let identity = Self::identity(execution, memory, compute);
-        let force = self.bindings.begin(identity);
         let mut same = !force;
-        // Observe each input expression once. All bindings of one channel
-        // table index share the revision captured by this preparation.
-        self.images.clear();
-        self.samplers.clear();
+        let retained = observation == Observation::Retained;
+        // The actual owner gives each full read of a program's header set
+        // a unique epoch. Partial repairs keep it only while the producer's
+        // journal excludes every header read since that observation.
+        if !retained || self.descriptor_epoch == 0 {
+            self.image_headers = HeaderBounds::Empty;
+            self.sampler_headers = HeaderBounds::Empty;
+            self.descriptor_epoch = if self.entries.is_empty() {
+                0
+            } else {
+                execution.residency.runtime.descriptor_observation_epoch += 1;
+                execution.residency.runtime.descriptor_observation_epoch
+            };
+        }
+        let epoch = self.descriptor_epoch;
         for entry in &mut self.entries {
             let handle = match entry.expression {
                 Handle::Constant { primary, secondary } => {
                     let constants = constants(entry.stage);
-                    entry.primary.update(
-                        &mut execution.residency,
-                        memory,
-                        textures::constant_address(constants, primary)?,
-                    )?;
-                    let mut handle = u32::from_le_bytes(entry.primary.bytes) << primary.shift;
-                    if let Some(secondary) = secondary {
-                        entry.secondary.update(
+                    if !retained || !entry.primary.retained(memory) {
+                        entry.primary.update(
                             &mut execution.residency,
                             memory,
-                            textures::constant_address(constants, secondary)?,
+                            textures::constant_address(constants, primary)?,
                         )?;
+                    }
+                    let mut handle = u32::from_le_bytes(entry.primary.bytes) << primary.shift;
+                    if let Some(secondary) = secondary {
+                        if !retained || !entry.secondary.retained(memory) {
+                            entry.secondary.update(
+                                &mut execution.residency,
+                                memory,
+                                textures::constant_address(constants, secondary)?,
+                            )?;
+                        }
                         handle |= u32::from_le_bytes(entry.secondary.bytes) << secondary.shift;
                     }
                     handle
@@ -333,7 +407,8 @@ impl ResourceBindings {
             };
             let (tic, tsc) = textures::indices(linked, handle);
             let image_revision = Self::observe_descriptor::<ImageDescriptor>(
-                &mut self.images,
+                &mut self.image_headers,
+                epoch,
                 execution,
                 memory,
                 compute,
@@ -343,7 +418,8 @@ impl ResourceBindings {
                 (
                     Some(tsc),
                     Self::observe_descriptor::<SamplerDescriptor>(
-                        &mut self.samplers,
+                        &mut self.sampler_headers,
+                        epoch,
                         execution,
                         memory,
                         compute,
@@ -360,7 +436,19 @@ impl ResourceBindings {
                 sampler_revision,
             };
         }
-        let force = force || identity != Self::identity(execution, memory, compute);
+        let changed_scope = identity != Self::identity(execution, memory, compute);
+        if retained && changed_scope {
+            return self.prepare_bindings(
+                execution,
+                memory,
+                constants,
+                resources,
+                linked,
+                compute,
+                Observation::Live,
+            );
+        }
+        let force = force || changed_scope;
         if !self.compatible(execution, compute, force)? {
             return Ok(None);
         }
@@ -396,113 +484,101 @@ impl ResourceBindings {
     }
 
     #[inline]
-    fn observe_descriptor<T: crate::residency::texture_bindings::BoundDescriptor>(
-        dependencies: &mut smallvec::SmallVec<[(u32, u64); 16]>,
+    fn observe_descriptor<T: BoundDescriptor>(
+        bounds: &mut HeaderBounds,
+        epoch: u64,
         execution: &mut NativeExecution<'_>,
         memory: &mut impl RenderMemory,
         compute: bool,
         index: u32,
     ) -> Result<u64, VulkanError> {
-        if let Some(&(_, revision)) = dependencies.iter().find(|entry| entry.0 == index) {
-            return Ok(revision);
+        // The table slot itself deduplicates all observations. The epoch
+        // is unique for a full preparation (including compute); graphics
+        // retains it across partial repairs while its header proof holds.
+        if epoch != 0 {
+            let table = T::table(
+                &mut execution.residency.texture_cache.bindings.channel,
+                compute,
+            );
+            if let Some(record) = table.entries.get(index as usize)
+                && record.observation_epoch == epoch
+                && record.changes == table.changes
+                && record.mapping == DescriptorMapping::Guarded(memory.mapping_generation())
+            {
+                return Ok(record.revision);
+            }
         }
-        let revision =
-            textures::descriptor::<T>(&mut execution.residency, memory, compute, index)?.1;
-        dependencies.push((index, revision));
-        Ok(revision)
+        textures::descriptor::<T>(&mut execution.residency, memory, compute, index)?;
+        let table = T::table(
+            &mut execution.residency.texture_cache.bindings.channel,
+            compute,
+        );
+        let record = &mut table.entries[index as usize];
+        record.observation_epoch = epoch;
+        if !compute {
+            bounds.include(record, &execution.residency.runtime.device_memory);
+        }
+        Ok(record.revision)
     }
 
-    pub(super) fn delta_untouched(
-        &self,
-        residency: &Residency<'_>,
+    /// Apply the actual producer journal to the preceding draw's existing
+    /// observations. Unlike an all-or-nothing delta rejection, a handle
+    /// write need not discard unrelated handles or its descriptor headers.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L679-L715
+    pub(super) fn retain_delta(
+        &mut self,
+        memory: &nixe_memory::device_memory::DeviceMemory,
+        textures: &crate::residency::cache_owners::TextureCache,
         identity: [u64; 2],
         groups: [Option<u8>; 5],
         constants: &[[Option<(u64, u32)>; 32]; 5],
         binds: [u32; 5],
         writes: &crate::residency::DrawWrites<'_>,
-    ) -> bool {
+    ) -> Reuse {
         if groups
             .into_iter()
             .enumerate()
             .any(|(stage, group)| group.is_some_and(|g| binds[g as usize] & self.binds[stage] != 0))
         {
-            return false;
+            return Reuse::Full;
         }
-        // Like FastDraw, only inspect input ranges when the actual producer
-        // journal contains writes. Unchanged bindings require no RAM loads.
+        let mut clean = true;
         if !writes.is_empty() {
-            use crate::residency::texture_bindings::{DescriptorRecord, DescriptorSource};
-            let memory = residency.device_memory();
-            let channel = &residency.texture_cache.bindings.channel;
-            let untouched = |entry: &Entry| match entry.expression {
-                Handle::Immediate(_) => true,
-                Handle::Constant { secondary, .. } => {
-                    entry.primary.untouched(memory, identity, writes)
-                        && (secondary.is_none()
-                            || entry.secondary.untouched(memory, identity, writes))
-                }
-            };
-            fn descriptor<T>(
-                memory: &nixe_memory::device_memory::DeviceMemory,
-                entry: &DescriptorRecord<T>,
-                revision: u64,
-                identity: [u64; 2],
-                writes: &crate::residency::DrawWrites<'_>,
-            ) -> bool {
-                if entry.revision != revision
-                    || entry.mapping
-                        != crate::residency::texture_bindings::DescriptorMapping::Guarded(
-                            identity[1],
-                        )
-                {
-                    return false;
-                }
-                match entry.source.as_ref() {
-                    Some(DescriptorSource::Contiguous { device, .. }) => {
-                        !writes.touches_contiguous(memory, *device, 32)
-                    }
-                    Some(DescriptorSource::Captured(capture)) => !writes.touches_capture(capture),
-                    // Partly unmapped inputs have no exact retained physical range.
-                    _ => false,
-                }
-            }
-            if !self.inputs.untouched(
+            clean &= self.inputs.retain(
                 memory,
                 identity,
                 &|stage| &constants[groups[stage as usize].expect("active input stage") as usize],
                 writes,
-            ) || !self.entries.iter().all(untouched)
-                || !self.images.iter().all(|&(index, revision)| {
-                    descriptor(
-                        memory,
-                        &channel.image_descriptors[0].entries[index as usize],
-                        revision,
-                        identity,
-                        writes,
-                    )
-                })
-                || !self.samplers.iter().all(|&(index, revision)| {
-                    descriptor(
-                        memory,
-                        &channel.sampler_descriptors[0].entries[index as usize],
-                        revision,
-                        identity,
-                        writes,
-                    )
-                })
-            {
-                return false;
+            );
+            for entry in &mut self.entries {
+                if let Handle::Constant { secondary, .. } = entry.expression {
+                    clean &= entry.primary.retain(memory, identity, writes);
+                    if secondary.is_some() {
+                        clean &= entry.secondary.retain(memory, identity, writes);
+                    }
+                }
             }
         }
-        // Actual image content/lifetime changes still require a full prepare.
-        self.bindings.images.iter().all(|image| {
-            image.view.is_none_or(|id| {
-                residency.sampled_selection_ready(crate::residency::ViewSelection {
-                    id,
-                    revision: image.view_revision,
-                }) == Some(true)
-            })
-        })
+        // Content and view lifetime still belong to the texture cache.
+        // A dirty image repairs that selection without rereading clean
+        // handle or descriptor data.
+        clean = clean
+            && self.bindings.images.iter().all(|image| {
+                image.view.is_none_or(|id| {
+                    textures.sampled_selection_ready(crate::residency::ViewSelection {
+                        id,
+                        revision: image.view_revision,
+                    }) == Some(true)
+                })
+            });
+        if !self.image_headers.disjoint(writes) || !self.sampler_headers.disjoint(writes) {
+            // Header writes are rare. Expire the entire sequence instead
+            // of maintaining a second per-record dirty index or walking
+            // every old header to repair individual observations.
+            self.descriptor_epoch = 0;
+            clean = false;
+        }
+        if clean { Reuse::Ready } else { Reuse::Partial }
     }
 
     /// One buffer preparation path for the two Ampere engines, keeping
@@ -574,6 +650,73 @@ mod tests {
     use super::*;
     use crate::native::pipeline_resources::{ImageSlot, StageResources, TexelSlot};
     use nixe_gpu::nvidia::TextureDimension;
+
+    mod support {
+        use crate as nixe_gpu_vulkan;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/device.rs"
+        ));
+    }
+
+    #[test]
+    fn header_bounds_cover_all_observations_in_a_compatible_sequence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::residency::{BufferDownloadPolicy, VulkanResidency};
+        use nixe_memory::{
+            AllocationRange, Extent, Machine, PAGE_SIZE, device_memory::DeviceMemory,
+        };
+        let Some(vulkan) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let machine = Machine::new(16 << 20)?;
+        let allocation = machine.account(4 << 20)?.allocate(PAGE_SIZE)?;
+        let backing: Arc<[AllocationRange]> =
+            Arc::from([AllocationRange::new(allocation.pin(), 0, PAGE_SIZE)?]);
+        let memory = DeviceMemory::new(machine.clone(), 32);
+        let _first = memory.map(0x10000, backing.clone(), true)?;
+        let _alias = memory.map(0x20000, backing, true)?;
+        let record = |address| DescriptorRecord::<ImageDescriptor> {
+            source: Some(DescriptorSource::Contiguous {
+                device: address,
+                host: machine
+                    .arena()
+                    .host_address(memory.physical_address(address).unwrap(), 32)
+                    .unwrap(),
+            }),
+            ..Default::default()
+        };
+        let mut bounds = HeaderBounds::default();
+        bounds.include(&record(0x10000), &memory);
+        // A later compatible draw need not reference the first header.
+        // Its earlier physical coverage still owns the same observation.
+        bounds.include(&record(0x10080), &memory);
+        let mut cache = VulkanResidency::new(
+            memory.clone(),
+            vulkan,
+            64 << 20,
+            BufferDownloadPolicy::OnRead,
+        )?;
+        let publish = |cache: &mut VulkanResidency, address| {
+            let epoch = cache.runtime.uniform_streams.begin_draw();
+            cache.write_constant_regions(&[Extent {
+                start: memory.physical_address(address).unwrap(),
+                bytes: 4,
+            }])?;
+            Ok::<_, VulkanError>(epoch)
+        };
+        let epoch = publish(&mut cache, 0x20100)?;
+        let writes = cache.runtime.uniform_streams.draw_writes(epoch).unwrap();
+        assert!(bounds.disjoint(&writes));
+        let epoch = publish(&mut cache, 0x20080)?;
+        let writes = cache.runtime.uniform_streams.draw_writes(epoch).unwrap();
+        assert!(!bounds.disjoint(&writes));
+        bounds.include(&DescriptorRecord::<ImageDescriptor>::default(), &memory);
+        let epoch = publish(&mut cache, 0x20100)?;
+        let writes = cache.runtime.uniform_streams.draw_writes(epoch).unwrap();
+        assert!(!bounds.disjoint(&writes));
+        Ok(())
+    }
 
     #[test]
     fn resource_slots_share_observations_and_live_descriptor_dependencies() {
