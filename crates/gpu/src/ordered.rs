@@ -470,13 +470,17 @@ impl<T: WordEncoding> Sender<T> {
         self.position += words;
         Ok(())
     }
-    /// Append a native record or consecutive native records directly.
+    /// Append complete native records, leaving publication to their producer.
     ///
     /// # Safety
     /// Prefix and literal bytes must form complete records described by T's
     /// WordEncoding, with no transport sentinel in a header. A final partial
     /// literal word is padded here.
-    pub unsafe fn write(&mut self, prefix: &[u64], bytes: &[u8]) -> Result<(), Disconnected> {
+    pub unsafe fn append_words(
+        &mut self,
+        prefix: &[u64],
+        bytes: &[u8],
+    ) -> Result<(), Disconnected> {
         let count = prefix.len() as u64 + bytes.len().div_ceil(8) as u64;
         if count == 0 {
             return Ok(());
@@ -505,6 +509,17 @@ impl<T: WordEncoding> Sender<T> {
         {
             self.reservations += 1;
         }
+        Ok(())
+    }
+    /// Append complete native records and apply the normal publication policy.
+    ///
+    /// # Safety
+    /// The inputs must satisfy the same contract as `append_words`.
+    pub unsafe fn write(&mut self, prefix: &[u64], bytes: &[u8]) -> Result<(), Disconnected> {
+        if prefix.is_empty() && bytes.is_empty() {
+            return Ok(());
+        }
+        unsafe { self.append_words(prefix, bytes)? };
         self.publish_if_due();
         Ok(())
     }

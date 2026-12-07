@@ -8,6 +8,7 @@ use crate::{
 };
 
 pub trait FrontendHost {
+    fn hold_emission(&mut self, held: bool);
     fn install_macro(&mut self, source: Source, program: crate::MacroProgram) -> Result<()>;
     fn run_macro(
         &mut self,
@@ -698,156 +699,162 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
     }
     #[cfg(target_arch = "x86_64")]
     fn emit_batch(&mut self, words: &[u64]) -> Result<()> {
-        let mut state = [0u64; 32];
-        let mut count = 0;
-        let mut dirty = crate::DirtyFlags::default();
-        let source = self.source;
-        let class = self.regs.class;
-        let mode = self.regs.get(0x124);
-        let fast = self.regs.class == Class::ThreeD && mode <= 2 && self.indirect.is_none();
-        // A shadow ownership read may wait for a preceding backend macro.
-        // Publish any earlier ordinary writes in their original order first.
-        let flush = |host: &mut H,
-                     state: &[u64],
-                     count: &mut usize,
-                     dirty: &mut crate::DirtyFlags|
-         -> Result<()> {
-            if *count != 0 {
-                host.state_words(class, *dirty, &state[..*count])?;
-                *count = 0;
-                *dirty = crate::DirtyFlags::default();
-            }
-            Ok(())
-        };
-        let mut cursor = 0;
-        while cursor < words.len() {
-            if self.regs.class == Class::ThreeD
-                && matches!(
-                    words[cursor] as u16 as u32,
-                    0x1618 | 0x1614 | 0xd78 | 0x17e0
-                )
-            {
-                flush(self.host, &state, &mut count, &mut dirty)?;
-                let mut admitted = 0;
-                while cursor < words.len()
+        self.host.hold_emission(true);
+        let result = (|| {
+            let mut state = [0u64; 32];
+            let mut count = 0;
+            let mut dirty = crate::DirtyFlags::default();
+            let source = self.source;
+            let class = self.regs.class;
+            let mode = self.regs.get(0x124);
+            let fast = self.regs.class == Class::ThreeD && mode <= 2 && self.indirect.is_none();
+            // A shadow ownership read may wait for a preceding backend macro.
+            // Publish any earlier ordinary writes in their original order first.
+            let flush = |host: &mut H,
+                         state: &[u64],
+                         count: &mut usize,
+                         dirty: &mut crate::DirtyFlags|
+             -> Result<()> {
+                if *count != 0 {
+                    host.state_words(class, *dirty, &state[..*count])?;
+                    *count = 0;
+                    *dirty = crate::DirtyFlags::default();
+                }
+                Ok(())
+            };
+            let mut cursor = 0;
+            while cursor < words.len() {
+                if self.regs.class == Class::ThreeD
                     && matches!(
                         words[cursor] as u16 as u32,
                         0x1618 | 0x1614 | 0xd78 | 0x17e0
                     )
                 {
-                    let word = words[cursor];
-                    let m = word as u16 as u32;
-                    let pc = (word as u32) >> 16;
-                    // Admission can wait for a retained backend shadow word.
-                    // Do not keep any earlier effects behind such a wait.
-                    if admitted != 0
-                        && self
-                            .ownership
-                            .as_ref()
-                            .is_some_and(|owner| owner.shadow_dependency(m, self.regs.get(0x124)))
-                    {
-                        self.host.primitive_words(source, &state[..admitted])?;
-                        admitted = 0;
-                    }
-                    let value = (word >> 32) as u32;
-                    let value = if fast
-                        && self.ownership.as_ref().is_none_or(|owner| !owner.owns(m))
-                    {
-                        self.admit_local_graphics(m, value, mode);
-                        value
-                    } else {
-                        match self.admit(m, value) {
-                            Ok((value, info, _, _)) => {
-                                debug_assert!(!info.ordinary());
-                                value
-                            }
-                            Err(error) => {
-                                if admitted != 0 {
-                                    self.host.primitive_words(source, &state[..admitted])?;
-                                }
-                                return Err(
-                                    format!("MME primitive output pc={pc:#x}: {error}").into()
-                                );
-                            }
-                        }
-                    };
-                    state[admitted] = u64::from(m) | (u64::from(value) << 32);
-                    admitted += 1;
-                    cursor += 1;
-                }
-                if admitted != 0 {
-                    self.host.primitive_words(source, &state[..admitted])?;
-                }
-                continue;
-            }
-            if self.regs.class == Class::ThreeD
-                && matches!(words[cursor] as u16 as u32, 0x2390..=0x23cc)
-            {
-                flush(self.host, &state, &mut count, &mut dirty)?;
-                let first = cursor;
-                while cursor < words.len() && matches!(words[cursor] as u16 as u32, 0x2390..=0x23cc)
-                {
-                    cursor += 1;
-                }
-                self.constants(
-                    words[first..cursor].iter().map(|&word| {
-                        (
-                            word as u16 as u32,
-                            (word >> 32) as u32,
-                            Some((word as u32) >> 16),
+                    flush(self.host, &state, &mut count, &mut dirty)?;
+                    let mut admitted = 0;
+                    while cursor < words.len()
+                        && matches!(
+                            words[cursor] as u16 as u32,
+                            0x1618 | 0x1614 | 0xd78 | 0x17e0
                         )
-                    }),
-                    false,
-                )?;
-                continue;
+                    {
+                        let word = words[cursor];
+                        let m = word as u16 as u32;
+                        let pc = (word as u32) >> 16;
+                        // Admission can wait for a retained backend shadow word.
+                        // Do not keep any earlier effects behind such a wait.
+                        if admitted != 0
+                            && self.ownership.as_ref().is_some_and(|owner| {
+                                owner.shadow_dependency(m, self.regs.get(0x124))
+                            })
+                        {
+                            self.host.primitive_words(source, &state[..admitted])?;
+                            admitted = 0;
+                        }
+                        let value = (word >> 32) as u32;
+                        let value = if fast
+                            && self.ownership.as_ref().is_none_or(|owner| !owner.owns(m))
+                        {
+                            self.admit_local_graphics(m, value, mode);
+                            value
+                        } else {
+                            match self.admit(m, value) {
+                                Ok((value, info, _, _)) => {
+                                    debug_assert!(!info.ordinary());
+                                    value
+                                }
+                                Err(error) => {
+                                    if admitted != 0 {
+                                        self.host.primitive_words(source, &state[..admitted])?;
+                                    }
+                                    return Err(format!(
+                                        "MME primitive output pc={pc:#x}: {error}"
+                                    )
+                                    .into());
+                                }
+                            }
+                        };
+                        state[admitted] = u64::from(m) | (u64::from(value) << 32);
+                        admitted += 1;
+                        cursor += 1;
+                    }
+                    if admitted != 0 {
+                        self.host.primitive_words(source, &state[..admitted])?;
+                    }
+                    continue;
+                }
+                if self.regs.class == Class::ThreeD
+                    && matches!(words[cursor] as u16 as u32, 0x2390..=0x23cc)
+                {
+                    flush(self.host, &state, &mut count, &mut dirty)?;
+                    let first = cursor;
+                    while cursor < words.len()
+                        && matches!(words[cursor] as u16 as u32, 0x2390..=0x23cc)
+                    {
+                        cursor += 1;
+                    }
+                    self.constants(
+                        words[first..cursor].iter().map(|&word| {
+                            (
+                                word as u16 as u32,
+                                (word >> 32) as u32,
+                                Some((word as u32) >> 16),
+                            )
+                        }),
+                        false,
+                    )?;
+                    continue;
+                }
+                let word = words[cursor];
+                cursor += 1;
+                let m = word as u16 as u32;
+                let pc = (word as u32) >> 16;
+                if self
+                    .ownership
+                    .as_ref()
+                    .is_some_and(|owner| owner.shadow_dependency(m, self.regs.get(0x124)))
+                {
+                    flush(self.host, &state, &mut count, &mut dirty)?;
+                }
+                let value = (word >> 32) as u32;
+                let (value, info, force, changed) = if fast
+                    && self.ownership.as_ref().is_none_or(|owner| !owner.owns(m))
+                    && !matches!(m, 0x114..=0x124)
+                {
+                    let info = self
+                        .regs
+                        .method(m)
+                        .filter(|info| info.ordinary())
+                        .ok_or("nonordinary output in native admission block")?;
+                    let (force, changed) = self.admit_local_graphics(m, value, mode);
+                    (value, info, force, changed)
+                } else {
+                    self.admit(m, value)
+                        .map_err(|error| format!("MME ordinary output pc={pc:#x}: {error}"))?
+                };
+                if !info.ordinary() {
+                    return Err("nonordinary output in admission block".into());
+                }
+                if self.regs.class == Class::Compute && crate::compute::frontend_only(m) {
+                    continue;
+                }
+                if force {
+                    flush(self.host, &state, &mut count, &mut dirty)?;
+                    self.host.reconcile(Source {
+                        method: m,
+                        argument: value,
+                        ..source
+                    })?;
+                } else if changed {
+                    state[count] = u64::from(m) | (u64::from(value) << 32);
+                    count += 1;
+                    dirty.0 |= info.dirty().0;
+                }
             }
-            let word = words[cursor];
-            cursor += 1;
-            let m = word as u16 as u32;
-            let pc = (word as u32) >> 16;
-            if self
-                .ownership
-                .as_ref()
-                .is_some_and(|owner| owner.shadow_dependency(m, self.regs.get(0x124)))
-            {
-                flush(self.host, &state, &mut count, &mut dirty)?;
-            }
-            let value = (word >> 32) as u32;
-            let (value, info, force, changed) = if fast
-                && self.ownership.as_ref().is_none_or(|owner| !owner.owns(m))
-                && !matches!(m, 0x114..=0x124)
-            {
-                let info = self
-                    .regs
-                    .method(m)
-                    .filter(|info| info.ordinary())
-                    .ok_or("nonordinary output in native admission block")?;
-                let (force, changed) = self.admit_local_graphics(m, value, mode);
-                (value, info, force, changed)
-            } else {
-                self.admit(m, value)
-                    .map_err(|error| format!("MME ordinary output pc={pc:#x}: {error}"))?
-            };
-            if !info.ordinary() {
-                return Err("nonordinary output in admission block".into());
-            }
-            if self.regs.class == Class::Compute && crate::compute::frontend_only(m) {
-                continue;
-            }
-            if force {
-                flush(self.host, &state, &mut count, &mut dirty)?;
-                self.host.reconcile(Source {
-                    method: m,
-                    argument: value,
-                    ..source
-                })?;
-            } else if changed {
-                state[count] = u64::from(m) | (u64::from(value) << 32);
-                count += 1;
-                dirty.0 |= info.dirty().0;
-            }
-        }
-        flush(self.host, &state, &mut count, &mut dirty)
+            flush(self.host, &state, &mut count, &mut dirty)
+        })();
+        self.host.hold_emission(false);
+        result
     }
     fn emit(&mut self, m: u32, value: u32) -> Result<mme::Emission> {
         let class = self.regs.class;
@@ -1011,6 +1018,7 @@ mod packet_tests {
         constants: Vec<(Source, Vec<u64>, u64, bool)>,
     }
     impl FrontendHost for Host {
+        fn hold_emission(&mut self, _: bool) {}
         fn state(&mut self, _: Class, _: u32, _: u32, _: crate::DirtyFlags) -> Result<()> {
             Ok(())
         }

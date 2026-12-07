@@ -587,6 +587,9 @@ impl Front<'_> {
     }
 }
 impl FrontendHost for Front<'_> {
+    fn hold_emission(&mut self, held: bool) {
+        self.writer.hold_emission(held);
+    }
     fn install_macro(&mut self, _source: Source, program: ampere::MacroProgram) -> Result<()> {
         self.finish_draws(false)?;
         self.writer.send(Control::InstallMacro(program))
@@ -754,14 +757,12 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
     fn invalidate_draw_reuse(&mut self) {
         self.renderer.gpu.invalidate_draw_reuse(false);
     }
-    fn constants(
+    fn constant_writer(
         &mut self,
-        registers: &ampere::Registers,
-        offset: u32,
-        bytes: &[u8],
-    ) -> Result<()> {
+        target: ampere::ConstantTarget,
+    ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + '_ {
         self.renderer
-            .constants(self.source, registers, offset, bytes, self.memory.space)
+            .constant_writer(target, self.memory.space, &mut self.source)
     }
     fn flush_constants(&mut self) -> Result<()> {
         self.renderer.gpu.flush_constants()

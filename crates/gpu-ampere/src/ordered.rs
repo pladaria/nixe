@@ -11,24 +11,37 @@ const MAX_STATE_WRITES: usize = 128;
 // MACRO_END normally has no payload. Its extended form carries a complete
 // direct primitive, or a consecutive run of identical instanced primitives.
 const DRAW_RUN: u64 = MACRO_END | (1 << 3);
-// An executable constant upload is already a resolved run at admission.
-// The first register and value fit in the header; the remaining writes are
-// literal register/value pairs. Even a single word uses the same contract.
+// One constant record contains the first data word, destination offset and
+// register. The hardware offset is 16 bits (NVC797_LOAD_CONSTANT_BUFFER_OFFSET
+// in dev-tools/hw-reference/ampere/clc797.h). Aligned offsets require only
+// fourteen bits. An escape word retains the full destination and source
+// offsets together when either cannot be represented in the header.
+// Scalar stores to disjoint offsets need only one ring word each.
 const CONSTANT_BLOCK: u64 = MACRO_END | (1 << 14);
-// Store the low source offset on the executable header; LOCATION carries
-// only its high bits for these runs. This retains exact failure diagnostics
-// without inserting a metadata entry between every consecutive scalar store.
-const CONSTANT_OFFSET_MASK: u32 = (1 << 17) - 1;
-// Direct payloads carry consecutive guest word offsets; a macro's emitted
-// data shares the invocation location. An explicit offset assignment at the
-// end of the pending state block belongs to the same constant operation.
-const CONSTANT_SEQUENTIAL: u64 = 1 << 30;
-const CONSTANT_SET_OFFSET: u64 = 1 << 31;
-fn is_constant(header: u64) -> bool {
+const CONSTANT_SEQUENTIAL: u64 = 1 << 12;
+const CONSTANT_SET_OFFSET: u64 = 1 << 13;
+const CONSTANT_OFFSET_SHIFT: u32 = 15;
+const CONSTANT_OFFSET_ESCAPE: u32 = 0x3fff;
+// Source origin is retained independently of the destination offset.
+// Small forward source deltas cover direct packets separated by offset
+// assignments; repeated MME output shares its invocation location.
+const CONSTANT_SOURCE_SHIFT: u32 = 29;
+const CONSTANT_SOURCE_MASK: u32 = 7;
+// A GPFIFO entry has at most 21 bits of word count (packet.rs). Retain
+// its initial diagnostic offset in the existing ORIGIN word, with an
+// explicit LOCATION only for a larger synthetic offset.
+const ORIGIN_OFFSET_ESCAPE: u32 = (1 << 29) - 1;
+pub(crate) fn is_constant(header: u64) -> bool {
     header & (7 | (1 << 14)) == CONSTANT_BLOCK
 }
 fn constant_count(header: u64) -> usize {
     ((header >> 3) & 0x1f) as usize + 1
+}
+fn constant_offset(header: u64) -> u32 {
+    (header >> CONSTANT_OFFSET_SHIFT) as u32 & CONSTANT_OFFSET_ESCAPE
+}
+fn constant_extension_words(header: u64) -> usize {
+    usize::from(constant_offset(header) == CONSTANT_OFFSET_ESCAPE)
 }
 const MAX_PRIMITIVES: u32 = 64;
 // The low 53 dirty bits fit beside the count; a second word carries the
@@ -46,7 +59,7 @@ pub fn record_words(header: u64) -> usize {
         STATE => 2 + ((header >> 3) & 0xff) as usize,
         MACRO => 1 + ((header >> 40) as usize).div_ceil(2),
         MACRO_END if is_constant(header) => {
-            constant_count(header) + usize::from(header & CONSTANT_SET_OFFSET != 0)
+            constant_count(header) + constant_extension_words(header)
         }
         MACRO_END if header & (1 << 3) != 0 => 2,
         _ => 1,
@@ -69,13 +82,49 @@ pub(crate) struct ConstantRun<'a> {
     sequential: bool,
 }
 impl<'a> ConstantRun<'a> {
-    fn new(words: &'a [u64], offset: u32, count: usize) -> Self {
-        Self {
-            words,
-            tail: 0,
-            offset,
-            remaining: count,
-            sequential: false,
+    /// Coalesce contiguous stores without crossing a new destination offset.
+    /// # Safety
+    /// `header` must be the current admitted constant record header.
+    pub(crate) unsafe fn decode<T: WordEncoding>(
+        records: &'a ordered::Words<'_, T>,
+        header: u64,
+        source: Source,
+    ) -> (Self, Option<u32>, usize) {
+        // SAFETY: the frontend admitted complete native constant records.
+        unsafe {
+            let mut values = constant_count(header);
+            let extra = constant_extension_words(header);
+            let offset = (header & CONSTANT_SET_OFFSET != 0).then(|| {
+                if extra != 0 {
+                    records.word(1) as u32
+                } else {
+                    constant_offset(header) * 4
+                }
+            });
+            let mut count = values + extra;
+            while values < 64 && count < records.remaining() {
+                let next = records.word(count);
+                if !is_constant(next) || next & CONSTANT_SET_OFFSET != 0 {
+                    break;
+                }
+                let length = constant_count(next);
+                if values + length > 64 {
+                    break;
+                }
+                values += length;
+                count += length + constant_extension_words(next);
+            }
+            (
+                Self {
+                    words: records.words(count),
+                    tail: 0,
+                    offset: source.offset,
+                    remaining: values,
+                    sequential: false,
+                },
+                offset,
+                count,
+            )
         }
     }
 }
@@ -87,12 +136,13 @@ impl Iterator for ConstantRun<'_> {
         self.remaining -= 1;
         let method = if self.tail == 0 {
             self.tail = constant_count(*word) - 1;
-            let low = ((*word >> 12) & 3) as u32 | (((*word >> 15) as u32 & 0x7fff) << 2);
-            self.offset = (self.offset & !CONSTANT_OFFSET_MASK) | low;
-            self.sequential = *word & CONSTANT_SEQUENTIAL != 0;
-            if *word & CONSTANT_SET_OFFSET != 0 {
+            if constant_extension_words(*word) != 0 {
+                self.offset = (rest[0] >> 32) as u32;
                 self.words = &rest[1..];
+            } else {
+                self.offset += (*word >> CONSTANT_SOURCE_SHIFT) as u32 & CONSTANT_SOURCE_MASK;
             }
+            self.sequential = *word & CONSTANT_SEQUENTIAL != 0;
             0x2390 + (((*word >> 8) & 0xf) as u32) * 4
         } else {
             self.tail -= 1;
@@ -151,6 +201,7 @@ fn primitive_begin(source: Source) -> bool {
 pub struct Writer<T: WordEncoding> {
     ring: ordered::Sender<T>,
     previous: Option<Source>,
+    publish_held: bool,
     state_class: Class,
     state: [u64; MAX_STATE_WRITES + 2],
     state_count: usize,
@@ -178,6 +229,7 @@ impl<T: WordEncoding> Writer<T> {
         Self {
             ring,
             previous: None,
+            publish_held: false,
             state_class: Class::ThreeD,
             state: [0; MAX_STATE_WRITES + 2],
             state_count: 0,
@@ -237,12 +289,13 @@ impl<T: WordEncoding> Writer<T> {
         self.state[1] |= (self.state_class.index() as u64) << 32;
         // SAFETY: one state header, its dirty word, and exactly state_count pairs.
         unsafe {
-            self.ring.write(
+            self.ring.append_words(
                 &self.state[..2],
                 word_bytes(&self.state[2..self.state_count + 2]),
             )
         }
         .map_err(|_| "preparation owner stopped")?;
+        self.publish_if_due();
         #[cfg(feature = "performance-counters")]
         {
             self.statistics.state_writes += self.state_count as u64;
@@ -257,35 +310,38 @@ impl<T: WordEncoding> Writer<T> {
     /// Reserve one ordered record for its source delta and effect payload.
     /// The consumer sees the same words and source positions, but we no
     /// longer perform separate ring reservations and publication checks for
-    /// location, engine, origin and data.
+    /// location, engine, origin and data. A constant input carries its full
+    /// destination alongside the header; the ring needs it only on escape.
     #[inline]
-    fn write_from(
-        ring: &mut ordered::Sender<T>,
-        previous: &mut Option<Source>,
-        source: Source,
-        header: &[u64],
-        bytes: &[u8],
-    ) -> Result<()> {
-        let old = *previous;
+    fn write_from(&mut self, source: Source, header: &[u64], bytes: &[u8]) -> Result<()> {
+        let old = self.previous;
         let mut prefix = [0u64; 6];
         let mut count = 0;
-        if old.is_none_or(|s| {
+        let constant = header.first().is_some_and(|&word| is_constant(word));
+        let origin_changed = old.is_none_or(|s| {
             s.entry != source.entry
                 || s.pushbuffer != source.pushbuffer
                 || s.submission != source.submission
-        }) {
-            prefix[0] = ORIGIN | (u64::from(source.entry) << 32);
+        });
+        if origin_changed {
+            prefix[0] = ORIGIN
+                | (u64::from(source.entry) << 32)
+                | (u64::from(source.offset.min(ORIGIN_OFFSET_ESCAPE)) << 3);
             prefix[1] = source.pushbuffer;
             count = 2;
         }
-        let offset_mask = if header.first().is_some_and(|&word| is_constant(word)) {
-            CONSTANT_OFFSET_MASK
+        let delta = if !origin_changed && constant {
+            source
+                .offset
+                .checked_sub(old.unwrap().offset)
+                .filter(|&delta| delta <= CONSTANT_SOURCE_MASK)
         } else {
-            0
+            Some(0)
         };
-        let offset = source.offset & !offset_mask;
-        if old.is_none_or(|s| s.offset & !offset_mask != offset || s.entry != source.entry) {
-            prefix[count] = LOCATION | (u64::from(offset) << 32);
+        let origin_escape = origin_changed && source.offset >= ORIGIN_OFFSET_ESCAPE;
+        if !constant && (origin_escape || (!origin_changed && old.unwrap().offset != source.offset))
+        {
+            prefix[count] = LOCATION | (u64::from(source.offset) << 32);
             count += 1;
         }
         if old.is_none_or(|s| s.class != source.class || s.subchannel != source.subchannel) {
@@ -293,12 +349,29 @@ impl<T: WordEncoding> Writer<T> {
                 ENGINE | (u64::from(source.subchannel) << 3) | (u64::from(source.class) << 32);
             count += 1;
         }
-        prefix[count..count + header.len()].copy_from_slice(header);
+        // A constant escape carries both offsets, not a standalone LOCATION
+        // followed by another destination record. Other effects keep their
+        // ordinary source prefix.
+        let length = if constant {
+            if origin_escape || delta.is_none() || constant_extension_words(header[0]) != 0 {
+                prefix[count] =
+                    header[0] | (u64::from(CONSTANT_OFFSET_ESCAPE) << CONSTANT_OFFSET_SHIFT);
+                prefix[count + 1] = header[1] | (u64::from(source.offset) << 32);
+                2
+            } else {
+                prefix[count] = header[0] | (u64::from(delta.unwrap()) << CONSTANT_SOURCE_SHIFT);
+                1
+            }
+        } else {
+            prefix[count..count + header.len()].copy_from_slice(header);
+            header.len()
+        };
         // SAFETY: context prefixes and the following engine record have
         // their complete, encoded sizes; no entry crosses a reservation.
-        unsafe { ring.write(&prefix[..count + header.len()], bytes) }
+        unsafe { self.ring.append_words(&prefix[..count + length], bytes) }
             .map_err(|_| "preparation owner stopped")?;
-        *previous = Some(source);
+        self.previous = Some(source);
+        self.publish_if_due();
         Ok(())
     }
     pub fn method(&mut self, source: Source) -> Result<()> {
@@ -388,13 +461,7 @@ impl<T: WordEncoding> Writer<T> {
             | (u64::from(run.end) << 5)
             | (u64::from(run.iterations) << 6)
             | (u64::from(run.begin) << 32);
-        Self::write_from(
-            &mut self.ring,
-            &mut self.previous,
-            run.count,
-            &[header, u64::from(run.count.argument)],
-            &[],
-        )?;
+        self.write_from(run.count, &[header, u64::from(run.count.argument)], &[])?;
         self.primitive_packets += 1;
         self.primitive_iterations += u64::from(run.iterations);
         Ok(())
@@ -410,9 +477,7 @@ impl<T: WordEncoding> Writer<T> {
         Ok(())
     }
     fn scalar_method(&mut self, source: Source) -> Result<()> {
-        Self::write_from(
-            &mut self.ring,
-            &mut self.previous,
+        self.write_from(
             source,
             &[METHOD
                 | (u64::from(source.subchannel) << 3)
@@ -456,12 +521,17 @@ impl<T: WordEncoding> Writer<T> {
         let first = words[0];
         let register = (first as u32 - 0x2390) / 4;
         debug_assert!(register < 16);
-        let low = u64::from(source.offset & CONSTANT_OFFSET_MASK);
+        let encoded_offset = offset.map_or(0, |offset| {
+            if offset.is_multiple_of(4) {
+                (offset / 4).min(u64::from(CONSTANT_OFFSET_ESCAPE))
+            } else {
+                u64::from(CONSTANT_OFFSET_ESCAPE)
+            }
+        });
         let header = CONSTANT_BLOCK
             | (((words.len() - 1) as u64) << 3)
             | (u64::from(register) << 8)
-            | ((low & 3) << 12)
-            | ((low >> 2) << 15)
+            | (encoded_offset << CONSTANT_OFFSET_SHIFT)
             | (first & 0xffffffff00000000)
             | if sequential { CONSTANT_SEQUENTIAL } else { 0 }
             | if offset.is_some() {
@@ -470,13 +540,7 @@ impl<T: WordEncoding> Writer<T> {
                 0
             };
         let prefix = [header, offset.unwrap_or(0)];
-        Self::write_from(
-            &mut self.ring,
-            &mut self.previous,
-            source,
-            &prefix[..1 + usize::from(offset.is_some())],
-            word_bytes(&words[1..]),
-        )?;
+        self.write_from(source, &prefix, word_bytes(&words[1..]))?;
         if sequential {
             self.previous.as_mut().unwrap().offset += words.len() as u32 - 1;
         }
@@ -490,9 +554,7 @@ impl<T: WordEncoding> Writer<T> {
     }
     pub fn reconcile(&mut self, source: Source) -> Result<()> {
         self.flush_state()?;
-        Self::write_from(
-            &mut self.ring,
-            &mut self.previous,
+        self.write_from(
             source,
             &[RECONCILE | (u64::from(source.method) << 8) | (u64::from(source.argument) << 32)],
             &[],
@@ -502,9 +564,7 @@ impl<T: WordEncoding> Writer<T> {
         self.flush_state()?;
         assert!(parameters.len() <= 0x4000 && parameters.len().is_multiple_of(4) && start < 0x1000);
         // The ring owns this copy until preparation finishes or is cancelled.
-        Self::write_from(
-            &mut self.ring,
-            &mut self.previous,
+        self.write_from(
             source,
             &[MACRO
                 | (u64::from(start) << 8)
@@ -517,8 +577,10 @@ impl<T: WordEncoding> Writer<T> {
     pub fn draw_boundary(&mut self) -> Result<()> {
         self.flush_state()?;
         // SAFETY: a plain MACRO_END is a single-word entry.
-        unsafe { self.ring.write(&[MACRO_END], &[]) }
-            .map_err(|_| "preparation owner stopped".into())
+        unsafe { self.ring.append_words(&[MACRO_END], &[]) }
+            .map_err(|_| "preparation owner stopped")?;
+        self.publish_if_due();
+        Ok(())
     }
     /// A normal control follows the producer's native publication cadence.
     /// Consumers needing a synchronous response explicitly flush or wait.
@@ -529,7 +591,20 @@ impl<T: WordEncoding> Writer<T> {
         Ok(())
     }
     pub fn publish_if_due(&mut self) {
-        self.ring.publish_if_due();
+        if !self.publish_held {
+            self.ring.publish_if_due();
+        }
+    }
+    /// The existing MME output arena is a bounded producer work unit.
+    /// Admit it directly into the ring; publish once at the arena boundary,
+    /// except when capacity or an explicit dependency requires a flush.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/gpu_split.h#L884-L899
+    pub fn hold_emission(&mut self, held: bool) {
+        debug_assert_ne!(self.publish_held, held);
+        self.publish_held = held;
+        if !held {
+            self.publish_if_due();
+        }
     }
     pub fn append_control(&mut self, control: T) -> Result<()> {
         self.flush_state()?;
@@ -593,6 +668,7 @@ impl<T: WordEncoding> Writer<T> {
         Ok(())
     }
     pub fn reset(&mut self) {
+        debug_assert!(!self.publish_held);
         debug_assert_eq!(self.state_count, 0, "control boundary must flush state");
         debug_assert!(
             self.primitive_begin.is_none()
@@ -607,6 +683,35 @@ fn word_bytes(words: &[u64]) -> &[u8] {
     // invalid-bit-pattern requirement. The ring copies this native word
     // representation unchanged and consumes it on the same host.
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
+}
+/// Source-only records never change the selected engine state or memory
+/// target. The constant consumer may pass them without splitting its scope.
+/// # Safety
+/// `header` must be the current admitted ORIGIN, LOCATION or ENGINE header.
+pub(crate) unsafe fn read_source<T: WordEncoding>(
+    header: u64,
+    records: &ordered::Words<'_, T>,
+    source: &mut Source,
+) -> usize {
+    match header & 7 {
+        ORIGIN => {
+            source.entry = (header >> 32) as u32;
+            source.offset = (header >> 3) as u32 & ORIGIN_OFFSET_ESCAPE;
+            // SAFETY: ORIGIN is an admitted two-word record.
+            source.pushbuffer = unsafe { records.word(1) };
+            2
+        }
+        LOCATION => {
+            source.offset = (header >> 32) as u32;
+            1
+        }
+        ENGINE => {
+            source.class = (header >> 32) as u32;
+            source.subchannel = ((header >> 3) & 7) as u8;
+            1
+        }
+        _ => unreachable!("source record"),
+    }
 }
 impl Preparation {
     /// Execute the frontend's resolved records directly on their engine.
@@ -623,20 +728,7 @@ impl Preparation {
         while let Some(value) = words.header() {
             let count = unsafe {
                 match value & 7 {
-                    ORIGIN => {
-                        source.entry = (value >> 32) as u32;
-                        source.pushbuffer = words.word(1);
-                        2
-                    }
-                    LOCATION => {
-                        source.offset = (value >> 32) as u32;
-                        1
-                    }
-                    ENGINE => {
-                        source.class = (value >> 32) as u32;
-                        source.subchannel = ((value >> 3) & 7) as u8;
-                        1
-                    }
+                    ORIGIN | LOCATION | ENGINE => read_source(value, words, source),
                     STATE => {
                         let count = ((value >> 3) & 0xff) as usize;
                         let batch = words.words(2 + count);
@@ -679,40 +771,8 @@ impl Preparation {
                         1
                     }
                     MACRO_END if is_constant(value) => {
-                        // Same executable contract for bulk and scalar uploads:
-                        // combine adjacent packets before resolving the target.
-                        let mut values = constant_count(value);
-                        let offset = if value & CONSTANT_SET_OFFSET != 0 {
-                            Some(words.word(1) as u32)
-                        } else {
-                            None
-                        };
-                        let mut count = values + usize::from(offset.is_some());
-                        while values < 64 && count < words.remaining() {
-                            let next = words.word(count);
-                            if !is_constant(next) || next & CONSTANT_SET_OFFSET != 0 {
-                                break;
-                            }
-                            let length = constant_count(next);
-                            if values + length > 64 {
-                                break;
-                            }
-                            values += length;
-                            count += length;
-                        }
-                        let run = ConstantRun::new(words.words(count), source.offset, values);
-                        let first = run.clone().next().unwrap();
-                        source.method = first.method;
-                        source.argument = first.value;
-                        source.offset = first.offset;
-                        host.set_source(*source);
-                        let last = self
-                            .constants(*source, run, offset, host)
-                            .map_err(|e| source.error(e))?;
-                        source.method = last.method;
-                        source.argument = last.value;
-                        source.offset = last.offset;
-                        count
+                        self.constants(words, source, host)?;
+                        continue;
                     }
                     MACRO_END if value & (1 << 3) != 0 => {
                         let count = Source {

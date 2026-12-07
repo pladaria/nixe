@@ -167,38 +167,43 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
         endpoint.progress(&mut self.gpu)?;
         Ok(self.gpu.nvn_poll_interval())
     }
-    pub fn constants(
-        &mut self,
-        source: Source,
-        registers: &ampere::Registers,
-        offset: u32,
-        bytes: &[u8],
-        space: &Space,
-    ) -> Result<()> {
-        let target = ampere::ConstantTarget::from_registers(registers);
-        let mut memory = GpuMemory::new(space);
-        let physical = self
-            .gpu
-            .write_constants(source, target, offset, bytes, &mut memory)
-            .map_err(|error| source.error(error))?;
-        let address = target
-            .address
-            .checked_add(u64::from(offset))
-            .ok_or("constant-buffer address overflow")?;
-        if self
-            .waiters
-            .constant_overlap(&memory, address, bytes.len() as u64, physical)
-        {
-            drop(memory);
-            self.gpu.flush_constants()?;
-            let capture = GpuMemory::new(space)
-                .capture(address, bytes.len() as u64)
-                .map_err(|e| e.to_string().into_boxed_str())?;
-            self.waiters.written(&capture.ranges, 0, bytes, |value| {
-                read_owner(&mut self.gpu, &value.ranges, 4)
-            })?;
+    pub fn constant_writer<'a>(
+        &'a mut self,
+        target: ampere::ConstantTarget,
+        space: &'a Space,
+        current: &'a mut Source,
+    ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + 'a {
+        // A published run of constant operations has no mapping control or
+        // draw between stores. Reuse the mapping lease, not the write result.
+        // The bound destination is still validated on each actual store.
+        let mut memory = None;
+        move |source, offset, bytes| {
+            *current = source;
+            let view = memory.get_or_insert_with(|| GpuMemory::new(space));
+            let physical = self
+                .gpu
+                .write_constants(source, target, offset, bytes, view)?;
+            let address = target
+                .address
+                .checked_add(u64::from(offset))
+                .ok_or("constant-buffer address overflow")?;
+            if self
+                .waiters
+                .constant_overlap(view, address, bytes.len() as u64, physical)
+            {
+                // An observable release may require a coherent owner access.
+                // End the lease before it; the next store reacquires the map.
+                drop(memory.take());
+                self.gpu.flush_constants()?;
+                let capture = GpuMemory::new(space)
+                    .capture(address, bytes.len() as u64)
+                    .map_err(|e| e.to_string().into_boxed_str())?;
+                self.waiters.written(&capture.ranges, 0, bytes, |value| {
+                    read_owner(&mut self.gpu, &value.ranges, 4)
+                })?;
+            }
+            Ok(())
         }
-        Ok(())
     }
     pub fn write(&mut self, space: &Space, address: u64, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
