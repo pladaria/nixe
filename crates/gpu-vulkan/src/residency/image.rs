@@ -231,7 +231,7 @@ impl Residency<'_> {
                     description,
                     AllocationMode::Managed,
                     "resident image",
-                    |bytes| self.charge(bytes),
+                    |allocation| self.charge(allocation),
                 )?,
                 None,
             )

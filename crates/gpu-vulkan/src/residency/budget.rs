@@ -45,6 +45,162 @@ impl UploadBudget {
     }
 }
 
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+const BUDGET_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Pressure {
+    None,
+    Background,
+    Expected,
+    Critical,
+}
+
+/// Physical occupancy and collectible demand have different lifetimes.
+/// Driver heap usage includes reusable space inside native blocks. Keep that
+/// space separate from external allocations and subtract retiring owners only
+/// from demand, never from the physical capacity.
+pub(super) struct MemoryPressure {
+    ceiling: u64,
+    sampled_at: Option<Instant>,
+    available: u64,
+    slack_margin: u64,
+    spilled: u64,
+    urgent: bool,
+    main_minimum: u64,
+    main_expected: u64,
+    main_critical: u64,
+    total_expected: u64,
+    total_critical: u64,
+    spill_critical: u64,
+    collected_demand: u64,
+}
+impl MemoryPressure {
+    pub(super) fn new(ceiling: u64) -> Self {
+        Self {
+            ceiling,
+            sampled_at: None,
+            available: 0,
+            slack_margin: 0,
+            spilled: 0,
+            urgent: false,
+            main_minimum: 0,
+            main_expected: 0,
+            main_critical: 0,
+            total_expected: ceiling,
+            total_critical: ceiling,
+            spill_critical: u64::MAX,
+            collected_demand: 0,
+        }
+    }
+    fn needs_sample(&self, now: Instant, spilled: u64) -> bool {
+        self.sampled_at
+            .is_none_or(|at| now.duration_since(at) >= BUDGET_SAMPLE_INTERVAL)
+            || spilled > self.spilled
+    }
+    fn update(
+        &mut self,
+        now: Instant,
+        heap: crate::device::MemoryBudget,
+        budget: &AllocationBudget,
+        integrated: bool,
+        host_available: Option<u64>,
+    ) {
+        self.sampled_at = Some(now);
+        let spilled = budget.spilled();
+        if heap.capacity < self.available || spilled > self.spilled {
+            self.collected_demand = 0;
+        }
+        self.spilled = spilled;
+        // Follow budget drops immediately, rises slowly. Reserve block slack
+        // separately, and only as fit headroom when physical memory is scarce.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h
+        self.available = if self.available == 0 {
+            heap.capacity
+        } else {
+            heap.capacity.min(self.available.saturating_add(16 * MIB))
+        };
+        let margin = (self.available / 8).min(GIB);
+        let slack = heap.block_bytes.saturating_sub(heap.allocation_bytes);
+        let fit_pressure =
+            heap.driver_usage >= self.available.saturating_sub(margin) || spilled != 0;
+        let slack = if fit_pressure {
+            slack.min(1536 * MIB)
+        } else {
+            0
+        };
+        self.slack_margin = slack.max(self.slack_margin.saturating_sub(16 * MIB));
+        let reserved = margin + self.slack_margin;
+        self.urgent =
+            heap.driver_usage >= self.available.saturating_sub(margin / 2) || spilled != 0;
+        let critical = self
+            .available
+            .saturating_sub(reserved.min(self.available / 2));
+        let external = heap.driver_usage.saturating_sub(heap.block_bytes)
+            + heap.allocation_bytes.saturating_sub(heap.resident_bytes);
+        // Fixed demand excludes unallocated block space; deleting a resource
+        // cannot turn its freed suballocation into new external demand.
+        self.main_critical = critical.saturating_sub(external);
+        self.main_expected = critical.saturating_sub(margin).saturating_sub(external);
+
+        self.main_minimum = self.main_expected.min(1536 * MIB);
+
+        // Integrated device-local memory and fallback allocations consume host
+        // RAM. Bound unified-memory cache growth, and respect actual host room.
+        let mut total = self.ceiling;
+        if integrated {
+            total = total.min(6 * GIB);
+        }
+        self.spill_critical = u64::MAX;
+        if let Some(room) = host_available {
+            if integrated {
+                total = total.min(budget.live().saturating_add(room).saturating_sub(GIB));
+            } else {
+                self.spill_critical = spilled.saturating_add(room).saturating_sub(GIB);
+            }
+        }
+        self.total_critical = total;
+        self.total_expected = total.saturating_sub((total / 8).min(GIB));
+    }
+    fn level(&self, budget: &AllocationBudget) -> Pressure {
+        // A host fallback is still demand for device-local residency.
+        let main = budget.main_live().saturating_add(budget.spilled());
+        let total = budget.live();
+        if main > self.main_critical
+            || total > self.total_critical
+            || budget.spilled() > self.spill_critical
+        {
+            Pressure::Critical
+        } else if main > self.main_expected || total > self.total_expected {
+            Pressure::Expected
+        } else if main > self.main_minimum {
+            Pressure::Background
+        } else {
+            Pressure::None
+        }
+    }
+}
+
+fn host_available_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        info.lines().find_map(|line| {
+            let rest = line.strip_prefix("MemAvailable:")?;
+            rest.split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Both actual cache owners keep their LRU links in their own entries.
 pub(super) trait CachedEntry {
     fn contents(&self) -> &Contents;
@@ -223,65 +379,264 @@ impl Residency<'_> {
         if advance_epoch {
             self.runtime.epoch = self.runtime.epoch.saturating_add(1);
         }
-        let (available, usage) = self.runtime.device.local_memory_budget();
-        let fixed = usage.saturating_sub(self.runtime.budget.used());
-        self.runtime.budget.limit = (available * 8 / 10)
-            .saturating_sub(fixed)
-            .min(self.runtime.budget_ceiling);
-        self.runtime.collection_target = (available * 7 / 10)
-            .saturating_sub(fixed)
-            .min(self.runtime.budget_ceiling / 8 * 7);
-        if !advance_epoch && self.runtime.budget.used() <= self.runtime.budget.limit {
+        if self
+            .runtime
+            .pressure
+            .needs_sample(now, self.runtime.budget.spilled())
+        {
+            let heap = self
+                .runtime
+                .device
+                .local_memory_budget(&self.runtime.budget);
+            let integrated =
+                self.runtime.device.profile.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+            let host_room = (integrated || self.runtime.budget.spilled() != 0)
+                .then(host_available_bytes)
+                .flatten();
+            self.runtime
+                .pressure
+                .update(now, heap, &self.runtime.budget, integrated, host_room);
+        }
+        let pressure = self.runtime.pressure.level(&self.runtime.budget);
+        if pressure < Pressure::Critical {
+            self.runtime.pressure.collected_demand = 0;
+        }
+        if pressure == Pressure::None || (!advance_epoch && pressure < Pressure::Critical) {
             return Ok(());
         }
-        if self.runtime.budget.used() <= self.runtime.collection_target {
-            self.buffer_cache.lru.scan = None;
-            self.texture_cache.lru.scan = None;
+
+        // Frame maintenance handles ordinary stale storage. Between frames,
+        // repeat emergency collection only as new allocations consume room;
+        // a pinned or retiring working set alone cannot become a GC spin loop.
+        if !advance_epoch
+            && self.runtime.budget.live()
+                <= self
+                    .runtime
+                    .pressure
+                    .collected_demand
+                    .saturating_add(32 * MIB)
+        {
             return Ok(());
         }
-        self.runtime.device.poll_progress()?;
-        self.texture_cache.retired.tick();
-        let hard = self.runtime.budget.used() > self.runtime.budget.limit;
-        // Each cache owns its own frame collector and age threshold. Buffers
-        // use 60/120 frames, textures 10/25 under critical/high pressure.
-        // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h
-        for image in [false, true] {
-            if self.runtime.budget.used() <= self.runtime.collection_target {
+        if pressure == Pressure::Critical {
+            self.runtime.device.poll_progress()?;
+            self.texture_cache.retired.tick();
+        }
+        // Ordinary collection keeps the working set and expensive decodes
+        // resident. Very old converted images can be reclaimed without a GPU
+        // readback. Only real critical pressure permits the younger/dirty pass.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/eviction_age.h
+        if pressure >= Pressure::Expected {
+            self.collect_cache(false, Pressure::Expected, false, &mut 32)?;
+        }
+        let mut image_quota = if pressure >= Pressure::Expected {
+            20
+        } else {
+            10
+        };
+        self.collect_cache(true, Pressure::Background, false, &mut image_quota)?;
+        if self.runtime.pressure.level(&self.runtime.budget) == Pressure::Critical {
+            let mut quotas = [
+                64,
+                if self.runtime.pressure.urgent {
+                    128
+                } else {
+                    40
+                },
+            ];
+            for allow_costly in [false, true] {
+                for image in [false, true] {
+                    self.collect_cache(
+                        image,
+                        Pressure::Critical,
+                        allow_costly,
+                        &mut quotas[usize::from(image)],
+                    )?;
+                }
+            }
+        }
+        self.runtime.pressure.collected_demand = self.runtime.budget.live();
+        Ok(())
+    }
+
+    fn collect_cache(
+        &mut self,
+        image: bool,
+        minimum: Pressure,
+        allow_costly: bool,
+        remaining: &mut u32,
+    ) -> Result<(), VulkanError> {
+        let level = self.runtime.pressure.level(&self.runtime.budget);
+        if level < minimum {
+            return Ok(());
+        }
+        let critical = minimum == Pressure::Critical;
+        let age = match (image, critical) {
+            (false, false) => 150,
+            (true, false) if level >= Pressure::Expected => 25,
+            (true, false) => 50,
+            (false, true) => 60,
+            (true, true) if self.runtime.pressure.urgent => 1,
+            (true, true) => 10,
+        };
+        // Walk oldest to newest. Skipped protected entries do not spend the
+        // deletion quota; restarting at the head permits the emergency pass
+        // to visit them only if ordinary reclamation was insufficient.
+        self.cache_lru_mut(image).scan = self.cache_lru(image).head;
+        while *remaining > 0 {
+            let Some(id) = self.cache_lru(image).scan else {
+                break;
+            };
+            let resource = if image {
+                Resource::Image(id)
+            } else {
+                Resource::Buffer(id)
+            };
+            let contents = self.contents(resource);
+            let idle = self.runtime.epoch.saturating_sub(contents.touched);
+            if idle < age {
                 break;
             }
-            let (limit, age) = match (image, hard) {
-                (true, true) if usage > available * 9 / 10 => (128, 1),
-                (false, true) => (64, 60),
-                (false, false) => (32, 120),
-                (true, true) => (40, 10),
-                (true, false) => (20, 25),
-            };
-            self.cache_lru_mut(image).scan =
-                self.cache_lru(image).scan.or(self.cache_lru(image).head);
-            for _ in 0..limit {
-                let Some(id) = self.cache_lru(image).scan else {
-                    break;
-                };
-                let resource = if image {
-                    Resource::Image(id)
-                } else {
-                    Resource::Buffer(id)
-                };
-                let contents = self.contents(resource);
-                let next = contents.lru.unwrap().next;
-                if self.runtime.epoch.saturating_sub(contents.touched) < age {
-                    self.cache_lru_mut(image).scan = None;
-                    break;
-                }
-                self.cache_lru_mut(image).scan = next;
-                if self.evictable(resource) {
-                    self.evict_resource(resource)?;
-                }
-                if self.runtime.budget.used() <= self.runtime.collection_target {
-                    break;
-                }
+            let next = contents.lru.unwrap().next;
+            self.cache_lru_mut(image).scan = next;
+            let host_only = self.runtime.budget.spilled() > self.runtime.pressure.spill_critical
+                && self.runtime.budget.main_live() + self.runtime.budget.spilled()
+                    <= self.runtime.pressure.main_critical
+                && self.runtime.budget.live() <= self.runtime.pressure.total_critical;
+            if !self.evictable(resource)
+                || (host_only && !self.spilled_resource(resource))
+                || (!allow_costly && !self.cheap_victim(resource, idle, critical, level))
+            {
+                continue;
+            }
+            self.evict_resource(resource)?;
+            *remaining -= 1;
+            if self.runtime.pressure.level(&self.runtime.budget) < minimum {
+                break;
             }
         }
+        self.cache_lru_mut(image).scan = None;
         Ok(())
+    }
+
+    fn spilled_resource(&self, resource: Resource) -> bool {
+        match resource {
+            Resource::Buffer(id) => self.buffer_cache.get(id).native.is_spilled(),
+            Resource::Image(id) => {
+                let entry = self.texture_cache.get(id);
+                entry.original.is_spilled()
+                    || entry
+                        .scaled
+                        .as_ref()
+                        .is_some_and(|image| image.is_spilled())
+            }
+        }
+    }
+
+    fn cheap_victim(&self, resource: Resource, idle: u64, critical: bool, level: Pressure) -> bool {
+        match resource {
+            Resource::Image(id) => {
+                let entry = self.texture_cache.get(id);
+                // A stale native copy is not a producer: download_image_memory
+                // already skips unsynchronized images. Reclaim those sooner,
+                // but never bypass a scheduled readback or assume partial
+                // alias overlap has superseded all of a GPU-written image.
+                let obsolete = !entry.synchronized;
+                (critical || obsolete || idle >= 150)
+                    && (!entry.gpu_modified || obsolete)
+                    && (entry.decoded.is_none() || (level >= Pressure::Expected && idle >= 1800) || obsolete)
+                    && !self.texture_cache.pending_downloads.iter().any(|pending| matches!(pending, texture_download::PendingDownload::Image(image) if *image == id))
+            }
+            Resource::Buffer(id) => {
+                let entry = self.buffer_cache.get(id);
+                entry.device_address.is_none_or(|address| {
+                    !self
+                        .buffer_cache
+                        .memory_tracker
+                        .gpu_modified(address, entry.native.size())
+                        && !self
+                            .buffer_cache
+                            .gpu_modified_ranges
+                            .intersects(address, entry.native.size())
+                        && !self
+                            .buffer_cache
+                            .pending_download_ranges
+                            .intersects(address, entry.native.size())
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::MemoryBudget;
+
+    #[test]
+    fn freeing_suballocations_does_not_lower_collection_target() {
+        let now = Instant::now();
+        let usage = AllocationBudget::default();
+        let kept = usage.charge_heap(0, 8 * GIB);
+        let victim = usage.charge_heap(0, 2 * GIB);
+        let mut pressure = MemoryPressure::new(u64::MAX);
+        pressure.update(
+            now,
+            MemoryBudget {
+                capacity: 15 * GIB,
+                driver_usage: 11 * GIB,
+                block_bytes: 11 * GIB,
+                allocation_bytes: 10 * GIB,
+                resident_bytes: 10 * GIB,
+            },
+            &usage,
+            false,
+            None,
+        );
+        let target = pressure.main_expected;
+        assert!(pressure.level(&usage) == Pressure::Background);
+        drop(victim);
+        pressure.update(
+            now + BUDGET_SAMPLE_INTERVAL,
+            MemoryBudget {
+                capacity: 15 * GIB,
+                driver_usage: 11 * GIB,
+                block_bytes: 11 * GIB,
+                allocation_bytes: 8 * GIB,
+                resident_bytes: 8 * GIB,
+            },
+            &usage,
+            false,
+            None,
+        );
+        assert_eq!(pressure.main_expected, target);
+        assert_eq!(usage.main_live(), 8 * GIB);
+        drop(kept);
+    }
+
+    #[test]
+    fn pending_retirement_reduces_demand_not_physical_occupancy() {
+        let usage = AllocationBudget::default();
+        let kept = usage.charge_heap(0, 12 * GIB);
+        let victim = usage.charge_heap(0, 2 * GIB);
+        let mut pressure = MemoryPressure::new(u64::MAX);
+        pressure.update(
+            Instant::now(),
+            MemoryBudget {
+                capacity: 15 * GIB,
+                driver_usage: 14 * GIB,
+                block_bytes: 14 * GIB,
+                allocation_bytes: 14 * GIB,
+                resident_bytes: 14 * GIB,
+            },
+            &usage,
+            false,
+            None,
+        );
+        victim.retire();
+        assert_eq!(usage.main_used(), 14 * GIB);
+        assert_eq!(usage.main_live(), 12 * GIB);
+        assert!(pressure.level(&usage) == Pressure::Background);
+        drop((victim, kept));
     }
 }

@@ -385,6 +385,10 @@ impl TextureCache {
             texture_download::PendingDownload::Image(image) if *image == id)
         });
         let entry = self.images.erase(id);
+        entry.original.retire_charge();
+        if let Some(scaled) = &entry.scaled {
+            scaled.retire_charge();
+        }
         self.physical_retirement
             .remove(id, &entry.contents.geometry);
         self.retired

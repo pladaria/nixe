@@ -248,6 +248,7 @@ impl BufferCache {
         for old in overlaps {
             self.lru.unlink(&mut self.buffers, old);
             let entry = self.buffers.erase(old);
+            entry.native.retire_charge();
             let old_base = entry.device_address.unwrap();
             let old_bytes = entry.native.size();
             let destination = old_base - begin;

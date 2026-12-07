@@ -138,7 +138,9 @@ impl Residency<'_> {
             self.runtime.device.wait_for_work(work, Duration::MAX)?;
             for image in images {
                 let entry = &mut self.texture_cache.images[image];
-                entry.scaled = None;
+                if let Some(scaled) = entry.scaled.take() {
+                    scaled.retire_charge();
+                }
                 entry.scaled_initialized = false;
             }
             self.runtime.device.resolution_scale = resolution;
@@ -395,7 +397,7 @@ impl Residency<'_> {
                 scaled,
                 AllocationMode::Managed,
                 "scaled resident image",
-                |bytes| self.charge(bytes),
+                |allocation| self.charge(allocation),
             )?;
             self.texture_cache.images[id].scaled = Some(Arc::new(native));
             self.runtime.statistics.image_allocations += 1;

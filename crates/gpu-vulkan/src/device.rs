@@ -79,7 +79,8 @@ pub(crate) struct DeviceOwner {
     pub debug: Option<ash::ext::debug_utils::Device>,
     fault_query: Option<vk::PFN_vkGetDeviceFaultInfoEXT>,
     pub non_coherent_atom_size: u64,
-    pub local_allocation_bytes: std::sync::atomic::AtomicU64,
+    main_memory_heap: usize,
+    pub main_memory_types: u32,
     pub calibrated_timestamps: bool,
     pub attachment_feedback_loop: bool,
     pub render_passes: Mutex<crate::render_pass::Cache>,
@@ -128,50 +129,60 @@ struct Candidate {
     score: u32,
 }
 
+pub(crate) struct MemoryBudget {
+    pub capacity: u64,
+    pub driver_usage: u64,
+    pub block_bytes: u64,
+    pub allocation_bytes: u64,
+    pub resident_bytes: u64,
+}
+
 impl VulkanDevice {
-    pub(crate) fn local_memory_budget(&self) -> (u64, u64) {
-        let available = self
+    /// The main device-local heap has its own budget. Summing budgets of
+    /// multiple heaps can count the same physical VRAM twice on some drivers.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/vulkan_common/vulkan_device.cpp
+    pub(crate) fn local_memory_budget(
+        &self,
+        residency: &crate::memory::AllocationBudget,
+    ) -> MemoryBudget {
+        let extended = self
             .profile
             .enabled_extensions
             .iter()
             .any(|name| name == "VK_EXT_memory_budget");
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut properties = vk::PhysicalDeviceMemoryProperties2::default();
-        if available {
+        if extended {
             properties = properties.push_next(&mut budget);
         }
+        let allocator = self
+            .owner
+            .allocator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = self.owner.main_memory_heap;
+        let heap = allocator
+            .as_ref()
+            .expect("live allocator")
+            .heap_usage(index);
         unsafe {
             self.owner
                 .instance
                 .instance
                 .get_physical_device_memory_properties2(self.owner.physical, &mut properties);
         }
-        let heaps = &properties.memory_properties.memory_heaps
-            [..properties.memory_properties.memory_heap_count as usize];
-        let mut capacity = 0;
-        let mut usage = 0;
-        for (index, heap) in heaps.iter().enumerate() {
-            if !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
-                continue;
-            }
-            capacity += if available {
-                budget.heap_budget[index]
-            } else {
-                heap.size
-            };
-            if available {
-                usage += budget.heap_usage[index];
-            }
+        let capacity = if extended {
+            budget.heap_budget[index]
+        } else {
+            properties.memory_properties.memory_heaps[index].size
+        };
+        MemoryBudget {
+            capacity,
+            driver_usage: budget.heap_usage[index].max(heap.block_bytes),
+            block_bytes: heap.block_bytes,
+            allocation_bytes: heap.allocation_bytes,
+            resident_bytes: residency.main_used(),
         }
-        // Driver usage includes allocator blocks, imported storage and internal
-        // native objects. Allocation accounting is the fallback without EXT.
-        // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/vulkan_common/vulkan_device.cpp
-        usage = usage.max(
-            self.owner
-                .local_allocation_bytes
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
-        (capacity, usage)
     }
 
     pub fn new(options: DeviceOptions, target: Option<SurfaceTarget>) -> Result<Self, VulkanError> {
@@ -233,6 +244,25 @@ impl VulkanDevice {
             .enabled_extension_names(&names);
         // SAFETY: only supported feature bits and dependency-complete extensions
         // are enabled; selected families have nonzero queue counts.
+        let memory = unsafe {
+            instance
+                .instance
+                .get_physical_device_memory_properties(selected.physical)
+        };
+        let main_memory_heap = memory
+            .memory_heaps_as_slice()
+            .iter()
+            .enumerate()
+            .filter(|(_, heap)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|(_, heap)| heap.size)
+            .map(|(index, _)| index)
+            .ok_or(VulkanError::InvalidResource("no device-local memory heap"))?;
+        let main_memory_types = memory
+            .memory_types_as_slice()
+            .iter()
+            .enumerate()
+            .filter(|(_, ty)| ty.heap_index as usize == main_memory_heap)
+            .fold(0, |mask, (index, _)| mask | (1 << index));
         let device = unsafe {
             instance
                 .instance
@@ -258,7 +288,8 @@ impl VulkanDevice {
             debug,
             fault_query,
             non_coherent_atom_size: selected.profile.limits.non_coherent_atom_size,
-            local_allocation_bytes: std::sync::atomic::AtomicU64::new(0),
+            main_memory_heap,
+            main_memory_types,
             calibrated_timestamps: selected
                 .features
                 .names

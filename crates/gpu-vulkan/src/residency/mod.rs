@@ -393,8 +393,7 @@ pub(crate) struct ResidencyRuntime {
     device_mapping_generation: u64,
     pub(crate) device_reader: nixe_memory::device_memory::DeviceMemoryReader,
     epoch: u64,
-    budget_ceiling: u64,
-    collection_target: u64,
+    pressure: budget::MemoryPressure,
     maintenance_at: std::time::Instant,
     memory: Machine,
     budget: AllocationBudget,
@@ -440,7 +439,7 @@ impl VulkanResidency {
         }
         let descriptors = crate::cache::DescriptorCache::new(&device);
         let multi_range = multi_range::MultiRangeCache::new(&device);
-        let budget = AllocationBudget::new(bytes);
+        let budget = AllocationBudget::default();
         let caches = Arc::new(CacheOwners::new(
             device_memory.clone(),
             Arc::clone(&device.submission.progress),
@@ -465,8 +464,7 @@ impl VulkanResidency {
                 device_mapping_generation: 0,
                 device_memory,
                 epoch: 0,
-                budget_ceiling: bytes,
-                collection_target: bytes / 8 * 7,
+                pressure: budget::MemoryPressure::new(bytes),
                 maintenance_at: std::time::Instant::now(),
                 memory,
                 budget,
@@ -678,17 +676,14 @@ impl Residency<'_> {
             Resource::Image(id) => &mut self.texture_cache.images[id].contents,
         }
     }
-    // Allocation accounting cannot run cache deletion inside a draw's resource
-    // preparation. Eden collects aged cache entries from TickFrame instead.
-    // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/buffer_cache/buffer_cache.h
-    fn charge(&self, bytes: u64) -> Result<Option<AllocationCharge>, VulkanError> {
-        self.runtime
-            .budget
-            .charge(bytes)
-            .map(Some)
-            .ok_or(VulkanError::InvalidResource(
-                "native allocation accounting overflow",
-            ))
+    // Charge the actual heap after placement. Cache maintenance stays outside
+    // resource construction, where draw bindings may still be in use.
+    fn charge(&self, allocation: &gpu_allocator::vulkan::Allocation) -> Option<AllocationCharge> {
+        Some(
+            self.runtime
+                .budget
+                .charge(allocation, self.runtime.device.owner.main_memory_types),
+        )
     }
     fn invalidate_bindings(&mut self) {
         self.texture_cache.binding_revision = self
@@ -718,6 +713,7 @@ impl Residency<'_> {
                     self.buffer_cache.cpu_read_ranges.subtract(address, bytes);
                 }
                 let entry = self.buffer_cache.buffers.erase(id);
+                entry.native.retire_charge();
                 self.buffer_cache
                     .physical_retirement
                     .remove(id, &entry.contents.geometry);
@@ -839,7 +835,7 @@ impl Residency<'_> {
             AllocationMode::Managed,
             "resident buffer",
             minimum_alignment,
-            |bytes| self.charge(bytes),
+            |allocation| self.charge(allocation),
         )
     }
     fn finish_buffer_write(

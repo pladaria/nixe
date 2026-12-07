@@ -502,10 +502,12 @@ impl Residency<'_> {
                 .sum::<u64>();
         if total > 0 {
             requirements.size = total;
-            let (memory, offset) =
-                native.allocate_storage(requirements, false, "sparse resident image", |bytes| {
-                    self.charge(bytes)
-                })?;
+            let (memory, offset) = native.allocate_storage(
+                requirements,
+                false,
+                "sparse resident image",
+                |allocation| self.charge(allocation),
+            )?;
             for (index, bind) in tiles.iter_mut().enumerate() {
                 bind.memory = memory;
                 bind.memory_offset = offset + index as u64 * tile_size;

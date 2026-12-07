@@ -128,7 +128,7 @@ impl Residency<'_> {
             description,
             AllocationMode::Managed,
             "host image",
-            |bytes| self.charge(bytes),
+            |allocation| self.charge(allocation),
         )?))
     }
     pub(crate) fn presentation_view(
