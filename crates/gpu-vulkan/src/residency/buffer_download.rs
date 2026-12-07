@@ -190,7 +190,7 @@ impl BufferCache {
         // https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/video_core/buffer_cache/read_trap_tracker.h
         if !self.read_armed_ranges.contains(begin, end - begin) {
             self.read_armed_ranges.insert(begin, end - begin);
-            self.device_memory.invalidate_read_areas();
+            self.device_memory.invalidate_cpu_reads(begin, end - begin);
         }
         Ok(())
     }

@@ -181,8 +181,8 @@ pub enum AccessResult {
     Published(usize),
     Atomic { previous: u128, written: bool },
 }
-/// The native memory owner's per-core RasterizerDownloadArea, in DAddr space.
-/// It retains no RAM and is not a physical translation or access permission.
+/// The native memory owner's resolved RasterizerDownloadArea, in DAddr space.
+/// CPU cores retain only the physical intersection across actual aliases.
 /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/core/memory.cpp#L681-L698
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NativeReadArea {

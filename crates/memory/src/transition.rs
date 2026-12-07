@@ -35,12 +35,27 @@ pub(crate) struct Quiescence {
     failure: OnceLock<Arc<MemoryError>>,
     closed: AtomicU8,
 }
+// A core keeps actual resolved physical read intervals, not GPU virtual
+// addresses. The existing producer and mapping generations bound their
+// lifetime. The fixed index admits only exact page identities.
+const READ_PROOFS: usize = 64;
+#[derive(Clone, Copy, Default)]
+struct ReadProof {
+    start: u64,
+    end: u64,
+    generation: [u64; 2],
+}
+impl ReadProof {
+    fn contains(self, start: u64, bytes: u64, generation: [u64; 2]) -> bool {
+        self.generation == generation && self.start <= start && start + bytes <= self.end
+    }
+}
+
 pub struct CoreContext {
     writes: Arc<crate::cpu_writes::CpuWriteCollector>,
     // Idle cores must not retain an old rasterizer or prevent device rebinding.
     gpu_binding: RefCell<Option<crate::device_memory::WeakCpuBinding>>,
-    read_area: Cell<crate::NativeReadArea>,
-    read_generation: Cell<[u64; 2]>,
+    read_proofs: [Cell<ReadProof>; READ_PROOFS],
     device_address_scratch: RefCell<Vec<u32>>,
     space: Arc<AddressSpace>,
     slot: Arc<CoreSlot>,
@@ -106,8 +121,7 @@ impl Quiescence {
         CoreContext {
             writes: owner.machine().cpu_writes().register(),
             gpu_binding: RefCell::new(None),
-            read_area: Cell::new(crate::NativeReadArea::default()),
-            read_generation: Cell::new([0; 2]),
+            read_proofs: std::array::from_fn(|_| Cell::new(ReadProof::default())),
             device_address_scratch: RefCell::new(Vec::new()),
             space: owner,
             slot,
@@ -322,8 +336,9 @@ impl NativeAdmission<'_> {
             if let Some(binding) = selected.as_ref().and_then(|binding| binding.upgrade()) {
                 let _ = self.gpu_binding.set(binding);
             } else {
-                self.context.read_area.set(crate::NativeReadArea::default());
-                self.context.read_generation.set([0; 2]);
+                for proof in &self.context.read_proofs {
+                    proof.set(ReadProof::default());
+                }
                 self.cpu_writes()
                     .last_gpu_page
                     .store(u64::MAX, Ordering::Release);
@@ -344,35 +359,80 @@ impl NativeAdmission<'_> {
         let Some(binding) = self.gpu_binding() else {
             return false;
         };
-        let device = &binding.device;
-        self.refresh_read_area(device);
-        let mut ready = true;
-        device.apply_on_physical(
+        self.resolve_physical_read::<std::convert::Infallible>(
+            &binding.device,
             extent,
-            &self.context.device_address_scratch,
-            |address, bytes| {
-                if !ready || self.context.read_area.get().contains(address, bytes) {
-                    return;
+            |address, bytes| Ok(binding.interface.try_on_cpu_read(address, bytes)),
+        )
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// The physical page is admitted by the CPU mapping or an owned capture.
+    /// On a miss, resolve every current device alias and intersect the actual
+    /// returned read areas in physical coordinates. Only the common extent
+    /// can be reused without asking the renderer again. As in the reference,
+    /// producer publication revokes the proof and a native core never waits
+    /// while admitted.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/memory.cpp#L1043-L1082
+    fn resolve_physical_read<E>(
+        &self,
+        device: &crate::device_memory::DeviceMemory,
+        extent: crate::Extent,
+        mut resolve: impl FnMut(u64, u64) -> Result<Option<crate::NativeReadArea>, E>,
+    ) -> Result<bool, E> {
+        let end = extent.start.get() + extent.bytes;
+        let mut at = extent.start.get();
+        while at < end {
+            // Keep the physical region version observed before
+            // resolution. A racing producer cannot authorize a stale reuse.
+            let generation = device.read_proof_generation(at);
+            let page = at / crate::PAGE_SIZE;
+            let first = at % crate::PAGE_SIZE;
+            let bytes = (crate::PAGE_SIZE - first).min(end - at);
+            let slot = &self.context.read_proofs[page as usize % READ_PROOFS];
+            if !slot.get().contains(at, bytes, generation) {
+                let mut lo = 0;
+                let mut hi = crate::PAGE_SIZE;
+                let mut result = Ok(true);
+                device.apply_on_physical(
+                    crate::Extent {
+                        start: crate::ArenaOffset::new(at),
+                        bytes,
+                    },
+                    &self.context.device_address_scratch,
+                    |address, size| {
+                        if !matches!(result, Ok(true)) {
+                            return;
+                        }
+                        match resolve(address, size) {
+                            Ok(Some(area)) => {
+                                debug_assert!(area.preemptive && area.contains(address, size));
+                                let base = address - first;
+                                lo = lo.max(area.start.saturating_sub(base));
+                                hi = hi.min(area.end.saturating_sub(base));
+                            }
+                            Ok(None) => result = Ok(false),
+                            Err(error) => result = Err(error),
+                        }
+                    },
+                );
+                if !result? {
+                    return Ok(false);
                 }
-                let Some(area) = binding.interface.try_on_cpu_read(address, bytes) else {
-                    ready = false;
-                    return;
-                };
-                debug_assert!(area.preemptive && area.contains(address, bytes));
-                self.context.read_area.set(area);
-            },
-        );
-        ready
-    }
-    fn refresh_read_area(&self, device: &crate::device_memory::DeviceMemory) {
-        let generation = device.read_generation();
-        if self.context.read_generation.get() != generation {
-            self.context.read_area.set(crate::NativeReadArea::default());
-            self.context.read_generation.set(generation);
+                debug_assert!(lo <= first && first + bytes <= hi);
+                if lo <= first && first + bytes <= hi {
+                    slot.set(ReadProof {
+                        start: at - first + lo,
+                        end: at - first + hi,
+                        generation,
+                    });
+                }
+            }
+            at += bytes;
         }
-        // Keep this pre-read generation, including across a suspended flush.
-        // A producer that races the read must invalidate the next cached use.
+        Ok(true)
     }
+
     pub(crate) fn collect_write(
         &self,
         extents: &[crate::Extent],
@@ -419,37 +479,21 @@ impl NativeAdmission<'_> {
             return Err(MemoryError::Invalid("unsupported native read width").into());
         }
         if let Some(binding) = self.gpu_binding() {
-            let device = &binding.device;
-            let rasterizer = &binding.interface;
-            self.refresh_read_area(device);
             for extent in ranges
                 .iter()
                 .flat_map(crate::AllocationRange::physical_extents)
             {
-                if !device.physical_may_be_gpu_written(extent) {
+                if !binding.device.physical_may_be_gpu_written(extent) {
                     continue;
                 }
-                let mut result = Ok(());
-                device.apply_on_physical(
-                    extent,
-                    &self.context.device_address_scratch,
-                    |address, bytes| {
-                        if result.is_err() || self.context.read_area.get().contains(address, bytes)
-                        {
-                            return;
-                        }
-                        let mut area = rasterizer.on_cpu_read(address, bytes);
-                        if !area.preemptive {
-                            if let Err(error) = flush(area) {
-                                result = Err(error);
-                                return;
-                            }
-                            area.preemptive = true;
-                        }
-                        self.context.read_area.set(area);
-                    },
-                );
-                result?;
+                self.resolve_physical_read::<E>(&binding.device, extent, |address, bytes| {
+                    let mut area = binding.interface.on_cpu_read(address, bytes);
+                    if !area.preemptive {
+                        flush(area)?;
+                        area.preemptive = true;
+                    }
+                    Ok(Some(area))
+                })?;
             }
         }
         let mut bytes = [0; 16];
@@ -572,6 +616,120 @@ impl Drop for MappingTransition<'_> {
 mod tests {
     use super::*;
     use std::{thread, time::Duration};
+    #[test]
+    fn physical_read_proofs_cover_all_aliases_and_survive_interleaved_pages() {
+        use crate::device_memory::READ_REGION_BYTES;
+        use crate::{AllocationRange, ArenaOffset, Extent, NativeReadArea, PAGE_SIZE};
+        let machine = crate::Machine::new(4 * READ_REGION_BYTES).unwrap();
+        let allocation = machine
+            .account(2 * READ_REGION_BYTES)
+            .unwrap()
+            .allocate(2 * READ_REGION_BYTES)
+            .unwrap();
+        let space = AddressSpace::new(machine.clone(), crate::AddressWidth::Bits32).unwrap();
+        let input: Arc<[AllocationRange]> =
+            Arc::from([AllocationRange::new(allocation.pin(), 0, 2 * READ_REGION_BYTES).unwrap()]);
+        let device = crate::device_memory::DeviceMemory::new(machine, 34);
+        let _first = device.map(0x10000, input.clone(), true).unwrap();
+        let _alias = device.map(0x30000, input.clone(), true).unwrap();
+        let context = space.register_core(Arc::new(|| {}));
+        let native = context.enter_native().unwrap();
+        let physical = device.physical_address(0x10000).unwrap().get();
+        let first = Extent {
+            start: ArenaOffset::new(physical + 4),
+            bytes: 4,
+        };
+        let second = Extent {
+            start: ArenaOffset::new(physical + READ_REGION_BYTES + 4),
+            bytes: 4,
+        };
+        let neighboring = Extent {
+            start: ArenaOffset::new(physical + 16),
+            bytes: 4,
+        };
+        let count = Cell::new(0);
+        let resolve = |address, bytes| {
+            count.set(count.get() + 1);
+            // A pending adjacent report on an alias may restrict an otherwise
+            // full-page response to the actual requested bytes.
+            let area = if address & !(PAGE_SIZE - 1) == 0x30000 {
+                NativeReadArea {
+                    start: address,
+                    end: address + bytes,
+                    preemptive: true,
+                }
+            } else {
+                NativeReadArea::pages(address, bytes)
+            };
+            Ok::<_, std::convert::Infallible>(Some(area))
+        };
+        let read = |extent| {
+            native
+                .resolve_physical_read(&device, extent, resolve)
+                .unwrap()
+        };
+        assert!(read(first));
+        assert_eq!(count.get(), 2);
+        assert!(read(second));
+        assert_eq!(count.get(), 4);
+        assert!(read(first) && read(second));
+        assert_eq!(count.get(), 4);
+        assert!(read(neighboring));
+        assert_eq!(count.get(), 6); // the exact alias forbids a full-page hit
+        device.invalidate_cpu_reads(0x30004, 4);
+        assert!(read(first));
+        assert_eq!(count.get(), 8);
+        assert!(read(second));
+        assert_eq!(count.get(), 8); // unrelated producer leaves the proof valid
+        // A failed alias may not publish a partial physical proof.
+        let mut attempts = 0;
+        assert!(
+            !native
+                .resolve_physical_read::<std::convert::Infallible>(
+                    &device,
+                    neighboring,
+                    |address, bytes| {
+                        attempts += 1;
+                        Ok((address < 0x30000).then(|| NativeReadArea::pages(address, bytes)))
+                    }
+                )
+                .unwrap()
+        );
+        assert_eq!(attempts, 2);
+        assert!(read(neighboring));
+        assert_eq!(count.get(), 10);
+        drop(native);
+        let _third = device.map(0x50000, input, true).unwrap();
+        let native = context.enter_native().unwrap();
+        assert!(
+            native
+                .resolve_physical_read(&device, neighboring, resolve)
+                .unwrap()
+        );
+        assert_eq!(count.get(), 13); // a mapping change invalidates old proof
+        // Publication racing the actual read cannot authorize another read.
+        device.invalidate_cpu_reads(0x10004, 4);
+        let mut raced = false;
+        assert!(
+            native
+                .resolve_physical_read(&device, first, |address, bytes| {
+                    if !raced {
+                        device.invalidate_cpu_reads(0x50004, 4);
+                        raced = true;
+                    }
+                    resolve(address, bytes)
+                })
+                .unwrap()
+        );
+        assert_eq!(count.get(), 16);
+        assert!(
+            native
+                .resolve_physical_read(&device, first, resolve)
+                .unwrap()
+        );
+        assert_eq!(count.get(), 19);
+    }
+
     #[test]
     fn writer_waits_for_native_and_host_access_then_publishes_before_resume() {
         let space = AddressSpace::new(

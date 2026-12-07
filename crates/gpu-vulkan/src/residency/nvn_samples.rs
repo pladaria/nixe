@@ -123,13 +123,13 @@ impl SampleReports {
             .iter()
             .flat_map(AllocationRange::physical_extents)
         {
+            memory.invalidate_physical_reads(extent);
             self.latest.insert(extent.start.get(), (extent.bytes, work));
             let index = self.device_index.get_mut();
             if index.generation == memory.generation() {
                 index.insert(memory, extent, work);
             }
         }
-        memory.invalidate_read_areas();
         self.events.push((position, Event::Report(report)));
         Ok(())
     }

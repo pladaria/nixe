@@ -1014,10 +1014,26 @@ impl Residency<'_> {
         }
         self.texture_cache.advance_image_modification(id);
         let entry = &mut self.texture_cache.images[id];
-        if entry.dma.mixed_authority || (entry.reactive_download && !entry.gpu_modified) {
-            self.runtime.device_memory.invalidate_read_areas();
-        }
         let memory = &self.runtime.device_memory;
+        if entry.dma.mixed_authority || (entry.reactive_download && !entry.gpu_modified) {
+            // The registered image planes already own their physical
+            // mappings. Walk contiguous spans, not every SMMU page on
+            // every draw. Planes of a guest image share one mapping.
+            let mut previous = None;
+            for plane in &entry.contents.geometry {
+                let mapping = plane.mapping();
+                if previous.is_some_and(|last| Arc::ptr_eq(last, mapping)) {
+                    continue;
+                }
+                previous = Some(mapping);
+                for span in mapping.spans() {
+                    memory.invalidate_physical_reads(nixe_memory::Extent {
+                        start: span.start,
+                        bytes: span.bytes,
+                    });
+                }
+            }
+        }
         let generation = [memory.generation(), memory.command_generation()];
         // An image's mapped extent is fixed at creation. Newly registered
         // command pages and changes of physical mapping both invalidate a miss.

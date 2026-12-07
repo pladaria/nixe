@@ -22,6 +22,9 @@ use table::TrackedTable;
 pub use writer::ConstantWrite;
 const LEAF_SHIFT: u32 = 21;
 const LEAF_PAGES: usize = 1 << (LEAF_SHIFT - 12);
+// A conservative 64 KiB coherence region avoids one version publication
+// per 4 KiB page for images, while keeping independent resources local.
+pub(crate) const READ_REGION_BYTES: u64 = 64 << 10;
 
 // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/common/range_mutex.h
 #[derive(Debug, Default)]
@@ -235,7 +238,10 @@ pub(crate) struct Inner {
     command_versions: Box<[OnceLock<Box<CommandVersions>>]>,
     command_blocks: Box<[AtomicU64]>,
     command_generation: AtomicU64,
-    read_generation: AtomicU64,
+    // Low bit: a core has observed this physical region version. A producer
+    // retires it only once, regardless of the number of image writes.
+    // Mapping generations independently cover alias changes.
+    read_versions: Box<[AtomicU64]>,
     // Pin coverage is serialized independently of table readers. Cache
     // invalidation may inspect the original backing before taking its writer.
     pin_guard: Mutex<()>,
@@ -412,7 +418,9 @@ impl DeviceMemory {
                 .map(|_| AtomicU64::new(0))
                 .collect(),
             command_generation: AtomicU64::new(0),
-            read_generation: AtomicU64::new(1),
+            read_versions: (0..(physical_pages as u64 * PAGE_SIZE).div_ceil(READ_REGION_BYTES))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
             generation: AtomicU64::new(1),
             counts: (0..1usize << (address_bits - LEAF_SHIFT))
                 .map(|_| OnceLock::new())
@@ -426,15 +434,45 @@ impl DeviceMemory {
     pub fn reader(&self) -> DeviceMemoryReader {
         DeviceMemoryReader::new(self.clone())
     }
-    /// End per-core cached read areas before exposing a new GPU-owned version.
-    pub fn invalidate_read_areas(&self) {
-        self.0.read_generation.fetch_add(1, Ordering::Release);
+    /// End per-core cached read proofs before a new GPU-owned version.
+    pub fn invalidate_cpu_reads(&self, address: u64, bytes: u64) {
+        self.any_physical_run(address, bytes, |start, bytes| {
+            self.invalidate_physical_reads(crate::Extent {
+                start: crate::ArenaOffset::new(start),
+                bytes,
+            });
+            false
+        });
     }
-    pub(crate) fn read_generation(&self) -> [u64; 2] {
-        [
-            self.0.read_generation.load(Ordering::Acquire),
-            self.generation(),
-        ]
+    pub fn invalidate_physical_reads(&self, extent: crate::Extent) {
+        if extent.bytes == 0 {
+            return;
+        }
+        let start = extent.start.get();
+        let first = (start / READ_REGION_BYTES) as usize;
+        let end = (start + extent.bytes).div_ceil(READ_REGION_BYTES) as usize;
+        for version in &self.0.read_versions[first..end] {
+            let observed = version.load(Ordering::Relaxed);
+            if observed & 1 != 0 {
+                // A producer without a newly observed proof has nothing to
+                // revoke. Keep consecutive writes on the read-only path.
+                let _ = version.fetch_update(Ordering::Release, Ordering::Relaxed, |value| {
+                    (value & 1 != 0).then(|| value.wrapping_add(1))
+                });
+            }
+        }
+    }
+    pub(crate) fn read_proof_generation(&self, physical: u64) -> [u64; 2] {
+        let version = &self.0.read_versions[(physical / READ_REGION_BYTES) as usize];
+        let observed = version.load(Ordering::Acquire);
+        // Arm before resolving a miss. A producer racing the resolution
+        // retires this generation even if the proof is published later.
+        let generation = if observed & 1 == 0 {
+            version.fetch_or(1, Ordering::AcqRel) | 1
+        } else {
+            observed
+        };
+        [generation, self.generation()]
     }
     /// Record producers by physical page so aliases and address reuse cannot
     /// turn a written page into a false clean result. History is never cleared.
@@ -493,7 +531,12 @@ impl DeviceMemory {
     /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4338-L4386
     fn publish_first_producers(&self, pages: &crate::RangeSet) {
         if !pages.is_empty() {
-            self.invalidate_read_areas();
+            for (start, bytes) in pages.iter() {
+                self.invalidate_physical_reads(crate::Extent {
+                    start: crate::ArenaOffset::new(start),
+                    bytes,
+                });
+            }
             self.machine()
                 .refresh_cached_physical_regions(pages, self)
                 .expect("GPU producer read protection publication");
@@ -1412,6 +1455,30 @@ mod tests {
             .unwrap()
             .into();
         (space, inputs)
+    }
+
+    #[test]
+    fn read_region_versions_retire_observed_proofs_without_repeated_publication() {
+        let memory = DeviceMemory::new(Machine::new(3 * READ_REGION_BYTES).unwrap(), 34);
+        let first = memory.read_proof_generation(0);
+        let neighbor = memory.read_proof_generation(PAGE_SIZE);
+        let second = memory.read_proof_generation(READ_REGION_BYTES);
+        let third = memory.read_proof_generation(2 * READ_REGION_BYTES);
+        assert_eq!(first, neighbor);
+        let extent = crate::Extent {
+            start: crate::ArenaOffset::new(PAGE_SIZE),
+            bytes: READ_REGION_BYTES,
+        };
+        memory.invalidate_physical_reads(extent);
+        let retired = memory.0.read_versions[0].load(Ordering::Acquire);
+        assert_eq!(retired & 1, 0);
+        for _ in 0..16 {
+            memory.invalidate_physical_reads(extent);
+        }
+        assert_eq!(memory.0.read_versions[0].load(Ordering::Acquire), retired);
+        assert_ne!(memory.read_proof_generation(0), first);
+        assert_ne!(memory.read_proof_generation(READ_REGION_BYTES), second);
+        assert_eq!(memory.read_proof_generation(2 * READ_REGION_BYTES), third);
     }
 
     #[test]
