@@ -122,11 +122,11 @@ impl Channel {
         host: &mut impl FrontendHost,
     ) -> Result<bool> {
         self.indirect.checked += 1;
-        let mut packet = self.packet.clone();
-        let Some(run) = packet.macro_run(3) else {
+        let Some(run) = self.packet.run(3) else {
             return Ok(false);
         };
-        if run.count != 3
+        if !run.macro_parameters()
+            || run.count != 3
             || !run.last
             || run.first & 4 != 0
             || self.bindings[run.subchannel as usize] != Some(Class::Compute)
@@ -170,12 +170,12 @@ impl Channel {
             return Ok(false);
         }
         self.indirect.captured += 1;
-        self.packet = packet;
+        self.packet.advance(run.count);
         self.indirect.snapshots.insert(snapshot.id, snapshot);
         source.offset += 2;
         source.subchannel = run.subchannel;
         source.class = Class::Compute as u32;
-        source.method = run.last_method;
+        source.method = run.method(run.count - 1);
         source.argument = 0;
         self.apply_indirect_plan(source, plan, host)?;
         Ok(true)

@@ -180,7 +180,7 @@ enum Control {
     InstallChannel(u64, ampere::BackState),
     InstallMacro(ampere::MacroProgram),
     Transfer(Source, Box<ampere::Transfer>),
-    CaptureIndirect(Source, Arc<ampere::IndirectSnapshot>, GpuCapture),
+    CaptureIndirect(Source, Arc<ampere::IndirectSnapshot>, Box<GpuCapture>),
     ReadIndirect(
         Arc<ampere::IndirectSnapshot>,
         mpsc::SyncSender<Result<[u32; 3]>>,
@@ -634,8 +634,14 @@ impl FrontendHost for Front<'_> {
     ) -> Result<()> {
         self.writer.state_words(class, dirty, words)
     }
-    fn constant_words(&mut self, source: Source, words: &[u64], address: u64) -> Result<()> {
-        self.writer.constant_words(source, words)?;
+    fn constant_words(
+        &mut self,
+        source: Source,
+        words: &[u64],
+        address: u64,
+        sequential: bool,
+    ) -> Result<()> {
+        self.writer.constant_words(source, words, sequential)?;
         self.note_write_range(address, words.len() as u64 * 4, self.writer.position());
         Ok(())
     }
@@ -702,14 +708,18 @@ impl FrontendHost for Front<'_> {
             .capture_mapped(address, 12)
             .map_err(|e| e.to_string().into_boxed_str())?;
         self.finish_draws(false)?;
-        self.writer
-            .send(Control::CaptureIndirect(source, snapshot, capture))?;
+        self.writer.send(Control::CaptureIndirect(
+            source,
+            snapshot,
+            Box::new(capture),
+        ))?;
         Ok(true)
     }
     fn read_indirect(&mut self, snapshot: Arc<ampere::IndirectSnapshot>) -> Result<[u32; 3]> {
         self.finish_draws(false)?;
         let (reply, receive) = mpsc::sync_channel(1);
         self.writer.send(Control::ReadIndirect(snapshot, reply))?;
+        self.writer.flush()?;
         self.writer.wait_until(self.writer.position())?;
         receive
             .recv()
@@ -1058,7 +1068,7 @@ fn preparation<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
                     renderer.transfer_indirect(
                         at,
                         ampere::IndirectTransfer::Capture(snapshot),
-                        capture,
+                        *capture,
                     )?;
                 }
                 nixe_gpu::ordered::Read::Control(Control::ReadIndirect(snapshot, reply)) => {

@@ -18,7 +18,12 @@ const CONSTANT_BLOCK: u64 = MACRO_END | (1 << 14);
 // Store the low source offset on the executable header; LOCATION carries
 // only its high bits for these runs. This retains exact failure diagnostics
 // without inserting a metadata entry between every consecutive scalar store.
-const CONSTANT_OFFSET_MASK: u32 = (1 << 19) - 1;
+const CONSTANT_OFFSET_MASK: u32 = (1 << 17) - 1;
+// Direct payloads carry consecutive guest word offsets; a macro's emitted
+// data shares the invocation location. An explicit offset assignment at the
+// end of the pending state block belongs to the same constant operation.
+const CONSTANT_SEQUENTIAL: u64 = 1 << 30;
+const CONSTANT_SET_OFFSET: u64 = 1 << 31;
 fn is_constant(header: u64) -> bool {
     header & (7 | (1 << 14)) == CONSTANT_BLOCK
 }
@@ -40,7 +45,9 @@ pub fn record_words(header: u64) -> usize {
         ORIGIN => 2,
         STATE => 2 + ((header >> 3) & 0xff) as usize,
         MACRO => 1 + ((header >> 40) as usize).div_ceil(2),
-        MACRO_END if is_constant(header) => constant_count(header),
+        MACRO_END if is_constant(header) => {
+            constant_count(header) + usize::from(header & CONSTANT_SET_OFFSET != 0)
+        }
         MACRO_END if header & (1 << 3) != 0 => 2,
         _ => 1,
     }
@@ -58,13 +65,17 @@ pub(crate) struct ConstantRun<'a> {
     words: &'a [u64],
     tail: usize,
     offset: u32,
+    remaining: usize,
+    sequential: bool,
 }
 impl<'a> ConstantRun<'a> {
-    fn new(words: &'a [u64], offset: u32) -> Self {
+    fn new(words: &'a [u64], offset: u32, count: usize) -> Self {
         Self {
             words,
             tail: 0,
             offset,
+            remaining: count,
+            sequential: false,
         }
     }
 }
@@ -73,13 +84,19 @@ impl Iterator for ConstantRun<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         let (word, rest) = self.words.split_first()?;
         self.words = rest;
+        self.remaining -= 1;
         let method = if self.tail == 0 {
             self.tail = constant_count(*word) - 1;
-            let low = ((*word >> 12) & 3) as u32 | (((*word >> 15) & 0x1ffff) as u32) << 2;
+            let low = ((*word >> 12) & 3) as u32 | (((*word >> 15) as u32 & 0x7fff) << 2);
             self.offset = (self.offset & !CONSTANT_OFFSET_MASK) | low;
+            self.sequential = *word & CONSTANT_SEQUENTIAL != 0;
+            if *word & CONSTANT_SET_OFFSET != 0 {
+                self.words = &rest[1..];
+            }
             0x2390 + (((*word >> 8) & 0xf) as u32) * 4
         } else {
             self.tail -= 1;
+            self.offset += u32::from(self.sequential);
             *word as u32
         };
         Some(ConstantWord {
@@ -89,7 +106,7 @@ impl Iterator for ConstantRun<'_> {
         })
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.words.len(), Some(self.words.len()))
+        (self.remaining, Some(self.remaining))
     }
 }
 impl ExactSizeIterator for ConstantRun<'_> {}
@@ -285,12 +302,6 @@ impl<T: WordEncoding> Writer<T> {
         Ok(())
     }
     pub fn method(&mut self, source: Source) -> Result<()> {
-        if source.class == Class::ThreeD as u32 && (0x2390..=0x23cc).contains(&source.method) {
-            return self.constant_words(
-                source,
-                &[u64::from(source.method) | (u64::from(source.argument) << 32)],
-            );
-        }
         self.flush_ordinary_state()?;
         if self.admit_primitive(source)? {
             return Ok(());
@@ -417,8 +428,30 @@ impl<T: WordEncoding> Writer<T> {
     }
     /// Admit the actual constant run once, instead of transforming it back
     /// into individual methods for the consumer to discover and rebuild.
-    pub fn constant_words(&mut self, source: Source, words: &[u64]) -> Result<()> {
-        self.flush_state()?;
+    pub fn constant_words(
+        &mut self,
+        source: Source,
+        words: &[u64],
+        sequential: bool,
+    ) -> Result<()> {
+        self.flush_primitives()?;
+        // A previously admitted ordinary offset assignment has no graphics
+        // dirty domains. Retain its exact value and shadow semantics in the
+        // constant effect, instead of emitting a separate state entry.
+        let offset = if self.state_class == Class::ThreeD
+            && self.state_count != 0
+            && self.state[self.state_count + 1] as u32 == 0x238c
+        {
+            let value = self.state[self.state_count + 1] >> 32;
+            self.state_count -= 1;
+            if self.state_count == 0 {
+                self.state[..2].fill(0);
+            }
+            Some(value)
+        } else {
+            None
+        };
+        self.flush_ordinary_state()?;
         assert!(words.len() <= 32 && !words.is_empty());
         let first = words[0];
         let register = (first as u32 - 0x2390) / 4;
@@ -429,14 +462,24 @@ impl<T: WordEncoding> Writer<T> {
             | (u64::from(register) << 8)
             | ((low & 3) << 12)
             | ((low >> 2) << 15)
-            | (first & 0xffffffff00000000);
+            | (first & 0xffffffff00000000)
+            | if sequential { CONSTANT_SEQUENTIAL } else { 0 }
+            | if offset.is_some() {
+                CONSTANT_SET_OFFSET
+            } else {
+                0
+            };
+        let prefix = [header, offset.unwrap_or(0)];
         Self::write_from(
             &mut self.ring,
             &mut self.previous,
             source,
-            &[header],
+            &prefix[..1 + usize::from(offset.is_some())],
             word_bytes(&words[1..]),
         )?;
+        if sequential {
+            self.previous.as_mut().unwrap().offset += words.len() as u32 - 1;
+        }
         self.constant_blocks += 1;
         self.constant_words += words.len() as u64;
         #[cfg(feature = "performance-counters")]
@@ -477,11 +520,16 @@ impl<T: WordEncoding> Writer<T> {
         unsafe { self.ring.write(&[MACRO_END], &[]) }
             .map_err(|_| "preparation owner stopped".into())
     }
+    /// A normal control follows the producer's native publication cadence.
+    /// Consumers needing a synchronous response explicitly flush or wait.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/gpu_split.h#L1238-L1257
     pub fn send(&mut self, control: T) -> Result<()> {
-        self.flush_state()?;
-        self.ring
-            .send(control)
-            .map_err(|_| "preparation owner stopped".into())
+        self.append_control(control)?;
+        self.publish_if_due();
+        Ok(())
+    }
+    pub fn publish_if_due(&mut self) {
+        self.ring.publish_if_due();
     }
     pub fn append_control(&mut self, control: T) -> Result<()> {
         self.flush_state()?;
@@ -633,29 +681,33 @@ impl Preparation {
                     MACRO_END if is_constant(value) => {
                         // Same executable contract for bulk and scalar uploads:
                         // combine adjacent packets before resolving the target.
-                        let mut count = constant_count(value);
-                        while count < 64 && count < words.remaining() {
-                            // The head of every following entry is initialized,
-                            // including a transport sentinel. Never inspect its
-                            // payload unless it belongs to this constant run.
+                        let mut values = constant_count(value);
+                        let offset = if value & CONSTANT_SET_OFFSET != 0 {
+                            Some(words.word(1) as u32)
+                        } else {
+                            None
+                        };
+                        let mut count = values + usize::from(offset.is_some());
+                        while values < 64 && count < words.remaining() {
                             let next = words.word(count);
-                            if !is_constant(next) {
+                            if !is_constant(next) || next & CONSTANT_SET_OFFSET != 0 {
                                 break;
                             }
                             let length = constant_count(next);
-                            if count + length > 64 {
+                            if values + length > 64 {
                                 break;
                             }
+                            values += length;
                             count += length;
                         }
-                        let run = ConstantRun::new(words.words(count), source.offset);
+                        let run = ConstantRun::new(words.words(count), source.offset, values);
                         let first = run.clone().next().unwrap();
                         source.method = first.method;
                         source.argument = first.value;
                         source.offset = first.offset;
                         host.set_source(*source);
                         let last = self
-                            .constants(*source, run, host)
+                            .constants(*source, run, offset, host)
                             .map_err(|e| source.error(e))?;
                         source.method = last.method;
                         source.argument = last.value;

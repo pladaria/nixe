@@ -505,6 +505,12 @@ impl<T: WordEncoding> Sender<T> {
         {
             self.reservations += 1;
         }
+        self.publish_if_due();
+        Ok(())
+    }
+    /// Finish admitting a complete native record or an owned control after
+    /// its producer has recorded any dependent memory effects.
+    pub fn publish_if_due(&mut self) {
         let unpublished = self.position - self.published;
         if unpublished >= self.publish_every
             || (unpublished >= EARLY_PUBLISH_WORDS
@@ -512,7 +518,6 @@ impl<T: WordEncoding> Sender<T> {
         {
             self.flush();
         }
-        Ok(())
     }
     pub fn position(&self) -> u64 {
         self.position

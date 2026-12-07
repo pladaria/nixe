@@ -42,42 +42,71 @@ pub fn decode_entries(bytes: &[u8]) -> Result<Vec<GpfifoEntry>> {
         .collect()
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct Packet {
     method: u32,
     subchannel: u8,
     remaining: u32,
     mode: u32,
 }
-pub(crate) enum Word {
-    Header,
+pub(crate) enum Header {
+    Data,
     End,
-    Method {
-        method: u32,
-        subchannel: u8,
-        argument: u32,
-        last: bool,
-    },
+    Immediate { run: Run, argument: u32 },
+}
+/// One available payload span. Packet state advances only by executed words,
+/// so an acquire can stop in the middle and retain the unfetched continuation.
+/// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/dma_pusher.cpp#L810-L920
+#[derive(Clone, Copy)]
+pub(crate) struct Run {
+    pub first: u32,
+    pub subchannel: u8,
+    pub count: usize,
+    pub last: bool,
+    mode: u32,
+}
+impl Run {
+    #[inline]
+    pub fn method(self, index: usize) -> u32 {
+        self.first
+            + 4 * match self.mode {
+                1 => index as u32,
+                5 => (index != 0) as u32,
+                _ => 0,
+            }
+    }
+    pub fn macro_parameters(self) -> bool {
+        (0x3800..0x4000).contains(&self.first)
+    }
 }
 impl Packet {
-    /// A macro argument run cannot contain an acquire or other engine effect.
-    /// Consume it once, preserving packet mode and continuation across entries.
-    pub fn macro_run(&mut self, available: usize) -> Option<MacroRun> {
-        if self.remaining == 0 || !(0x3800..0x4000).contains(&self.method) || available == 0 {
+    /// The macro register region is a separate payload contract. Do not
+    /// absorb it into an ordinary increasing run (or cross its upper bound).
+    #[inline]
+    pub fn run(&self, available: usize) -> Option<Run> {
+        if self.remaining == 0 || available == 0 {
             return None;
         }
         let mut count = available.min(self.remaining as usize);
-        if self.mode == 1 {
-            count = count.min(((0x4000 - self.method) / 4) as usize);
-        } else if self.mode == 5 && self.method == 0x3ffc {
-            count = 1;
+        let end = if self.method < 0x3800 { 0x3800 } else { 0x4000 };
+        if self.method < end {
+            if self.mode == 1 {
+                count = count.min(((end - self.method) / 4) as usize);
+            } else if self.mode == 5 && self.method + 4 == end {
+                count = 1;
+            }
         }
-        let first = self.method;
-        let last_method = match self.mode {
-            1 => first + (count as u32 - 1) * 4,
-            5 if count > 1 => first + 4,
-            _ => first,
-        };
+        Some(Run {
+            first: self.method,
+            subchannel: self.subchannel,
+            count,
+            last: count == self.remaining as usize,
+            mode: self.mode,
+        })
+    }
+    #[inline]
+    pub fn advance(&mut self, count: usize) {
+        debug_assert!(count != 0 && count <= self.remaining as usize);
         match self.mode {
             1 => self.method += count as u32 * 4,
             5 => {
@@ -87,40 +116,18 @@ impl Packet {
             _ => (),
         }
         self.remaining -= count as u32;
-        Some(MacroRun {
-            first,
-            last_method,
-            subchannel: self.subchannel,
-            count,
-            last: self.remaining == 0,
-        })
     }
-    pub fn word(&mut self, word: u32) -> Result<Word> {
-        if self.remaining != 0 {
-            let method = self.method;
-            self.remaining -= 1;
-            if self.mode == 1 || self.mode == 5 {
-                self.method += 4;
-                if self.mode == 5 {
-                    self.mode = 3;
-                }
-            }
-            return Ok(Word::Method {
-                method,
-                subchannel: self.subchannel,
-                argument: word,
-                last: self.remaining == 0,
-            });
-        }
+    pub fn header(&mut self, word: u32) -> Result<Header> {
+        debug_assert_eq!(self.remaining, 0);
         if word == 0 {
-            return Ok(Word::Header);
+            return Ok(Header::Data);
         }
         self.mode = word >> 29;
         if self.mode == 7 {
             if word != 7 << 29 {
                 return Err("invalid END_PB_SEGMENT payload".into());
             }
-            return Ok(Word::End);
+            return Ok(Header::End);
         }
         // Ampere's address is 12 bits; bit 12 is not a thirteenth method bit.
         if word & 0x1000 != 0 || !matches!(self.mode, 1 | 3 | 4 | 5) {
@@ -130,23 +137,65 @@ impl Packet {
         self.subchannel = ((word >> 13) & 7) as u8;
         let count = (word >> 16) & 0x1fff;
         if self.mode == 4 {
-            Ok(Word::Method {
-                method: self.method,
-                subchannel: self.subchannel,
+            Ok(Header::Immediate {
+                run: Run {
+                    first: self.method,
+                    subchannel: self.subchannel,
+                    count: 1,
+                    last: true,
+                    mode: 3,
+                },
                 argument: count,
-                last: true,
             })
         } else {
             self.remaining = count;
-            Ok(Word::Header)
+            Ok(Header::Data)
         }
     }
 }
 
-pub(crate) struct MacroRun {
-    pub first: u32,
-    pub last_method: u32,
-    pub subchannel: u8,
-    pub count: usize,
-    pub last: bool,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn packet(mode: u32, method: u32, count: u32) -> Packet {
+        let mut p = Packet::default();
+        assert!(matches!(
+            p.header(mode << 29 | count << 16 | 2 << 13 | method / 4)
+                .unwrap(),
+            Header::Data
+        ));
+        p
+    }
+    #[test]
+    fn split_increasing_and_acquire_continuation() {
+        let mut p = packet(1, 0x10, 6);
+        let r = p.run(6).unwrap();
+        assert_eq!(r.method(3), 0x1c);
+        p.advance(4);
+        let r = p.run(5).unwrap();
+        assert_eq!((r.first, r.count, r.subchannel, r.last), (0x20, 2, 2, true));
+        p.advance(2);
+        assert!(p.run(1).is_none());
+    }
+    #[test]
+    fn increase_once_and_macro_boundaries() {
+        let mut p = packet(5, 0x37fc, 5);
+        let r = p.run(5).unwrap();
+        assert_eq!(r.count, 1);
+        p.advance(1);
+        let r = p.run(2).unwrap();
+        assert!(r.macro_parameters());
+        assert_eq!((r.first, r.method(1), r.last), (0x3800, 0x3800, false));
+        p.advance(2);
+        assert!(p.run(2).unwrap().last);
+        let mut p = packet(5, 0x3800, 4);
+        let r = p.run(4).unwrap();
+        assert_eq!((r.method(0), r.method(3)), (0x3800, 0x3804));
+        p.advance(1);
+        assert_eq!(p.run(3).unwrap().first, 0x3804);
+        let mut p = packet(1, 0x3ffc, 2);
+        assert_eq!(p.run(2).unwrap().count, 1);
+        p.advance(1);
+        assert!(!p.run(1).unwrap().macro_parameters());
+    }
 }

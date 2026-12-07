@@ -249,6 +249,7 @@ pub(super) fn run(
                 }
                 waiters.remove(id);
                 writer.send(Control::Retire(id, reply))?;
+                writer.flush()?;
                 continue;
             }
             let (_, Request::Submit(work)) = lane.requests.front_mut().unwrap() else {
@@ -370,6 +371,8 @@ pub(super) fn run(
                 host.writer
                     .send(Control::End)
                     .map_err(|_| "native preparation stopped")?;
+                // End of a guest submission is a completion boundary.
+                host.writer.flush()?;
                 active_submission = None;
                 let position = host.writer.position();
                 if host.dependencies.pending_draw {

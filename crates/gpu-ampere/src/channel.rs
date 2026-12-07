@@ -4,7 +4,7 @@ mod ownership;
 use crate::{
     Class, Registers, Result, Source,
     mme::{self, Mme},
-    packet::{Packet, Word},
+    packet::{Header, Packet, Run},
 };
 
 pub trait FrontendHost {
@@ -26,7 +26,13 @@ pub trait FrontendHost {
         dirty: crate::DirtyFlags,
     ) -> Result<()>;
     fn state_words(&mut self, class: Class, dirty: crate::DirtyFlags, words: &[u64]) -> Result<()>;
-    fn constant_words(&mut self, source: Source, words: &[u64], address: u64) -> Result<()>;
+    fn constant_words(
+        &mut self,
+        source: Source,
+        words: &[u64],
+        address: u64,
+        sequential: bool,
+    ) -> Result<()>;
     fn primitive_words(&mut self, source: Source, words: &[u64]) -> Result<()>;
     fn transfer(&mut self, source: Source, transfer: crate::Transfer) -> Result<()>;
     fn method(&mut self, source: Source, writes: crate::MemoryWrites) -> Result<()>;
@@ -148,56 +154,158 @@ impl Channel {
         if !bytes.len().is_multiple_of(4) {
             return Err(source.error("partial command word"));
         }
-        let first_word = source.offset;
         let mut offset = 0;
+        let first = source.offset;
         while offset < bytes.len() / 4 {
             if host.stopped() {
                 return Err(source.error("command execution cancelled"));
             }
-            if let Some(run) = self.packet.macro_run(bytes.len() / 4 - offset) {
-                let arguments = &bytes[offset * 4..(offset + run.count) * 4];
-                offset += run.count;
-                source.offset = first_word + offset as u32 - 1;
-                source.method = run.last_method;
-                source.subchannel = run.subchannel;
-                source.argument =
-                    u32::from_le_bytes(arguments[arguments.len() - 4..].try_into().unwrap());
-                source.class = self.bindings[run.subchannel as usize].map_or(0, |c| c as u32);
-                self.macro_parameters(source, run.first, run.last, arguments, host)
-                    .map_err(|e| source.error(e))?;
-                continue;
-            }
-            source.offset = first_word + offset as u32;
-            let word = u32::from_le_bytes(bytes[offset * 4..offset * 4 + 4].try_into().unwrap());
-            offset += 1;
-            match self.packet.word(word).map_err(|e| source.error(e))? {
-                Word::Header => (),
-                Word::End => break,
-                Word::Method {
-                    method,
-                    subchannel,
-                    argument,
-                    last,
-                } => {
-                    source.method = method;
-                    source.subchannel = subchannel;
-                    source.argument = argument;
-                    source.class = self.bindings[subchannel as usize].map_or(0, |c| c as u32);
-                    self.method(source, last, host)
-                        .map_err(|e| source.error(e))?;
-                    if let Some(acquire) = self.acquire.take() {
-                        return Ok(Progress {
-                            words: offset,
-                            acquire: Some(acquire),
-                        });
+            source.offset = first + offset as u32;
+            if let Some(run) = self.packet.run(bytes.len() / 4 - offset) {
+                let payload = &bytes[offset * 4..(offset + run.count) * 4];
+                let count = self.execute_run(source, run, payload, host)?;
+                self.packet.advance(count);
+                offset += count;
+            } else {
+                let word = read_word(bytes, offset);
+                offset += 1;
+                match self.packet.header(word).map_err(|e| source.error(e))? {
+                    Header::Data => (),
+                    Header::End => break,
+                    Header::Immediate { run, argument } => {
+                        self.execute_run(source, run, &argument.to_le_bytes(), host)?;
                     }
                 }
+            }
+            if let Some(acquire) = self.acquire.take() {
+                return Ok(Progress {
+                    words: offset,
+                    acquire: Some(acquire),
+                });
             }
         }
         Ok(Progress {
             words: bytes.len() / 4,
             acquire: None,
         })
+    }
+    fn execute_run(
+        &mut self,
+        mut source: Source,
+        run: Run,
+        bytes: &[u8],
+        host: &mut impl FrontendHost,
+    ) -> Result<usize> {
+        source.subchannel = run.subchannel;
+        let mut class = self.bindings[run.subchannel as usize];
+        source.class = class.map_or(0, |c| c as u32);
+        if run.macro_parameters() {
+            source.offset += run.count as u32 - 1;
+            source.method = run.method(run.count - 1);
+            source.argument = read_word(bytes, run.count - 1);
+            self.macro_parameters(source, run.first, run.last, bytes, host)
+                .map_err(|e| source.error(e))?;
+            return Ok(run.count);
+        }
+        let first = source.offset;
+        let mut i = 0;
+        while i < run.count {
+            source.method = run.method(i);
+            source.argument = read_word(bytes, i);
+            source.offset = first + i as u32;
+            if source.method < 0x100 {
+                self.channel_method(source, host)
+                    .map_err(|e| source.error(e))?;
+                i += 1;
+                if self.acquire.is_some() {
+                    break;
+                }
+                if source.method == 0 {
+                    class = self.bindings[run.subchannel as usize];
+                    source.class = class.map_or(0, |c| c as u32);
+                }
+                continue;
+            }
+            let class = class.ok_or_else(|| source.error("method has no bound class"))?;
+            if source.method >= 0x3800 {
+                return Err(source.error("macro call on unsupported class or slot"));
+            }
+            if class == Class::Compute && source.method == 0x124 && self.indirect.active() {
+                self.materialize_indirect(source, host)?;
+            }
+            if self.engines[class.index()].macro_call.is_some() {
+                return Err(source.error("ordinary method interrupts an unfinished macro"));
+            }
+            if class.mme() && (0x114..=0x120).contains(&source.method) {
+                self.upload_mme(class, source, host)
+                    .map_err(|e| source.error(e))?;
+                i += 1;
+                continue;
+            }
+            // Bind the actual engine and its admission context once for the
+            // data span, rather than reconstructing a macro host per word.
+            let engine = &mut self.engines[class.index()];
+            let mut callback = MacroHost {
+                regs: &mut engine.regs,
+                shadow: &mut engine.shadow,
+                ownership: engine.ownership.as_mut(),
+                upload_writes: &mut engine.upload_writes,
+                indirect: (class == Class::Compute).then_some(&mut self.indirect),
+                source,
+                host,
+            };
+            loop {
+                callback.source = source;
+                if class == Class::ThreeD && (0x2390..=0x23cc).contains(&source.method) {
+                    let mut end = i + 1;
+                    while end < run.count
+                        && end - i < 32
+                        && (0x2390..=0x23cc).contains(&run.method(end))
+                    {
+                        end += 1;
+                    }
+                    callback.constants(
+                        (i..end).map(|j| (run.method(j), read_word(bytes, j), None)),
+                        true,
+                    )?;
+                    i = end;
+                } else {
+                    let result =
+                        callback
+                            .emit(source.method, source.argument)
+                            .and_then(|emission| {
+                                if emission == mme::Emission::Dma {
+                                    callback.dma(
+                                        source.method,
+                                        &mut self.dram,
+                                        &mut engine.parameters.invocation(&[]),
+                                    )?;
+                                }
+                                Ok(())
+                            });
+                    result.map_err(|e| source.error(e))?;
+                    i += 1;
+                }
+                if i == run.count {
+                    break;
+                }
+                let method = run.method(i);
+                if class.mme() && (0x114..=0x120).contains(&method)
+                    || class == Class::Compute
+                        && method == 0x124
+                        && callback
+                            .indirect
+                            .as_ref()
+                            .is_some_and(|state| state.active())
+                {
+                    break;
+                }
+                source.method = method;
+                source.argument = read_word(bytes, i);
+                source.offset = first + i as u32;
+            }
+        }
+        Ok(i)
     }
     fn macro_parameters(
         &mut self,
@@ -284,12 +392,7 @@ impl Channel {
         mme.execute_start(start, &mut fifo, &mut self.dram, &mut callback)?;
         Ok(())
     }
-    fn method(
-        &mut self,
-        mut source: Source,
-        last: bool,
-        host: &mut impl FrontendHost,
-    ) -> Result<()> {
+    fn channel_method(&mut self, mut source: Source, host: &mut impl FrontendHost) -> Result<()> {
         let m = source.method;
         let value = source.argument;
         if m == 0 {
@@ -298,106 +401,85 @@ impl Channel {
             source.class = value;
             return host.method(source, crate::MemoryWrites::None);
         }
-        if m < 0x100 {
-            if matches!(m, 0x10 | 0x14 | 0x18) {
-                self.semaphore[((m - 0x10) / 4) as usize] = value;
-            }
-            if m == 0x1c && matches!(value & 31, 1 | 4 | 8) {
-                // ACQUIRE_SWITCH permits another channel to run while waiting.
-                // Acquires stop command fetch, not just downstream preparation.
-                // https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/class/clc56f.h
-                if value & !0x101f != 0
-                    || self.semaphore[0] & !255 != 0
-                    || self.semaphore[1] & 3 != 0
-                {
-                    return Err("unsupported semaphore acquire flags/address".into());
-                }
-                self.acquire = Some(SemaphoreAcquire {
-                    source,
-                    address: (u64::from(self.semaphore[0]) << 32) | u64::from(self.semaphore[1]),
-                    value: self.semaphore[2],
-                    operation: value & 31,
-                });
-                return Ok(());
-            }
-            let writes = if matches!(m, 0x34 | 0x78) {
-                crate::MemoryWrites::Sync
-            } else if m == 0x1c && value & 31 == 2 && value & !0x0110_001f == 0 {
-                crate::MemoryWrites::Range {
-                    address: (u64::from(self.semaphore[0]) << 32) | u64::from(self.semaphore[1]),
-                    bytes: if value & (1 << 24) != 0 { 4 } else { 16 },
-                }
-            } else if m == 0x1c {
-                crate::MemoryWrites::Range {
-                    address: (u64::from(self.semaphore[0]) << 32) | u64::from(self.semaphore[1]),
-                    bytes: 16,
-                }
-            } else {
-                crate::MemoryWrites::None
-            };
-            return host.method(source, writes);
+        if matches!(m, 0x10 | 0x14 | 0x18) {
+            self.semaphore[((m - 0x10) / 4) as usize] = value;
         }
-        if m >= 0x3800 {
-            return self.macro_parameters(source, m, last, &value.to_le_bytes(), host);
-        }
-        let class = self.bindings[source.subchannel as usize].ok_or("method has no bound class")?;
-        if class == Class::Compute && m == 0x124 && self.indirect.active() {
-            self.materialize_indirect(source, host)?;
-        }
-        let engine = &mut self.engines[class.index()];
-        if engine.macro_call.is_some() {
-            return Err("ordinary method interrupts an unfinished macro".into());
-        }
-        if class.mme() && matches!(m, 0x114..=0x120) {
-            let mut value = value;
-            match engine.regs.get(0x124) {
-                0 | 1 => engine.shadow[m as usize / 4] = value,
-                2 => (),
-                3 => value = engine.shadow[m as usize / 4],
-                _ => unreachable!(),
+        if m == 0x1c && matches!(value & 31, 1 | 4 | 8) {
+            // ACQUIRE_SWITCH permits another channel to run while waiting.
+            // Acquires stop command fetch, not just downstream preparation.
+            // https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/class/clc56f.h
+            if value & !0x101f != 0 || self.semaphore[0] & !255 != 0 || self.semaphore[1] & 3 != 0 {
+                return Err("unsupported semaphore acquire flags/address".into());
             }
-            source.argument = value;
-            if class == Class::Compute && self.compute_mme.is_none() {
-                self.compute_mme = Some(Mme::new(self.mme_jit));
-            }
-            let mme = if class == Class::Compute {
-                self.compute_mme.as_mut().unwrap()
-            } else {
-                &mut self.graphics_mme
-            };
-            engine.regs.set(m, value);
-            match m {
-                0x114 => mme.upload_address(value)?,
-                0x118 => mme.upload(value)?,
-                0x11c => mme.bind_address(value)?,
-                0x120 => {
-                    mme.bind(value)?;
-                    engine.regs.set(0x11c, engine.regs.get(0x11c) + 1);
-                }
-                _ => unreachable!(),
-            }
-            // Backend STATE reads must observe uploads and the start-table
-            // pointer's implicit increment, even though code ownership stays
-            // on the frontend until an immutable generation is installed.
-            return if m == 0x120 {
-                host.method(source, crate::MemoryWrites::None)
-            } else {
-                host.state(class, m, value, crate::DirtyFlags::default())
-            };
+            self.acquire = Some(SemaphoreAcquire {
+                source,
+                address: (u64::from(self.semaphore[0]) << 32) | u64::from(self.semaphore[1]),
+                value: self.semaphore[2],
+                operation: value & 31,
+            });
+            return Ok(());
         }
-        let mut callback = MacroHost {
-            regs: &mut engine.regs,
-            shadow: &mut engine.shadow,
-            ownership: engine.ownership.as_mut(),
-            upload_writes: &mut engine.upload_writes,
-            indirect: (class == Class::Compute).then_some(&mut self.indirect),
-            source,
-            host,
+        let writes = if matches!(m, 0x34 | 0x78) {
+            crate::MemoryWrites::Sync
+        } else if m == 0x1c && value & 31 == 2 && value & !0x0110_001f == 0 {
+            crate::MemoryWrites::Range {
+                address: (u64::from(self.semaphore[0]) << 32) | u64::from(self.semaphore[1]),
+                bytes: if value & (1 << 24) != 0 { 4 } else { 16 },
+            }
+        } else if m == 0x1c {
+            crate::MemoryWrites::Range {
+                address: (u64::from(self.semaphore[0]) << 32) | u64::from(self.semaphore[1]),
+                bytes: 16,
+            }
+        } else {
+            crate::MemoryWrites::None
         };
-        if callback.emit(m, value)? == mme::Emission::Dma {
-            callback.dma(m, &mut self.dram, &mut engine.parameters.invocation(&[]))?;
+        host.method(source, writes)
+    }
+    fn upload_mme(
+        &mut self,
+        class: Class,
+        mut source: Source,
+        host: &mut impl FrontendHost,
+    ) -> Result<()> {
+        let m = source.method;
+        let value = source.argument;
+        let engine = &mut self.engines[class.index()];
+        let mut value = value;
+        match engine.regs.get(0x124) {
+            0 | 1 => engine.shadow[m as usize / 4] = value,
+            2 => (),
+            3 => value = engine.shadow[m as usize / 4],
+            _ => unreachable!(),
         }
-        Ok(())
+        source.argument = value;
+        if class == Class::Compute && self.compute_mme.is_none() {
+            self.compute_mme = Some(Mme::new(self.mme_jit));
+        }
+        let mme = if class == Class::Compute {
+            self.compute_mme.as_mut().unwrap()
+        } else {
+            &mut self.graphics_mme
+        };
+        engine.regs.set(m, value);
+        match m {
+            0x114 => mme.upload_address(value)?,
+            0x118 => mme.upload(value)?,
+            0x11c => mme.bind_address(value)?,
+            0x120 => {
+                mme.bind(value)?;
+                engine.regs.set(0x11c, engine.regs.get(0x11c) + 1);
+            }
+            _ => unreachable!(),
+        }
+        // Backend STATE reads must observe uploads and the start-table
+        // pointer's implicit increment, even though code ownership stays
+        // on the frontend until an immutable generation is installed.
+        if m == 0x120 {
+            host.method(source, crate::MemoryWrites::None)
+        } else {
+            host.state(class, m, value, crate::DirtyFlags::default())
+        }
     }
 }
 struct MacroHost<'a, H> {
@@ -426,6 +508,59 @@ impl<H: FrontendHost> MacroHost<'_, H> {
         };
         (shadow_changed && !changed, changed)
     }
+    /// Both native MME output and pushbuffer payloads use the same admitted
+    /// constant block. Resolve shadow/ownership before publishing it once.
+    fn constants(
+        &mut self,
+        words: impl Iterator<Item = (u32, u32, Option<u32>)>,
+        sequential: bool,
+    ) -> Result<()> {
+        let mode = self.regs.get(0x124);
+        let address = self
+            .regs
+            .address(0x2384, 0x2388)
+            .wrapping_add(u64::from(self.regs.get(0x238c)));
+        let mut admitted = [0u64; 32];
+        let mut count = 0;
+        for (method, value, pc) in words {
+            let value = if mode <= 2
+                && self
+                    .ownership
+                    .as_ref()
+                    .is_none_or(|owner| !owner.owns(method))
+            {
+                self.admit_local_graphics(method, value, mode);
+                value
+            } else {
+                self.admit(method, value)
+                    .map_err(|e| {
+                        let source = Source {
+                            method,
+                            argument: value,
+                            offset: self.source.offset + if sequential { count as u32 } else { 0 },
+                            ..self.source
+                        };
+                        if let Some(pc) = pc {
+                            source.error(format!("MME constant output pc={pc:#x}: {e}"))
+                        } else {
+                            source.error(e)
+                        }
+                    })?
+                    .0
+            };
+            let offset = self.regs.get(0x238c);
+            self.regs.set(
+                0x238c,
+                offset
+                    .checked_add(4)
+                    .ok_or("constant-buffer offset overflow")?,
+            );
+            admitted[count] = u64::from(method) | (u64::from(value) << 32);
+            count += 1;
+        }
+        self.host
+            .constant_words(self.source, &admitted[..count], address, sequential)
+    }
     fn admit(
         &mut self,
         m: u32,
@@ -435,6 +570,15 @@ impl<H: FrontendHost> MacroHost<'_, H> {
         let info = self.regs.method(m).ok_or_else(|| {
             format!("unknown method {m:#x}, emitted argument={value:#x}").into_boxed_str()
         })?;
+        let mode = self.regs.get(0x124);
+        if class == Class::ThreeD
+            && mode <= 2
+            && !matches!(m, 0x114..=0x124)
+            && self.ownership.as_ref().is_none_or(|owner| !owner.owns(m))
+        {
+            let (force, changed) = self.admit_local_graphics(m, value, mode);
+            return Ok((value, info, force, changed));
+        }
         let mut force = self
             .indirect
             .as_mut()
@@ -641,39 +785,20 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
             {
                 flush(self.host, &state, &mut count, &mut dirty)?;
                 let first = cursor;
-                let address = self
-                    .regs
-                    .address(0x2384, 0x2388)
-                    .wrapping_add(u64::from(self.regs.get(0x238c)));
                 while cursor < words.len() && matches!(words[cursor] as u16 as u32, 0x2390..=0x23cc)
                 {
-                    let word = words[cursor];
-                    let m = word as u16 as u32;
-                    let pc = (word as u32) >> 16;
-                    let value = (word >> 32) as u32;
-                    let value =
-                        if fast && self.ownership.as_ref().is_none_or(|owner| !owner.owns(m)) {
-                            self.admit_local_graphics(m, value, mode);
-                            value
-                        } else {
-                            let (value, info, _, _) = self.admit(m, value).map_err(|error| {
-                                format!("MME constant output pc={pc:#x}: {error}")
-                            })?;
-                            debug_assert!(!info.ordinary());
-                            value
-                        };
-                    let offset = self.regs.get(0x238c);
-                    self.regs.set(
-                        0x238c,
-                        offset
-                            .checked_add(4)
-                            .ok_or("constant-buffer offset overflow")?,
-                    );
-                    state[cursor - first] = u64::from(m) | (u64::from(value) << 32);
                     cursor += 1;
                 }
-                self.host
-                    .constant_words(source, &state[..cursor - first], address)?;
+                self.constants(
+                    words[first..cursor].iter().map(|&word| {
+                        (
+                            word as u16 as u32,
+                            (word >> 32) as u32,
+                            Some((word as u32) >> 16),
+                        )
+                    }),
+                    false,
+                )?;
                 continue;
             }
             let word = words[cursor];
@@ -726,6 +851,10 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
     }
     fn emit(&mut self, m: u32, value: u32) -> Result<mme::Emission> {
         let class = self.regs.class;
+        if class == Class::ThreeD && (0x2390..=0x23cc).contains(&m) {
+            self.constants(std::iter::once((m, value, None)), false)?;
+            return Ok(mme::Emission::Complete);
+        }
         let (value, info, force, changed) = self.admit(m, value)?;
         if info.ordinary() {
             // Transfer registers have one owner: only completed effects travel
@@ -819,16 +948,6 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
         } else {
             crate::writes::method(self.regs, m)
         };
-        if class == Class::ThreeD && (0x2390..=0x23cc).contains(&m) {
-            let offset = self.regs.get(0x238c);
-            self.regs.set(
-                0x238c,
-                offset
-                    .checked_add(4)
-                    .ok_or("constant-buffer offset overflow")?,
-            );
-        }
-
         let source = Source {
             method: m,
             argument: value,
@@ -875,4 +994,175 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
             .state(self.regs.class, m, value, crate::DirtyFlags::default())
     }
 }
+#[inline]
+fn read_word(bytes: &[u8], index: usize) -> u32 {
+    u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
+}
 use mme::Host as _;
+
+#[cfg(test)]
+mod packet_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Host {
+        methods: Vec<Source>,
+        constants: Vec<(Source, Vec<u64>, u64, bool)>,
+    }
+    impl FrontendHost for Host {
+        fn state(&mut self, _: Class, _: u32, _: u32, _: crate::DirtyFlags) -> Result<()> {
+            Ok(())
+        }
+        fn reconcile(&mut self, _: Source) -> Result<()> {
+            Ok(())
+        }
+        fn state_words(&mut self, _: Class, _: crate::DirtyFlags, _: &[u64]) -> Result<()> {
+            Ok(())
+        }
+        fn constant_words(
+            &mut self,
+            source: Source,
+            words: &[u64],
+            address: u64,
+            sequential: bool,
+        ) -> Result<()> {
+            self.constants
+                .push((source, words.to_vec(), address, sequential));
+            Ok(())
+        }
+        fn method(&mut self, source: Source, _: crate::MemoryWrites) -> Result<()> {
+            self.methods.push(source);
+            Ok(())
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+        fn install_macro(&mut self, _: Source, _: crate::MacroProgram) -> Result<()> {
+            unreachable!()
+        }
+        fn run_macro(
+            &mut self,
+            _: Source,
+            _: u32,
+            _: &[u8],
+            _: crate::MemoryWrites,
+        ) -> Result<u64> {
+            unreachable!()
+        }
+        fn wait_until(&mut self, _: u64) -> Result<()> {
+            unreachable!()
+        }
+        fn primitive_words(&mut self, _: Source, _: &[u64]) -> Result<()> {
+            unreachable!()
+        }
+        fn transfer(&mut self, _: Source, _: crate::Transfer) -> Result<()> {
+            unreachable!()
+        }
+        fn inline_upload(
+            &mut self,
+            _: Source,
+            _: crate::MemoryWrites,
+            _: u64,
+            _: &[u8],
+        ) -> Result<()> {
+            unreachable!()
+        }
+        fn barrier(&mut self) -> Result<()> {
+            unreachable!()
+        }
+        fn read(&mut self, _: u64, _: usize) -> Result<Vec<u8>> {
+            unreachable!()
+        }
+        fn snapshot_indirect(
+            &mut self,
+            _: Source,
+            _: Arc<crate::IndirectSnapshot>,
+        ) -> Result<bool> {
+            unreachable!()
+        }
+        fn read_indirect(&mut self, _: Arc<crate::IndirectSnapshot>) -> Result<[u32; 3]> {
+            unreachable!()
+        }
+        fn deferred_method(
+            &mut self,
+            _: Source,
+            _: crate::IndirectWord,
+            _: crate::MemoryWrites,
+        ) -> Result<()> {
+            unreachable!()
+        }
+        fn compute(&mut self, _: Source, _: crate::compute::Command) -> Result<()> {
+            unreachable!()
+        }
+    }
+    #[test]
+    fn direct_payloads_preserve_continuation_and_shadow_replay() -> Result<()> {
+        let (mut channel, _) = Channel::new(false);
+        let mut host = Host::default();
+        let header = |mode: u32, method: u32, count: u32| mode << 29 | count << 16 | method / 4;
+        let mut source = Source::default();
+        let initial = [
+            header(1, 0, 1),
+            Class::ThreeD as u32,
+            header(1, 0x238c, 3),
+            4,
+            0x12345678,
+        ];
+        let bytes = initial.map(u32::to_le_bytes);
+        assert_eq!(
+            channel
+                .execute(source, bytes.as_flattened(), &mut host)?
+                .words,
+            5
+        );
+        source.offset = 5;
+        let rest = [
+            0xaabbccdd,
+            header(4, 0x124, 3),
+            header(1, 0x238c, 3),
+            100,
+            0,
+            0,
+        ];
+        assert_eq!(
+            channel
+                .execute(source, rest.map(u32::to_le_bytes).as_flattened(), &mut host)?
+                .words,
+            rest.len()
+        );
+        assert_eq!(host.constants.len(), 3);
+        assert_eq!(host.constants[0].0.offset, 4);
+        assert_eq!(host.constants[1].0.offset, 5);
+        assert_eq!(host.constants[2].0.offset, 9);
+        assert_eq!(
+            &host.constants[2].1,
+            &[0x1234567800002390, 0xaabbccdd00002394]
+        );
+        assert_eq!(host.constants[2].2, 4);
+        assert!(host.constants[2].3);
+        assert_eq!(channel.engines[0].regs.get(0x238c), 12);
+        // The tail after an acquire remains unconsumed, even inside a run.
+        let acquire = [header(1, 0x10, 5), 0, 0x1000, 7, 1, 9];
+        let progress = channel.execute(
+            source,
+            acquire.map(u32::to_le_bytes).as_flattened(),
+            &mut host,
+        )?;
+        assert_eq!(progress.words, 5);
+        assert_eq!(progress.acquire.unwrap().address, 0x1000);
+        source.offset += 5;
+        assert_eq!(
+            channel
+                .execute(source, &9u32.to_le_bytes(), &mut host)?
+                .words,
+            1
+        );
+        let last = host.methods.last().unwrap();
+        assert_eq!(
+            (last.method, last.offset, last.argument),
+            (0x20, source.offset, 9)
+        );
+        Ok(())
+    }
+}

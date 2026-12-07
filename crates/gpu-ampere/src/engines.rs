@@ -310,14 +310,19 @@ impl Preparation {
         &mut self,
         source: Source,
         words: crate::ordered::ConstantRun<'_>,
+        offset: Option<u32>,
         host: &mut impl PreparationHost,
     ) -> Result<crate::ordered::ConstantWord> {
-        for word in words.clone() {
-            self.track(word.method, word.value);
-        }
         let engine = &mut self.engines[Class::ThreeD.index()];
         engine.flush(host)?;
         let regs = &mut engine.regs;
+        let track = regs.get(0x124) <= 1;
+        if let Some(offset) = offset {
+            if track {
+                self.shadow.set(0x238c / 4, offset);
+            }
+            regs.set(0x238c, offset);
+        }
         let offset = regs.get(0x238c);
         let count = words.len();
         let end = u64::from(offset) + count as u64 * 4;
@@ -336,6 +341,9 @@ impl Preparation {
         let mut bytes = [0u8; 256];
         let mut last = words.clone().next().unwrap();
         for (i, word) in words.enumerate() {
+            if track {
+                self.shadow.set(word.method as usize / 4, word.value);
+            }
             regs.set(word.method, word.value);
             bytes[i * 4..i * 4 + 4].copy_from_slice(&word.value.to_le_bytes());
             last = word;
@@ -1124,109 +1132,11 @@ mod primitive_tests {
     }
 
     #[test]
-    fn resolved_state_and_executable_records_share_the_direct_consumer() -> Result<()> {
+    fn constant_blocks_set_offset_and_retain_exact_payload_locations() -> Result<()> {
         use crate::ordered::Writer;
         use nixe_gpu::ordered::{self, Read};
         enum TestControl {}
-        // SAFETY: the test writes exclusively through Ampere's Writer.
-        unsafe impl ordered::WordEncoding for TestControl {
-            fn record_words(header: u64) -> usize {
-                crate::ordered::record_words(header)
-            }
-        }
-        let (send, mut recv) = ordered::channel::<TestControl>(256);
-        let mut writer = Writer::new(send);
-        let mut source = Source {
-            channel: 1,
-            submission: 17,
-            entry: 3,
-            pushbuffer: 0x8000,
-            class: Class::ThreeD as u32,
-            subchannel: 2,
-            offset: 33,
-            ..Source::default()
-        };
-        writer.state(Class::ThreeD, 0x2380, 256, DirtyFlags::default())?;
-        writer.state(Class::ThreeD, 0x238c, 4, DirtyFlags::default())?;
-        assert_eq!(writer.position(), 0);
-        writer.constant_words(source, &[0x1122334400002390, 0x5566778800002394])?;
-        source.offset += 1;
-        writer.method(Source {
-            method: 0x2398,
-            argument: 0xaabbccdd,
-            ..source
-        })?;
-        for i in 0..4 {
-            let begin = 3 | if i == 0 { 0 } else { 1 << 26 };
-            let words = [
-                0x1618 | (u64::from(begin as u32) << 32),
-                0x17e0 | (24u64 << 32),
-                0x1614,
-            ];
-            writer.primitive_words(source, &words[..2])?;
-            writer.primitive_words(source, &words[2..])?;
-        }
-        writer.state(Class::Compute, 0x124, 0, DirtyFlags::default())?;
-        source.offset += 1;
-        writer.method(Source {
-            method: 0x1618,
-            argument: 3,
-            ..source
-        })?;
-        writer.method(Source {
-            method: 0xd78,
-            argument: 8,
-            offset: source.offset + 1,
-            ..source
-        })?;
-        writer.method(Source {
-            method: 0x1614,
-            argument: 0,
-            offset: source.offset + 2,
-            ..source
-        })?;
-        writer.draw_boundary()?;
-        writer.flush()?;
-        let mut preparation = Preparation::new(BackState::new(false));
-        let mut host = Host::default();
-        let mut cursor = Source {
-            channel: 1,
-            submission: 17,
-            ..Source::default()
-        };
-        while let Some(Read::Words(mut words)) = recv.try_recv() {
-            preparation.consume(&mut words, &mut cursor, &mut host)?;
-            recv.complete();
-        }
-        let uploads = &host.constant_uploads;
-        assert_eq!(uploads.len(), 1);
-        assert_eq!(uploads[0].0.offset, 33);
-        assert_eq!(uploads[0].0.pushbuffer, 0x8000);
-        assert_eq!(uploads[0].1, 4);
-        assert_eq!(
-            uploads[0].2,
-            [
-                0x11223344u32.to_le_bytes(),
-                0x55667788u32.to_le_bytes(),
-                0xaabbccddu32.to_le_bytes(),
-            ]
-            .concat()
-        );
-        assert_eq!(preparation.engines[0].regs.get(0x238c), 16);
-        assert_eq!(host.draws.len(), 2);
-        assert_eq!(host.draws[0].2, 4);
-        assert_eq!(host.draws[0].0.offset, 34);
-        assert_eq!(host.draws[1].0.argument, 8);
-        assert_eq!(host.draws[1].0.offset, 36);
-        Ok(())
-    }
-
-    #[test]
-    fn grouped_constants_report_the_exact_failing_source_after_offset_rollover() -> Result<()> {
-        use crate::ordered::Writer;
-        use nixe_gpu::ordered::{self, Read};
-        enum TestControl {}
-        // SAFETY: only the Ampere Writer emits data.
+        // SAFETY: the test emits complete native records using the actual Writer.
         unsafe impl ordered::WordEncoding for TestControl {
             fn record_words(header: u64) -> usize {
                 crate::ordered::record_words(header)
@@ -1235,27 +1145,37 @@ mod primitive_tests {
         let (send, mut recv) = ordered::channel::<TestControl>(256);
         let mut writer = Writer::new(send);
         let source = Source {
+            class: Class::ThreeD as u32,
             channel: 1,
             submission: 2,
             entry: 3,
             pushbuffer: 0x8000,
-            class: Class::ThreeD as u32,
-            offset: (1 << 19) + 4,
-            method: 0x2390,
-            argument: 0x1234,
+            offset: (1 << 17) - 1,
             ..Source::default()
         };
-        writer.state(Class::ThreeD, 0x2380, 4, DirtyFlags::default())?;
-        writer.state(Class::ThreeD, 0x238c, 0, DirtyFlags::default())?;
-        writer.method(source)?;
-        writer.method(Source {
-            offset: source.offset + 1,
-            method: 0x2394,
-            argument: 0x5678,
-            ..source
-        })?;
+        writer.state(Class::ThreeD, 0x2380, 32, DirtyFlags::default())?;
+        writer.state(Class::ThreeD, 0x238c, 4, DirtyFlags::default())?;
+        writer.constant_words(source, &[0x1122334400002390, 0x5566778800002394], true)?;
+        writer.constant_words(
+            Source {
+                offset: source.offset + 2,
+                ..source
+            },
+            &[0xaabbccdd00002398],
+            true,
+        )?;
+        // A new offset is an effect boundary, not part of the previous run.
+        writer.state(Class::ThreeD, 0x238c, 28, DirtyFlags::default())?;
+        writer.constant_words(
+            Source {
+                offset: source.offset + 4,
+                ..source
+            },
+            &[0x123400002390, 0x567800002394],
+            true,
+        )?;
         writer.flush()?;
-        let mut prep = Preparation::new(BackState::new(false));
+        let mut preparation = Preparation::new(BackState::new(false));
         let mut host = Host::default();
         let mut cursor = Source {
             channel: 1,
@@ -1265,12 +1185,24 @@ mod primitive_tests {
         let Some(Read::Words(mut records)) = recv.try_recv() else {
             panic!("missing records")
         };
-        let error = prep
+        let error = preparation
             .consume(&mut records, &mut cursor, &mut host)
             .unwrap_err();
-        assert!(error.contains(&format!("word={}", source.offset + 1)));
+        assert!(error.contains(&format!("word={}", source.offset + 5)));
         assert!(error.contains("method=0x2394"));
-        assert!(host.constant_uploads.is_empty());
+        assert_eq!(host.constant_uploads.len(), 1);
+        assert_eq!(host.constant_uploads[0].1, 4);
+        assert_eq!(
+            host.constant_uploads[0].2,
+            [
+                0x11223344u32.to_le_bytes(),
+                0x55667788u32.to_le_bytes(),
+                0xaabbccddu32.to_le_bytes()
+            ]
+            .concat()
+        );
+        assert_eq!(preparation.engines[0].regs.get(0x238c), 28);
+        assert_eq!(preparation.shadow.get(0x238c / 4), 28);
         Ok(())
     }
 

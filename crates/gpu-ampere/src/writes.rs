@@ -109,12 +109,6 @@ impl UploadWrites {
 pub(crate) fn method(r: &Registers, method: u32) -> MemoryWrites {
     use MemoryWrites::*;
     match (r.class, method) {
-        (Class::ThreeD, 0x2390..=0x23cc) => Range {
-            address: r
-                .address(0x2384, 0x2388)
-                .wrapping_add(u64::from(r.get(0x238c))),
-            bytes: 4,
-        },
         (Class::ThreeD | Class::Compute, 0x1b0c) => {
             let value = r.get(method);
             let address = r.address(0x1b00, 0x1b04);

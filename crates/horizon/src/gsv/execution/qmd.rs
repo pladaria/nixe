@@ -416,7 +416,7 @@ impl Front<'_> {
             self.dependencies.command_cache(position);
             mirror.signal(self, command, position);
         }
-        self.writer.flush()?;
+        self.writer.publish_if_due();
         *self.qmd = mirror;
         Ok(())
     }
