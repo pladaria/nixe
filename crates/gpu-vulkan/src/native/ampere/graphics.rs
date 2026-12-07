@@ -859,6 +859,13 @@ impl NativeExecution<'_> {
         }
         let linked = textures::graphics_linked(r)?;
         self.ampere_image_pools(memory.image_space_id(), r, false, linked);
+        // Hardware bank changes invalidate the actual channel selections once,
+        // including slots unused by this draw. QMDs select their own banks.
+        self.residency
+            .runtime
+            .buffer_bindings
+            .channel
+            .invalidate_graphics_uniforms(state.delta_binds);
         'draw: loop {
             // Select the framebuffer's views without importing their contents.
             // As in the Maxwell owner and UpdateRenderTargets, attachments
@@ -1239,7 +1246,9 @@ impl NativeExecution<'_> {
         address: u64,
         size: u64,
     ) -> Result<u64, VulkanError> {
-        let range = memory.buffer_range(address, size).map_err(compilation)?;
+        let range = memory
+            .buffer_range(address, size, false)
+            .map_err(compilation)?;
         if range.size != size {
             return Err(compilation(
                 "fragmented native buffer mapping is not implemented",

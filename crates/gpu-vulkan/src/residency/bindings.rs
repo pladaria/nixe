@@ -55,6 +55,18 @@ impl Default for BufferChannel {
     }
 }
 impl BufferChannel {
+    pub(crate) fn invalidate_graphics_uniforms(&mut self, changed: [u32; 5]) {
+        for (group, mut mask) in changed.into_iter().enumerate() {
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(binding) = &mut self.uniform_buffers[group][slot] {
+                    binding.selection = None;
+                }
+            }
+        }
+    }
+
     pub(crate) fn uniform_binding(
         &mut self,
         group: Option<u8>,
@@ -76,16 +88,16 @@ pub(crate) struct UniformBuffer {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct UniformSelection {
-    pub(crate) address: u64,
     pub(crate) required: u64,
-    pub(crate) bank_bytes: u32,
     pub(crate) mapping: [u64; 3],
+    // Graphics banks are invalidated by SET_BIND_GROUP_CONSTANT_BUFFER.
+    // Compute banks instead come from each launch's QMD.
+    pub(crate) launch_bank: Option<(u64, u32)>,
 }
 impl UniformSelection {
     pub(crate) fn covers(self, next: Self) -> bool {
-        self.address == next.address
-            && self.mapping == next.mapping
-            && self.bank_bytes == next.bank_bytes
+        self.mapping == next.mapping
+            && self.launch_bank == next.launch_bank
             && self.required >= next.required
     }
 }
@@ -388,7 +400,7 @@ impl Residency<'_> {
             let vertex = self.runtime.buffer_bindings.channel.vertex_buffers[binding as usize]
                 .ok_or(VulkanError::InvalidResource("active vertex slot is null"))?;
             self.ensure_buffer_range(vertex.buffer, vertex.offset, vertex.size)?;
-            let buffer = self.use_buffer(vertex.buffer, vertex.offset, vertex.size)?;
+            let buffer = self.mark_buffer_usage(vertex.buffer, vertex.offset, vertex.size);
             half.retain(&self.buffer_cache.get(vertex.buffer).native);
             half.vertices.push((
                 binding,
@@ -420,7 +432,7 @@ impl Residency<'_> {
                 ));
             }
             self.ensure_buffer_range(index.buffer, index.offset, index.size)?;
-            let handle = self.use_buffer(index.buffer, index.offset, index.size)?;
+            let handle = self.mark_buffer_usage(index.buffer, index.offset, index.size);
             (handle, index.offset, index.size, index.kind)
         };
         if let Draw::Indexed {
@@ -594,10 +606,9 @@ mod tests {
     #[test]
     fn uniform_selection_never_keeps_a_smaller_bank_or_changed_mapping() {
         let old = UniformSelection {
-            address: 0x1000,
             required: 128,
-            bank_bytes: 256,
             mapping: [1, 2, 3],
+            launch_bank: Some((0x1000, 256)),
         };
         assert!(old.covers(UniformSelection {
             required: 64,
@@ -609,11 +620,11 @@ mod tests {
         }));
         assert!(!old.covers(UniformSelection {
             required: 64,
-            bank_bytes: 64,
+            launch_bank: Some((0x1000, 64)),
             ..old
         }));
         assert!(!old.covers(UniformSelection {
-            address: 0x2000,
+            launch_bank: Some((0x2000, 256)),
             ..old
         }));
         assert!(!old.covers(UniformSelection {
@@ -622,7 +633,7 @@ mod tests {
         }));
     }
     #[test]
-    fn uniform_binding_retains_unchanged_source_in_both_banks() {
+    fn graphics_bank_changes_expire_inactive_selections_without_touching_compute() {
         let mut bindings = BufferBindings::default();
         bindings.create_channel(1, 0, 5, 32);
         bindings.bind_channel(1);
@@ -630,40 +641,49 @@ mod tests {
             address: 0x1000,
             size: 64,
         };
-        for group in [None, Some(0)] {
-            bindings.bind_uniform(group, 0, Some(source));
+        let key = UniformSelection {
+            required: 64,
+            mapping: [1, 2, 3],
+            launch_bank: None,
+        };
+        for (group, slot) in [(Some(1), 7), (Some(1), 8), (None, 7)] {
+            bindings.bind_uniform(group, slot, Some(source));
             bindings
                 .channel
-                .uniform_binding(group, 0)
+                .uniform_binding(group, slot)
                 .as_mut()
                 .unwrap()
                 .selection = Some(UniformSelection {
-                address: 0x2000,
-                required: 128,
-                bank_bytes: 256,
-                mapping: [1, 2, 3],
+                launch_bank: group.is_none().then_some((0x2000, 64)),
+                ..key
             });
-            bindings.channel.uniform_bind_changes[0] = 0;
-            bindings.bind_uniform(group, 0, Some(source));
-            assert_eq!(
-                bindings
-                    .channel
-                    .uniform_binding(group, 0)
-                    .unwrap()
-                    .selection,
-                Some(UniformSelection {
-                    address: 0x2000,
-                    required: 128,
-                    bank_bytes: 256,
-                    mapping: [1, 2, 3]
-                })
-            );
-            assert_eq!(bindings.channel.uniform_bind_changes[0], 0);
         }
-        bindings.bind_uniform(None, 0, None);
-        assert!(bindings.channel.uniform_binding(None, 0).is_none());
-        assert!(bindings.channel.uniform_binding(Some(0), 0).is_some());
-        bindings.bind_uniform(Some(0), 0, None);
-        assert_eq!(bindings.channel.uniform_bind_changes[0], 1);
+        bindings
+            .channel
+            .invalidate_graphics_uniforms([0, 1 << 7, 0, 0, 0]);
+        assert!(
+            bindings
+                .channel
+                .uniform_binding(Some(1), 7)
+                .unwrap()
+                .selection
+                .is_none()
+        );
+        assert_eq!(
+            bindings
+                .channel
+                .uniform_binding(Some(1), 8)
+                .unwrap()
+                .selection,
+            Some(key)
+        );
+        assert!(
+            bindings
+                .channel
+                .uniform_binding(None, 7)
+                .unwrap()
+                .selection
+                .is_some()
+        );
     }
 }

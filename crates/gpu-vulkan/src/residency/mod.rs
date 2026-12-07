@@ -114,8 +114,6 @@ struct BufferEntry {
     growth: u32,
     sparse_compatible: bool,
     write_tick: u64,
-    needs_clear: bool,
-    pending_merges: Vec<(Arc<AllocatedBuffer>, u64, Option<WorkTicket>)>,
     multi_range_alias: bool,
     binding_valid: bool,
     device_address: Option<u64>,
@@ -731,13 +729,6 @@ impl Residency<'_> {
                 if let Some(last_use) = entry.contents.last_use {
                     self.runtime.device.retire_buffer(entry.native, last_use)?;
                 }
-                // If a declined packet left a merged interval uninitialized,
-                // its old local uses still own their real scheduler tickets.
-                for (source, _, last_use) in entry.pending_merges {
-                    if let Some(last_use) = last_use {
-                        self.runtime.device.retire_buffer(source, last_use)?;
-                    }
-                }
             }
             Resource::Image(id) => {
                 self.texture_cache.delete_image(id);
@@ -913,7 +904,7 @@ impl Residency<'_> {
     ) -> Result<(), VulkanError> {
         let size = if short { 4 } else { 16 };
         self.ensure_buffer_range(range.buffer, range.offset, size)?;
-        let output = self.use_buffer(range.buffer, range.offset, size)?;
+        let output = self.mark_buffer_usage(range.buffer, range.offset, size);
         self.runtime.barriers.emit(&mut self.runtime.device)?;
         let source = self.runtime.device.sample_report_buffer()?;
         unsafe {

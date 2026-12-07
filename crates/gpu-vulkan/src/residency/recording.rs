@@ -27,7 +27,6 @@ impl Residency<'_> {
         regions: smallvec::SmallVec<[vk::BufferCopy; 8]>,
         stream: bool,
     ) -> Result<(), VulkanError> {
-        self.initialize_buffer(id)?;
         let entry = self.buffer_cache.get(id);
         let reorder = stream
             && regions

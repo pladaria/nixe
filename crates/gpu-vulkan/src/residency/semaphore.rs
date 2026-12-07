@@ -127,7 +127,7 @@ impl Residency<'_> {
             return Err(VulkanError::InvalidResource("unaligned physical semaphore"));
         }
         self.ensure_buffer_range(range.buffer, range.offset, 4)?;
-        let buffer = self.use_buffer(range.buffer, range.offset, 4)?;
+        let buffer = self.mark_buffer_usage(range.buffer, range.offset, 4);
         let alignment = self
             .device()
             .profile()

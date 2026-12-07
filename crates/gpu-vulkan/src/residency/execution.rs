@@ -884,11 +884,11 @@ impl Residency<'_> {
                 HostBindingAccess::Buffer {
                     id, offset, size, ..
                 } => {
-                    self.use_buffer(id, offset, size)?;
+                    self.mark_buffer_usage(id, offset, size);
                 }
                 HostBindingAccess::PointerTable(ranges) => {
                     for range in ranges {
-                        self.use_buffer(range.buffer, range.offset, range.size)?;
+                        self.mark_buffer_usage(range.buffer, range.offset, range.size);
                     }
                 }
                 HostBindingAccess::Image { id, scope, .. } => {
@@ -1120,7 +1120,7 @@ impl Residency<'_> {
             ));
         }
         self.ensure_buffer_range(buffer, offset, size)?;
-        self.use_buffer(buffer, offset, size)
+        Ok(self.mark_buffer_usage(buffer, offset, size))
     }
 
     fn stream_indirect_uniform(

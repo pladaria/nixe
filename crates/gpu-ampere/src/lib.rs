@@ -207,10 +207,12 @@ pub unsafe trait RenderMemory: nixe_gpu::native::ImageAddressSpace {
     fn buffer_layout_size(&self, address: u64, limit: u64) -> Result<u64>;
     /// Prepare any lazy backing in the requested extent and return its first
     /// device-contiguous span. Explicit fragmented bindings consume later spans separately.
+    /// Uniform banks clip at a layout boundary and must be contiguous.
     fn buffer_range(
         &mut self,
         address: u64,
         bytes: u64,
+        clip_layout: bool,
     ) -> Result<nixe_gpu::native::MappedGpuRange>;
     fn capture_memory(&mut self, address: u64, bytes: u64) -> Result<nixe_memory::CapturedMemory>;
     fn mapping_generation(&self) -> u64;

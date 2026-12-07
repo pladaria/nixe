@@ -1,6 +1,6 @@
 //! Switch 2 address spaces retain canonical physical allocations independently
 //! of CPU virtual mappings. A memory handle is not itself a GPU mapping.
-mod runs;
+mod mappings;
 use nixe_gpu::native::MappedGpuRange;
 use nixe_memory::device_memory::DeviceMemory;
 use nixe_memory::{AddressSpaceId, DeviceHeapMapping, DeviceHeapMemory};
@@ -58,9 +58,7 @@ pub(crate) struct GpuAddressSpace {
     process: AddressSpaceId,
     id: u64,
     generation: u64,
-    pub mappings: BTreeMap<u64, GpuMapping>,
-    runs: runs::MappingRuns,
-    sync_mapping: Option<Arc<DeviceHeapMapping>>,
+    pub mappings: mappings::MappingTable,
     regions: BTreeMap<u64, NativeRegion>,
 }
 struct NativeRegion {
@@ -133,15 +131,13 @@ impl GpuAddressSpace {
             process,
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             generation: 0,
-            mappings: BTreeMap::new(),
-            runs: Default::default(),
-            sync_mapping: None,
+            mappings: Default::default(),
             regions: BTreeMap::new(),
         }
     }
     pub fn map_sync_page(&mut self, values: &nixe_memory::Allocation) -> Result<u64, MemoryError> {
         let address = VA_END - PAGE_SIZE;
-        if self.sync_mapping.is_none() {
+        if self.mappings.get(&address).is_none() {
             let range =
                 nixe_memory::AllocationRange::new(values.pin_range(0, PAGE_SIZE)?, 0, PAGE_SIZE)?;
             let mapping = DeviceHeapMemory::new(self.memory.clone()).map(
@@ -149,8 +145,17 @@ impl GpuAddressSpace {
                 PAGE_SIZE,
                 None,
             )?;
-            self.runs.insert(address, VA_END, mapping.address());
-            self.sync_mapping = Some(mapping);
+            self.mappings.insert(
+                address,
+                GpuMapping {
+                    end: VA_END,
+                    kind: 0,
+                    memory_handle: None,
+                    offset: 0,
+                    physical: mapping,
+                    source: Backing::Native(values.clone()),
+                },
+            );
             self.generation = self.generation.wrapping_add(1);
         }
         Ok(address)
@@ -258,7 +263,6 @@ impl GpuAddressSpace {
             Backing::Native(_) => None,
         };
         let physical = self.heap.map(ranges.into(), bytes, cpu)?;
-        self.runs.insert(address, end, physical.address());
         self.generation = self.generation.wrapping_add(1);
         self.mappings.insert(
             address,
@@ -368,9 +372,7 @@ impl GpuAddressSpace {
             .ok_or(MemoryError::Invalid("GPU access overflow"))?;
         let mut at = address & !(PAGE_SIZE - 1);
         while at < end {
-            if let Some((_, mapping)) = self.mappings.range(..=at).next_back()
-                && mapping.end > at
-            {
+            if let Some((_, mapping)) = self.mappings.at(at) {
                 at = mapping.end;
                 continue;
             }
@@ -380,9 +382,6 @@ impl GpuAddressSpace {
                 .next_back()
                 .filter(|(_, r)| r.end > at)
             else {
-                if at >= VA_END - PAGE_SIZE && self.sync_mapping.is_some() {
-                    break;
-                }
                 return Err(MemoryError::Invalid("unmapped GPU memory access"));
             };
             // @SPECULATIVE: GPU-only regions are server-backed, as observed in
@@ -405,47 +404,6 @@ impl GpuAddressSpace {
         Ok(())
     }
 
-    /// Walk the actual SMMU owners once, including the reserved sync page.
-    /// All consumers retain the mapping guard; escaping captures also retain
-    /// the original CPU-sharing lease.
-    fn visit_mapped(
-        &self,
-        address: u64,
-        bytes: u64,
-        mut visit: impl FnMut(&DeviceHeapMapping, u64, u64, Option<&Backing>) -> Result<(), MemoryError>,
-    ) -> Result<(), MemoryError> {
-        let end = address
-            .checked_add(bytes)
-            .filter(|&end| end <= VA_END)
-            .ok_or(MemoryError::Invalid("invalid GPU access range"))?;
-        let mut at = address;
-        while at < end {
-            let (base, physical, high, source) = if at >= VA_END - PAGE_SIZE {
-                let map = self
-                    .sync_mapping
-                    .as_deref()
-                    .ok_or(MemoryError::Invalid("unmapped GPU sync page"))?;
-                (VA_END - PAGE_SIZE, map, end, None)
-            } else {
-                let (&base, mapping) = self
-                    .mappings
-                    .range(..=at)
-                    .next_back()
-                    .filter(|(_, mapping)| mapping.end > at)
-                    .ok_or(MemoryError::Invalid("unmapped GPU memory access"))?;
-                (
-                    base,
-                    &*mapping.physical,
-                    end.min(mapping.end),
-                    Some(&mapping.source),
-                )
-            };
-            visit(physical, at - base, high - at, source)?;
-            at = high;
-        }
-        Ok(())
-    }
-
     /// Visit canonical RAM offsets, including aliases through other GPU VAs.
     /// This inspection does not pin, allocate, commit missing pages or read contents.
     pub(super) fn for_each_physical(
@@ -462,7 +420,7 @@ impl GpuAddressSpace {
         // escaping captures, not a dependency inspection under the map guard.
         let mut at = address;
         while at < end {
-            let Some(range) = self.runs.prefix(at, end) else {
+            let Some(range) = self.mappings.prefix(at, end) else {
                 return false;
             };
             let mut covered = 0;
@@ -485,13 +443,23 @@ impl GpuAddressSpace {
     fn capture(&self, address: u64, bytes: u64) -> Result<GpuCapture, MemoryError> {
         let mut leases = Vec::new();
         let mut ranges = Vec::new();
-        self.visit_mapped(address, bytes, |map, offset, count, source| {
-            map.pin_into(offset, count, &mut ranges)?;
-            if let Some(source) = source {
-                leases.push(source.clone());
-            }
-            Ok(())
-        })?;
+        let end = address
+            .checked_add(bytes)
+            .filter(|&end| end <= VA_END)
+            .ok_or(MemoryError::Invalid("invalid GPU access range"))?;
+        let mut at = address;
+        while at < end {
+            let (base, mapping) = self
+                .mappings
+                .at(at)
+                .ok_or(MemoryError::Invalid("unmapped GPU memory access"))?;
+            let high = end.min(mapping.end);
+            mapping
+                .physical
+                .pin_into(at - base, high - at, &mut ranges)?;
+            leases.push(mapping.source.clone());
+            at = high;
+        }
         let ranges = CapturedMemory::new(ranges)?;
         if ranges.bytes() != bytes {
             return Err(MemoryError::Invalid("GPU memory access contains holes"));
@@ -525,7 +493,7 @@ impl GpuAddressSpace {
         let keys: Vec<_> = self
             .mappings
             .range(first..end)
-            .filter(|(_, mapping)| mapping.end > address)
+            .filter(|&(start, mapping)| *start < VA_END - PAGE_SIZE && mapping.end > address)
             .map(|(&start, _)| start)
             .collect();
         if kind.is_some() {
@@ -536,7 +504,7 @@ impl GpuAddressSpace {
                         "GPU kind change contains unmapped pages",
                     ));
                 }
-                at = self.mappings[&start].end;
+                at = self.mappings.get(&start).unwrap().end;
             }
             if at < end {
                 return Err(MemoryError::Invalid(
@@ -578,12 +546,10 @@ impl GpuAddressSpace {
                 ));
             }
             self.generation = self.generation.wrapping_add(1);
-            if kind.is_none() {
-                self.runs
-                    .remove_mapped(start.max(address), end.min(old.end));
-            }
             self.mappings.remove(&start);
-            self.mappings.extend(survivors);
+            for (base, mapping) in survivors {
+                self.mappings.insert(base, mapping);
+            }
         }
         Ok(())
     }
@@ -621,7 +587,10 @@ impl nixe_gpu::native::ImageAddressSpace for GpuAddressSpace {
         self.id
     }
     fn image_device_address(&self, address: u64) -> Result<Option<u64>, MemoryError> {
-        Ok(self.runs.prefix(address, VA_END).map(|r| r.device))
+        Ok(self
+            .mappings
+            .at(address)
+            .map(|(base, mapping)| mapping.physical.address() + address - base))
     }
     fn image_mapped_ranges(
         &self,
@@ -632,7 +601,7 @@ impl nixe_gpu::native::ImageAddressSpace for GpuAddressSpace {
             .checked_add(bytes)
             .filter(|&end| end <= VA_END)
             .ok_or(MemoryError::Invalid("invalid image mapping range"))?;
-        Ok(self.runs.segments(address, end))
+        Ok(self.mappings.segments(address, end))
     }
 }
 
@@ -656,7 +625,7 @@ impl<'a> GpuMemory<'a> {
             .filter(|&end| end <= VA_END)
             .ok_or(MemoryError::Invalid("invalid GPU memory access"))?;
         let mut covered = address;
-        while let Some(range) = self.runs.prefix(covered, end) {
+        while let Some(range) = self.mappings.prefix(covered, end) {
             covered += range.size;
         }
         if covered == end {
@@ -685,7 +654,7 @@ impl<'a> GpuMemory<'a> {
         // under the same live GSV mapping guard on the graphics owner.
         // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/kepler_compute.cpp#L400-L450
         let device_address = self
-            .runs
+            .mappings
             .prefix(address, address + bytes)
             .filter(|range| range.size == bytes)
             .map(|range| range.device);
@@ -718,7 +687,11 @@ impl<'a> GpuMemory<'a> {
             .checked_add(bytes)
             .filter(|&end| end <= VA_END)
             .ok_or("native read overflow")?;
-        let Some(range) = self.runs.prefix(address, end).filter(|r| r.size == bytes) else {
+        let Some(range) = self
+            .mappings
+            .prefix(address, end)
+            .filter(|r| r.size == bytes)
+        else {
             return Ok(None);
         };
         // Every mapping boundary is page aligned. Retain the whole host page
@@ -791,6 +764,11 @@ unsafe impl nixe_gpu_ampere::RenderMemory for GpuMemory<'_> {
     }
     fn buffer_layout_size(&self, address: u64, limit: u64) -> nixe_gpu_ampere::Result<u64> {
         let limit = address.saturating_add(limit);
+        if let Some((_, mapping)) = self.mappings.at(address)
+            && limit <= mapping.end
+        {
+            return Ok(limit - address);
+        }
         if let Some((_, region)) = self.regions.range(..=address).next_back()
             && address < region.end
         {
@@ -848,12 +826,32 @@ unsafe impl nixe_gpu_ampere::RenderMemory for GpuMemory<'_> {
         &mut self,
         address: u64,
         bytes: u64,
+        clip_layout: bool,
     ) -> nixe_gpu_ampere::Result<MappedGpuRange> {
-        let end = address
-            .checked_add(bytes)
-            .filter(|&end| bytes != 0 && address >= VA_START && end <= VA_END)
-            .ok_or("invalid native buffer range")?;
-        if let Some(range) = self.runs.prefix(address, end)
+        let end = address.saturating_add(bytes);
+        if bytes == 0 || !(VA_START..VA_END).contains(&address) || (!clip_layout && end > VA_END) {
+            return Err("invalid native buffer range".into());
+        }
+        // A single mapping record proves both layout and physical coverage.
+        if let Some((base, mapping)) = self.mappings.at(address)
+            && end <= mapping.end
+        {
+            return Ok(MappedGpuRange {
+                gpu: address,
+                device: mapping.physical.address() + address - base,
+                size: bytes,
+            });
+        }
+        let bytes = if clip_layout {
+            self.buffer_layout_size(address, bytes)?
+        } else {
+            bytes
+        };
+        if bytes == 0 {
+            return Err("invalid native buffer range".into());
+        }
+        let end = address + bytes;
+        if let Some(range) = self.mappings.prefix(address, end)
             && range.size == bytes
         {
             return Ok(range);
@@ -861,9 +859,14 @@ unsafe impl nixe_gpu_ampere::RenderMemory for GpuMemory<'_> {
         // Preparing a native reservation can fill a hole or join existing runs.
         // Keep explicit fragmented bindings mapped across their whole extent.
         self.prepare_image(address, bytes)?;
-        self.runs
+        let range = self
+            .mappings
             .prefix(address, end)
-            .ok_or_else(|| "unmapped native buffer".into())
+            .ok_or("unmapped native buffer")?;
+        if clip_layout && range.size != bytes {
+            return Err("fragmented native uniform mapping is not implemented".into());
+        }
+        Ok(range)
     }
     fn capture_memory(
         &mut self,
@@ -950,7 +953,7 @@ mod tests {
             space.map_native_image(backing, 0, PAGE_SIZE).unwrap(),
             address - PAGE_SIZE
         );
-        assert_eq!(space.mappings[&address].offset, PAGE_SIZE);
+        assert_eq!(space.mappings.get(&address).unwrap().offset, PAGE_SIZE);
         assert!(space.image_device_address(address).unwrap().is_some());
         space.unmap(address, PAGE_SIZE).unwrap();
         assert_eq!(space.image_device_address(address).unwrap(), None);
@@ -1012,6 +1015,57 @@ mod tests {
     }
 
     #[test]
+    fn uniform_range_clips_kind_but_explicit_range_keeps_contiguous_storage() {
+        let machine = nixe_memory::Machine::new(4 * 1024 * 1024).unwrap();
+        let account = machine.account(1024 * 1024).unwrap();
+        let device = DeviceMemory::new(machine, 32);
+        let mut space = GpuAddressSpace::new(DeviceHeapMemory::new(device), AddressSpaceId::new(1));
+        let base = VA_START;
+        space.create_region(base, 3 * PAGE_SIZE, account).unwrap();
+        space.commit_native_pages(base, 3 * PAGE_SIZE).unwrap();
+        let original = space.image_device_address(base).unwrap().unwrap();
+        space.modify_kind(base + PAGE_SIZE, PAGE_SIZE, 2).unwrap();
+        let space = RwLock::new(space);
+        let mut memory = GpuMemory::new(&space);
+        assert_eq!(
+            memory.buffer_range(base + 64, 2 * PAGE_SIZE, true).unwrap(),
+            MappedGpuRange {
+                gpu: base + 64,
+                device: original + 64,
+                size: PAGE_SIZE - 64
+            }
+        );
+        assert_eq!(
+            memory
+                .buffer_range(base + 64, 2 * PAGE_SIZE, false)
+                .unwrap()
+                .size,
+            2 * PAGE_SIZE
+        );
+        assert_eq!(
+            memory
+                .image_mapped_ranges(base, 3 * PAGE_SIZE)
+                .unwrap()
+                .count(),
+            1
+        );
+        drop(memory);
+        space
+            .write()
+            .unwrap()
+            .unmap(base + PAGE_SIZE, PAGE_SIZE)
+            .unwrap();
+        let memory = GpuMemory::new(&space);
+        assert_eq!(
+            memory
+                .image_mapped_ranges(base, 3 * PAGE_SIZE)
+                .unwrap()
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn buffer_ranges_follow_lazy_backing_edits_and_the_reserved_sync_page() {
         let machine = nixe_memory::Machine::new(4 * 1024 * 1024).unwrap();
         let account = machine.account(1024 * 1024).unwrap();
@@ -1022,7 +1076,9 @@ mod tests {
         space.create_region(start, bytes, account.clone()).unwrap();
         assert_eq!(space.image_device_address(start).unwrap(), None);
         let space = RwLock::new(space);
-        let first = GpuMemory::new(&space).buffer_range(start, bytes).unwrap();
+        let first = GpuMemory::new(&space)
+            .buffer_range(start, bytes, false)
+            .unwrap();
         assert_eq!(first.size, bytes);
         {
             let mut map = space.write().unwrap();
@@ -1046,8 +1102,13 @@ mod tests {
         }
         let mut view = GpuMemory::new(&space);
         assert_eq!(view.buffer_layout_size(start + 7, 64).unwrap(), 64);
-        assert_eq!(view.buffer_range(start, bytes).unwrap().size, PAGE_SIZE);
-        let filled = view.buffer_range(start + PAGE_SIZE, PAGE_SIZE).unwrap();
+        assert_eq!(
+            view.buffer_range(start, bytes, false).unwrap().size,
+            PAGE_SIZE
+        );
+        let filled = view
+            .buffer_range(start + PAGE_SIZE, PAGE_SIZE, false)
+            .unwrap();
         assert_ne!(filled.device, first.device + PAGE_SIZE);
         drop(view);
         let mut map = space.write().unwrap();

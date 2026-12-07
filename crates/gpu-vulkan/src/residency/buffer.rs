@@ -224,6 +224,7 @@ impl BufferCache {
         native: Arc<AllocatedBuffer>,
         usage: vk::BufferUsageFlags,
         sparse: bool,
+        work: WorkTicket,
     ) -> BufferId {
         let BufferPlan {
             begin,
@@ -233,9 +234,13 @@ impl BufferCache {
             fresh,
             footprint,
         } = plan;
-        let id = self.register_native_buffer(footprint, native, usage, sparse, true);
-        self.buffers[id].device_address = Some(begin);
-        self.buffers[id].growth = growth;
+        let id = self.register_native_buffer(footprint, native, usage, sparse);
+        let entry = &mut self.buffers[id];
+        entry.device_address = Some(begin);
+        entry.growth = growth;
+        entry.used.mark(0, bytes);
+        entry.contents.last_use = Some(work);
+        entry.write_tick = work.tick();
         self.buffer_index.insert(id, begin, bytes);
         if !overlaps.is_empty() {
             self.uniform_writes.invalidate();
@@ -243,7 +248,6 @@ impl BufferCache {
         for old in overlaps {
             self.lru.unlink(&mut self.buffers, old);
             let entry = self.buffers.erase(old);
-            debug_assert!(!entry.needs_clear && entry.pending_merges.is_empty());
             let old_base = entry.device_address.unwrap();
             let old_bytes = entry.native.size();
             let destination = old_base - begin;
@@ -255,9 +259,6 @@ impl BufferCache {
             for (offset, bytes) in entry.invalid.iter() {
                 merged.invalid.insert(destination + offset, bytes);
             }
-            merged
-                .pending_merges
-                .push((entry.native, destination, entry.contents.last_use));
             self.buffer_merges += 1;
         }
         for (at, bytes) in fresh.iter() {
@@ -273,7 +274,6 @@ impl BufferCache {
         native: Arc<AllocatedBuffer>,
         usage: vk::BufferUsageFlags,
         sparse_compatible: bool,
-        needs_clear: bool,
     ) -> BufferId {
         let bytes = native.size();
         let geometry = vec![footprint];
@@ -281,8 +281,6 @@ impl BufferCache {
             growth: 0,
             sparse_compatible,
             write_tick: 0,
-            needs_clear,
-            pending_merges: Vec::new(),
             multi_range_alias: false,
             binding_valid: true,
             device_address: None,
@@ -512,7 +510,6 @@ impl Residency<'_> {
         // sparse aliases before joining their allocations into the new entry.
         for &old in &plan.overlaps {
             let bytes = self.buffer_cache.get(old).native.size();
-            self.initialize_buffer(old)?;
             self.resolve_sample_report_access(old, 0, bytes)?;
             self.drop_multi_range_owner(old)?;
         }
@@ -535,12 +532,39 @@ impl Residency<'_> {
             }
             self.invalidate_bindings();
         }
-        let id = self
-            .buffer_cache
-            .install_device_buffer(plan, native, usage, sparse_compatible);
+        // A registered cache buffer is ready for use. As in CreateBuffer /
+        // JoinOverlap, record initialization and migration before publishing the
+        // replacement slot. The submission owns every copied allocation.
+        self.runtime.barriers.emit(&mut self.runtime.device)?;
+        let device = &mut self.runtime.device;
+        device.end_rendering()?;
+        device.submission.retain_buffer(&native);
+        unsafe {
+            device
+                .dispatch
+                .cmd_fill_buffer(native.handle, 0, plan.bytes, 0);
+        }
+        for &old in &plan.overlaps {
+            let source = self.buffer_cache.get(old);
+            device.submission.retain_buffer(&source.native);
+            unsafe {
+                device.dispatch.cmd_copy_buffer(
+                    source.native.handle,
+                    native.handle,
+                    &[vk::BufferCopy::default()
+                        .dst_offset(source.device_address.unwrap() - plan.begin)
+                        .size(source.native.size())],
+                    true,
+                );
+            }
+            self.runtime.statistics.gpu_copied_bytes += source.native.size();
+        }
+        let work = device.current_work();
+        let id =
+            self.buffer_cache
+                .install_device_buffer(plan, native, usage, sparse_compatible, work);
         self.runtime.constructing.push(Resource::Buffer(id));
         let result = (|| {
-            self.initialize_buffer(id)?;
             if initialize {
                 self.ensure_buffer_range(id, offset, requested_bytes)?;
             }
@@ -575,13 +599,9 @@ impl Residency<'_> {
             0
         };
         let native = Arc::new(self.allocate_buffer(bytes, usage, alignment)?);
-        let id = self.buffer_cache.register_native_buffer(
-            footprint,
-            native,
-            usage,
-            sparse_compatible,
-            false,
-        );
+        let id =
+            self.buffer_cache
+                .register_native_buffer(footprint, native, usage, sparse_compatible);
         self.runtime.statistics.buffer_allocations += 1;
         self.touch(Resource::Buffer(id));
         Ok(id)
@@ -695,7 +715,7 @@ impl Residency<'_> {
             .profile()
             .limits
             .min_uniform_buffer_offset_alignment;
-        let source = self.use_buffer(id, offset, size)?;
+        let source = self.mark_buffer_usage(id, offset, size);
         self.runtime.barriers.emit(&mut self.runtime.device)?;
         let slice = self.runtime.device.submission.reserve_slice(
             size,
@@ -740,12 +760,12 @@ impl Residency<'_> {
     ) -> Result<(), VulkanError> {
         self.check_buffer_range(id, offset, size)?;
         self.resolve_sample_report_access(id, offset, size)?;
-        if !self.buffer_cache.binding_current(id) {
+        let entry = self.buffer_cache.get(id);
+        if !entry.binding_valid {
             return Err(VulkanError::InvalidResource(
                 "buffer binding has retired physical coverage",
             ));
         }
-        let entry = self.buffer_cache.get(id);
         let cpu_modified = entry.device_address.is_some_and(|address| {
             self.buffer_cache
                 .memory_tracker

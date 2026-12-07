@@ -61,7 +61,7 @@ impl Residency<'_> {
                 self.runtime
                     .constructing
                     .push(Resource::Buffer(range.buffer));
-                self.use_buffer(range.buffer, range.offset, range.size)?;
+                self.mark_buffer_usage(range.buffer, range.offset, range.size);
                 ranges.push(range);
             }
             let mut addresses = HashMap::default();

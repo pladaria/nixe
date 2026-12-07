@@ -187,7 +187,7 @@ impl Residency<'_> {
                 } else {
                     let uploaded = self.runtime.statistics.cpu_uploaded_bytes;
                     self.ensure_buffer_range(range.buffer, range.offset, range.size)?;
-                    self.use_buffer(range.buffer, range.offset, range.size)?;
+                    self.mark_buffer_usage(range.buffer, range.offset, range.size);
                     buffers.retain(&self.buffer_cache.get(range.buffer).native);
                     if self.runtime.statistics.cpu_uploaded_bytes == uploaded {
                         self.runtime.buffer_bindings.channel.uniform_cache_hits[0] += 1;
@@ -222,7 +222,7 @@ impl Residency<'_> {
                                 "guest storage descriptor exceeds host size/alignment support",
                             ));
                         }
-                        self.use_buffer(range.buffer, range.offset, range.size)?;
+                        self.mark_buffer_usage(range.buffer, range.offset, range.size);
                         buffers.retain(&self.buffer_cache.get(range.buffer).native);
                         self.runtime.descriptor_queue.write(
                             slot.descriptor,
@@ -236,7 +236,7 @@ impl Residency<'_> {
                     }
                     Some(StorageBufferBinding::PointerTable(binding)) => {
                         for range in &binding.targets {
-                            self.use_buffer(range.buffer, range.offset, range.size)?;
+                            self.mark_buffer_usage(range.buffer, range.offset, range.size);
                             buffers.retain(&self.buffer_cache.get(range.buffer).native);
                         }
                         buffers.retain(&binding.table);
@@ -325,7 +325,7 @@ impl Residency<'_> {
                         self.runtime.device.format_properties(binding.format).buffer_features,
                     ).into()));
                 }
-                self.use_buffer(range.buffer, range.offset, range.size)?;
+                self.mark_buffer_usage(range.buffer, range.offset, range.size);
                 buffers.retain(&self.buffer_cache.get(range.buffer).native);
                 self.buffer_cache.get(range.buffer).native.texel_view(
                     range.offset,

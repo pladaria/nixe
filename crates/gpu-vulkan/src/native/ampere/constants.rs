@@ -130,10 +130,9 @@ impl NativeExecution<'_> {
         use crate::residency::UniformSelection;
         if let Some((address, bank_bytes)) = binding {
             let mut key = UniformSelection {
-                address,
                 required,
-                bank_bytes,
                 mapping: memory.identity(),
+                launch_bank: group.is_none().then_some((address, bank_bytes)),
             };
             let current = self
                 .residency
@@ -141,24 +140,27 @@ impl NativeExecution<'_> {
                 .buffer_bindings
                 .channel
                 .uniform_binding(group, slot);
-            if !current
+            if current
                 .and_then(|binding| binding.selection)
                 .is_some_and(|old| old.covers(key))
             {
+                if current.unwrap().native.is_some() {
+                    return Ok(());
+                }
+            } else {
                 // Native bank size is an upper limit; code-adjacent constant
                 // tables can end at the mapping boundary.
-                let size = memory
-                    .buffer_layout_size(address, required)
+                let range = memory
+                    .buffer_range(address, required, true)
                     .map_err(compilation)?;
-                let physical = self.ampere_address(memory, address, size)?;
                 key.mapping = memory.identity();
                 let bindings = &mut self.residency.runtime.buffer_bindings;
                 bindings.bind_uniform(
                     group,
                     slot,
                     Some(nixe_gpu::native::GuestBufferRange {
-                        address: physical,
-                        size,
+                        address: range.device,
+                        size: range.size,
                     }),
                 );
                 bindings
@@ -173,6 +175,7 @@ impl NativeExecution<'_> {
                 .runtime
                 .buffer_bindings
                 .bind_uniform(group, slot, None);
+            return Ok(());
         }
         self.residency.update_uniform(group, slot)
     }

@@ -266,43 +266,6 @@ impl Residency<'_> {
         self.runtime.device.submission.compute_writes_pending = false;
         Ok(())
     }
-    /// Clear new storage and merge the retained native ranges before first use.
-    pub(super) fn initialize_buffer(&mut self, id: BufferId) -> Result<(), VulkanError> {
-        let entry = self.buffer_cache.get_mut(id);
-        if !std::mem::take(&mut entry.needs_clear) {
-            return Ok(());
-        }
-        let bytes = entry.native.size();
-        entry.used.mark(0, bytes);
-        let native = entry.native.clone();
-        let merges = std::mem::take(&mut entry.pending_merges);
-        self.runtime.barriers.emit(&mut self.runtime.device)?;
-        let device = &mut self.runtime.device;
-        device.end_rendering()?;
-        device.submission.retain_buffer(&native);
-        unsafe {
-            device.dispatch.cmd_fill_buffer(native.handle, 0, bytes, 0);
-        }
-        for (source, destination, _) in merges {
-            device.submission.retain_buffer(&source);
-            unsafe {
-                device.dispatch.cmd_copy_buffer(
-                    source.handle,
-                    native.handle,
-                    &[vk::BufferCopy::default()
-                        .dst_offset(destination)
-                        .size(source.size())],
-                    true,
-                );
-            }
-            self.runtime.statistics.gpu_copied_bytes += source.size();
-        }
-        let work = device.current_work();
-        let entry = self.buffer_cache.get_mut(id);
-        entry.contents.last_use = Some(work);
-        entry.write_tick = work.tick();
-        Ok(())
-    }
     pub(super) fn use_buffer(
         &mut self,
         id: BufferId,
@@ -310,15 +273,21 @@ impl Residency<'_> {
         size: u64,
     ) -> Result<vk::Buffer, VulkanError> {
         self.check_buffer_range(id, offset, size)?;
-        self.initialize_buffer(id)?;
         self.resolve_sample_report_access(id, offset, size)?;
+        Ok(self.mark_buffer_usage(id, offset, size))
+    }
+
+    /// Register native use after admission or an ordered import of this range.
+    /// No new coherence check: callers must keep the cache owner and complete
+    /// any required imports before marking their uses.
+    pub(super) fn mark_buffer_usage(&mut self, id: BufferId, offset: u64, size: u64) -> vk::Buffer {
         let work = self.runtime.device.current_work();
         let entry = &mut self.buffer_cache.buffers[id];
         let handle = entry.native.handle;
         entry.used.mark(offset, size);
         entry.contents.last_use = Some(work);
         self.touch(Resource::Buffer(id));
-        Ok(handle)
+        handle
     }
 
     pub(super) fn resolve_sample_report_access(

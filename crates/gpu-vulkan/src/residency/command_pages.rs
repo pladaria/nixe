@@ -131,7 +131,7 @@ impl Residency<'_> {
             let offset = begin - base;
             let bytes = end - begin;
             self.ensure_buffer_range(buffer, offset, bytes)?;
-            self.use_buffer(buffer, offset, bytes)?;
+            self.mark_buffer_usage(buffer, offset, bytes);
             // Synchronizing the range can introduce a graphics writer.
             if pages
                 .lock()

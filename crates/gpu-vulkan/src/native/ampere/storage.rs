@@ -124,7 +124,7 @@ impl NativeExecution<'_> {
                 })
                 },
             )?;
-            let first = memory.buffer_range(aligned, bytes).map_err(|e| {
+            let first = memory.buffer_range(aligned, bytes, false).map_err(|e| {
                 compilation(format!(
                     "native storage stage={stage} slot={}: {e}",
                     slot.slot

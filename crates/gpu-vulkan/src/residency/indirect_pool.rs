@@ -103,7 +103,7 @@ impl IndirectPool {
         };
         let range = residency.buffer_for_deferred_import(backing.clone(), usage)?;
         residency.ensure_buffer_range(range.buffer, range.offset, bytes)?;
-        let handle = residency.use_buffer(range.buffer, range.offset, bytes)?;
+        let handle = residency.mark_buffer_usage(range.buffer, range.offset, bytes);
         match operation {
             IndirectTransfer::Capture(snapshot) => {
                 self.capture(residency, snapshot, handle, range.offset)?

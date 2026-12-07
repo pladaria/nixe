@@ -143,7 +143,7 @@ impl Pool {
         };
         for space in spaces.values() {
             let space = space.read().unwrap();
-            for (&start, mapping) in &space.mappings {
+            for (&start, mapping) in space.mappings.iter() {
                 let super::gpu::Backing::Cpu(source) = &mapping.source else {
                     continue;
                 };
