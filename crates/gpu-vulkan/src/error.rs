@@ -29,6 +29,18 @@ pub enum VulkanError {
 }
 
 impl VulkanError {
+    pub(crate) fn is_out_of_memory(&self) -> bool {
+        matches!(
+            self,
+            Self::Allocation(gpu_allocator::AllocationError::OutOfMemory)
+                | Self::Vulkan {
+                    result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                        | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                    ..
+                }
+        )
+    }
+
     pub(crate) fn vk(operation: &'static str, result: vk::Result) -> Self {
         Self::Vulkan { operation, result }
     }

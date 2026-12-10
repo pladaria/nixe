@@ -18,8 +18,8 @@ pub(crate) enum Usage {
 }
 
 /// Non-owning pool reference, as Eden's StagingBufferRef. The pool keeps
-/// allocations alive by submission tick; only a cross-thread readback takes
-/// ownership of the deferred allocation itself.
+/// allocations alive by submission tick; deferred consumers retain
+/// the allocation until their last command or CPU readback.
 #[derive(Clone, Copy, Debug)]
 enum Source {
     Stream,
@@ -33,15 +33,20 @@ enum Source {
 pub(crate) struct Slice {
     source: Source,
     // Exposed mapped address, not an owning Rust reference. The pool's tick or
-    // deferred readback guard retains it; only the unsafe consumption APIs
+    // deferred allocation guard retains it; only the unsafe consumption APIs
     // below can dereference the accepted span.
     mapped_address: usize,
     pub buffer: vk::Buffer,
     pub offset: u64,
     pub size: u64,
 }
-pub(super) struct ReadbackAllocation(Arc<Entry>);
-impl ReadbackAllocation {
+pub(crate) struct DeferredAllocation(Arc<Entry>);
+impl DeferredAllocation {
+    /// Return a deferred temporary only after its last consumer was recorded.
+    /// Earlier submissions may have completed while that consumer was prepared.
+    pub(crate) fn retire(self, tick: u64) {
+        self.0.tick.fetch_max(tick, Ordering::Relaxed);
+    }
     pub(super) fn valid(&self, tick: u64) -> bool {
         self.0.usage == Usage::Download
             && self.0.deferred.load(Ordering::Acquire)
@@ -65,7 +70,7 @@ impl ReadbackAllocation {
         })
     }
 }
-impl Drop for ReadbackAllocation {
+impl Drop for DeferredAllocation {
     fn drop(&mut self) {
         self.0.deferred.store(false, Ordering::Release);
     }
@@ -355,10 +360,13 @@ impl StagingPool {
         };
         fill(bytes)
     }
-    pub(super) fn retain_readback(&self, slice: &Slice) -> ReadbackAllocation {
+    /// Like Lichii's Request(deferred)/FreeDeferred, retain a pooled allocation
+    /// across any submissions made before its final consuming command.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+    pub(crate) fn retain_deferred(&self, slice: &Slice) -> DeferredAllocation {
         let entry = self.entry(slice.source);
-        assert_eq!(entry.usage, Usage::Download);
-        ReadbackAllocation(Arc::clone(entry))
+        entry.deferred.store(true, Ordering::Release);
+        DeferredAllocation(Arc::clone(entry))
     }
     pub fn is_stream(&self, slice: &Slice) -> bool {
         matches!(slice.source, Source::Stream)
@@ -405,6 +413,22 @@ impl StagingPool {
             .flat_map(|level| &level.entries)
             .filter(|entry| entry.deferred.load(Ordering::Relaxed))
             .count()
+    }
+    /// Allocation pressure may reclaim every idle size class immediately.
+    /// Open-tick, deferred and externally owned buffers remain unavailable.
+    pub(super) fn release_idle(&mut self, completed: u64) {
+        for level in self
+            .uploads
+            .iter_mut()
+            .chain(&mut self.downloads)
+            .chain(&mut self.device_local)
+        {
+            level
+                .entries
+                .retain(|entry| Arc::strong_count(entry) != 1 || !entry.reusable(completed));
+            level.next = 0;
+            level.delete = 0;
+        }
     }
     pub fn tick_frame(&mut self, completed: u64) {
         self.delete_level = (self.delete_level + 1) % 64;
@@ -464,6 +488,29 @@ impl StagingPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_scratch_retires_at_last_consumer() -> Result<(), VulkanError> {
+        let Some(device) = crate::test_device::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let mut pool = StagingPool::new(device.owner.clone())?;
+        let scratch = pool.reserve(4096, 256, Usage::DeviceLocal, 1, 0)?;
+        let allocation = pool.retain_deferred(&scratch);
+        // Completion of the reservation tick does not release a temporary
+        // whose copy has yet to be recorded in a later command buffer.
+        pool.release_idle(2);
+        let other = pool.reserve(4096, 256, Usage::DeviceLocal, 3, 2)?;
+        assert_ne!(other.buffer, scratch.buffer);
+        allocation.retire(4);
+        assert!(!pool.entry(scratch.source).reusable(3));
+        assert!(pool.entry(scratch.source).reusable(4));
+        pool.release_idle(3);
+        assert_eq!(pool.pooled_capacity(), 4096);
+        let reused = pool.reserve(4096, 256, Usage::DeviceLocal, 5, 4)?;
+        assert_eq!(reused.buffer, scratch.buffer);
+        Ok(())
+    }
 
     #[test]
     fn draw_uploads_survive_intervening_tick_completion() -> Result<(), VulkanError> {

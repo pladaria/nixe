@@ -2,49 +2,6 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-/// Bound temporary uploads without pausing the owner for each submission.
-#[derive(Default)]
-pub(super) struct UploadBudget {
-    pending: std::collections::VecDeque<(WorkTicket, u64)>,
-    bytes: u64,
-}
-
-impl UploadBudget {
-    fn reclaim(&mut self, completed: u64) {
-        while self
-            .pending
-            .front()
-            .is_some_and(|(work, _)| work.tick() <= completed)
-        {
-            self.bytes -= self.pending.pop_front().unwrap().1;
-        }
-    }
-
-    pub(super) fn submitted(
-        &mut self,
-        device: &mut VulkanDevice,
-        work: WorkTicket,
-        bytes: u64,
-        limit: u64,
-    ) -> Result<Duration, VulkanError> {
-        self.pending.push_back((work, bytes));
-        self.bytes += bytes;
-        self.reclaim(device.completed_tick());
-        if self.bytes <= limit {
-            return Ok(Duration::ZERO);
-        }
-
-        let start = Instant::now();
-        self.reclaim(device.poll_progress()?);
-        while self.bytes > limit {
-            let (oldest, _) = *self.pending.front().unwrap();
-            device.wait_for_work(oldest, Duration::MAX)?;
-            self.reclaim(device.completed_tick());
-        }
-        Ok(start.elapsed())
-    }
-}
-
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const BUDGET_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);

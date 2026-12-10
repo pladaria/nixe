@@ -310,6 +310,7 @@ impl Residency<'_> {
         self.runtime.descriptor_queue.tick_frame();
         self.runtime.compute_pass_descriptor_queue.tick_frame();
         let completed = self.runtime.device.completed_tick();
+        self.collect_astc_images(false);
         self.runtime.device.submission.staging.tick_frame(completed);
         for (_, entry) in self.buffer_cache.buffers.iter_mut() {
             if entry

@@ -103,13 +103,6 @@ pub(super) fn codec(format: vk::Format) -> Option<ImageFormat> {
     })
 }
 fn decoded_format(format: ImageFormat) -> (vk::Format, u32) {
-    if let Some(srgb) = format.astc_profile() {
-        return if srgb {
-            (vk::Format::R8G8B8A8_SRGB, 4)
-        } else {
-            (vk::Format::R16G16B16A16_SFLOAT, 8)
-        };
-    }
     match format {
         ImageFormat::Bc6hRgbUfloat | ImageFormat::Bc6hRgbSfloat => {
             (vk::Format::R16G16B16A16_SFLOAT, 8)
@@ -129,31 +122,68 @@ impl Residency<'_> {
         geometry: &[Arc<Footprint>],
         planes: &[ImagePlane],
     ) -> Result<bool, VulkanError> {
-        const SCAN_LIMIT: u64 = 64 << 20;
-        let bytes = planes
-            .iter()
-            .filter_map(|plane| plane.end())
-            .max()
-            .unwrap_or(0);
-        if bytes == 0 || bytes > SCAN_LIMIT {
+        if planes.iter().filter_map(|p| p.end()).max().unwrap_or(0) > 64 << 20 {
             return Ok(false);
         }
-        let mut captured = vec![0; bytes as usize];
-        let mut pages = Vec::new();
-        for (footprint, plane) in geometry.iter().zip(planes) {
-            pages.clear();
-            footprint.observed_pages(footprint.mapping(), &mut pages)?;
-            let pins = nixe_gpu::physical::pin_selected_pages(pages.iter().cloned().collect())?;
-            self.runtime.memory.read_resources(&pins, |reader| {
-                footprint.capture_resource(reader, 0, &mut captured)
-            })?;
-            let begin = plane.offset as usize;
-            let end = plane.end().unwrap() as usize;
-            let row_bytes = plane.row_bytes() as usize;
-            if !captured[begin..end]
-                .chunks(plane.row_pitch as usize)
-                .all(|row| row[..row_bytes].chunks_exact(16).all(astc_block_is_opaque))
+        for f in geometry {
+            let image = super::astc_plan::domain(f);
+            if image.rect.x != 0
+                || image.rect.y != 0
+                || image.rect.width != image.columns
+                || image.rect.height != image.rows
             {
+                return Ok(false);
+            }
+            let bounds = f.bounds();
+            let _pins = f.mapping().pin(bounds.start, bounds.end - bounds.start)?;
+            let opaque = (|| -> Result<bool, nixe_memory::MemoryError> {
+                if let nixe_gpu::physical::ImageStorage::Pitch { .. } = image.storage {
+                    let mut row = [0u8; 4096];
+                    for y in 0..image.rows {
+                        let start = image.base + image.offset(0, u64::from(y));
+                        let count = u64::from(image.columns) * 16;
+                        let mut x = 0;
+                        while x < count {
+                            let n = (count - x).min(row.len() as u64) as usize;
+                            f.mapping().capture_stream(start + x, &mut row[..n])?;
+                            if !row[..n].chunks_exact(16).all(astc_block_is_opaque) {
+                                return Ok(false);
+                            }
+                            x += n as u64;
+                        }
+                    }
+                    return Ok(true);
+                }
+                // Inspect original GOB bytes, not an untiled CPU image. Interior
+                // GOBs contain only valid blocks; boundary masks skip padding.
+                let offsets: [usize; 32] = std::array::from_fn(|i| {
+                    (image.offset((i as u64 % 4) * 16, i as u64 / 4) - image.offset(0, 0)) as usize
+                });
+                let mut gob = [0u8; 512];
+                for y in (0..image.rows).step_by(8) {
+                    for x in (0..image.columns).step_by(4) {
+                        let start = image.base + image.offset(u64::from(x) * 16, u64::from(y));
+                        let bytes = (bounds.end - start).min(512) as usize;
+                        f.mapping().capture_stream(start, &mut gob[..bytes])?;
+                        if x + 4 <= image.columns && y + 8 <= image.rows {
+                            if !gob.chunks_exact(16).all(astc_block_is_opaque) {
+                                return Ok(false);
+                            }
+                        } else {
+                            for iy in 0..8.min(image.rows - y) {
+                                for ix in 0..4.min(image.columns - x) {
+                                    let at = offsets[(iy * 4 + ix) as usize];
+                                    if !astc_block_is_opaque(&gob[at..at + 16]) {
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            })()?;
+            if !opaque {
                 return Ok(false);
             }
         }
@@ -180,73 +210,104 @@ impl Residency<'_> {
         }
     }
 
-    fn astc_sampling_format(
+    fn astc_sampling_description(
         &self,
         format: ImageFormat,
-        mut description: NativeImageDescription,
+        description: NativeImageDescription,
         sparse: bool,
         opaque: bool,
-    ) -> Option<vk::Format> {
+    ) -> Option<NativeImageDescription> {
         let srgb = format.astc_profile()?;
-        if !self.can_transcode_astc()
+        if !self.can_transcode_astc() {
+            return None;
+        }
+        let candidates = if srgb {
+            [
+                vk::Format::BC1_RGB_SRGB_BLOCK,
+                vk::Format::BC3_SRGB_BLOCK,
+                vk::Format::R8G8B8A8_SRGB,
+            ]
+        } else {
+            [
+                vk::Format::BC1_RGB_UNORM_BLOCK,
+                vk::Format::BC3_UNORM_BLOCK,
+                vk::Format::R8G8B8A8_UNORM,
+            ]
+        };
+        let first = if super::astc_gpu::rgba_target(description)
             || self.runtime.device.profile().core.texture_compression_bc == 0
         {
-            return None;
-        }
-        description.format = match (opaque, srgb) {
-            (true, true) => vk::Format::BC1_RGB_SRGB_BLOCK,
-            (true, false) => vk::Format::BC1_RGB_UNORM_BLOCK,
-            (false, true) => vk::Format::BC7_SRGB_BLOCK,
-            (false, false) => vk::Format::BC7_UNORM_BLOCK,
+            2
+        } else if opaque {
+            0
+        } else {
+            1
         };
-        if sparse {
-            description.flags |=
-                vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY;
-        }
-        if description.image_type == vk::ImageType::TYPE_2D {
-            let (block, bytes) =
-                super::format::copy_block(description.format, vk::ImageAspectFlags::COLOR)?;
-            description = super::astc_mips::MipBudget::new(
-                description,
-                block,
-                bytes,
-                self.runtime.device.astc_max_image_bytes,
-            )
-            .host_description(description);
-        }
-        let properties = self.sampled_format_properties(description).ok()?;
-        if description.extent.width > properties.max_extent.width
-            || description.extent.height > properties.max_extent.height
-            || description.extent.depth > properties.max_extent.depth
-            || description.mip_levels > properties.max_mip_levels
-            || description.array_layers > properties.max_array_layers
-            || !properties.sample_counts.contains(description.samples)
-        {
-            return None;
-        }
-        if sparse {
-            let owner = &self.runtime.device.owner;
-            let layouts = unsafe {
-                owner
-                    .instance
-                    .instance
-                    .get_physical_device_sparse_image_format_properties(
-                        owner.physical,
-                        description.format,
-                        description.image_type,
-                        description.samples,
-                        description.usage,
-                        vk::ImageTiling::OPTIMAL,
-                    )
-            };
-            if !layouts
-                .iter()
-                .any(|layout| layout.aspect_mask == vk::ImageAspectFlags::COLOR)
+        for &native in &candidates[first..] {
+            let mut d = description;
+            d.format = native;
+            if matches!(
+                native,
+                vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB
+            ) && d.image_type == vk::ImageType::TYPE_2D
             {
-                return None;
+                d.usage |= vk::ImageUsageFlags::STORAGE;
+                d.flags |=
+                    vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
             }
+            let result = d;
+            if sparse {
+                d.flags |=
+                    vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY;
+            }
+            if d.image_type == vk::ImageType::TYPE_2D {
+                let (block, bytes) =
+                    super::format::copy_block(d.format, vk::ImageAspectFlags::COLOR)?;
+                d = super::astc_mips::MipBudget::new(
+                    d,
+                    block,
+                    bytes,
+                    self.runtime.device.astc_max_image_bytes,
+                )
+                .host_description(d);
+            }
+            let Ok(properties) = self.sampled_format_properties(d) else {
+                continue;
+            };
+            if d.extent.width > properties.max_extent.width
+                || d.extent.height > properties.max_extent.height
+                || d.extent.depth > properties.max_extent.depth
+                || d.mip_levels > properties.max_mip_levels
+                || d.array_layers > properties.max_array_layers
+                || !properties.sample_counts.contains(d.samples)
+            {
+                continue;
+            }
+            if sparse {
+                let owner = &self.runtime.device.owner;
+                let layouts = unsafe {
+                    owner
+                        .instance
+                        .instance
+                        .get_physical_device_sparse_image_format_properties(
+                            owner.physical,
+                            d.format,
+                            d.image_type,
+                            d.samples,
+                            d.usage,
+                            vk::ImageTiling::OPTIMAL,
+                        )
+                };
+                if !layouts
+                    .iter()
+                    .any(|l| l.aspect_mask == vk::ImageAspectFlags::COLOR)
+                {
+                    continue;
+                }
+            }
+            return Some(result);
         }
-        Some(description.format)
+        None
     }
 
     /// Copy encoded blocks between tiled allocations. A decoded image is only
@@ -347,31 +408,31 @@ impl Residency<'_> {
             guest_source.as_ref().map(|source| &source.info),
             &geometry,
         );
-        let opaque = self.can_transcode_astc()
+        if format.astc_profile().is_some() && !self.can_transcode_astc() {
+            return Err(VulkanError::InvalidResource(
+                "ASTC imports require the native GPU decoder",
+            ));
+        }
+        let opaque = !super::astc_gpu::rgba_target(description)
+            && self.can_transcode_astc()
             && format.astc_profile().is_some()
             && self.runtime.device.profile().core.texture_compression_bc != 0
             && !sparse
             && self.astc_is_opaque(&geometry, &planes)?;
-        let compressed = self
-            .astc_sampling_format(format, target, sparse, opaque)
-            .or_else(|| {
-                opaque
-                    .then(|| self.astc_sampling_format(format, target, sparse, false))
-                    .flatten()
-            });
-        let (block_width, bytes) = if let Some(compressed) = compressed {
-            // @SIMPLIFICATION: BC1 and BC7 approximate ASTC for host sampling.
-            // Guest memory and encoded copies keep the original ASTC blocks.
-            target.format = compressed;
-            (
-                4,
-                if opaque_astc_format(compressed) {
-                    8
-                } else {
-                    16
-                },
-            )
+        let compressed = self.astc_sampling_description(format, target, sparse, opaque);
+        let (block_width, bytes) = if let Some(native) = compressed {
+            // @SIMPLIFICATION: BC1/BC3 approximate ASTC sampling; large arrays
+            // retain GPU-decoded RGBA instead. Encoded guest bytes stay canonical.
+            target = native;
+            let (block, bytes) =
+                super::format::copy_block(target.format, vk::ImageAspectFlags::COLOR).unwrap();
+            (block.width, bytes)
         } else {
+            if format.astc_profile().is_some() {
+                return Err(VulkanError::InvalidResource(
+                    "native GPU ASTC target format is unavailable",
+                ));
+            }
             let (native, bytes) = decoded_format(format);
             target.format = native;
             (1, bytes)

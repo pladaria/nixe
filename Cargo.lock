@@ -1489,7 +1489,6 @@ dependencies = [
  "smallvec",
  "tempfile",
  "toml",
- "twox-hash",
  "x11-dl",
 ]
 

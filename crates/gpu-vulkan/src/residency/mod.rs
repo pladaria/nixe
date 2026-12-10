@@ -26,6 +26,9 @@ mod conversion;
 pub(crate) use conversion::stage as helper_stage;
 mod astc_gpu;
 mod astc_mips;
+mod astc_plan;
+#[cfg(test)]
+mod astc_tests;
 mod budget;
 mod cpu_readback;
 mod decoded_texture;
@@ -158,7 +161,6 @@ pub(crate) struct ImageEntry {
     views: Vec<ImageViewId>,
     initialized: bool,
     decoded: Option<decoded_texture::DecodedImage>,
-    astc_content: Vec<astc_gpu::ContentKey>,
 }
 impl ImageEntry {
     pub(crate) fn gpu_modified(&self) -> bool {
@@ -265,19 +267,25 @@ pub struct ResidencyStatistics {
     pub alias_copy_commands: u64,
     pub alias_copy_regions: u64,
     pub decoded_upload_commands: u64,
-    pub astc_bc7_upload_commands: u64,
-    pub astc_bc7_uploaded_bytes: u64,
+    pub astc_bc3_upload_commands: u64,
+    pub astc_bc3_uploaded_bytes: u64,
     pub astc_bc1_upload_commands: u64,
     pub astc_bc1_uploaded_bytes: u64,
     pub astc_converted_images: u64,
+    pub astc_raw_upload_bytes: u64,
+    pub astc_decode_dispatches: u64,
+    pub astc_encode_dispatches: u64,
+    pub astc_rgba_upload_commands: u64,
+    pub astc_rgba_uploaded_bytes: u64,
+    pub astc_scratch_allocations: u64,
+    pub astc_scratch_reuses: u64,
+    pub astc_output_allocations: u64,
+    pub astc_output_copy_calls: u64,
+    pub astc_output_copy_regions: u64,
     pub astc_trimmed_images: u64,
     pub astc_omitted_mips: u64,
     /// Dense host backing estimate, independent of sparse tile placement.
     pub astc_host_bytes_avoided: u64,
-    pub astc_reused_images: u64,
-    pub astc_reused_batches: u64,
-    pub astc_reused_regions: u64,
-    pub astc_reused_bytes: u64,
     /// Exact bytes transferred to host memory, excluding GPU-only realignment.
     pub native_readback_bytes: u64,
     pub canonical_readback_bytes: u64,

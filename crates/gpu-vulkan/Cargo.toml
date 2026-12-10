@@ -14,7 +14,6 @@ nixe-memory.workspace = true
 smallvec = "1"
 parking_lot = "0.12"
 rustc-hash.workspace = true
-twox-hash.workspace = true
 ash.workspace = true
 ash-window.workspace = true
 gpu-allocator.workspace = true

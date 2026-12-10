@@ -60,9 +60,8 @@ impl MipBudget {
     }
 
     /// Both encoded copy planes and converted planes use host mip indices.
-    /// Rebase only the packed CPU stream, never guest physical offsets. That
-    /// also keeps the software decoder's temporary capture proportional to
-    /// the retained levels.
+    /// Rebase only canonical plane offsets, never guest physical addresses.
+    /// GPU raw uploads retain each original layout and read the kept levels.
     pub(super) fn retain_planes(
         self,
         geometry: Vec<Arc<Footprint>>,

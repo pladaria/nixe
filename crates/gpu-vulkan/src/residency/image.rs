@@ -250,7 +250,6 @@ impl Residency<'_> {
             sparse,
             sparse_written: None,
             synchronized: false,
-            astc_content: Vec::new(),
             aliases_current: true,
             aliases: Vec::new(),
             cpu_tracked: false,

@@ -371,7 +371,6 @@ impl TextureCache {
         id: ImageId,
         views: Vec<Arc<crate::AllocatedImageView>>,
     ) {
-        self.forget_astc_content(id);
         if self.images[id].reactive_download {
             self.forget_nvn_readback(id);
         }

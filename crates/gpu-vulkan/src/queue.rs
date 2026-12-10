@@ -48,7 +48,7 @@ pub enum WorkStatus {
 pub struct ReadbackTicket {
     pub(crate) work: WorkTicket,
     pub(crate) slice: Slice,
-    allocation: staging::ReadbackAllocation,
+    allocation: staging::DeferredAllocation,
     progress: Arc<progress::SubmissionProgress>,
 }
 impl std::fmt::Debug for ReadbackTicket {
@@ -651,7 +651,7 @@ impl QueueState {
             ReadbackTicket {
                 work: self.ticket(self.scheduled + 1),
                 slice,
-                allocation: self.staging.retain_readback(&slice),
+                allocation: self.staging.retain_deferred(&slice),
                 progress: Arc::clone(&self.progress),
             },
         ))
@@ -665,14 +665,46 @@ impl QueueState {
         if self.stopped {
             return Err(VulkanError::QueueStopped);
         }
-        let slice = self.staging.reserve(
-            size,
-            alignment,
-            usage,
-            self.current_tick(),
-            self.completed.max(self.progress.completed()),
-        )?;
-        Ok(slice)
+        // Match Lichii's staging allocation recovery: reclaim idle storage,
+        // then wait only already sealed work if a native allocation failed.
+        // Submitting the open tick here would split a partially prepared draw.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp#L234-L269
+        for attempt in 0..3 {
+            if attempt != 0 {
+                if attempt == 2 && self.scheduled > self.completed {
+                    let started = Instant::now();
+                    self.wait_sealed()?;
+                    nixe_gpu::trace::event(
+                        "staging_memory_wait",
+                        size,
+                        started.elapsed().as_nanos() as u64,
+                        self.scheduled,
+                    );
+                } else {
+                    self.refresh_completed()?;
+                }
+                self.staging.release_idle(self.completed);
+            }
+            match self.staging.reserve(
+                size,
+                alignment,
+                usage,
+                self.current_tick(),
+                self.completed.max(self.progress.completed()),
+            ) {
+                Err(error) if attempt < 2 && error.is_out_of_memory() => continue,
+                result => return result,
+            }
+        }
+        unreachable!()
+    }
+    /// Reclaim a submitted prefix under native allocation pressure. Never
+    /// submit the open tick: it can contain a partially prepared operation.
+    pub(crate) fn wait_sealed(&mut self) -> Result<u64, VulkanError> {
+        if self.scheduled > self.completed {
+            self.wait_for_completion(self.ticket(self.scheduled), Duration::MAX)?;
+        }
+        self.refresh_completed()
     }
     pub(crate) fn retain_buffer(&mut self, buffer: &Arc<AllocatedBuffer>) {
         let slot = &mut self.slots[self

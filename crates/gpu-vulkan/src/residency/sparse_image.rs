@@ -110,7 +110,7 @@ pub(super) fn uses_sparse_image(
 
 // Walk the actual overlapping GOB columns, rather than testing every
 // host tile against every mapped interval. Guest compression blocks and host
-// sparse tiles need not have the same dimensions (notably ASTC to BC7).
+// sparse tiles need not have the same dimensions (notably ASTC to BC3).
 // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/util.cpp#L1076
 fn touched_tiles(
     image: ImageFootprint,
@@ -348,11 +348,16 @@ impl Residency<'_> {
                 tail_layers[source.array_layer as usize] = true;
                 continue;
             }
-            // The ASTC-to-BC7 shader can crop texels from guest blocks that
+            // The ASTC-to-BC3 shader can crop texels from guest blocks that
             // straddle a host tile boundary.
             if !matches!(
                 description.format,
-                vk::Format::BC7_UNORM_BLOCK | vk::Format::BC7_SRGB_BLOCK
+                vk::Format::BC1_RGB_UNORM_BLOCK
+                    | vk::Format::BC1_RGB_SRGB_BLOCK
+                    | vk::Format::BC3_UNORM_BLOCK
+                    | vk::Format::BC3_SRGB_BLOCK
+                    | vk::Format::R8G8B8A8_UNORM
+                    | vk::Format::R8G8B8A8_SRGB
             ) && (!tile.width.is_multiple_of(source.block_extent.width)
                 || !tile.height.is_multiple_of(source.block_extent.height))
             {
