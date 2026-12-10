@@ -693,32 +693,30 @@ impl Residency<'_> {
         }
         Ok(found)
     }
-    fn capture_guest_image_mapping(
+    pub(super) fn capture_image_mapping(
         &self,
-        info: &ImageInfo,
+        address: u64,
+        bytes: u64,
         space: &(impl ImageAddressSpace + ?Sized),
     ) -> Result<(Arc<nixe_memory::PhysicalMapping>, RangeSet, Option<u64>), VulkanError> {
         let mut parts = Vec::new();
         let mut maps = RangeSet::default();
         let mut first_cpu = None;
-        for range in space
-            .image_mapped_ranges(info.address, info.size)
-            .map_err(failure)?
-        {
+        for range in space.image_mapped_ranges(address, bytes).map_err(failure)? {
             // Like Eden InsertImage, resolve residency independently of the
-            // image format and tiling, which come from ImageInfo's registers/TIC.
+            // image format and tiling, selected by texture or DMA registers.
             // Compression PTE kinds do not select a different image layout here.
             // https://github.com/eden-emulator/mirror/blob/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/texture_cache/image_info.cpp
-            let (gpu, cpu, bytes) = (range.gpu, range.device, range.size);
+            let (gpu, cpu, size) = (range.gpu, range.device, range.size);
             first_cpu.get_or_insert(cpu);
-            let physical = self.runtime.device_memory.read_mapping(cpu, bytes)?;
-            parts.push((gpu - info.address, physical));
-            maps.insert(cpu, bytes);
+            let physical = self.runtime.device_memory.read_mapping(cpu, size)?;
+            parts.push((gpu - address, physical));
+            maps.insert(cpu, size);
         }
-        let mapping = if parts.len() == 1 && parts[0].0 == 0 && parts[0].1.bytes() == info.size {
+        let mapping = if parts.len() == 1 && parts[0].0 == 0 && parts[0].1.bytes() == bytes {
             parts.pop().unwrap().1
         } else {
-            nixe_memory::PhysicalMapping::sparse(self.runtime.memory.identity(), info.size, &parts)?
+            nixe_memory::PhysicalMapping::sparse(self.runtime.memory.identity(), bytes, &parts)?
         };
         Ok((mapping, maps, first_cpu))
     }
@@ -749,7 +747,8 @@ impl Residency<'_> {
                 continue;
             }
             let info = entry.cached.as_ref().unwrap().info.clone();
-            let (mapping, maps, first_cpu) = self.capture_guest_image_mapping(&info, space)?;
+            let (mapping, maps, first_cpu) =
+                self.capture_image_mapping(info.address, info.size, space)?;
             // The ordered GSV edit admits only additions. Check the actual
             // captured footprint as well: never reuse a GPU snapshot when
             // physical provenance of an existing tile changed.
@@ -808,7 +807,8 @@ impl Residency<'_> {
         info: &ImageInfo,
         space: &(impl ImageAddressSpace + ?Sized),
     ) -> Result<ImageId, VulkanError> {
-        let (mapping, maps, first_cpu) = self.capture_guest_image_mapping(info, space)?;
+        let (mapping, maps, first_cpu) =
+            self.capture_image_mapping(info.address, info.size, space)?;
         let address_space = space.image_space_id();
         let mut info = info.clone();
         // The native SDK can view a partially mapped GPU range through a

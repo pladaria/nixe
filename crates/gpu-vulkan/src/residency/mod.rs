@@ -264,6 +264,8 @@ pub struct ResidencyStatistics {
     pub dma_image_copies: u64,
     pub dma_image_downloads: u64,
     pub dma_cpu_fallbacks: u64,
+    pub dma_mapped_uploads: u64,
+    pub dma_mapped_upload_bytes: u64,
     pub alias_copy_commands: u64,
     pub alias_copy_regions: u64,
     pub decoded_upload_commands: u64,

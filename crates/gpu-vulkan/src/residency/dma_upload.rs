@@ -270,9 +270,8 @@ impl DmaUse {
 }
 
 impl Residency<'_> {
-    pub(super) fn write_encoded_image(
+    pub(super) fn write_image_memory(
         &mut self,
-        address: u64,
         footprint: Arc<Footprint>,
         source: Vec<u8>,
     ) -> Result<(), VulkanError> {
@@ -295,8 +294,7 @@ impl Residency<'_> {
             let Some(patch) = Patch::build(&upload, self.texture_cache.get(id))? else {
                 // Some native layouts cannot accept the complete blocks that
                 // the copy writes. Preserve their existing authority first.
-                let bounds = upload.plane.bounds();
-                self.flush_read_span(address + bounds.start, bounds.end - bounds.start, None)?;
+                self.flush_read_spans(writes.iter())?;
                 return self.publish_encoded_image(&upload, &writes, &[], &source);
             };
             if patch.bytes != 0 {

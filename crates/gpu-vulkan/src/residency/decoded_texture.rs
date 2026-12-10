@@ -336,7 +336,6 @@ impl Residency<'_> {
         };
         let [source, destination] = planes;
         let source_address = source.0;
-        let destination_address = destination.0;
         let source_start =
             source.2.native_base + u64::from(rect.y) * pitch + u64::from(rect.x) * element;
         let source = build(source)?;
@@ -355,7 +354,7 @@ impl Residency<'_> {
             .read_resources(&source_pages, |reader| {
                 source.capture_resource(reader, source_start, &mut blocks)
             })?;
-        self.write_encoded_image(destination_address, destination, blocks)
+        self.write_image_memory(destination, blocks)
     }
 
     /// Native BC handles non-block-aligned dimensions directly. Decode only when

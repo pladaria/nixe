@@ -1139,20 +1139,40 @@ fn nvn_buffer_upload_uses_independent_row_and_layer_strides() -> Result<(), Vulk
 
 #[test]
 fn dma_preserves_partial_color_alias_and_fence_order() -> Result<(), VulkanError> {
-    check_alias(ImageFormat::R32Uint, ImagePacking::Native)
+    check_alias(ImageFormat::R32Uint, ImagePacking::Native, true)
 }
 #[test]
 fn dma_preserves_partial_depth_alias_and_fence_order() -> Result<(), VulkanError> {
-    check_alias(ImageFormat::Depth32Float, ImagePacking::Native)
+    check_alias(ImageFormat::Depth32Float, ImagePacking::Native, true)
 }
 #[test]
 fn dma_preserves_both_aspects_of_packed_depth_stencil() -> Result<(), VulkanError> {
     for packing in [ImagePacking::Native, ImagePacking::Depth24High] {
-        check_alias(ImageFormat::Depth24UnormStencil8Uint, packing)?;
+        check_alias(ImageFormat::Depth24UnormStencil8Uint, packing, true)?;
     }
     Ok(())
 }
-fn check_alias(format: ImageFormat, packing: ImagePacking) -> Result<(), VulkanError> {
+#[test]
+fn dma_upload_before_first_descriptor_preserves_native_aliases() -> Result<(), VulkanError> {
+    for (format, packing) in [
+        (ImageFormat::R32Uint, ImagePacking::Native),
+        (ImageFormat::Depth32Float, ImagePacking::Native),
+        (ImageFormat::Depth24UnormStencil8Uint, ImagePacking::Native),
+        (
+            ImageFormat::Depth24UnormStencil8Uint,
+            ImagePacking::Depth24High,
+        ),
+    ] {
+        check_alias(format, packing, false)?;
+    }
+    Ok(())
+}
+
+fn check_alias(
+    format: ImageFormat,
+    packing: ImagePacking,
+    register_before_upload: bool,
+) -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());
     };
@@ -1184,7 +1204,11 @@ fn check_alias(format: ImageFormat, packing: ImagePacking) -> Result<(), VulkanE
         },
         layer_stride: 4096,
     };
-    let target = r.insert_guest_image(&info(dst, ImageFormat::R8Unorm, 64, 6, tiled), &SPACE)?;
+    let target = if register_before_upload {
+        Some(r.insert_guest_image(&info(dst, ImageFormat::R8Unorm, 64, 6, tiled), &SPACE)?)
+    } else {
+        None
+    };
     let mut alias_info = info(
         alias,
         format,
@@ -1283,6 +1307,10 @@ fn check_alias(format: ImageFormat, packing: ImagePacking) -> Result<(), VulkanE
         at += len;
     }
     assert!(r.accelerate_dma(&copy, &SPACE)?);
+    assert_eq!(
+        r.statistics().dma_mapped_uploads,
+        u64::from(!register_before_upload)
+    );
     assert!(r.texture_cache.get(other).dma.pending());
     assert_eq!(r.statistics().native_readback_bytes, 0);
     let area = r
@@ -1304,6 +1332,17 @@ fn check_alias(format: ImageFormat, packing: ImagePacking) -> Result<(), VulkanE
     let mut result = [0u8; 2048];
     memory.reader().read_block_unsafe(alias, &mut result)?;
     assert_eq!(result, expected, "earlier fence overwrote later DMA");
+    // The first real texture descriptor must see the earlier DMA, without
+    // losing GPU-only bytes belonging to older representations of this RAM.
+    let target = match target {
+        Some(target) => target,
+        None => {
+            let id =
+                r.insert_guest_image(&info(dst, ImageFormat::R8Unorm, 64, 6, tiled), &SPACE)?;
+            r.prepare_image(id, false, false)?;
+            id
+        }
+    };
     // Read the primary native image independently of the write-through RAM copy.
     r.texture_cache
         .pending_downloads
@@ -1403,7 +1442,7 @@ fn check_alias(format: ImageFormat, packing: ImagePacking) -> Result<(), VulkanE
             memory.read_mapping(alias, 512)?,
             nixe_gpu::physical::WriteDomain::Image(cropped),
         )?;
-        r.write_encoded_image(alias, one_byte, vec![0x75])?;
+        r.write_image_memory(one_byte, vec![0x75])?;
         assert!(!r.texture_cache.get(other).dma.pending());
         r.prepare_image(other, false, false)?;
         r.download_image_memory(other)?;

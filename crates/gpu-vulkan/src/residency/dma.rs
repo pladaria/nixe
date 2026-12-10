@@ -357,6 +357,9 @@ impl Residency<'_> {
             (&copy.source, &copy.destination)
         };
         let Some((image, [level, layer])) = self.dma_image_id(space, image_surface, upload)? else {
+            if upload {
+                return self.upload_mapped_dma(copy, space);
+            }
             return Ok(false);
         };
         let entry = self.texture_cache.get(image);
@@ -440,6 +443,44 @@ impl Residency<'_> {
         self.runtime.constructing.truncate(retained);
         result
     }
+
+    /// An upload may precede its first texture descriptor. Keep the original
+    /// destination layout in RAM and patch existing GPU aliases on consumption,
+    /// rather than download every old render target before a partial RAM store.
+    /// This uses the same physical-image publication as encoded image copies.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_dma.cpp#L340-L395
+    fn upload_mapped_dma(
+        &mut self,
+        copy: &MemoryCopy,
+        space: &(impl ImageAddressSpace + ?Sized),
+    ) -> Result<bool, VulkanError> {
+        let Some((address, pitch, bytes)) = linear_range(space, &copy.source)? else {
+            return Ok(false);
+        };
+        // A CPU snapshot cannot stand in for a live native buffer/image producer.
+        // Such sources retain the existing coherent DMA fallback.
+        if !self.physical_read_is_clean(address, bytes) {
+            return Ok(false);
+        }
+        let (mapping, _, _) =
+            self.capture_image_mapping(copy.destination.address, copy.destination.bytes, space)?;
+        let mut layout = copy.destination.layout;
+        // Native byte copies have one-byte elements. Their source starts at the
+        // copied rectangle, and can carry padding between subsequent rows.
+        layout.native_base = 0;
+        layout.native_row_pitch = u64::from(pitch);
+        let destination = Footprint::new(mapping, nixe_gpu::physical::WriteDomain::Image(layout))?;
+        let mut source = vec![0; bytes as usize];
+        self.runtime
+            .device_reader
+            .read_block_unsafe(address, &mut source)?;
+        self.write_image_memory(destination, source)?;
+        self.runtime.statistics.dma_mapped_uploads += 1;
+        self.runtime.statistics.dma_mapped_upload_bytes +=
+            u64::from(layout.rect.width) * u64::from(layout.rect.height);
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_dma_buffer_image(
         &mut self,
