@@ -601,6 +601,7 @@ impl Residency<'_> {
             let entry = &mut self.texture_cache.images[other];
             if !entry.gpu_modified && entry.synchronized {
                 entry.synchronized = false;
+                entry.storage_written_levels = 0;
                 if let Some(sparse) = &mut entry.sparse {
                     sparse.upload_all = true;
                     sparse.cpu_dirty.clear();

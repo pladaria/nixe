@@ -62,6 +62,14 @@ pub enum Draw {
     },
 }
 impl Draw {
+    pub(crate) fn element_count(self) -> Option<u32> {
+        match self {
+            Self::Direct { vertices, .. } => Some(vertices),
+            Self::Indexed { indices, .. } => Some(indices),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_empty(self) -> bool {
         match self {
             Self::Direct {
@@ -332,6 +340,62 @@ impl ShaderImage {
     }
 }
 impl Residency<'_> {
+    /// Native async draws need an older rendered image for every color output.
+    /// Clears, blits and uploads do not establish this history.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L2400-L2430
+    pub(crate) fn color_writes_have_history(
+        &self,
+        targets: &PreparedTargets,
+        state: &GraphicsState,
+    ) -> bool {
+        let mut writes = false;
+        for (index, (format, blend)) in state.colors.iter().enumerate() {
+            if *format == vk::Format::UNDEFINED || blend.write_mask.is_empty() {
+                continue;
+            }
+            writes = true;
+            let Some(attachment) = targets.colors.get(index).and_then(Option::as_ref) else {
+                return false;
+            };
+            let AttachmentSource::Canonical { view, .. } = attachment.description.source else {
+                return false;
+            };
+            let image = self.texture_cache.views[view].image;
+            if !self
+                .texture_cache
+                .get(image)
+                .first_draw_frame
+                .is_some_and(|frame| frame < self.texture_cache.frame_tick)
+            {
+                return false;
+            }
+        }
+        writes
+    }
+
+    fn note_guest_color_writes(&mut self, pipeline: &NativePipeline, targets: &PreparedTargets) {
+        let Some(state) = pipeline
+            .graphics
+            .as_ref()
+            .filter(|_| pipeline.guest && self.runtime.device.async_shaders)
+        else {
+            return;
+        };
+        let frame = self.texture_cache.frame_tick;
+        for (index, (format, blend)) in state.colors.iter().enumerate() {
+            if *format == vk::Format::UNDEFINED || blend.write_mask.is_empty() {
+                continue;
+            }
+            if let Some(attachment) = targets.colors.get(index).and_then(Option::as_ref)
+                && let AttachmentSource::Canonical { view, .. } = attachment.description.source
+            {
+                let image = self.texture_cache.views[view].image;
+                self.texture_cache.images[image]
+                    .first_draw_frame
+                    .get_or_insert(frame);
+            }
+        }
+    }
     pub(crate) fn targets_current(&self, targets: &PreparedTargets) -> bool {
         if targets.binding_revision.load(Ordering::Relaxed) == self.texture_cache.binding_revision {
             return true;
@@ -1252,6 +1316,12 @@ impl Residency<'_> {
         if attachment_operations {
             self.runtime.device.end_rendering()?;
         }
+        if !empty {
+            self.note_guest_color_writes(pipeline, targets);
+        }
         Ok(self.runtime.device.current_work())
     }
 }
+
+#[cfg(test)]
+mod async_tests;

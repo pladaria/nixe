@@ -132,7 +132,7 @@ impl TargetFormats {
 
 /// Only the shader-affecting state used by this engine. The recompiler's
 /// full runtime (including unsupported transform feedback) is not live
-/// draw state; Key::shader_key constructs it on a compilation miss.
+/// draw state; Key::runtime constructs it on a compilation miss.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ShaderState {
     pub types: [AttributeType; 32],
@@ -277,8 +277,10 @@ pub(super) fn refresh(
                 .map_err(compilation)?;
             shader.alpha_test = (
                 func,
-                if func != CompareFunction::Always {
-                    r.get(0x1310)
+                // @SIMPLIFICATION Quantize the comparison threshold to 8-bit
+                // texture alpha precision, matching Lichii's pipeline key.
+                if !matches!(func, CompareFunction::Always | CompareFunction::Never) {
+                    ((f32::from_bits(r.get(0x1310)) * 255.0).round() / 255.0).to_bits()
                 } else {
                     0
                 },

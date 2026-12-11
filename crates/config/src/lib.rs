@@ -64,6 +64,8 @@ pub struct GpuConfig {
     pub mme_jit: bool,
     /// Implement resolved NVN calls in the host. Unsupported invocations stop execution.
     pub nvn_hle: bool,
+    /// Allow bounded waits and selective omission while guest pipelines compile.
+    pub async_shaders: bool,
     pub resolution_scale: ResolutionScale,
     /// Maximum estimated host backing size for a transcoded ASTC image, in MiB.
     /// Zero disables mip trimming.
@@ -75,6 +77,7 @@ impl Default for GpuConfig {
             cache_directory: PathBuf::from("./storage/cache/gpu"),
             mme_jit: true,
             nvn_hle: false,
+            async_shaders: true,
             resolution_scale: ResolutionScale::default(),
             astc_max_image_mib: default_astc_max_image_mib(),
         }
@@ -154,6 +157,7 @@ impl NixeConfig {
             cache_directory: raw.gpu.cache_directory,
             mme_jit: raw.gpu.mme_jit,
             nvn_hle: raw.gpu.nvn_hle,
+            async_shaders: raw.gpu.async_shaders,
             resolution_scale: raw.gpu.resolution_scale,
             astc_max_image_mib: raw.gpu.astc_max_image_mib,
         };
@@ -521,6 +525,8 @@ struct RawGpuConfig {
     mme_jit: bool,
     #[serde(default)]
     nvn_hle: bool,
+    #[serde(default = "default_true")]
+    async_shaders: bool,
     #[serde(default)]
     resolution_scale: ResolutionScale,
     #[serde(default = "default_astc_max_image_mib")]
@@ -533,6 +539,7 @@ impl Default for RawGpuConfig {
             cache_directory: default_gpu_cache_directory(),
             mme_jit: true,
             nvn_hle: false,
+            async_shaders: true,
             resolution_scale: ResolutionScale::default(),
             astc_max_image_mib: default_astc_max_image_mib(),
         }
@@ -942,6 +949,27 @@ mod tests {
             }
         );
         assert!(config.input.profiles.is_empty());
+    }
+
+    #[test]
+    fn asynchronous_shaders_default_on_and_accept_explicit_wait_mode() {
+        let base = r#"version = 2
+[library]
+paths = []
+[system]
+preferred_languages = []
+keys = "keys"
+is_docked = false
+"#;
+        let default = TemporaryConfig::new(base);
+        assert!(NixeConfig::load(&default.path).unwrap().gpu.async_shaders);
+        for value in [true, false] {
+            let file = TemporaryConfig::new(&format!("{base}\n[gpu]\nasync_shaders = {value}\n"));
+            assert_eq!(
+                NixeConfig::load(&file.path).unwrap().gpu.async_shaders,
+                value
+            );
+        }
     }
 
     #[test]

@@ -256,6 +256,7 @@ enum HostBindingAccess<'a> {
     },
     Image {
         id: ImageId,
+        view: ImageViewId,
         scope: AccessScope,
     },
     PointerTable(&'a [BufferRange]),
@@ -274,6 +275,38 @@ pub struct HostProgram {
     dynamic_offsets: Vec<u32>,
 }
 impl HostProgram {
+    pub(crate) fn outputs_hold_results(&self, residency: &Residency<'_>) -> bool {
+        for &index in &self.pipeline.written_buffers {
+            match Residency::host_binding_usage(self, index) {
+                Some(HostBindingAccess::Buffer {
+                    id, offset, size, ..
+                }) => {
+                    if !residency.gpu_buffer_result_covers(BufferRange {
+                        buffer: id,
+                        offset,
+                        size,
+                    }) {
+                        return false;
+                    }
+                }
+                Some(HostBindingAccess::PointerTable(ranges)) => {
+                    if !ranges
+                        .iter()
+                        .all(|range| residency.gpu_buffer_result_covers(*range))
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.pipeline.image_bindings.iter().all(|&index| {
+            !self.pipeline.resources[index].writes()
+                || self
+                    .image_binding_view(index)
+                    .is_none_or(|view| residency.storage_view_holds_shader_writes(view))
+        })
+    }
     pub(crate) fn image_binding_view(&self, index: usize) -> Option<ImageViewId> {
         match self.bindings.get(index)? {
             HostBinding::Image(image) | HostBinding::CombinedImageSampler { image, .. } => {
@@ -353,6 +386,7 @@ impl Residency<'_> {
             HostBinding::Image(id) | HostBinding::CombinedImageSampler { image: id, .. } => {
                 Some(HostBindingAccess::Image {
                     id: id.image,
+                    view: id.id,
                     scope,
                 })
             }
@@ -891,9 +925,9 @@ impl Residency<'_> {
                         self.mark_buffer_usage(range.buffer, range.offset, range.size);
                     }
                 }
-                HostBindingAccess::Image { id, scope, .. } => {
+                HostBindingAccess::Image { id, view, scope } => {
                     if scope.writes() {
-                        self.mark_image_modified(id)?;
+                        self.mark_storage_view_written(view)?;
                     }
                     self.shader_image(id)?;
                 }

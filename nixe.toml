@@ -122,6 +122,11 @@ mme_jit = true
 # Execute intercepted NVN calls in Rust. An unsupported invocation stops the game.
 # Defaults to false and works independently of diagnostics.count_nvn_calls.
 nvn_hle = false
+
+# Compile guest pipelines in workers. Wait at most 8 ms per frame for eligible
+# draws/dispatches, then omit them until ready; required resource producers wait.
+# False waits for every pipeline and renders all work.
+async_shaders = true
 # Per-title shader environments and Vulkan driver caches, relative to this file.
 cache_directory = "./storage/cache/gpu"
 

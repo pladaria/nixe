@@ -32,6 +32,8 @@ pub struct PipelineMetrics {
 }
 pub type NativePipeline = super::NativeObject<NativePipelineData>;
 pub struct NativePipelineData {
+    pub(crate) guest: bool,
+    requested: std::sync::atomic::AtomicBool,
     pub(crate) owner: Arc<DeviceOwner>,
     modules: create::ShaderModules,
     counters: nixe_gpu::cache_counters::CacheCounters,
@@ -49,6 +51,32 @@ pub struct NativePipelineData {
     pub(crate) shader_writes: bool,
 }
 impl NativePipelineData {
+    pub(crate) fn mark_requested(&self) {
+        if !self.requested.load(std::sync::atomic::Ordering::Acquire) {
+            // Serialize first use with completion, including an exhausted-budget
+            // draw that will not enter the condition-variable wait at all.
+            let _lock = self.build_lock.lock().unwrap();
+            self.requested
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    fn complete(
+        &self,
+        result: Result<Executable, Arc<CompileError>>,
+        failure: &OnceLock<Arc<CompileError>>,
+    ) {
+        let error = result.as_ref().err().cloned();
+        let _lock = self.build_lock.lock().unwrap();
+        assert!(self.build.set(result).is_ok(), "pipeline completed twice");
+        // Publish before checking first use: a failure cannot race a request
+        // that times out. Optional, unused cache recipes stay non-fatal.
+        if self.requested.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(error) = error
+        {
+            let _ = failure.set(error);
+        }
+        self.build_ready.notify_all();
+    }
     fn executable(&self) -> Result<&Executable, Arc<CompileError>> {
         let build = if let Some(build) = self.build.get() {
             build
@@ -62,6 +90,29 @@ impl NativePipelineData {
             self.build.get().unwrap()
         };
         build.as_ref().map_err(Arc::clone)
+    }
+    pub(crate) fn is_built(&self) -> bool {
+        self.build.get().is_some()
+    }
+    /// Wait only within the caller's remaining frame budget. Completed failures
+    /// are errors, never an unfinished pipeline that can be silently skipped.
+    pub(crate) fn wait_built(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<bool, Arc<CompileError>> {
+        if self.build.get().is_none() {
+            let lock = self.build_lock.lock().unwrap();
+            let (lock, _) = self
+                .build_ready
+                .wait_timeout_while(lock, timeout, |_| self.build.get().is_none())
+                .unwrap();
+            drop(lock);
+        }
+        match self.build.get() {
+            Some(Ok(_)) => Ok(true),
+            Some(Err(error)) => Err(error.clone()),
+            None => Ok(false),
+        }
     }
     pub(crate) fn handle(&self) -> Result<vk::Pipeline, Arc<CompileError>> {
         self.executable().map(|build| build.handle)
@@ -85,6 +136,7 @@ impl Drop for NativePipelineData {
     }
 }
 struct Compiler {
+    failure: OnceLock<Arc<CompileError>>,
     owner: Arc<DeviceOwner>,
     driver: Arc<DriverCache>,
     layouts: LayoutBuilder,
@@ -208,6 +260,7 @@ impl PipelineCompiler {
                     .map_err(|e| VulkanError::Loader(e.to_string().into()))?,
             ),
             compiler: Arc::new(Compiler {
+                failure: OnceLock::new(),
                 owner: Arc::clone(&device.owner),
                 driver,
                 layouts: LayoutBuilder::new(device),
@@ -332,6 +385,8 @@ impl PipelineCompiler {
             &self.compute
         };
         let pipeline = self.objects.pipeline(NativePipelineData {
+            guest: guest_layout || shader.stages.iter().any(|s| s.guest.is_some()),
+            requested: std::sync::atomic::AtomicBool::new(false),
             owner: Arc::clone(&self.compiler.owner),
             modules: self.compiler.modules(&shader)?,
             counters: counters.clone(),
@@ -401,18 +456,19 @@ impl PipelineCompiler {
                     ))
                 })
                 .map_err(Arc::new);
-        let _lock = pipeline.build_lock.lock().unwrap();
-        assert!(
-            pipeline.build.set(result).is_ok(),
-            "pipeline completed twice"
-        );
-        pipeline.build_ready.notify_all();
+        pipeline.complete(result, &compiler.failure);
     }
     pub(crate) fn queue(
         &self,
         job: impl FnOnce(usize) + Send + 'static,
     ) -> Result<(), CompileError> {
         self.pool.submit(job)
+    }
+    pub(crate) fn check_failure(&self) -> Result<(), crate::VulkanError> {
+        match self.compiler.failure.get() {
+            Some(error) => Err(crate::VulkanError::Compilation(error.to_string().into())),
+            None => Ok(()),
+        }
     }
     pub(crate) fn serialization(&self) -> Arc<CompilePool> {
         Arc::clone(&self.serialization)
@@ -754,6 +810,72 @@ impl Compiler {
                 "raster sample count must be one supported power-of-two flag".into(),
             ));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+    mod support {
+        use crate as nixe_gpu_vulkan;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/device.rs"
+        ));
+    }
+    #[test]
+    fn requested_failure_surfaces_after_timeout_but_unused_prewarm_failure_does_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let validation = device.validation_monitor();
+        let pool = Arc::new(CompilePool::with_name(1, "test-pipeline")?);
+        let compiler = PipelineCompiler::new(&device, pool, &CacheConfiguration::default())?;
+        let shader = Arc::new(ShaderArtifact::new(Box::new([CompiledStage::new(
+            ShaderStage::Vertex,
+            nixe_gpu::shader_module::Module {
+                words: include_bytes!("../../shaders/spv/blit.vert.spv")
+                    .chunks_exact(4)
+                    .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                    .collect(),
+                bindings: Box::new([]),
+                push_constant_bytes: 16,
+            },
+            None,
+            0,
+            None,
+        )])));
+        let recipe = || PipelineRecipe::Graphics {
+            shader: shader.clone(),
+            state: GraphicsState::color(vk::Format::R8G8B8A8_UNORM),
+        };
+        let unused = compiler.prepare(recipe(), false)?;
+        unused.complete(
+            Err(Arc::new(CompileError::Failed("unused cache entry".into()))),
+            &compiler.compiler.failure,
+        );
+        assert!(compiler.check_failure().is_ok());
+        let requested = compiler.prepare(recipe(), false)?;
+        requested.mark_requested();
+        assert!(!requested.wait_built(std::time::Duration::ZERO)?);
+        requested.complete(
+            Err(Arc::new(CompileError::Failed(
+                "requested build failed".into(),
+            ))),
+            &compiler.compiler.failure,
+        );
+        assert!(requested.wait_built(std::time::Duration::ZERO).is_err());
+        assert!(
+            compiler
+                .check_failure()
+                .unwrap_err()
+                .to_string()
+                .contains("requested build failed")
+        );
+        drop((requested, unused, compiler, device));
+        validation.check()?;
         Ok(())
     }
 }

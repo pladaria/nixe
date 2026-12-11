@@ -873,6 +873,19 @@ impl NativeExecution<'_> {
             let Some((targets, rescaled)) = selections.targets(self, d, extent, epoch)? else {
                 continue;
             };
+            if !pipeline.native.is_built() {
+                let native = d.shaders.iter().any(|s| s.isa == 1);
+                let can_skip = self.may_skip_graphics(
+                    pipeline.native.graphics.as_ref().unwrap(),
+                    &targets,
+                    native,
+                    d.mesh_tasks,
+                    d.indirect.is_none().then_some(d.count),
+                );
+                if !self.admit_pipeline(&pipeline.native, can_skip, false)? {
+                    return Ok(());
+                }
+            }
             let constants = if resolution.active {
                 let Some(constants) = self.nvn_scaled_images(&selections.graphics, &pipeline)?
                 else {
@@ -1018,6 +1031,18 @@ impl NativeExecution<'_> {
                 break (native_dispatch, constants);
             }
         };
+        if !pipeline.native.is_built() {
+            let can_skip = self.residency.device().async_shaders
+                && shader.isa == 1
+                && selected
+                    .program
+                    .as_ref()
+                    .unwrap()
+                    .outputs_hold_results(&self.residency);
+            if !self.admit_pipeline(&pipeline.native, can_skip, true)? {
+                return Ok(());
+            }
+        }
         self.residency.dispatch_bound(
             selected.program.as_ref().unwrap(),
             native_dispatch,

@@ -247,6 +247,8 @@ impl Residency<'_> {
             });
         let native = Arc::new(native);
         let id = self.texture_cache.images.insert(ImageEntry {
+            first_draw_frame: None,
+            storage_written_levels: 0,
             sparse,
             sparse_written: None,
             synchronized: false,

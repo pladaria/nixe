@@ -73,7 +73,6 @@ impl PreviousDraw {
                     &residency.texture_cache,
                     identity,
                     current.groups,
-                    &state.constants,
                     state.delta_binds,
                     &writes,
                 )

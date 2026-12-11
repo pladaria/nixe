@@ -42,8 +42,8 @@ impl ComputeKey {
 #[derive(Default)]
 pub(super) struct Cache {
     recent: HashMap<ComputeKey, Rc<Selection>>,
-    programs: HashMap<(u64, EnvironmentMetadata), Arc<shader::Program>>,
-    pub(super) pipelines: HashMap<(u64, u32, u32), Vec<Rc<Pipeline>>>,
+    programs: HashMap<(u64, EnvironmentMetadata), Rc<shader::Program>>,
+    pub(super) pipelines: HashMap<(u64, u32, u32), Rc<Pipeline>>,
 }
 pub(super) struct Pipeline {
     native: NativePipeline,
@@ -53,7 +53,7 @@ pub(super) struct Pipeline {
 
 /// Most recent selection for a compute program and its launch environment.
 pub(super) struct Selection {
-    pub(super) program: Arc<shader::Program>,
+    pub(super) program: Rc<shader::Program>,
     pub(super) pipeline: Rc<Pipeline>,
     verified_mapping: Cell<[u64; 2]>,
 }
@@ -216,24 +216,26 @@ impl NativeExecution<'_> {
         let pipeline_key = (hash, resolution.up_scale, resolution.down_shift);
         let mut pipeline = None;
         let mut prepared = false;
-        if let Some(candidates) = cache.compute.pipelines.get(&pipeline_key) {
-            for candidate in candidates {
-                if warm.as_ref().is_some_and(|selection| {
-                    Arc::ptr_eq(&program, &selection.program)
-                        && Rc::ptr_eq(candidate, &selection.pipeline)
-                }) {
-                    continue;
-                }
-                if candidate
+        if let Some(candidate) = cache.compute.pipelines.get(&pipeline_key) {
+            let checked = warm.as_ref().is_some_and(|selected| {
+                Rc::ptr_eq(&selected.program, &program) && Rc::ptr_eq(&selected.pipeline, candidate)
+            });
+            let accepts = !checked
+                && candidate
                     .textures
                     .borrow_mut()
                     .prepare_compute(self, memory, constants, &candidate.resources, linked, true)?
-                    .is_some()
-                {
-                    prepared = !self.residency.texture_cache.has_deleted_images;
-                    pipeline = Some(Rc::clone(candidate));
-                    break;
-                }
+                    .is_some();
+            if accepts {
+                prepared = !self.residency.texture_cache.has_deleted_images;
+                pipeline = Some(Rc::clone(candidate));
+            } else {
+                // Match KeepStoragePointers: a newly populated slot extends
+                // this program's storage roles without undoing previous ones.
+                program
+                    .storage_pointers
+                    .borrow_mut()
+                    .extend(candidate.textures.borrow().mapped_pointers());
             }
         }
         let pipeline = if let Some(pipeline) = pipeline {
@@ -265,12 +267,16 @@ impl NativeExecution<'_> {
                     true,
                 );
             }
-            cache
+            if let Some(old) = cache
                 .compute
                 .pipelines
-                .entry(pipeline_key)
-                .or_default()
-                .push(Rc::clone(&pipeline));
+                .insert(pipeline_key, Rc::clone(&pipeline))
+            {
+                cache
+                    .compute
+                    .recent
+                    .retain(|_, selection| !Rc::ptr_eq(&selection.pipeline, &old));
+            }
             log::debug!("compiled native compute pipeline: shader={hash:#x}");
             pipeline
         };
@@ -346,6 +352,19 @@ impl NativeExecution<'_> {
                     .bindings
                     .resource_constants(&pipeline.resources, &self.residency);
                 let images = &textures.bindings.images;
+                if !pipeline.native.is_built() {
+                    let can_skip = self.residency.device().async_shaders
+                        && self.residency.compute_outputs_hold_results(
+                            &pipeline.native,
+                            &pipeline.resources,
+                            images,
+                        );
+                    if !self.admit_pipeline(&pipeline.native, can_skip, true)? {
+                        drop(textures);
+                        cache.compute.publish(selection_key, selection);
+                        return Ok(());
+                    }
+                }
                 let indirect = launch
                     .indirect_grid
                     .as_ref()

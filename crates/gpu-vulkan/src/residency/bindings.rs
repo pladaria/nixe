@@ -178,6 +178,34 @@ impl StorageBuffer {
             native: None,
         }
     }
+    /// The exact ranges published after a shader dispatch, shared by the
+    /// pending-pipeline eligibility check and the write-publication path.
+    pub(super) fn write_ranges(&self) -> impl Iterator<Item = BufferRange> + '_ {
+        let mut single = None;
+        let mut remaining = self.write_bytes;
+        let ranges: &[BufferRange] = match &self.native {
+            Some(StorageBufferBinding::Buffer(range)) => {
+                single = Some(*range);
+                &[]
+            }
+            Some(StorageBufferBinding::PointerTable(binding)) => {
+                remaining = u64::MAX;
+                &binding.targets
+            }
+            Some(StorageBufferBinding::MultiRange(binding)) if binding.sparse => &binding.sources,
+            _ => &[],
+        };
+        single
+            .into_iter()
+            .chain(ranges.iter().copied())
+            .map(move |mut range| {
+                range.size = range.size.min(remaining);
+                remaining -= range.size;
+                range
+            })
+            .take_while(|range| range.size != 0)
+    }
+
     pub(crate) fn set_write_extent(&mut self, extent: Option<u64>) {
         // The proof starts at the guest pointer; native bindings start at its
         // aligned address. Keep the complete readable range and bound only writes.

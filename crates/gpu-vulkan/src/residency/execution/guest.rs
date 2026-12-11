@@ -11,6 +11,65 @@ use crate::residency::bindings::StorageBufferBinding;
 use crate::residency::draw_bindings::DrawBuffers;
 
 impl Residency<'_> {
+    /// As BufferCache::ComputeWritesHoldGpuData: every output byte must already
+    /// have a GPU producer; partial coverage cannot replace initialization.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L2431
+    pub(crate) fn gpu_buffer_result_covers(&self, range: BufferRange) -> bool {
+        self.buffer_cache
+            .get(range.buffer)
+            .device_address
+            .is_some_and(|address| {
+                self.buffer_cache
+                    .gpu_modified_ranges
+                    .contains(address + range.offset, range.size)
+            })
+    }
+
+    pub(crate) fn compute_outputs_hold_results(
+        &self,
+        pipeline: &NativePipeline,
+        resources: &PipelineResources,
+        images: &[ShaderImage],
+    ) -> bool {
+        for image in images {
+            if pipeline.resources[image.descriptor].writes()
+                && image
+                    .view
+                    .is_some_and(|view| !self.storage_view_holds_shader_writes(view))
+            {
+                return false;
+            }
+        }
+        let stage = &resources.stages[5];
+        for slot in &stage.texels {
+            if pipeline.resources[slot.descriptor].writes()
+                && let Some(range) = self.runtime.buffer_bindings.channel.texel_buffers[5]
+                    [slot.slot]
+                    .and_then(|b| b.native)
+                && !self.gpu_buffer_result_covers(range)
+            {
+                return false;
+            }
+        }
+        for slot in &stage.storage {
+            if !pipeline.resources[slot.descriptor].writes() {
+                continue;
+            }
+            let Some(selected) =
+                &self.runtime.buffer_bindings.channel.storage_buffers[5][slot.slot]
+            else {
+                continue;
+            };
+            if matches!(&selected.native, Some(StorageBufferBinding::MultiRange(binding)) if !binding.sparse)
+                || !selected
+                    .write_ranges()
+                    .all(|range| self.gpu_buffer_result_covers(range))
+            {
+                return false;
+            }
+        }
+        true
+    }
     fn guest_uniform<const STAGE: usize>(
         &self,
         slot: &UniformSlot,
@@ -355,7 +414,7 @@ impl Residency<'_> {
                 let id = self.texture_cache.views[view].image;
                 let scope = pipeline.resources[image.descriptor];
                 if scope.writes() {
-                    self.mark_image_modified(id)?;
+                    self.mark_storage_view_written(view)?;
                 }
                 self.shader_image(id)?;
             } else if !self.runtime.device.profile().null_descriptor {
@@ -408,49 +467,17 @@ impl Residency<'_> {
                     continue;
                 }
                 let Some(selected) =
-                    &self.runtime.buffer_bindings.channel.storage_buffers[stage][slot.slot]
+                    self.runtime.buffer_bindings.channel.storage_buffers[stage][slot.slot].clone()
                 else {
                     continue;
                 };
-                let mut remaining = selected.write_bytes;
-                match selected.native.clone() {
-                    Some(StorageBufferBinding::Buffer(range)) => {
-                        let size = remaining.min(range.size);
-                        if size != 0 {
-                            self.finish_buffer_write(
-                                range.buffer,
-                                range.offset,
-                                size,
-                                copies.as_deref_mut(),
-                            )?;
-                        }
-                    }
-                    Some(StorageBufferBinding::PointerTable(binding)) => {
-                        for range in &binding.targets {
-                            self.finish_buffer_write(
-                                range.buffer,
-                                range.offset,
-                                range.size,
-                                copies.as_deref_mut(),
-                            )?;
-                        }
-                    }
-                    Some(StorageBufferBinding::MultiRange(binding)) if binding.sparse => {
-                        for source in binding.sources.iter() {
-                            let size = remaining.min(source.size);
-                            if size == 0 {
-                                break;
-                            }
-                            self.finish_buffer_write(
-                                source.buffer,
-                                source.offset,
-                                size,
-                                copies.as_deref_mut(),
-                            )?;
-                            remaining -= size;
-                        }
-                    }
-                    _ => {}
+                for range in selected.write_ranges() {
+                    self.finish_buffer_write(
+                        range.buffer,
+                        range.offset,
+                        range.size,
+                        copies.as_deref_mut(),
+                    )?;
                 }
             }
         }

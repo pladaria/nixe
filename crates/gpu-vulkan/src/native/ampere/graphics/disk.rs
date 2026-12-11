@@ -23,6 +23,9 @@ const USAGE_MAGIC: &[u8; 8] = b"NXUSAGE1";
 pub(super) struct RecentPipelines {
     path: Option<PathBuf>,
     uses: HashMap<[u8; 32], u8>,
+    begun: bool,
+    dirty: bool,
+    saved: Option<std::time::Instant>,
 }
 impl RecentPipelines {
     fn open(directory: &Path) -> Self {
@@ -30,6 +33,9 @@ impl RecentPipelines {
         let mut usage = Self {
             path: Some(path.clone()),
             uses: Default::default(),
+            begun: false,
+            dirty: false,
+            saved: Some(std::time::Instant::now()),
         };
         if let Ok(bytes) = std::fs::read(path)
             && bytes.starts_with(USAGE_MAGIC)
@@ -54,27 +60,68 @@ impl RecentPipelines {
                 .is_some_and(|&age| age < PREWARM_AGE)
         }
     }
-    fn save(&mut self, keys: impl Iterator<Item = Vec<u8>>) -> std::io::Result<()> {
-        use std::io::Write;
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        self.uses.retain(|_, age| {
-            *age += 1;
-            *age < MAX_AGE
-        });
-        for key in keys {
-            self.uses.insert(Sha256::digest(key).into(), 0);
+    pub(super) fn mark(&mut self, key: [u8; 32]) {
+        if !self.begun {
+            self.uses.retain(|_, age| {
+                *age += 1;
+                *age < MAX_AGE
+            });
+            self.begun = true;
         }
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-        file.write_all(USAGE_MAGIC)?;
-        for (key, age) in &self.uses {
-            file.write_all(key)?;
-            file.write_all(&[*age])?;
-        }
-        file.persist(path)?;
-        Ok(())
+        self.uses.insert(key, 0);
+        self.dirty = true;
     }
+    fn checkpoint(&mut self, force: bool) -> Option<(PathBuf, Vec<u8>)> {
+        if !self.dirty
+            || (!force
+                && self
+                    .saved
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(15)))
+        {
+            return None;
+        }
+        let path = self.path.clone()?;
+        let mut bytes = USAGE_MAGIC.to_vec();
+        for (key, age) in &self.uses {
+            bytes.extend_from_slice(key);
+            bytes.push(*age);
+        }
+        self.dirty = false;
+        self.saved = Some(std::time::Instant::now());
+        Some((path, bytes))
+    }
+}
+
+// Use the reference's host-memory admission bound for background pipelines.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/pipeline_eviction_policy.h#L16-L45
+fn background_limit(boot: usize) -> usize {
+    #[cfg(target_os = "android")]
+    {
+        let _ = boot;
+        2000
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let total = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    line.strip_prefix("MemTotal:")?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                })
+            });
+        let kept = total
+            .filter(|&kib| kib != 0)
+            .map_or(4096, |kib| (kib / 4 / 300) as usize);
+        kept.saturating_sub(boot)
+    }
+}
+
+pub(super) fn usage_identity(key: &[u8]) -> [u8; 32] {
+    Sha256::digest(key).into()
 }
 
 // Disjoint from the Maxwell key tags; revise when the native pipeline contract changes.
@@ -209,6 +256,7 @@ fn restore_record(
     configuration: &Configuration,
     worker: Option<usize>,
 ) -> Result<Loaded, VulkanError> {
+    let usage = usage_identity(record.key());
     let mut inputs = record.inputs().map_err(compilation)?;
     let mut observations = Vec::with_capacity(inputs.stages.len());
     for snapshot in &mut inputs.stages {
@@ -225,7 +273,7 @@ fn restore_record(
         ));
     }
     let runtime = match &key {
-        DiskKey::Graphics(k) => Some(k.shader_key().runtime()),
+        DiskKey::Graphics(k) => Some(k.runtime()),
         DiskKey::Compute(_) => None,
     };
     let shader = record
@@ -233,7 +281,7 @@ fn restore_record(
         .map_err(compilation)?;
     match key {
         DiskKey::Graphics(key) => {
-            let pipeline = Pipeline::build(compiler, &key, shader, observations, worker)?;
+            let pipeline = Pipeline::build(compiler, &key, shader, observations, usage, worker)?;
             Ok(Loaded::Graphics(key, Box::new(pipeline)))
         }
         DiskKey::Compute(hash)
@@ -253,33 +301,37 @@ fn restore_record(
     }
 }
 impl Cache {
-    pub(in crate::native) fn save_pipeline_usage(&mut self, profile: &DeviceProfile) {
-        let total = self.pipelines.values().map(Vec::len).sum::<usize>();
-        let used = self
-            .pipelines
-            .values()
-            .map(|pipelines| {
-                pipelines
-                    .iter()
-                    .filter(|p| p.used.load(Ordering::Relaxed))
-                    .count()
-            })
-            .sum::<usize>();
-        if used == 0 {
-            return;
+    pub(in crate::native) fn save_pipeline_usage(
+        &mut self,
+        compiler: &crate::cache::PipelineCompiler,
+        force: bool,
+    ) {
+        if let Some((path, bytes)) = self.recent_pipelines.checkpoint(force) {
+            // The existing one-worker serialization queue preserves checkpoint
+            // order and drains at shutdown, like the reference cache writer.
+            if let Err(error) = compiler.serialization().submit(move |_| {
+                use std::io::Write;
+                let save = || -> std::io::Result<()> {
+                    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+                    file.write_all(&bytes)?;
+                    file.persist(path)?;
+                    Ok(())
+                };
+                if let Err(error) = save() {
+                    log::warn!("native graphics pipeline usage save: {error}");
+                }
+            }) {
+                log::warn!("native graphics usage serialization: {error}");
+            }
         }
-        let keys = self
-            .pipelines
-            .iter()
-            .filter(|(_, pipelines)| pipelines.iter().any(|p| p.used.load(Ordering::Relaxed)))
-            .map(|(key, _)| key.encode(profile));
-        if let Err(e) = self.recent_pipelines.save(keys) {
-            log::warn!("native graphics pipeline usage save: {e}");
+        if force {
+            let used = self.pipelines.values().filter(|p| p.used.get()).count();
+            log::info!(
+                "Native graphics pipeline use: {used}/{}, deferred keys={}",
+                self.pipelines.len(),
+                self.deferred_pipelines.len()
+            );
         }
-        log::info!(
-            "Native graphics pipeline use: {used}/{total}, deferred keys={}",
-            self.deferred_pipelines.len()
-        );
     }
     pub(super) fn restore_deferred(
         &mut self,
@@ -288,35 +340,31 @@ impl Cache {
         profile: &DeviceProfile,
         resolution: nixe_shader_recompiler::profile::ResolutionScaling,
     ) {
-        let Some(records) = self.deferred_pipelines.remove(key) else {
+        let Some(record) = self.deferred_pipelines.remove(key) else {
             return;
         };
         let mut configuration = profile.shader_compiler.clone();
         configuration.settings.resolution_info = resolution;
-        for record in records {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                restore_record(
-                    DiskKey::Graphics(Box::new(key.clone())),
-                    record,
-                    compiler,
-                    &configuration,
-                    None,
-                )
-            }))
-            .unwrap_or_else(|_| {
-                Err(compilation(
-                    "deferred native pipeline construction panicked",
-                ))
-            });
-            match result {
-                Ok(Loaded::Graphics(_, pipeline)) => self
-                    .pipelines
-                    .entry(key.clone())
-                    .or_default()
-                    .push(Rc::from(pipeline)),
-                Ok(Loaded::Compute(..)) => unreachable!("deferred graphics recipe"),
-                Err(e) => log::warn!("deferred native graphics pipeline: {e}"),
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            restore_record(
+                DiskKey::Graphics(Box::new(key.clone())),
+                record,
+                compiler,
+                &configuration,
+                None,
+            )
+        }))
+        .unwrap_or_else(|_| {
+            Err(compilation(
+                "deferred native pipeline construction panicked",
+            ))
+        });
+        match result {
+            Ok(Loaded::Graphics(_, pipeline)) => {
+                self.pipelines.insert(key.clone(), Rc::from(pipeline));
             }
+            Ok(Loaded::Compute(..)) => unreachable!("deferred graphics recipe"),
+            Err(e) => log::warn!("deferred native graphics pipeline: {e}"),
         }
     }
     pub(in crate::native) fn load(
@@ -326,8 +374,9 @@ impl Cache {
         profile: &DeviceProfile,
         configuration: Configuration,
         stop: &Arc<AtomicBool>,
-        service: impl FnMut(),
+        mut service: impl FnMut(),
     ) {
+        let began = std::time::Instant::now();
         let scale = [
             configuration.settings.resolution_info.up_scale,
             configuration.settings.resolution_info.down_shift,
@@ -335,13 +384,14 @@ impl Cache {
         let mut graphics_queued = 0;
         let mut deferred = 0;
         self.recent_pipelines = RecentPipelines::open(directory);
+        let configuration = Arc::new(configuration);
         self.archive = EnvironmentArchive::warmup(
             directory,
             compiler.clone(),
             profile,
-            Arc::new(configuration),
+            configuration.clone(),
             stop,
-            service,
+            &mut service,
             self,
             |cache, record| {
                 let key = DiskKey::decode(record.key(), profile, scale)?;
@@ -349,16 +399,13 @@ impl Cache {
                     if compiler.normalize_graphics(graphics.graphics.clone()) != graphics.graphics {
                         return None;
                     }
-                    cache.shaders.archived(graphics.shader_key(), &record);
                     if !cache
                         .recent_pipelines
                         .preload(record.key(), graphics_queued)
                     {
                         cache
                             .deferred_pipelines
-                            .entry((**graphics).clone())
-                            .or_default()
-                            .push(record.deferred());
+                            .insert((**graphics).clone(), record.deferred());
                         deferred += 1;
                         return None;
                     }
@@ -371,22 +418,78 @@ impl Cache {
             },
             |cache, pipeline| {
                 match pipeline {
-                    Loaded::Graphics(key, pipeline) => cache
-                        .pipelines
-                        .entry(*key)
-                        .or_default()
-                        .push(Rc::from(pipeline)),
-                    Loaded::Compute(hash, pipeline) => cache
-                        .compute
-                        .pipelines
-                        .entry((hash, scale[0], scale[1]))
-                        .or_default()
-                        .push(Rc::from(pipeline)),
+                    Loaded::Graphics(key, pipeline) => {
+                        cache.pipelines.insert(*key, Rc::from(pipeline));
+                    }
+                    Loaded::Compute(hash, pipeline) => {
+                        cache
+                            .compute
+                            .pipelines
+                            .insert((hash, scale[0], scale[1]), Rc::from(pipeline));
+                    }
                 }
                 true
             },
         );
-        log::info!("deferred {deferred} native graphics pipeline environments");
+        // A NativePipeline already owns an asynchronous build future. Construct
+        // the cached binding contract once and queue its native build, instead
+        // of retaining a separate scheduled-pipeline cache or doing this work
+        // when a draw first needs it. Recent sessions were awaited above.
+        let mut order: Vec<_> = self
+            .deferred_pipelines
+            .iter()
+            .map(|(key, record)| {
+                let age = self
+                    .recent_pipelines
+                    .uses
+                    .get(&usage_identity(record.key()))
+                    .copied()
+                    .unwrap_or(u8::MAX);
+                (age, std::cmp::Reverse(record.position()), key.clone())
+            })
+            .collect();
+        order.sort_unstable_by_key(|(age, position, _)| (*age, *position));
+        let limit = background_limit(self.pipelines.len());
+        let mut background = 0;
+        let mut older = Vec::new();
+        let mut ui = crate::cache::archive::WarmupUi::new(service);
+        for (age, _, key) in order.into_iter().take(limit) {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            ui.poll();
+            let record = self.deferred_pipelines.remove(&key).unwrap();
+            match restore_record(
+                DiskKey::Graphics(Box::new(key.clone())),
+                record,
+                compiler,
+                &configuration,
+                None,
+            ) {
+                Ok(Loaded::Graphics(_, pipeline)) => {
+                    if age < MAX_AGE {
+                        older.push(pipeline.pipeline.clone());
+                    }
+                    self.pipelines.insert(key, Rc::from(pipeline));
+                    background += 1;
+                }
+                Ok(Loaded::Compute(..)) => unreachable!("background graphics recipe"),
+                Err(error) => log::warn!("background native graphics pipeline: {error}"),
+            }
+        }
+        // Match OlderUsedPipelinesWait: wait up to one minute from the start
+        // of loading for older used entries, then let their futures continue.
+        while !stop.load(std::sync::atomic::Ordering::Relaxed)
+            && began.elapsed() < std::time::Duration::from_secs(60)
+            && older.iter().any(|pipeline| !pipeline.is_built())
+        {
+            ui.poll();
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        log::info!(
+            "scheduled {background} cached native graphics pipelines in the background; {} remain demand-loaded (initially deferred {deferred})",
+            self.deferred_pipelines.len()
+        );
     }
 }
 
@@ -394,26 +497,27 @@ impl Cache {
 mod usage_tests {
     use super::*;
     #[test]
-    fn prewarm_only_recent_native_pipeline_keys() -> std::io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let mut usage = RecentPipelines::open(directory.path());
-        assert!(usage.preload(b"one", MAX_FIRST_WARMUP - 1));
-        assert!(!usage.preload(b"one", MAX_FIRST_WARMUP));
-        usage.save([b"one".to_vec(), b"two".to_vec()].into_iter())?;
-        let mut usage = RecentPipelines::open(directory.path());
-        assert!(usage.preload(b"one", MAX_FIRST_WARMUP));
-        assert!(!usage.preload(b"three", 0));
-        usage.save([b"two".to_vec()].into_iter())?;
-        assert!(usage.preload(b"one", 0));
-        usage.save([b"two".to_vec()].into_iter())?;
-        assert!(!usage.preload(b"one", 0));
-        assert!(usage.preload(b"two", 0));
-        for _ in 0..MAX_AGE {
-            usage.save([b"two".to_vec()].into_iter())?;
-        }
-        let usage = RecentPipelines::open(directory.path());
-        assert_eq!(usage.uses.len(), 1);
-        assert!(usage.preload(b"two", 0));
-        Ok(())
+    fn checkpoints_age_prior_sessions_once_and_retain_recent_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = usage_identity(b"one");
+        let two = usage_identity(b"two");
+        let mut usage = RecentPipelines::open(dir.path());
+        assert!(usage.preload(b"new", MAX_FIRST_WARMUP - 1));
+        assert!(!usage.preload(b"new", MAX_FIRST_WARMUP));
+        usage.uses.insert(one, 0);
+        usage.uses.insert(two, 1);
+        usage.mark(two);
+        assert_eq!(usage.uses[&one], 1);
+        assert_eq!(usage.uses[&two], 0);
+        assert!(usage.checkpoint(false).is_none());
+        let (path, bytes) = usage.checkpoint(true).unwrap();
+        std::fs::write(path, bytes).unwrap();
+        usage.mark(two);
+        assert_eq!(usage.uses[&one], 1);
+        assert!(usage.checkpoint(true).is_some());
+        let restored = RecentPipelines::open(dir.path());
+        assert!(restored.preload(b"one", MAX_FIRST_WARMUP));
+        assert!(restored.preload(b"two", MAX_FIRST_WARMUP));
+        assert!(!restored.preload(b"unknown", 0));
     }
 }

@@ -127,6 +127,8 @@ struct BufferEntry {
     used: sync::UsageTracker,
 }
 pub(crate) struct ImageEntry {
+    first_draw_frame: Option<u64>,
+    storage_written_levels: u32,
     sparse: Option<sparse_image::SparseImage>,
     // Unknown write coverage leaves every resident tile potentially dirty.
     sparse_written: Option<Vec<bool>>,

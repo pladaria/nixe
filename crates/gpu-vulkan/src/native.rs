@@ -19,6 +19,7 @@ mod ampere;
 pub(crate) mod image_planes;
 pub(crate) mod images;
 mod nvidia_state;
+mod pending_shaders;
 mod state;
 mod targets;
 mod texels;
@@ -28,6 +29,10 @@ pub(crate) use nvn::NVN_IMAGE_SPACE_ID;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeExecutionStatistics {
+    pub shader_bounded_waits: u64,
+    pub shader_bounded_wait_ns: u64,
+    pub shader_draw_skips: u64,
+    pub shader_dispatch_skips: u64,
     pub draws: u64,
     pub batches: u64,
     pub submits: u64,
@@ -64,6 +69,7 @@ struct NativeExecution<'a> {
     indirect: &'a mut crate::residency::IndirectPool,
 }
 struct NativeState {
+    shader_wait_budget: Duration,
     frames: crate::presentation::Frames,
     host: Option<crate::presentation::Host>,
     descriptors: DescriptorCache,
@@ -152,6 +158,7 @@ impl NativeGpuExecution {
             .map_err(VulkanError::from)?;
         Ok(Self {
             state: NativeState {
+                shader_wait_budget: pending_shaders::FRAME_BUDGET,
                 frames: crate::presentation::Frames::new(residency.device())?,
                 host: None,
                 descriptors,
@@ -384,6 +391,7 @@ impl NativeExecution<'_> {
         Ok(())
     }
     fn flush_work(&mut self) -> Result<(), VulkanError> {
+        self.compiler.check_failure()?;
         // Desktop Eden records eight-operation chunks and submits a bounded
         // command-list prefix at 4096 operations. GPU idleness is not a submit
         // condition; presentation, coherence and guest fences flush explicitly.
@@ -657,6 +665,7 @@ impl NativeExecution<'_> {
         &mut self,
         request: NativePresentationImage,
     ) -> Result<ResidentImage, BackendRuntimeError> {
+        self.compiler.check_failure().map_err(runtime)?;
         self.residency
             .invalidate_device_mappings()
             .map_err(runtime)?;
@@ -999,9 +1008,7 @@ impl GpuExecution for NativeGpuExecution {
             .fences
             .wait_pending()
             .map_err(runtime)?;
-        self.state
-            .ampere
-            .save_pipeline_usage(self.residency.device().profile());
+        self.state.ampere.save_pipeline_usage(&self.compiler, true);
         self.execution().teardown()
     }
 }
@@ -1199,6 +1206,17 @@ impl NativeGpuExecution {
             .map_err(runtime)?;
         let mut residency = self.residency.access();
         residency.tick_frame();
+        self.state.shader_wait_budget = pending_shaders::FRAME_BUDGET;
+        if residency.device().async_shaders && residency.render_scale_frame().is_multiple_of(300) {
+            let s = &self.state.statistics;
+            log::debug!(
+                "Async shaders: draws_skipped={} dispatches_skipped={} bounded_waits={} bounded_wait_ms={:.3}",
+                s.shader_draw_skips,
+                s.shader_dispatch_skips,
+                s.shader_bounded_waits,
+                s.shader_bounded_wait_ns as f64 / 1e6
+            );
+        }
         residency.maintain_budget(true).map_err(runtime)?;
         // Stop the CPU clock before publication or any following display wait.
         // Recording-worker and cache-maintenance waits are production costs.

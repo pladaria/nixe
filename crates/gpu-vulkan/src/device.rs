@@ -16,6 +16,8 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub struct DeviceOptions {
+    /// Bound eligible guest pipeline waits to 8 ms per frame.
+    pub async_shaders: bool,
     pub scaling_filter: nixe_video::ScalingFilter,
     pub anti_aliasing: nixe_video::AntiAliasing,
     pub resolution_scale: nixe_shader_recompiler::profile::ResolutionScaling,
@@ -30,6 +32,7 @@ pub struct DeviceOptions {
 impl Default for DeviceOptions {
     fn default() -> Self {
         Self {
+            async_shaders: true,
             scaling_filter: Default::default(),
             anti_aliasing: Default::default(),
             resolution_scale: Default::default(),
@@ -56,6 +59,7 @@ pub struct SurfaceProfile {
 /// Sole queue owner. Buffers/images retain its device lifetime, not its queue.
 /// Construct before GPU workers start, then move this concrete value to the owner.
 pub struct VulkanDevice {
+    pub(crate) async_shaders: bool,
     pub(crate) scaling_filter: nixe_video::ScalingFilter,
     pub(crate) anti_aliasing: nixe_video::AntiAliasing,
     pub(crate) resolution_scale: crate::ResolutionScaling,
@@ -337,6 +341,7 @@ impl VulkanDevice {
             &mut dispatch,
         )?;
         Ok(Self {
+            async_shaders: options.async_shaders,
             scaling_filter: options.scaling_filter,
             anti_aliasing: options.anti_aliasing,
             resolution_scale: options.resolution_scale,

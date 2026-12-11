@@ -4,7 +4,8 @@
 use super::{CompilePool, PERSISTENCE_VERSION, PipelineCompiler};
 use nixe_gpu::{shader_compilation::ShaderInputs, shader_encoding};
 use std::{
-    io::{BufReader, Read, Write},
+    collections::HashMap,
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -43,10 +44,58 @@ impl<F: FnMut()> WarmupUi<F> {
     }
 }
 const MAGIC: &[u8; 8] = b"NXVKENV1";
+// A complete pipeline key has one current recipe. Scan only key metadata,
+// then load the last payload for each key, as the reference record index does.
+// This also prevents an older compute pointer specialization winning a race
+// between parallel startup workers.
+fn index_environments(
+    reader: &mut (impl Read + Seek),
+    stop: &AtomicBool,
+    len: u64,
+    valid: &mut u64,
+    index: &mut HashMap<Vec<u8>, (u64, usize)>,
+) -> std::io::Result<()> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "incompatible or truncated shader environment cache",
+        )
+    };
+    let mut remaining = len.checked_sub(12).ok_or_else(invalid)?;
+    let mut header = [0; 12];
+    reader.read_exact(&mut header)?;
+    if &header[..8] != MAGIC || header[8..] != PERSISTENCE_VERSION.to_le_bytes() {
+        return Err(invalid());
+    }
+    *valid = 12;
+    while remaining != 0 && !stop.load(Ordering::Relaxed) {
+        remaining = remaining.checked_sub(12).ok_or_else(invalid)?;
+        let mut lengths = [0; 12];
+        reader.read_exact(&mut lengths)?;
+        let key_len = u32::from_le_bytes(lengths[..4].try_into().unwrap()) as usize;
+        let input_len = u64::from_le_bytes(lengths[4..].try_into().unwrap());
+        let bytes = (key_len as u64)
+            .checked_add(input_len)
+            .ok_or_else(invalid)?;
+        remaining = remaining.checked_sub(bytes).ok_or_else(invalid)?;
+        let mut key = vec![0; key_len];
+        reader.read_exact(&mut key)?;
+        let offset = reader.stream_position()?;
+        reader.seek(SeekFrom::Start(len - remaining))?;
+        index.insert(
+            key,
+            (offset, usize::try_from(input_len).map_err(|_| invalid())?),
+        );
+        *valid = len - remaining;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) struct FileEnvironment {
     bytes: Arc<Vec<u8>>,
     key_len: usize,
+    position: u64,
     linked: super::linked::LinkedEntry,
     stages: Arc<super::linked::LoadedStages>,
     restored: Arc<AtomicUsize>,
@@ -57,6 +106,9 @@ impl FileEnvironment {
     pub fn deferred(mut self) -> Self {
         self.stages = Arc::default();
         self
+    }
+    pub(crate) fn position(&self) -> u64 {
+        self.position
     }
     pub fn key(&self) -> &[u8] {
         &self.bytes[..self.key_len]
@@ -246,45 +298,39 @@ impl EnvironmentArchive {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(error),
             };
-            let invalid = || {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "incompatible or truncated shader environment cache",
-                )
-            };
             file.lock_shared()?;
             original_len = file.metadata()?.len();
-            let mut remaining = original_len.checked_sub(12).ok_or_else(invalid)?;
             let mut reader = BufReader::new(file);
-            let mut header = [0; 12];
-            reader.read_exact(&mut header)?;
-            if &header[..8] != MAGIC || header[8..] != PERSISTENCE_VERSION.to_le_bytes() {
-                return Err(invalid());
-            }
-            valid_len = 12;
-            while remaining != 0 && !stop.load(Ordering::Relaxed) {
-                remaining = remaining.checked_sub(12).ok_or_else(invalid)?;
-                let mut lengths = [0; 12];
-                reader.read_exact(&mut lengths)?;
-                let key_len = u32::from_le_bytes(lengths[..4].try_into().unwrap()) as usize;
-                let input_len = u64::from_le_bytes(lengths[4..].try_into().unwrap());
-                let bytes = (key_len as u64)
-                    .checked_add(input_len)
-                    .ok_or_else(invalid)?;
-                remaining = remaining.checked_sub(bytes).ok_or_else(invalid)?;
-                let mut bytes = vec![0; usize::try_from(bytes).map_err(|_| invalid())?];
-                reader.read_exact(&mut bytes)?;
-                valid_len = original_len - remaining;
+            let mut index = HashMap::new();
+            let indexed =
+                index_environments(&mut reader, stop, original_len, &mut valid_len, &mut index);
+            let mut records: Vec<_> = index.into_iter().collect();
+            records.sort_unstable_by_key(|(_, (offset, _))| *offset);
+            for (mut bytes, (offset, input_len)) in records {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let key_len = bytes.len();
+                bytes.resize(
+                    key_len
+                        .checked_add(input_len)
+                        .ok_or_else(|| std::io::Error::other("shader environment size overflow"))?,
+                    0,
+                );
+                reader.seek(SeekFrom::Start(offset))?;
+                reader.read_exact(&mut bytes[key_len..])?;
                 load(FileEnvironment {
                     stages: stages.clone(),
                     restored: self.restored.clone(),
                     key_len,
+                    position: offset,
                     linked: self
                         .store
                         .entry(&bytes[..key_len], &bytes[key_len..], scale),
                     bytes: Arc::new(bytes),
                 });
             }
+            indexed?;
             Ok(())
         };
         if let Err(error) = result() {
@@ -393,6 +439,51 @@ impl EnvironmentArchive {
                 self.last_flush = Instant::now();
             }
             Err(error) => log::warn!("Vulkan driver cache write: {error}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use std::io::Cursor;
+    #[test]
+    fn newest_recipe_wins_and_a_torn_tail_keeps_the_valid_prefix() {
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend(PERSISTENCE_VERSION.to_le_bytes());
+        let mut append = |key: &[u8], payload: &[u8]| {
+            bytes.extend((key.len() as u32).to_le_bytes());
+            bytes.extend((payload.len() as u64).to_le_bytes());
+            bytes.extend(key);
+            bytes.extend(payload);
+        };
+        append(b"a", b"old");
+        append(b"b", b"other");
+        append(b"a", b"latest");
+        let complete = bytes.len() as u64;
+        bytes.extend([1, 2, 3]);
+        let len = bytes.len() as u64;
+        let mut reader = Cursor::new(bytes);
+        let mut valid = 0;
+        let mut index = HashMap::new();
+        assert!(
+            index_environments(
+                &mut reader,
+                &AtomicBool::new(false),
+                len,
+                &mut valid,
+                &mut index
+            )
+            .is_err()
+        );
+        assert_eq!(valid, complete);
+        assert_eq!(index.len(), 2);
+        for (key, expected) in [(b"a".as_slice(), b"latest".as_slice()), (b"b", b"other")] {
+            let &(offset, len) = index.get(key).unwrap();
+            reader.seek(SeekFrom::Start(offset)).unwrap();
+            let mut actual = vec![0; len];
+            reader.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, expected);
         }
     }
 }

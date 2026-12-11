@@ -2,6 +2,13 @@
 //! Entries and views retire with the actual native image, including sparse maps.
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L1214-L1273
 use super::*;
+fn mip_mask(base: u32, count: u32) -> u32 {
+    if base >= 32 {
+        return 0;
+    }
+    u32::MAX.checked_shr(32 - count.min(32)).unwrap_or(0) << base
+}
+
 use nixe_gpu::ImageDimension;
 use nixe_gpu::native::ImageAddressSpace;
 use nixe_gpu::native::ImageInfo;
@@ -497,6 +504,7 @@ impl TextureCache {
                 sparse.cpu_dirty.clear();
             }
             entry.synchronized = false;
+            entry.storage_written_levels = 0;
             entry.untrack_cpu(&self.device_memory);
         }
         // Reselect affected slots through FindImage, which excludes remapped entries.
@@ -606,6 +614,7 @@ impl TextureCache {
                     }
                     entry.dma.discard(dma_upload::DmaUse::Invalidate);
                     entry.synchronized = false;
+                    entry.storage_written_levels = 0;
                     if !partial {
                         entry.untrack_cpu(&self.device_memory);
                     }
@@ -782,6 +791,7 @@ impl Residency<'_> {
                 sparse.added.insert(start, bytes);
             }
             entry.synchronized = false;
+            entry.storage_written_levels = 0;
             let cache = &mut *self.texture_cache;
             cache.physical_retirement.remove(id, &previous);
             cache
@@ -998,6 +1008,43 @@ impl Residency<'_> {
     pub(super) fn mark_image_modified(&mut self, id: ImageId) -> Result<(), VulkanError> {
         self.texture_cache.images[id].sparse_written = None;
         self.record_image_modification(id)
+    }
+
+    /// Only storage writes covering all layers establish a mip's reusable
+    /// compute result. CPU invalidation clears this history, as HoldsStorageWrites.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/image_base.cpp#L166-L176
+    pub(super) fn mark_storage_view_written(
+        &mut self,
+        view: ImageViewId,
+    ) -> Result<(), VulkanError> {
+        let view = &self.texture_cache.views[view];
+        let id = view.image;
+        if !self.runtime.device.async_shaders {
+            return self.mark_image_modified(id);
+        }
+        let range = view.description;
+        let image = self.texture_cache.get(id);
+        let previous = image.storage_written_levels;
+        let mask = if range.base_layer == 0 && range.layer_count >= image.description.array_layers {
+            mip_mask(range.base_mip, range.mip_count)
+        } else {
+            0
+        };
+        self.mark_image_modified(id)?;
+        let image = &mut self.texture_cache.images[id];
+        image.storage_written_levels = previous | mask;
+        Ok(())
+    }
+
+    pub(crate) fn storage_view_holds_shader_writes(&self, view: ImageViewId) -> bool {
+        let view = &self.texture_cache.views[view];
+        let image = self.texture_cache.get(view.image);
+        let mask = mip_mask(view.description.base_mip, view.description.mip_count);
+        image.gpu_modified
+            && image.current()
+            && image.aliases_current
+            && mask != 0
+            && image.storage_written_levels & mask == mask
     }
 
     pub(super) fn mark_image_regions_modified(

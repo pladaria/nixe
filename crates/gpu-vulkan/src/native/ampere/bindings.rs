@@ -14,18 +14,10 @@ use crate::residency::texture_bindings::{
     BoundDescriptor, DescriptorMapping, DescriptorRecord, DescriptorSource, ImageDescriptor,
     SamplerDescriptor,
 };
-use nixe_shader_recompiler::{
-    environment::Observations,
-    types::{TexturePixelFormat, TextureType},
-};
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Handle {
-    Constant {
-        primary: ImageHandle,
-        secondary: Option<ImageHandle>,
-    },
-    Immediate(u32),
+struct Handle {
+    primary: ImageHandle,
+    secondary: Option<ImageHandle>,
 }
 struct Entry {
     stage: u8,
@@ -33,14 +25,6 @@ struct Entry {
     primary: ReadSlot<4>,
     secondary: ReadSlot<4>,
     key: SampledKey,
-}
-struct Check {
-    entry: usize,
-    texture: Option<TextureType>,
-    format: Option<TexturePixelFormat>,
-    integer: Option<bool>,
-    observed: Option<(u32, u64)>,
-    matches: bool,
 }
 /// Header observations live for a compatible sequence of draws, not one
 /// draw. An enclosing physical extent cheaply excludes unrelated writes;
@@ -92,7 +76,6 @@ pub(super) struct ResourceBindings {
     inputs: Inputs,
     entries: Vec<Entry>,
     image_entries: Vec<usize>,
-    checks: Vec<Check>,
     pub bindings: ImageBindings,
     texels: [Vec<usize>; 6],
     storage: [Vec<ReadSlot<16>>; 6],
@@ -106,12 +89,11 @@ impl ResourceBindings {
         resources: &PipelineResources,
         stages: &[inputs::Stage],
     ) -> Result<Self, VulkanError> {
-        let (inputs, binds) = Inputs::new(stages);
+        let (inputs, binds) = Inputs::new(stages)?;
         let mut result = Self {
             inputs,
             entries: Vec::new(),
             image_entries: Vec::with_capacity(resources.texture_count),
-            checks: Vec::new(),
             bindings: ImageBindings::new(resources),
             texels: Default::default(),
             storage: std::array::from_fn(|stage| {
@@ -127,17 +109,17 @@ impl ResourceBindings {
             descriptor_epoch: 0,
         };
         for (stage, resources) in resources.stages.iter().enumerate() {
+            for storage in &resources.storage {
+                result.binds[stage] |= 1 << storage.cbuf;
+            }
             for image in &resources.images {
                 let HandleSource::Direct { primary, secondary } = image.handle else {
                     return Err(compilation(
                         "native computed texture handles are not implemented",
                     ));
                 };
-                let entry = result.add_entry(
-                    stage as u8,
-                    Handle::Constant { primary, secondary },
-                    image.sampler,
-                );
+                let entry =
+                    result.add_entry(stage as u8, Handle { primary, secondary }, image.sampler);
                 result.image_entries.push(entry);
             }
         }
@@ -148,53 +130,15 @@ impl ResourceBindings {
                         "native computed texel handles are not implemented",
                     ));
                 };
-                let entry =
-                    result.add_entry(stage as u8, Handle::Constant { primary, secondary }, false);
+                let entry = result.add_entry(stage as u8, Handle { primary, secondary }, false);
                 result.texels[stage].push(entry);
-            }
-        }
-        // Compilation can consume descriptors for instructions later eliminated by
-        // optimization. Keep those dependencies even without a descriptor binding.
-        for input in stages {
-            let stage = input.index;
-            let observations = &input.observations;
-            for (key, old) in &observations.texture_handles {
-                let handle = Handle::Constant {
-                    primary: ImageHandle {
-                        cbuf: key.index.0,
-                        offset: key.offset.0,
-                        shift: key.shift_left,
-                    },
-                    secondary: key.has_secondary.then_some(ImageHandle {
-                        cbuf: key.sec_index.0,
-                        offset: key.sec_offset.0,
-                        shift: key.sec_shift_left,
-                    }),
-                };
-                result.add_check(stage, handle, *old, observations);
-            }
-            let immediate: std::collections::BTreeSet<_> = observations
-                .texture_types
-                .keys()
-                .chain(observations.texture_pixel_formats.keys())
-                .chain(observations.texture_integer_formats.keys())
-                .copied()
-                .collect();
-            for old in immediate {
-                if !observations
-                    .texture_handles
-                    .values()
-                    .any(|value| *value == old)
-                {
-                    result.add_check(stage, Handle::Immediate(old.0), old, observations);
-                }
             }
         }
         Ok(result)
     }
     fn add_entry(&mut self, stage: u8, handle: Handle, sampler: bool) -> usize {
-        // Different Vulkan slots (including format/type observations) can
-        // consume the same guest word. They share the actual input location.
+        // Image and texel slots can consume the same guest word. Keep one
+        // actual input location for all of those bindings.
         if let Some(index) = self
             .entries
             .iter()
@@ -205,11 +149,9 @@ impl ResourceBindings {
             return index;
         }
         let index = self.entries.len();
-        if let Handle::Constant { primary, secondary } = handle {
-            self.binds[stage as usize] |= 1 << primary.cbuf;
-            if let Some(secondary) = secondary {
-                self.binds[stage as usize] |= 1 << secondary.cbuf;
-            }
+        self.binds[stage as usize] |= 1 << handle.primary.cbuf;
+        if let Some(secondary) = handle.secondary {
+            self.binds[stage as usize] |= 1 << secondary.cbuf;
         }
         self.entries.push(Entry {
             stage,
@@ -225,71 +167,11 @@ impl ResourceBindings {
         });
         index
     }
-    fn add_check(
-        &mut self,
-        stage: u8,
-        handle: Handle,
-        old: nixe_shader_recompiler::types::TextureHandle,
-        observations: &Observations,
-    ) {
-        let texture = observations.texture_types.get(&old).copied();
-        let format = observations.texture_pixel_formats.get(&old).copied();
-        let integer = observations.texture_integer_formats.get(&old).copied();
-        if texture.is_none() && format.is_none() && integer.is_none() {
-            return;
-        }
-        let entry = self.add_entry(stage, handle, false);
-        self.checks.push(Check {
-            entry,
-            texture,
-            format,
-            integer,
-            observed: None,
-            matches: false,
-        });
+    pub(super) fn mapped_pointers(
+        &self,
+    ) -> impl Iterator<Item = nixe_shader_recompiler::environment::CbufWordKey> + '_ {
+        self.inputs.mapped_pointers()
     }
-    fn compatible(
-        &mut self,
-        execution: &NativeExecution<'_>,
-        compute: bool,
-        force: bool,
-    ) -> Result<bool, VulkanError> {
-        use nixe_gpu::nvidia::shader as classify;
-        let mut compatible = true;
-        for check in &mut self.checks {
-            let key = self.entries[check.entry].key;
-            let input = (key.image, key.image_revision);
-            if force || check.observed != Some(input) {
-                let bytes = &execution
-                    .residency
-                    .texture_cache
-                    .bindings
-                    .channel
-                    .image_descriptors[usize::from(compute)]
-                .entries[input.0 as usize]
-                    .bytes;
-                let words = std::array::from_fn(|i| {
-                    u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
-                });
-                check.matches = true;
-                if let Some(expected) = check.texture {
-                    check.matches &=
-                        classify::texture_type(words).map_err(compilation)? == expected;
-                }
-                if check.format.is_some() || check.integer.is_some() {
-                    let actual = classify::pixel_format(words).map_err(compilation)?;
-                    check.matches &= check.format.is_none_or(|expected| actual == expected)
-                        && check
-                            .integer
-                            .is_none_or(|expected| classify::is_integer(actual) == expected);
-                }
-                check.observed = Some(input);
-            }
-            compatible &= check.matches;
-        }
-        Ok(compatible)
-    }
-
     fn identity(
         execution: &NativeExecution<'_>,
         memory: &impl RenderMemory,
@@ -380,31 +262,26 @@ impl ResourceBindings {
         }
         let epoch = self.descriptor_epoch;
         for entry in &mut self.entries {
-            let handle = match entry.expression {
-                Handle::Constant { primary, secondary } => {
-                    let constants = constants(entry.stage);
-                    if !retained || !entry.primary.retained(memory) {
-                        entry.primary.update(
-                            &mut execution.residency,
-                            memory,
-                            textures::constant_address(constants, primary)?,
-                        )?;
-                    }
-                    let mut handle = u32::from_le_bytes(entry.primary.bytes) << primary.shift;
-                    if let Some(secondary) = secondary {
-                        if !retained || !entry.secondary.retained(memory) {
-                            entry.secondary.update(
-                                &mut execution.residency,
-                                memory,
-                                textures::constant_address(constants, secondary)?,
-                            )?;
-                        }
-                        handle |= u32::from_le_bytes(entry.secondary.bytes) << secondary.shift;
-                    }
-                    handle
+            let Handle { primary, secondary } = entry.expression;
+            let constants = constants(entry.stage);
+            if !retained || !entry.primary.retained(memory) {
+                entry.primary.update(
+                    &mut execution.residency,
+                    memory,
+                    textures::constant_address(constants, primary)?,
+                )?;
+            }
+            let mut handle = u32::from_le_bytes(entry.primary.bytes) << primary.shift;
+            if let Some(secondary) = secondary {
+                if !retained || !entry.secondary.retained(memory) {
+                    entry.secondary.update(
+                        &mut execution.residency,
+                        memory,
+                        textures::constant_address(constants, secondary)?,
+                    )?;
                 }
-                Handle::Immediate(handle) => handle,
-            };
+                handle |= u32::from_le_bytes(entry.secondary.bytes) << secondary.shift;
+            }
             let (tic, tsc) = textures::indices(linked, handle);
             let image_revision = Self::observe_descriptor::<ImageDescriptor>(
                 &mut self.image_headers,
@@ -449,9 +326,6 @@ impl ResourceBindings {
             );
         }
         let force = force || changed_scope;
-        if !self.compatible(execution, compute, force)? {
-            return Ok(None);
-        }
         let mut index = 0;
         for stage in &resources.stages {
             for slot in &stage.images {
@@ -531,7 +405,6 @@ impl ResourceBindings {
         textures: &crate::residency::cache_owners::TextureCache,
         identity: [u64; 2],
         groups: [Option<u8>; 5],
-        constants: &[[Option<(u64, u32)>; 32]; 5],
         binds: [u32; 5],
         writes: &crate::residency::DrawWrites<'_>,
     ) -> Reuse {
@@ -544,18 +417,14 @@ impl ResourceBindings {
         }
         let mut clean = true;
         if !writes.is_empty() {
-            clean &= self.inputs.retain(
-                memory,
-                identity,
-                &|stage| &constants[groups[stage as usize].expect("active input stage") as usize],
-                writes,
-            );
+            clean &= self.inputs.retain(memory, identity, writes);
+            for input in self.storage[..5].iter_mut().flatten() {
+                clean &= input.retain(memory, identity, writes);
+            }
             for entry in &mut self.entries {
-                if let Handle::Constant { secondary, .. } = entry.expression {
-                    clean &= entry.primary.retain(memory, identity, writes);
-                    if secondary.is_some() {
-                        clean &= entry.secondary.retain(memory, identity, writes);
-                    }
+                clean &= entry.primary.retain(memory, identity, writes);
+                if entry.expression.secondary.is_some() {
+                    clean &= entry.secondary.retain(memory, identity, writes);
                 }
             }
         }

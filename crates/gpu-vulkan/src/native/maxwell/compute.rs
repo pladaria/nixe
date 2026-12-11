@@ -115,6 +115,9 @@ impl crate::native::pipeline_cache::ComputePipeline {
     ) -> Result<(), crate::VulkanError> {
         execution.flush_work()?;
         let pipeline = &self.pipeline;
+        if !pipeline.is_built() {
+            execution.admit_pipeline(pipeline, false, true)?;
+        }
         execution
             .residency
             .runtime

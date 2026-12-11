@@ -286,6 +286,19 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
             let vertex_attributes = self.vertex_attributes;
             loop {
                 execution.resolve_render_targets(registers, space)?;
+                if !pipeline.is_built() {
+                    let targets = execution.residency.current_framebuffer()?;
+                    let can_skip = execution.may_skip_graphics(
+                        pipeline.graphics.as_ref().unwrap(),
+                        &targets,
+                        false,
+                        false,
+                        arguments.element_count(),
+                    );
+                    if !execution.admit_pipeline(pipeline, can_skip, false)? {
+                        return Ok(());
+                    }
+                }
                 self.configure_resources::<STAGES, STORAGE>(
                     execution, registers, space, groups, &mut memo,
                 )?;

@@ -4,8 +4,10 @@ use nixe_gpu::shader_memory::ShaderInfo;
 use nixe_shader_recompiler::{self as shader, Environment, environment::*, types::*};
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
     hash::{Hash, Hasher},
+    rc::Rc,
 };
 
 pub(super) struct Program {
@@ -15,19 +17,20 @@ pub(super) struct Program {
     pub mesh: Option<Box<MeshShaderInfo>>,
     pub instructions: BTreeMap<ProgramOffset, u64>,
     pub flow_constants: BTreeMap<CbufWordKey, u32>,
+    pub storage_pointers: RefCell<BTreeSet<CbufWordKey>>,
 }
 
 /// Graphics and compute captures share physical invalidation and validation
 /// of the branch-table constants that actually determined the captured code.
 pub(super) fn cached_program<K: Eq + Hash, M: RenderMemory>(
-    cache: &mut HashMap<K, Arc<Program>>,
+    cache: &mut HashMap<K, Rc<Program>>,
     key: K,
     physical: u64,
     residency: &mut Residency<'_>,
     memory: &mut M,
     constants: &[Option<(u64, u32)>],
     capture: impl FnOnce(&mut Residency<'_>, &mut M) -> Result<Program, VulkanError>,
-) -> Result<Arc<Program>, VulkanError> {
+) -> Result<Rc<Program>, VulkanError> {
     if let Some(program) = cache.get(&key)
         && program.info.is_valid()
     {
@@ -39,7 +42,7 @@ pub(super) fn cached_program<K: Eq + Hash, M: RenderMemory>(
             .shader_cache
             .invalidate_region(physical, program.info.size_bytes as u64);
     }
-    let program = Arc::new(capture(residency, memory)?);
+    let program = Rc::new(capture(residency, memory)?);
     cache.insert(key, program.clone());
     Ok(program)
 }
@@ -226,6 +229,7 @@ pub(super) struct EnvironmentReader<'a, 'b, M> {
     pub constants: &'a [Option<(u64, u32)>],
     pub memory: &'a mut M,
     pub residency: &'a mut Residency<'b>,
+    storage_pointers: Option<&'a RefCell<BTreeSet<CbufWordKey>>>,
 }
 impl<'a, 'b, M> EnvironmentReader<'a, 'b, M> {
     #[allow(clippy::too_many_arguments)]
@@ -246,6 +250,8 @@ impl<'a, 'b, M> EnvironmentReader<'a, 'b, M> {
         Self {
             metadata,
             mesh: program.mesh.as_deref(),
+            storage_pointers: (program.metadata.stage == Stage::Compute)
+                .then_some(&program.storage_pointers),
             code: Cow::Borrowed(&program.instructions),
             base,
             registers,
@@ -268,7 +274,18 @@ impl<M: RenderMemory> Environment for EnvironmentReader<'_, '_, M> {
     }
 
     fn is_cbuf_storage_pointer(&mut self, key: CbufWordKey) -> shader::Result<bool> {
-        storage_pointer_type(self.residency, self.memory, self.constants, key).map_err(error)
+        if self
+            .storage_pointers
+            .is_some_and(|known| known.borrow().contains(&key))
+        {
+            return Ok(true);
+        }
+        let mapped = storage_pointer_type(self.residency, self.memory, self.constants, key)
+            .map_err(error)?;
+        if mapped && let Some(known) = self.storage_pointers {
+            known.borrow_mut().insert(key);
+        }
+        Ok(mapped)
     }
     fn metadata(&self) -> &EnvironmentMetadata {
         &self.metadata
@@ -425,6 +442,7 @@ pub(super) fn capture_program(
     let mut env = EnvironmentReader {
         metadata,
         mesh: mesh.as_deref(),
+        storage_pointers: None,
         code: Cow::Owned(BTreeMap::new()),
         base: address,
         constants,
@@ -493,33 +511,23 @@ pub(super) fn capture_program(
         instructions: env.code.into_owned(),
         mesh,
         flow_constants,
+        storage_pointers: RefCell::default(),
     })
 }
 
-/// Keep only compile dependencies in the live cache, not the captured code.
+/// Retain control-flow proofs and compute pointer roles, not material values.
 pub(super) fn dependencies(
     index: u8,
     snapshot: &SnapshotEnvironment,
     flow: BTreeMap<CbufWordKey, u32>,
 ) -> super::inputs::Stage {
-    let source = snapshot.observations();
-    let mut observations = Observations {
-        instructions: Default::default(),
-        cbuf_words: source.cbuf_words.clone(),
-        storage_pointer_types: source.storage_pointer_types.clone(),
-        texture_handles: source.texture_handles.clone(),
-        texture_types: source.texture_types.clone(),
-        texture_pixel_formats: source.texture_pixel_formats.clone(),
-        texture_integer_formats: source.texture_integer_formats.clone(),
-        viewport_transform_state: source.viewport_transform_state,
-        replacements: source.replacements.clone(),
-    };
-    observations
-        .cbuf_words
-        .retain(|word, _| !flow.contains_key(word));
     super::inputs::Stage {
         index,
         flow,
-        observations,
+        pointers: if index == 5 {
+            snapshot.observations().storage_pointer_types.clone()
+        } else {
+            BTreeMap::new()
+        },
     }
 }
