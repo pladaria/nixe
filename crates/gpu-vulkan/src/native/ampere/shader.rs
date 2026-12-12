@@ -13,7 +13,6 @@ pub(super) struct Program {
     pub info: Arc<ShaderInfo>,
     pub unique_hash: u64,
     pub metadata: EnvironmentMetadata,
-    pub mesh: Option<Box<MeshShaderInfo>>,
     pub instructions: Arc<[(ProgramOffset, u64)]>,
     pub analysis: RefCell<Option<shader::ampere::flow::Analysis>>,
     pub flow_constants: Vec<FlowRun>,
@@ -56,7 +55,6 @@ pub(super) fn cached_program<K: Eq + Hash, M: RenderMemory>(
 
 struct ParallelEnvironment<'a, M> {
     metadata: EnvironmentMetadata,
-    mesh: Option<&'a MeshShaderInfo>,
     constants: &'a [Option<(u64, u32)>],
     banks: &'a HashMap<(u64, u32), nixe_gpu::shader_compilation::CoherentInput>,
     pool: &'a nixe_gpu::shader_compilation::CoherentInput,
@@ -68,9 +66,6 @@ struct ParallelEnvironment<'a, M> {
 impl<M: RenderMemory> Environment for ParallelEnvironment<'_, M> {
     fn metadata(&self) -> &EnvironmentMetadata {
         &self.metadata
-    }
-    fn mesh_shader_info(&self) -> Option<&MeshShaderInfo> {
-        self.mesh
     }
     fn read_instruction(&mut self, at: ProgramOffset) -> shader::Result<u64> {
         Err(error(format!("uncaptured instruction at {:#x}", at.0)))
@@ -189,9 +184,6 @@ impl NativeExecution<'_> {
         let count = programs.len();
         let job = self.compiler.compiling_shaders(count);
         let programs: Vec<_> = programs.collect();
-        let serializable = programs
-            .iter()
-            .all(|(program, _, _)| program.mesh.is_none());
         let mut ids = Vec::with_capacity(count);
         let mut snapshots = Vec::with_capacity(count);
         // Match the reference's coherent descriptor-pool boundary. Large pools
@@ -244,7 +236,6 @@ impl NativeExecution<'_> {
                     (
                         ParallelEnvironment {
                             metadata,
-                            mesh: program.mesh.as_deref(),
                             constants,
                             banks: &banks,
                             pool: &pool,
@@ -309,7 +300,7 @@ impl NativeExecution<'_> {
             shader,
             Arc::new(nixe_gpu::shader_compilation::ShaderInputs {
                 stages: snapshots.into_boxed_slice(),
-                serializable,
+                serializable: true,
             }),
         ))
     }
@@ -382,7 +373,6 @@ pub(super) fn read_into(
 
 pub(super) struct EnvironmentReader<'a, 'b, M> {
     pub metadata: EnvironmentMetadata,
-    pub mesh: Option<&'a MeshShaderInfo>,
     capture: Option<&'a mut BTreeMap<ProgramOffset, u64>>,
     flow: BTreeMap<CbufWordKey, u32>,
     pub base: u64,
@@ -411,7 +401,6 @@ impl<'a, 'b, M> EnvironmentReader<'a, 'b, M> {
         }
         Self {
             metadata,
-            mesh: program.mesh.as_deref(),
             storage_pointers: (program.metadata.stage == Stage::Compute)
                 .then_some(&program.storage_pointers),
             capture: None,
@@ -432,10 +421,6 @@ fn error(detail: impl std::fmt::Display) -> shader::CompileError {
     )
 }
 impl<M: RenderMemory> Environment for EnvironmentReader<'_, '_, M> {
-    fn mesh_shader_info(&self) -> Option<&MeshShaderInfo> {
-        self.mesh
-    }
-
     fn is_cbuf_storage_pointer(&mut self, key: CbufWordKey) -> shader::Result<bool> {
         if self
             .storage_pointers
@@ -574,18 +559,16 @@ pub(super) fn capture(
         is_proprietary_driver: true,
         ..Default::default()
     };
-    let mesh = mesh
-        .map(|state| {
-            let support = residency
-                .device()
-                .profile()
-                .mesh
-                .ok_or_else(|| compilation("native mesh draw requires VK_EXT_mesh_shader"))?;
-            let (group, info) = state.shader_info(stage, &metadata.sph, support)?;
-            metadata.workgroup_size = group;
-            Ok::<_, VulkanError>(Box::new(info))
-        })
-        .transpose()?;
+    if let Some(state) = mesh {
+        let support = residency
+            .device()
+            .profile()
+            .mesh
+            .ok_or_else(|| compilation("native mesh draw requires VK_EXT_mesh_shader"))?;
+        let (group, info) = state.shader_info(stage, &metadata.sph, support)?;
+        metadata.workgroup_size = group;
+        metadata.mesh = Some(Arc::new(info));
+    }
     capture_program(
         residency,
         memory,
@@ -594,10 +577,8 @@ pub(super) fn capture(
         metadata,
         constants,
         textures::graphics_linked(registers)?,
-        mesh,
     )
 }
-#[allow(clippy::too_many_arguments)]
 pub(super) fn capture_program(
     residency: &mut Residency<'_>,
     memory: &mut impl RenderMemory,
@@ -606,12 +587,10 @@ pub(super) fn capture_program(
     metadata: EnvironmentMetadata,
     constants: &[Option<(u64, u32)>],
     linked: bool,
-    mesh: Option<Box<MeshShaderInfo>>,
 ) -> Result<Program, VulkanError> {
     let mut code = BTreeMap::new();
     let mut env = EnvironmentReader {
         metadata,
-        mesh: mesh.as_deref(),
         storage_pointers: None,
         capture: Some(&mut code),
         flow: BTreeMap::new(),
@@ -657,9 +636,6 @@ pub(super) fn capture_program(
     let mut hash = rustc_hash::FxHasher::default();
     ShaderIsa::Ampere.hash(&mut hash);
     env.metadata.hash(&mut hash);
-    if let Some(mesh) = &mesh {
-        mesh.hash(&mut hash);
-    }
     code.hash(&mut hash);
     flow_constants.hash(&mut hash);
     let unique_hash = hash.finish();
@@ -689,7 +665,6 @@ pub(super) fn capture_program(
         unique_hash,
         metadata: env.metadata,
         instructions: std::mem::take(code).into_iter().collect(),
-        mesh,
         flow_constants: FlowRun::pack(flow_constants),
         storage_pointers: RefCell::default(),
         analysis: RefCell::new(Some(analysis)),
@@ -698,14 +673,18 @@ pub(super) fn capture_program(
 
 /// Retain control-flow proofs and compute pointer roles, not material values.
 pub(super) fn dependencies(
-    index: u8,
     snapshot: &SnapshotEnvironment,
     flow: Vec<FlowRun>,
 ) -> super::inputs::Stage {
+    let metadata = snapshot.metadata();
+    let index = super::super::pipeline_resources::hardware_resource_stage(
+        nixe_gpu::shader_compilation::neutral_stage(metadata.stage),
+        metadata.mesh.as_ref().is_some_and(|mesh| mesh.has_task),
+    ) as u8;
     super::inputs::Stage {
         index,
         flow,
-        pointers: if index == 5 {
+        pointers: if metadata.stage == Stage::Compute {
             snapshot.observations().storage_pointer_types.clone()
         } else {
             BTreeMap::new()

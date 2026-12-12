@@ -785,14 +785,7 @@ impl NativeExecution<'_> {
                 .iter()
                 .zip(&programs)
                 .map(|(snapshot, (program, _, _))| {
-                    shader::dependencies(
-                        hardware_resource_stage(
-                            nixe_gpu::shader_compilation::neutral_stage(program.metadata.stage),
-                            task,
-                        ) as u8,
-                        snapshot,
-                        program.flow_constants.clone(),
-                    )
+                    shader::dependencies(snapshot, program.flow_constants.clone())
                 })
                 .collect();
             let (usage, encoded) = if let Entry::Occupied(entry) = &slot
@@ -813,7 +806,6 @@ impl NativeExecution<'_> {
                 None,
             )?);
             if let Some(archive) = &mut cache.archive
-                && !mesh_enabled
                 && let Some(encoded) = encoded
             {
                 archive.serialize(encoded, inputs, key.scale, shader, true);

@@ -226,7 +226,7 @@ pub fn configure_stage(
         }
         Stage::Task | Stage::Mesh => {
             p.execution.workgroup_size = m.workgroup_size;
-            p.mesh = env.mesh_shader_info().cloned().map(Box::new);
+            p.mesh = m.mesh.as_deref().cloned().map(Box::new);
         }
         _ => (),
     }

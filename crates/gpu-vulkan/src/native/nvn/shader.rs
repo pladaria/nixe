@@ -380,7 +380,6 @@ struct StageSource<'a> {
     shader: &'a nixe_nvn::Shader,
     compute: Option<ComputeLayout>,
     indirect_count: bool,
-    mesh: Option<MeshShaderInfo>,
 }
 impl StageSource<'_> {
     fn index(&self) -> u32 {
@@ -462,9 +461,6 @@ impl<F> EnvironmentReader<'_, F> {
 impl<F: FnMut(HandleKey) -> ir::Result<Option<Sampled>>> Environment for EnvironmentReader<'_, F> {
     fn metadata(&self) -> &EnvironmentMetadata {
         &self.source.meta
-    }
-    fn mesh_shader_info(&self) -> Option<&MeshShaderInfo> {
-        self.source.mesh.as_ref()
     }
     fn nvn_storage_table(&self) -> Option<(u32, u8)> {
         self.source
@@ -925,6 +921,7 @@ fn translate(
             texture_bound_buffer: CbufIndex(2),
             is_proprietary_driver: true,
             has_hle_macro_state: indirect_count,
+            mesh: mesh.map(Arc::new),
             ..Default::default()
         };
         stage_sources.push(StageSource {
@@ -934,7 +931,6 @@ fn translate(
             shader,
             compute,
             indirect_count,
-            mesh,
         });
     }
     let pools = native.compiler.shader_pools();

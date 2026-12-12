@@ -69,6 +69,8 @@ impl StoredStage {
             Stage::Geometry,
             Stage::Fragment,
             Stage::Compute,
+            Stage::Task,
+            Stage::Mesh,
         ]
         .get(self.stage as usize)?;
         if self.words.len() < 5 || self.words[0] != 0x07230203 {

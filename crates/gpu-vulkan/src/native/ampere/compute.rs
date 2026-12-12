@@ -207,7 +207,6 @@ impl NativeExecution<'_> {
                         metadata,
                         constants,
                         linked,
-                        None,
                     )
                 },
             )?
@@ -251,7 +250,7 @@ impl NativeExecution<'_> {
                 None,
             )?;
             let observations =
-                shader::dependencies(5, &inputs.stages[0], program.flow_constants.clone());
+                shader::dependencies(&inputs.stages[0], program.flow_constants.clone());
             let pipeline = Rc::new(Pipeline::build(
                 self.compiler,
                 shader.clone(),

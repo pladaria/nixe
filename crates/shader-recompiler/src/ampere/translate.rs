@@ -31,7 +31,6 @@ impl<E: Environment> CodeTranslator<E> for AmpereTranslator {
                 if matches!(instruction.opcode(), 0x381 | 0x981) && instruction.bits(64, 4) != 0 {
                     let mut visitor = Visitor {
                         metadata: env.metadata(),
-                        mesh: env.mesh_shader_info(),
                         emit: Emitter::new(code.ir, code.current)?,
                         instruction,
                     };
@@ -66,7 +65,6 @@ impl<E: Environment> CodeTranslator<E> for AmpereTranslator {
                     code.if_then(predicate, |ir, block| {
                         Visitor {
                             metadata: env.metadata(),
-                            mesh: env.mesh_shader_info(),
                             emit: Emitter::new(ir, block)?,
                             instruction,
                         }
@@ -75,7 +73,6 @@ impl<E: Environment> CodeTranslator<E> for AmpereTranslator {
                 } else {
                     Visitor {
                         metadata: env.metadata(),
-                        mesh: env.mesh_shader_info(),
                         emit: Emitter::new(code.ir, code.current)?,
                         instruction,
                     }
@@ -96,7 +93,6 @@ impl<E: Environment> CodeTranslator<E> for AmpereTranslator {
 }
 struct Visitor<'a> {
     metadata: &'a crate::environment::EnvironmentMetadata,
-    mesh: Option<&'a crate::environment::MeshShaderInfo>,
     emit: Emitter<'a>,
     instruction: Instruction,
 }

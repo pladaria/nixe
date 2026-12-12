@@ -3,7 +3,7 @@ use nixe_shader_recompiler::{
     artifact::ARTIFACT_ABI_VERSION, environment::*, header::ProgramHeader, types::*,
 };
 use std::collections::BTreeMap;
-const SCHEMA: u32 = 6;
+const SCHEMA: u32 = 7;
 trait Encode {
     fn encode(&self, out: &mut Vec<u8>);
 }
@@ -54,6 +54,16 @@ impl Encode for f32 {
 impl Decode for f32 {
     fn decode(input: &mut Reader<'_>) -> Option<Self> {
         Some(Self::from_bits(u32::decode(input)?))
+    }
+}
+impl<T: Encode> Encode for std::sync::Arc<T> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.as_ref().encode(out);
+    }
+}
+impl<T: Decode> Decode for std::sync::Arc<T> {
+    fn decode(input: &mut Reader<'_>) -> Option<Self> {
+        Some(Self::new(T::decode(input)?))
     }
 }
 impl<T: Encode> Encode for Option<T> {
@@ -188,7 +198,17 @@ impl Encode for SnapshotEnvironment {
 }
 impl Decode for SnapshotEnvironment {
     fn decode(input: &mut Reader<'_>) -> Option<Self> {
-        Some(Self::new(Decode::decode(input)?, Decode::decode(input)?))
+        let metadata = EnvironmentMetadata::decode(input)?;
+        if metadata.stage.uses_mesh_pipeline() != metadata.mesh.is_some()
+            || metadata.mesh.as_ref().is_some_and(|mesh| {
+                metadata.isa != ShaderIsa::Ampere
+                    || mesh.vertex_header != metadata.sph
+                    || metadata.stage == Stage::Task && !mesh.has_task
+            })
+        {
+            return None;
+        }
+        Some(Self::new(metadata, Decode::decode(input)?))
     }
 }
 
@@ -215,7 +235,18 @@ record!(EnvironmentMetadata {
     local_memory_size,
     shared_memory_size,
     workgroup_size,
-    has_hle_macro_state
+    has_hle_macro_state,
+    mesh
+});
+record!(MeshShaderInfo {
+    payload_bytes,
+    has_task,
+    max_vertices,
+    max_primitives,
+    primitive_vertices,
+    max_launch_groups,
+    vertex_header,
+    primitive_header
 });
 
 // Keep the ordered (offset, word) encoding while sharing frozen stage code.
@@ -310,6 +341,60 @@ pub fn decode_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn task_and_mesh_inputs_survive_linked_and_source_replay() {
+        let stage = |stage, has_task| {
+            let sph = ProgramHeader::from_bytes(&[1; 80]);
+            SnapshotEnvironment::new(
+                EnvironmentMetadata {
+                    isa: ShaderIsa::Ampere,
+                    stage,
+                    workgroup_size: [32, 1, 1],
+                    mesh: Some(
+                        MeshShaderInfo {
+                            has_task,
+                            payload_bytes: if has_task { 128 } else { 0 },
+                            max_vertices: 48,
+                            max_primitives: 60,
+                            primitive_vertices: 3,
+                            max_launch_groups: 65535,
+                            vertex_header: sph.clone(),
+                            primitive_header: ProgramHeader::from_bytes(&[2; 80]),
+                        }
+                        .into(),
+                    ),
+                    sph,
+                    ..Default::default()
+                },
+                Observations::default(),
+            )
+        };
+        for stages in [
+            vec![stage(Stage::Task, true), stage(Stage::Mesh, true)],
+            vec![stage(Stage::Mesh, false)],
+        ] {
+            let inputs = crate::shader_compilation::ShaderInputs {
+                stages: stages.into_boxed_slice(),
+                serializable: true,
+            };
+            let bytes = encode_inputs(&inputs);
+            for linked in [false, true] {
+                assert_eq!(decode_inputs(&bytes, linked).unwrap().stages, inputs.stages);
+            }
+        }
+        assert!(
+            SnapshotEnvironment::decode(&mut Reader {
+                remaining: &{
+                    let mut bytes = vec![];
+                    stage(Stage::Task, false).encode(&mut bytes);
+                    bytes
+                },
+                linked: false,
+            })
+            .is_none()
+        );
+    }
+
     #[test]
     fn linked_input_keeps_flow_code_and_validates_skipped_words() {
         let mut facts = Observations {

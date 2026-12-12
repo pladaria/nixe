@@ -104,6 +104,9 @@ pub struct EnvironmentMetadata {
     pub shared_memory_size: u32,
     pub workgroup_size: [u32; 3],
     pub has_hle_macro_state: bool,
+    /// Task/mesh launch and output state is part of the immutable shader input.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/shader_environment.cpp#L436-L440
+    pub mesh: Option<std::sync::Arc<MeshShaderInfo>>,
 }
 
 /// NVN2 inter-stage buffer and mesh output shape.
@@ -164,9 +167,6 @@ impl EnvironmentMetadata {
 
 pub trait Environment {
     fn metadata(&self) -> &EnvironmentMetadata;
-    fn mesh_shader_info(&self) -> Option<&MeshShaderInfo> {
-        None
-    }
     /// NVN2 compute programs locate their storage table per shader.
     fn nvn_storage_table(&self) -> Option<(u32, u8)> {
         None
@@ -457,10 +457,6 @@ macro_rules! record_texture {
 }
 
 impl<E: Environment> Environment for RecordingEnvironment<'_, E> {
-    fn mesh_shader_info(&self) -> Option<&MeshShaderInfo> {
-        self.source.mesh_shader_info()
-    }
-
     fn is_cbuf_storage_pointer(&mut self, key: CbufWordKey) -> Result<bool> {
         if let Some(&value) = self.snapshot.observations.storage_pointer_types.get(&key) {
             return Ok(value);

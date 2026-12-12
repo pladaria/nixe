@@ -274,7 +274,6 @@ fn restore_record(
             recorded.into_snapshot().into_observations().cbuf_words
         };
         observations.push(shader::dependencies(
-            nixe_gpu::shader_compilation::neutral_stage(snapshot.metadata().stage) as u8,
             snapshot,
             super::super::inputs::FlowRun::pack(flow),
         ));
@@ -389,7 +388,6 @@ impl CachedPipeline {
                 }
                 lock = result.result.lock().unwrap();
             }
-            // The archive excludes mesh programs. Required producers still join.
             if lock.is_some() {
                 lock.take()
             } else if selection.may_skip(owner) {

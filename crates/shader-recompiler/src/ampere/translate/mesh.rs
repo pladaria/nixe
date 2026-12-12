@@ -14,7 +14,9 @@ impl Visitor<'_> {
         let write = i.opcode() == 0x927;
         let task = self.metadata.stage == Stage::Task;
         let has_task = self
+            .metadata
             .mesh
+            .as_ref()
             .ok_or_else(|| unsupported("missing NVN2 task or mesh metadata"))?
             .has_task;
         let base = i.bits(24, 8);
