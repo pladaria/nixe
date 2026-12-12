@@ -3,7 +3,7 @@
 use super::*;
 use crate::cache::{
     DescriptorCache, DescriptorResource, GraphicsState, NativePipeline, PipelineCompiler,
-    PipelineRecipe, ShaderArtifact,
+    ShaderArtifact,
 };
 use crate::{AttachmentSource, Draw, GraphicsParameters, RenderAttachment, RenderingTargets};
 use nixe_gpu::{
@@ -588,10 +588,7 @@ impl Residency<'_> {
         } else {
             let pipeline = helpers
                 .compiler
-                .request(PipelineRecipe::Graphics {
-                    shader: shader(kind, multisample),
-                    state: state.clone(),
-                })
+                .request_graphics(shader(kind, multisample), &state)
                 .map_err(|e| VulkanError::Compilation(e.to_string().into()))?;
             helpers.pipelines.insert(key, pipeline.clone());
             pipeline

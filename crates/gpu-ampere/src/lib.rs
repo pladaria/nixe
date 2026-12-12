@@ -195,7 +195,7 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
 /// the owner's release, including during rasterizer coherence callbacks.
 /// A retained span may be reused only under the same space ID and generation.
 /// Implementors must advance the generation when such a translation changes.
-pub unsafe trait RenderMemory: nixe_gpu::native::ImageAddressSpace {
+pub unsafe trait RenderMemory: nixe_gpu::native::ImageAddressSpace + Sync {
     /// A numeric address, not a Rust borrow. Valid while the address-space owner
     /// retains its mappings. Retained selections must check mapping generations
     /// before reuse and resolve device coherence before dereferencing it.
@@ -214,6 +214,12 @@ pub unsafe trait RenderMemory: nixe_gpu::native::ImageAddressSpace {
         bytes: u64,
         clip_layout: bool,
     ) -> Result<nixe_gpu::native::MappedGpuRange>;
+    /// Optional compiler inputs must never commit unused pages or release the mapping guard.
+    fn capture_mapped_memory(
+        &self,
+        address: u64,
+        bytes: u64,
+    ) -> Option<nixe_memory::CapturedMemory>;
     fn capture_memory(&mut self, address: u64, bytes: u64) -> Result<nixe_memory::CapturedMemory>;
     fn mapping_generation(&self) -> u64;
     fn prepare_image(&mut self, address: u64, bytes: u64) -> Result<()>;

@@ -151,12 +151,6 @@ impl EmitContext<'_> {
         let instance_offset = self.runtime.instance_offset
             && (info.loads.get(crate::ir::Attribute::InstanceId)
                 || info.loads.get(crate::ir::Attribute::BaseInstance));
-        if instance_offset && !self.profile.unified_descriptor_binding {
-            return Err(crate::CompileError::new(
-                crate::diagnostics::FailureCategory::Unsupported,
-                "Instance offset requires the Vulkan push-constant ABI",
-            ));
-        }
         let mesh = self.stage.uses_mesh_pipeline();
         if info.uses_rescaling_uniform || instance_offset || mesh {
             if self.profile.unified_descriptor_binding {
@@ -205,15 +199,6 @@ impl EmitContext<'_> {
                     self.objects.instance_offset_push_constants = id;
                 }
                 self.global_interface(id);
-                self.push_constant_bytes = if mesh {
-                    crate::host_abi::MESH_FIRST_WORKGROUP_OFFSET + 4
-                } else if instance_offset {
-                    crate::host_abi::INSTANCE_OFFSET + 4
-                } else if self.stage == Stage::Compute {
-                    crate::host_abi::RESCALING_COMPUTE_BYTES
-                } else {
-                    crate::host_abi::RESCALING_GRAPHICS_BYTES
-                };
             } else {
                 let pointer = self
                     .builder
@@ -233,9 +218,6 @@ impl EmitContext<'_> {
             let id = self.builder.variable(pointer, S::PushConstant, None)?;
             self.objects.render_area_push_constant = id;
             self.global_interface(id);
-            self.push_constant_bytes = self
-                .push_constant_bytes
-                .max(crate::host_abi::RENDER_AREA_BYTES);
         }
         Ok(())
     }

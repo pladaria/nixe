@@ -359,6 +359,45 @@ impl Residency<'_> {
         }
         self.invalidate_cpu_ranges(ranges.iter(), RamWrite::Engine)
     }
+    fn flush_captured_read(
+        &mut self,
+        capture: &nixe_memory::CapturedMemory,
+    ) -> Result<(), VulkanError> {
+        // device_ranges already returns every alias. Preserve their publication
+        // order without a second reverse lookup for each mapped device span.
+        for index in 0..capture.len() {
+            for extent in capture[index].physical_extents() {
+                for (address, bytes) in self.runtime.device_memory.device_ranges(extent) {
+                    if self.buffer_cache.download_cpu_read_ranges
+                        || self.has_read_producer(address, bytes)
+                    {
+                        self.flush_producers(address, bytes)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shader_input(
+        &self,
+        capture: nixe_memory::CapturedMemory,
+    ) -> nixe_gpu::shader_compilation::CoherentInput {
+        nixe_gpu::shader_compilation::CoherentInput::new(self.runtime.memory.clone(), capture)
+    }
+
+    /// The caller retains the virtual mapping owner until all stage jobs join.
+    /// Resolve authority once here; workers only read the pinned physical input.
+    pub(crate) fn prepare_shader_inputs<'a>(
+        &mut self,
+        inputs: impl IntoIterator<Item = &'a nixe_gpu::shader_compilation::CoherentInput>,
+    ) -> Result<(), VulkanError> {
+        self.runtime.device.realize_deferred_clear()?;
+        for input in inputs {
+            self.flush_captured_read(input.capture())?;
+        }
+        Ok(())
+    }
     /// Read directly into owner-provided storage after resolving GPU authority.
     /// The capture retains every physical span for the complete access.
     #[cfg_attr(feature = "performance-counters", track_caller)]
@@ -376,13 +415,7 @@ impl Residency<'_> {
             ));
         }
         self.runtime.device.realize_deferred_clear()?;
-        for index in 0..capture.len() {
-            for extent in capture[index].physical_extents() {
-                for (address, bytes) in self.runtime.device_memory.device_ranges(extent) {
-                    self.flush_region(address, bytes)?;
-                }
-            }
-        }
+        self.flush_captured_read(capture)?;
         let mut offset = 0;
         for index in 0..capture.len() {
             let range = &capture[index];
@@ -396,6 +429,9 @@ impl Residency<'_> {
     }
     pub(crate) fn flush_region(&mut self, address: u64, bytes: u64) -> Result<(), VulkanError> {
         self.runtime.device.realize_deferred_clear()?;
+        self.flush_producers(address, bytes)
+    }
+    fn flush_producers(&mut self, address: u64, bytes: u64) -> Result<(), VulkanError> {
         self.resolve_nvn_sample_access(address, bytes)?;
         self.download_texture_memory(address, bytes, false)?;
         self.read_buffer_memory(address, bytes)?;

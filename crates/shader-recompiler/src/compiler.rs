@@ -20,11 +20,18 @@ pub struct Compiler {
     programs: ProgramStore<Option<Program>>,
     caches: EnvironmentCaches<InstId, Value>,
 }
-/// A linked stage ready for emission; valid only in its creating session.
+/// A translated stage owns its arenas. Linkage only exchanges stage metadata;
+/// instructions are never imported into another stage's representation.
+pub struct TranslatedStage {
+    compiler: Compiler,
+    program: Program,
+}
+/// A linked stage retains its own arenas through deferred emission.
 pub struct PreparedStage {
-    id: ProgramId,
+    translated: TranslatedStage,
     pub stage: Stage,
     pub runtime: RuntimeInfo,
+    pub layout: crate::artifact::StageLayout,
 }
 impl Compiler {
     pub fn new() -> Result<Self> {
@@ -33,6 +40,18 @@ impl Compiler {
             programs: ProgramStore::new()?,
             caches: EnvironmentCaches::default(),
         })
+    }
+    /// Capacity retained by the owned arenas, including variable IR edges and
+    /// block storage. Used for queued-emission admission, as the reference IR budget.
+    pub fn memory_usage(&self) -> usize {
+        self.ir.memory_usage()
+            + self.programs.memory_usage(|p| {
+                p.as_ref().map_or(0, |p| {
+                    p.syntax.capacity() * std::mem::size_of::<SyntaxNode>()
+                        + (p.blocks.capacity() + p.post_order.capacity())
+                            * std::mem::size_of::<crate::arena::BlockId>()
+                })
+            })
     }
     pub fn reset(&mut self) -> Result<()> {
         self.ir.reset()?;
@@ -73,6 +92,15 @@ impl Compiler {
         host: &HostTranslateInfo,
         settings: &CompilerSettings,
     ) -> Result<ProgramId> {
+        self.translate_analyzed(env, host, settings, None)
+    }
+    pub fn translate_analyzed<E: Environment>(
+        &mut self,
+        env: &mut E,
+        host: &HostTranslateInfo,
+        settings: &CompilerSettings,
+        analysis: Option<crate::ampere::flow::Analysis>,
+    ) -> Result<ProgramId> {
         let mut host = host.clone();
         host.apply_descriptor_limit_policy();
         let stage = env.metadata().stage;
@@ -88,10 +116,21 @@ impl Compiler {
         let syntax = match env.metadata().isa {
             crate::environment::ShaderIsa::Maxwell => self.maxwell_syntax(env, &host)?,
             crate::environment::ShaderIsa::Ampere => {
-                let (graph, compatible) = crate::ampere::flow::analyze_for_host(
-                    env,
-                    stage == Stage::VertexB && host.nvidia_vertex_workarounds,
-                )?;
+                let analysis = match analysis {
+                    Some(analysis) => analysis,
+                    None => crate::ampere::flow::Analysis::new(env, &host)?,
+                };
+                if analysis.nvidia_vertex
+                    != (stage == Stage::VertexB && host.nvidia_vertex_workarounds)
+                {
+                    return Err(CompileError::new(
+                        FailureCategory::InvalidArgument,
+                        "Captured CFG host policy differs from translation",
+                    ));
+                }
+                let crate::ampere::flow::Analysis {
+                    graph, compatible, ..
+                } = analysis;
                 if let Some(words) = compatible {
                     let mut vertex =
                         crate::ampere::vertex_compatibility::VertexEnvironment::new(env, &words)?;
@@ -251,72 +290,65 @@ impl Compiler {
         passes::convert_legacy_to_generic(&mut self.ir, &mut p, runtime)?;
         crate::spirv::emit_spirv(&mut self.ir, p, profile, runtime, settings, bindings)
     }
-    /// Stages must be ordered Vertex B, tessellation control/evaluation, geometry,
-    /// fragment. Dual vertex merging is performed while the B environment exists.
-    pub fn emit_graphics(
-        &mut self,
-        ids: &[ProgramId],
-        profile: &Profile,
-        state: &GraphicsRuntimeState,
-        settings: &CompilerSettings,
-        bindings: &mut Bindings,
-    ) -> Result<Vec<StageArtifact>> {
-        self.prepare_graphics(ids, state, profile)?
-            .into_iter()
-            .map(|stage| self.emit_prepared(stage, profile, settings, bindings))
-            .collect()
+    pub fn into_stage(mut self, id: ProgramId) -> Result<TranslatedStage> {
+        let program = self.take(id)?;
+        Ok(TranslatedStage {
+            compiler: self,
+            program,
+        })
     }
-    pub fn prepare_stage(&mut self, id: ProgramId, runtime: RuntimeInfo) -> Result<PreparedStage> {
-        let mut program = self.take(id)?;
-        passes::convert_legacy_to_generic(&mut self.ir, &mut program, &runtime)?;
-        let stage = program.stage;
-        let id = self.programs.insert(Some(program))?;
-        Ok(PreparedStage { id, stage, runtime })
-    }
-    pub fn emit_prepared(
+    pub fn compile<E: Environment>(
         &mut self,
-        stage: PreparedStage,
+        env: &mut E,
+        host: &HostTranslateInfo,
         profile: &Profile,
+        runtime: &RuntimeInfo,
         settings: &CompilerSettings,
         bindings: &mut Bindings,
     ) -> Result<StageArtifact> {
-        let program = self.take(stage.id)?;
-        crate::spirv::emit_spirv(
-            &mut self.ir,
-            program,
-            profile,
-            &stage.runtime,
-            settings,
-            bindings,
-        )
+        self.reset()?;
+        let id = self.translate(env, host, settings)?;
+        self.emit(id, profile, runtime, settings, bindings)
     }
-    /// Apply a renderer-owned legalization to cold session scratch. The callback
-    /// must keep the program's resource/interface metadata consistent with its IR.
-    pub fn transform_prepared(
-        &mut self,
-        stage: &PreparedStage,
-        transform: impl FnOnce(&mut Ir, &mut Program) -> Result<()>,
-    ) -> Result<()> {
-        let program = self.programs.get_mut(stage.id)?.as_mut().ok_or_else(|| {
-            CompileError::new(
-                FailureCategory::InvalidArgument,
-                "Prepared stage was consumed",
-            )
-        })?;
-        transform(&mut self.ir, program)
+}
+
+impl TranslatedStage {
+    pub fn program(&self) -> &Program {
+        &self.program
     }
-    /// Resolve linkage before consulting an emitted-stage cache. The resulting
-    /// runtime includes preceding-stage varyings and legacy remapping.
+    pub fn prepare(
+        mut self,
+        runtime: RuntimeInfo,
+        profile: &Profile,
+        bindings: &mut Bindings,
+    ) -> Result<PreparedStage> {
+        passes::convert_legacy_to_generic(&mut self.compiler.ir, &mut self.program, &runtime)?;
+        self.prepared(runtime, profile, bindings)
+    }
+    fn prepared(
+        self,
+        runtime: RuntimeInfo,
+        profile: &Profile,
+        bindings: &mut Bindings,
+    ) -> Result<PreparedStage> {
+        let stage = self.program.stage;
+        let layout = crate::artifact::StageLayout::new(&self.program, profile, &runtime, bindings)?;
+        Ok(PreparedStage {
+            translated: self,
+            stage,
+            runtime,
+            layout,
+        })
+    }
     pub fn prepare_graphics(
-        &mut self,
-        ids: &[ProgramId],
+        mut programs: Vec<Self>,
         state: &GraphicsRuntimeState,
         profile: &Profile,
+        bindings: &mut Bindings,
     ) -> Result<Vec<PreparedStage>> {
-        let mut programs = Vec::with_capacity(ids.len() + 1);
         let mut previous_stage = None;
-        for &id in ids {
-            let stage = self.program(id)?.stage;
+        for program in &programs {
+            let stage = program.program.stage;
             if matches!(stage, Stage::VertexA | Stage::Compute)
                 || previous_stage.is_some_and(|prev| prev >= stage.graphics_order())
             {
@@ -326,14 +358,13 @@ impl Compiler {
                 ));
             }
             previous_stage = Some(stage.graphics_order());
-            programs.push(self.take(id)?);
         }
-        let has_guest_geometry = programs.iter().any(|p| p.stage == Stage::Geometry);
+        let has_guest_geometry = programs.iter().any(|p| p.program.stage == Stage::Geometry);
         if !has_guest_geometry
             && let Some(source) = programs
                 .iter()
                 .rev()
-                .find(|p| p.info.requires_layer_emulation)
+                .find(|p| p.program.info.requires_layer_emulation)
         {
             let topology = match state.input_topology {
                 crate::types::InputTopology::Points => OutputTopology::PointList,
@@ -341,20 +372,29 @@ impl Compiler {
                 | crate::types::InputTopology::LinesAdjacency => OutputTopology::LineStrip,
                 _ => OutputTopology::TriangleStrip,
             };
-            let generated = passes::generate_geometry_passthrough(&mut self.ir, source, topology)?;
+            let mut compiler = Compiler::new()?;
+            let program =
+                passes::generate_geometry_passthrough(&mut compiler.ir, &source.program, topology)?;
+            let generated = Self { compiler, program };
             let position = programs
                 .iter()
-                .position(|p| p.stage == Stage::Fragment)
+                .position(|p| p.program.stage == Stage::Fragment)
                 .unwrap_or(programs.len());
             programs.insert(position, generated);
         }
-        if let Some(fragment) = programs.iter().position(|p| p.stage == Stage::Fragment) {
+        if let Some(fragment) = programs
+            .iter()
+            .position(|p| p.program.stage == Stage::Fragment)
+        {
             let (before, after) = programs.split_at_mut(fragment);
-            if let Some(geometry) = before.iter_mut().find(|p| p.stage == Stage::Geometry) {
+            if let Some(geometry) = before
+                .iter_mut()
+                .find(|p| p.program.stage == Stage::Geometry)
+            {
                 passes::prune_geometry_outputs(
-                    &mut self.ir,
-                    geometry,
-                    &after[0],
+                    &mut geometry.compiler.ir,
+                    &mut geometry.program,
+                    &after[0].program,
                     profile.support_geometry_shader_passthrough,
                     state.xfb_enabled,
                 )?;
@@ -363,20 +403,22 @@ impl Compiler {
         let mut runtimes = Vec::with_capacity(programs.len());
         let last_raster_stage = programs.iter().rposition(|p| {
             matches!(
-                p.stage,
+                p.program.stage,
                 Stage::VertexB | Stage::TessellationEval | Stage::Geometry | Stage::Mesh
             )
         });
         let geometry_rate_link = if state.primitive_shading_rate_palette {
             last_raster_stage
                 .filter(|&i| {
-                    programs[i].stage == Stage::Geometry
+                    programs[i].program.stage == Stage::Geometry
                         && i != 0
                         && programs[i]
+                            .program
                             .info
                             .loads
                             .get(crate::ir::Attribute::ShadingRateTableIndex)
                         && programs[i - 1]
+                            .program
                             .info
                             .stores
                             .get(crate::ir::Attribute::ShadingRateTableIndex)
@@ -387,8 +429,8 @@ impl Compiler {
                     let slot = (0..32)
                         .rev()
                         .find(|&slot| {
-                            !programs[i].info.loads.generic(slot)
-                                && !programs[i - 1].info.stores.generic(slot)
+                            !programs[i].program.info.loads.generic(slot)
+                                && !programs[i - 1].program.info.stores.generic(slot)
                         })
                         .ok_or_else(|| {
                             CompileError::new(
@@ -404,15 +446,15 @@ impl Compiler {
         };
         for i in 0..programs.len() {
             let mut runtime = passes::make_runtime_info(
-                &programs[i],
-                i.checked_sub(1).map(|j| &programs[j]),
+                &programs[i].program,
+                i.checked_sub(1).map(|j| &programs[j].program),
                 has_guest_geometry,
                 state,
             );
             runtime.primitive_shading_rate_palette =
                 state.primitive_shading_rate_palette && last_raster_stage == Some(i);
             runtime.fragment_shading_rate_image =
-                state.fragment_shading_rate_image && programs[i].stage == Stage::Fragment;
+                state.fragment_shading_rate_image && programs[i].program.stage == Stage::Fragment;
             if let Some((consumer, location)) = geometry_rate_link {
                 if i == consumer {
                     runtime.shading_rate_table_input = Some(location);
@@ -420,30 +462,72 @@ impl Compiler {
                     runtime.shading_rate_table_output = Some(location);
                 }
             }
-            passes::convert_legacy_to_generic(&mut self.ir, &mut programs[i], &runtime)?;
+            let translated = &mut programs[i];
+            passes::convert_legacy_to_generic(
+                &mut translated.compiler.ir,
+                &mut translated.program,
+                &runtime,
+            )?;
             runtimes.push(runtime);
         }
         programs
             .into_iter()
             .zip(runtimes)
-            .map(|(program, runtime)| {
-                let stage = program.stage;
-                let id = self.programs.insert(Some(program))?;
-                Ok(PreparedStage { id, stage, runtime })
-            })
+            .map(|(translated, runtime)| translated.prepared(runtime, profile, bindings))
             .collect()
     }
-    pub fn compile<E: Environment>(
-        &mut self,
-        env: &mut E,
-        host: &HostTranslateInfo,
+}
+impl PreparedStage {
+    pub fn program(&self) -> &Program {
+        &self.translated.program
+    }
+    pub fn memory_usage(&self) -> usize {
+        self.translated.compiler.memory_usage()
+            + self.translated.program.syntax.capacity() * std::mem::size_of::<SyntaxNode>()
+            + (self.translated.program.blocks.capacity()
+                + self.translated.program.post_order.capacity())
+                * std::mem::size_of::<crate::arena::BlockId>()
+    }
+    pub fn emit(self, profile: &Profile, settings: &CompilerSettings) -> Result<StageArtifact> {
+        let Self {
+            mut translated,
+            runtime,
+            layout,
+            ..
+        } = self;
+        crate::spirv::emit_planned(
+            &mut translated.compiler.ir,
+            translated.program,
+            profile,
+            &runtime,
+            settings,
+            layout,
+        )
+    }
+    /// Return the same scratch on success or error so worker-local capacity can
+    /// be recycled without retaining translated instructions after emission.
+    pub fn emit_words(
+        self,
         profile: &Profile,
-        runtime: &RuntimeInfo,
         settings: &CompilerSettings,
-        bindings: &mut Bindings,
-    ) -> Result<StageArtifact> {
-        self.reset()?;
-        let id = self.translate(env, host, settings)?;
-        self.emit(id, profile, runtime, settings, bindings)
+    ) -> (Compiler, Result<Box<[u32]>>) {
+        let Self {
+            mut translated,
+            runtime,
+            layout,
+            ..
+        } = self;
+        let result = crate::spirv::emit_planned_words(
+            &mut translated.compiler.ir,
+            translated.program,
+            profile,
+            &runtime,
+            settings,
+            layout,
+        );
+        (translated.compiler, result)
+    }
+    pub fn into_scratch(self) -> Compiler {
+        self.translated.compiler
     }
 }

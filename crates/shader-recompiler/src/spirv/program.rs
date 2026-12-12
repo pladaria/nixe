@@ -1,21 +1,64 @@
 use super::{EmitContext, Id};
 use crate::{
     CompileError, CompilerSettings, Profile, Result, RuntimeInfo, StageArtifact,
-    artifact::{Bindings, StageInterface},
+    artifact::{StageInterface, StageLayout},
     diagnostics::FailureCategory,
     ir::{Ir, Program, SyntaxNode},
 };
 use spirv::{AddressingModel, MemoryModel, Op, StorageClass};
 
+/// Standalone emission allocates its ABI once; linked pipeline stages supply
+/// their already prepared layout to the same binary emitter.
 pub fn emit_spirv(
     ir: &mut Ir,
     program: Program,
     profile: &Profile,
     runtime: &RuntimeInfo,
     settings: &CompilerSettings,
-    bindings: &mut Bindings,
+    bindings: &mut crate::artifact::Bindings,
 ) -> Result<StageArtifact> {
-    let mut ctx = EmitContext::new(profile, runtime, &program, bindings)?;
+    let layout = StageLayout::new(&program, profile, runtime, bindings)?;
+    emit_planned(ir, program, profile, runtime, settings, layout)
+}
+pub(crate) fn emit_planned(
+    ir: &mut Ir,
+    program: Program,
+    profile: &Profile,
+    runtime: &RuntimeInfo,
+    settings: &CompilerSettings,
+    layout: StageLayout,
+) -> Result<StageArtifact> {
+    let (words, layout) = emit_code(ir, &program, profile, runtime, settings, layout)?;
+    let interface = StageInterface::from(&program.info);
+    Ok(StageArtifact {
+        stage: program.stage,
+        words,
+        info: program.info,
+        bindings: layout.resources,
+        push_constant_bytes: layout.push_constant_bytes,
+        interface,
+        execution: program.execution,
+    })
+}
+pub(crate) fn emit_planned_words(
+    ir: &mut Ir,
+    program: Program,
+    profile: &Profile,
+    runtime: &RuntimeInfo,
+    settings: &CompilerSettings,
+    layout: StageLayout,
+) -> Result<Box<[u32]>> {
+    emit_code(ir, &program, profile, runtime, settings, layout).map(|(words, _)| words)
+}
+fn emit_code(
+    ir: &mut Ir,
+    program: &Program,
+    profile: &Profile,
+    runtime: &RuntimeInfo,
+    settings: &CompilerSettings,
+    layout: StageLayout,
+) -> Result<(Box<[u32]>, StageLayout)> {
+    let mut ctx = EmitContext::new(profile, runtime, program, layout)?;
     ctx.fix_bloom_effects = settings.fix_bloom_effects;
     let physical = program
         .info
@@ -37,40 +80,20 @@ pub fn emit_spirv(
         AddressingModel::Logical
     };
     ctx.builder.memory_model(addressing, MemoryModel::GLSL450)?;
-    ctx.define_matrix_functions(ir, &program)?;
-    let body = ctx.emit_main(ir, &program, settings.disable_shader_loop_safety_checks)?;
+    ctx.define_matrix_functions(ir, program)?;
+    let body = ctx.emit_main(ir, program, settings.disable_shader_loop_safety_checks)?;
     let main = if let Some(mesh) = &program.mesh {
         ctx.mesh_entry(mesh, body, program.execution.workgroup_size[0])?
     } else {
         body
     };
-    ctx.entry_point(&program, main)?;
-    ctx.setup_capabilities(&program, main)?;
+    ctx.entry_point(program, main)?;
+    ctx.setup_capabilities(program, main)?;
     ctx.patch_phis(ir)?;
     let words = ctx.assemble()?.into_boxed_slice();
-    let interface = StageInterface {
-        inputs: program.info.loads.clone(),
-        outputs: program.info.stores.clone(),
-        passthrough: program.info.passthrough.clone(),
-        interpolation: program.info.interpolation,
-        patches: program.info.uses_patches,
-        fragment_colors: program.info.stores_frag_color,
-        sample_mask: program.info.stores_sample_mask,
-        fragment_depth: program.info.stores_frag_depth,
-        tess_level_outer: program.info.stores_tess_level_outer,
-        tess_level_inner: program.info.stores_tess_level_inner,
-        clip_distances: program.info.used_clip_distances,
-    };
-    Ok(StageArtifact {
-        stage: program.stage,
-        words,
-        info: program.info,
-        bindings: ctx.resource_bindings.into_boxed_slice(),
-        push_constant_bytes: ctx.push_constant_bytes,
-        interface,
-        execution: program.execution,
-    })
+    Ok((words, ctx.layout))
 }
+
 impl EmitContext<'_> {
     fn emit_main(&mut self, ir: &mut Ir, p: &Program, disable_safety: bool) -> Result<Id> {
         let ty = self.builder.type_function(self.types.void, &[])?;

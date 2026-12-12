@@ -171,10 +171,10 @@ const fn graphics_dirty(m: u32) -> u128 {
         0x600..=0x6fc => 1 << (D::VERTEX_SHIFT + (m - 0x600) / 8),
         0x1c00..=0x1dfc => {
             (1 << (D::VERTEX_SHIFT + (m - 0x1c00) / 16))
-                | if (m - 0x1c00).is_multiple_of(16) || (m - 0x1c00) % 16 == 12 {
-                    D::VERTEX_INPUT | D::VERTEX_PIPELINE
-                } else {
-                    0
+                | match (m - 0x1c00) % 16 {
+                    0 => D::VERTEX_STRIDES,
+                    12 => D::VERTEX_INPUT | D::VERTEX_PIPELINE,
+                    _ => 0,
                 }
         }
         0x17c8..=0x17d8 => D::INDEX,
@@ -200,6 +200,31 @@ mod batch_tests {
             let bit = 1 << (index % 32);
             assert_eq!(table.ordinary[index / 32] & bit, 0);
             assert_ne!(table.frontend_batch[index / 32] & bit, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertex_binding_and_shader_domains_are_independent() {
+        for slot in 0..32 {
+            let stride = graphics_dirty(0x1c00 + slot * 16);
+            assert_ne!(stride & D::VERTEX_STRIDES, 0);
+            assert_eq!(stride & (D::VERTEX_PIPELINE | D::VERTEX_INPUT), 0);
+            for method in [0x1c04 + slot * 16, 0x1c08 + slot * 16] {
+                assert_eq!(
+                    graphics_dirty(method)
+                        & (D::VERTEX_INPUT | D::VERTEX_PIPELINE | D::VERTEX_STRIDES),
+                    0
+                );
+            }
+            for method in [0x1160 + slot * 4, 0x1880 + slot * 4, 0x1c0c + slot * 16] {
+                assert_ne!(graphics_dirty(method) & D::VERTEX_PIPELINE, 0);
+                assert_ne!(graphics_dirty(method) & D::VERTEX_INPUT, 0);
+            }
         }
     }
 }

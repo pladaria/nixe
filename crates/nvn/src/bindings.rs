@@ -196,6 +196,13 @@ impl BindlessState {
 pub struct BindlessPools<'a>(&'a BindlessState);
 
 impl BindlessPools<'_> {
+    pub fn texture_range(self) -> Range {
+        let pool = self.0.pools[0];
+        Range {
+            address: pool.device_base,
+            size: u64::from(pool.count) * 32,
+        }
+    }
     pub fn matches_texture_shapes(self, mut shapes: impl Iterator<Item = (u32, u16, u8)>) -> bool {
         let textures = self.0.registry.textures.lock().unwrap();
         shapes.all(|(id, format, kind)| {
@@ -231,25 +238,35 @@ impl BindlessPools<'_> {
         // contain the allocator's fill pattern and has no image to bind.
         // https://github.com/seedds/nxnative/blob/a366365/dm/gfx/nvn/nvn_mtl.m#L7517-L7519
         let texture = self.0.registry.textures.lock().unwrap().get(ids[0])?;
-        let sampler = if ids[1] != 0 {
+        let mut sample = Sampled {
+            stage: 0,
+            slot: 0,
+            handle: 0,
+            texture,
+            sampler: Sampler::default(),
+            ids: [ids[0], 0],
+        };
+        self.resolve_sampler(&mut sample, ids[1]);
+        Some(sample)
+    }
+
+    /// Complete a texture-only observation without looking up its image again.
+    pub fn resolve_sampler(self, sample: &mut Sampled, id: u32) {
+        if sample.ids[1] == id {
+            return;
+        }
+        sample.sampler = if id == 0 {
+            Sampler::default()
+        } else {
             self.0
                 .registry
                 .samplers
                 .lock()
                 .unwrap()
-                .get(ids[1])
+                .get(id)
                 .unwrap_or_default()
-        } else {
-            Sampler::default()
         };
-        Some(Sampled {
-            stage: 0,
-            slot: 0,
-            handle: 0,
-            texture,
-            sampler,
-            ids,
-        })
+        sample.ids[1] = id;
     }
 }
 impl std::ops::Deref for Bindings<'_> {

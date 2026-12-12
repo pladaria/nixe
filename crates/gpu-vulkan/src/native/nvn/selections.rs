@@ -237,7 +237,7 @@ impl NativeExecution<'_> {
         selected: &mut Program,
         pipeline: &shader::Program,
         bindings: &Bindings,
-        descriptors: &shader::Descriptors,
+        descriptors: &mut shader::Descriptors,
         args: (Option<[u32; 3]>, Option<u32>, u32),
     ) -> Result<(), VulkanError> {
         let epoch = (
@@ -340,7 +340,8 @@ impl NativeExecution<'_> {
                     if matches!(previous, Some(Binding::Texel(old)) if *old == id) {
                         continue;
                     }
-                    let descriptor = bindings.bindless.unwrap().resolve([id, 0]);
+                    let descriptor = descriptors
+                        .resolve(pipeline.descriptors.bindings[i], bindings.bindless.unwrap());
                     let binding = if let Some(descriptor) = descriptor {
                         resources::texel_binding(self, descriptor.texture, storage)?
                     } else {
@@ -425,15 +426,14 @@ impl NativeExecution<'_> {
                     let arrayed =
                         matches!(ty, T::ColorArray1D | T::ColorArray2D | T::ColorArrayCube);
                     let writable = pipeline.native.resources[i].writes();
-                    let dynamic;
                     let input = if bindless.is_some() {
                         let ids = descriptors.get(pipeline.descriptors.bindings[i]);
                         if matches!(previous, Some(Binding::Image(old, a, f, w)) if (*old, *a, *f, *w) == (ids[0], arrayed, format, writable))
                         {
                             continue;
                         }
-                        dynamic = bindings.bindless.unwrap().resolve(ids);
-                        dynamic.as_ref()
+                        descriptors
+                            .resolve(pipeline.descriptors.bindings[i], bindings.bindless.unwrap())
                     } else {
                         bindings.sampled.get(stage, slot)
                     };
@@ -473,15 +473,14 @@ impl NativeExecution<'_> {
                     };
                     // Each texture instruction selects a view of its declared dimension.
                     // An unrelated handle may still occupy an unused conditional slot.
-                    let dynamic;
                     let input = if bindless.is_some() {
                         let ids = descriptors.get(pipeline.descriptors.bindings[i]);
                         if matches!(previous, Some(Binding::Texture(old, m)) if *old == ids && *m == mode)
                         {
                             continue;
                         }
-                        dynamic = bindings.bindless.unwrap().resolve(ids);
-                        dynamic.as_ref()
+                        descriptors
+                            .resolve(pipeline.descriptors.bindings[i], bindings.bindless.unwrap())
                     } else {
                         bindings.sampled.get(stage, slot)
                     };

@@ -18,13 +18,35 @@ use std::{
     time::Instant,
 };
 
-type Digest = [u8; 32];
-type Variants = Vec<(Shapes, Rc<Translation>)>;
-pub(in crate::native) struct Archive {
-    directory: Arc<PathBuf>,
-    writer: Arc<CompilePool>,
+pub(super) type Digest = [u8; 32];
+type Variants = Vec<Arc<Translation>>;
+#[derive(Default)]
+pub(in crate::native) struct ProgramCache {
+    storage: Option<Storage>,
     programs: HashMap<Digest, Variants>,
-    modules: HashMap<usize, Digest>,
+    pub(super) pipelines: HashMap<(u64, Option<crate::cache::StaticGraphicsState>), NativePipeline>,
+    next_id: u64,
+}
+#[derive(Clone)]
+struct Storage {
+    directory: Arc<PathBuf>,
+    writer: Arc<ShaderJobs>,
+}
+/// IDs are filled once by the existing ordered IO worker. Each state variant
+/// then persists only its recipe, without a render-owner SPIR-V dependency.
+pub(super) struct ProgramRecord {
+    key: Digest,
+    slots: Box<[(u32, u32)]>,
+    saved: std::sync::OnceLock<Digest>,
+}
+impl ProgramRecord {
+    pub(super) fn new(key: Digest, shapes: &Shapes) -> Self {
+        Self {
+            key,
+            slots: shapes.iter().map(|&(s, i, _, _)| (s, i)).collect(),
+            saved: Default::default(),
+        }
+    }
 }
 const MODULE: u8 = 1;
 const PROGRAM: u8 = 2;
@@ -58,10 +80,8 @@ pub(super) fn source_key(
         hash.update(source.code_digest);
     }
     if let Some(g) = graphics {
-        hash.update(g.vertex_input_types.map(|t| t as u8));
-        hash.update(g.color_output_types.map(|t| t as u8));
         hash.update([g.input_topology as u8, g.ndc_minus_one_to_one as u8]);
-        hash.update(g.point_size.to_bits().to_le_bytes());
+
         if g.alpha_test_func != nixe_shader_recompiler::types::CompareFunction::Always {
             hash.update(b"alpha test");
             hash.update((g.alpha_test_func as u32).to_le_bytes());
@@ -113,21 +133,21 @@ fn descriptor_kind(n: u32) -> Option<DescriptorKind> {
     .get(n as usize)
     .copied()
 }
-fn module_bytes(s: &CompiledStage) -> Vec<u8> {
+fn module_bytes(s: &CompiledStage, words: &[u32]) -> io::Result<Vec<u8>> {
     let mut out = vec![MODULE];
     for n in [
         s.stage as u32,
         s.shared_memory_bytes,
         s.output_control_points.unwrap_or(0),
-        s.module.push_constant_bytes,
+        s.push_constant_bytes,
     ] {
         word(&mut out, n);
     }
     for n in s.workgroup_size.unwrap_or([0; 3]) {
         word(&mut out, n);
     }
-    word(&mut out, s.module.bindings.len() as u32);
-    for b in &s.module.bindings {
+    word(&mut out, s.bindings.len() as u32);
+    for b in &s.bindings {
         for n in [
             b.binding,
             b.count,
@@ -139,10 +159,10 @@ fn module_bytes(s: &CompiledStage) -> Vec<u8> {
             word(&mut out, n);
         }
     }
-    for &w in &s.module.words {
+    for &w in words {
         word(&mut out, w);
     }
-    out
+    Ok(out)
 }
 fn decode_module(r: &mut Reader<'_>) -> Option<Arc<CompiledStage>> {
     let stage = stage_kind(r.u32()?)?;
@@ -402,97 +422,192 @@ impl Input {
         })
     }
 }
-impl Archive {
-    // Atomic replacement also repairs an interrupted or damaged entry. Two emulator
-    // instances writing the same path have identical bytes.
-    fn store(&self, data: Vec<u8>) -> Digest {
-        let id = Sha256::digest(&data).into();
-        let directory = self.directory.clone();
-        if let Err(e) = self.writer.submit(move |_| {
-            let save = || -> io::Result<()> {
-                let mut f = tempfile::NamedTempFile::new_in(&*directory)?;
-                f.write_all(&data)?;
-                f.persist(directory.join(hex(&id)))?;
-                Ok(())
-            };
-            if let Err(e) = save() {
-                log::warn!("NVN cache write failed: {e}");
-            }
-        }) {
-            log::warn!("NVN cache writer unavailable: {e}");
+impl InterfaceTypes {
+    fn encode(&self, out: &mut Vec<u8>) {
+        word(out, self.vertex_mask);
+        word(out, u32::from(self.color_mask));
+        for t in self.vertex.into_iter().chain(self.colors) {
+            word(out, t as u32);
         }
-        id
+        word(out, u32::from(self.point_size.is_some()));
+        word(out, self.point_size.unwrap_or(0));
+    }
+    fn decode(r: &mut Reader<'_>) -> Option<Self> {
+        let vertex_mask = r.u32()?;
+        let color_mask = r.u32()?.try_into().ok()?;
+        let mut vertex = [AttributeType::Float; 32];
+        let mut colors = [AttributeType::Float; 8];
+        for t in vertex.iter_mut().chain(colors.iter_mut()) {
+            *t = AttributeType::try_from(r.u32()?).ok()?;
+        }
+        let has = r.u32()?;
+        let point = r.u32()?;
+        let point_size = match has {
+            0 => None,
+            1 => Some(point),
+            _ => return None,
+        };
+        Some(Self {
+            vertex_mask,
+            color_mask,
+            vertex,
+            colors,
+            point_size,
+        })
+    }
+}
+impl TextureFacts {
+    fn encode(&self, out: &mut Vec<u8>) {
+        word(out, self.ty.map_or(u32::MAX, |v| v as u32));
+        word(out, self.format.map_or(u32::MAX, |v| v as u32));
+        word(out, self.integer.map_or(u32::MAX, u32::from));
+    }
+    fn decode(r: &mut Reader<'_>) -> Option<Self> {
+        let ty = r.u32()?;
+        let format = r.u32()?;
+        let integer = r.u32()?;
+        Some(Self {
+            ty: if ty == u32::MAX {
+                None
+            } else {
+                Some(TextureType::try_from(ty).ok()?)
+            },
+            format: if format == u32::MAX {
+                None
+            } else {
+                Some(TexturePixelFormat::try_from(format).ok()?)
+            },
+            integer: match integer {
+                u32::MAX => None,
+                0 => Some(false),
+                1 => Some(true),
+                _ => return None,
+            },
+        })
+    }
+}
+impl ProgramCache {
+    pub(super) fn next_id(&mut self) -> u64 {
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .expect("NVN contract identity exhausted");
+        self.next_id
     }
     pub(super) fn lookup(
         &self,
         key: &Digest,
+        graphics: Option<&GraphicsRuntimeState>,
         bindings: &nixe_nvn::Bindings,
         residency: &mut Residency<'_>,
         descriptors: &mut Descriptors,
-    ) -> Option<(Rc<Translation>, Shapes)> {
-        let (shapes, t) = self.programs.get(key)?.iter().find(|(shapes, t)| {
-            shapes.iter().all(|&(s, i, f, k)| {
+    ) -> Option<(Arc<Translation>, Shapes)> {
+        let t = self.programs.get(key)?.iter().find(|t| {
+            t.types.matches(graphics) && Translation::matches(t, bindings, residency, descriptors)
+        })?;
+        let shapes = t
+            .disk
+            .slots
+            .iter()
+            .map(|&(s, i)| {
                 bindings
                     .sampled
                     .get(s, i)
                     .map_or((s, i, 0, 0), Sampled::shape)
-                    == (s, i, f, k)
-            }) && Translation::matches(t, bindings, residency, descriptors)
-        })?;
-        Some((t.clone(), shapes.clone()))
+            })
+            .collect();
+        Some((t.clone(), shapes))
     }
-    pub(super) fn remember(&mut self, key: Digest, shapes: Shapes, t: Rc<Translation>) {
-        let mut out = vec![PROGRAM];
-        out.extend_from_slice(&key);
-        word(&mut out, shapes.len() as u32);
-        for &(s, i, f, k) in shapes.iter() {
-            for v in [s, i, u32::from(f), u32::from(k)] {
-                word(&mut out, v);
-            }
+    pub(super) fn remember(&mut self, key: Digest, t: Arc<Translation>) {
+        t.artifact.retain_code();
+        if let Some(storage) = &self.storage {
+            let storage = storage.clone();
+            let weak = Arc::downgrade(&t);
+            t.artifact.on_emitted(move |shader| {
+                let Some(t) = weak.upgrade() else { return };
+                let code = shader.raw_code().expect("raw initial code");
+                let directory = storage.directory.clone();
+                let _ = storage.writer.submit(move |_| {
+                    let write = || -> io::Result<()> {
+                        let mut out = vec![PROGRAM];
+                        out.extend_from_slice(&t.disk.key);
+                        word(&mut out, t.disk.slots.len() as u32);
+                        for &(s, i) in &t.disk.slots {
+                            word(&mut out, s);
+                            word(&mut out, i);
+                        }
+                        t.types.encode(&mut out);
+                        word(&mut out, t.texture_facts.len() as u32);
+                        for (s, i, f) in &t.texture_facts {
+                            word(&mut out, *s);
+                            word(&mut out, *i);
+                            f.encode(&mut out);
+                        }
+                        word(&mut out, t.dynamic_shapes.len() as u32);
+                        for x in &t.dynamic_shapes {
+                            word(&mut out, x.stage);
+                            put_handle(&mut out, x.key);
+                            x.facts.encode(&mut out);
+                        }
+                        word(&mut out, t.vertex_mask.unwrap_or(0));
+                        word(&mut out, t.inputs.len() as u32);
+                        for input in &t.inputs {
+                            input.encode(&mut out);
+                        }
+                        word(&mut out, t.artifact.stages.len() as u32);
+                        for (stage, (_, words)) in t.artifact.stages.iter().zip(code.iter()) {
+                            out.extend_from_slice(&store(&directory, module_bytes(stage, words)?)?);
+                        }
+                        let id = store(&directory, out)?;
+                        t.disk
+                            .saved
+                            .set(id)
+                            .map_err(|_| io::Error::other("contract stored twice"))?;
+                        Ok(())
+                    };
+                    if let Err(e) = write() {
+                        log::warn!("NVN cache write failed: {e}");
+                    }
+                });
+            });
         }
-        word(&mut out, t.dynamic_shapes.len() as u32);
-        for shape in &t.dynamic_shapes {
-            word(&mut out, shape.stage);
-            put_handle(&mut out, shape.key);
-            word(&mut out, u32::from(shape.format));
-            word(&mut out, u32::from(shape.kind));
-        }
-        word(&mut out, t.vertex_mask.unwrap_or(0));
-        word(&mut out, t.inputs.len() as u32);
-        for input in &t.inputs {
-            input.encode(&mut out);
-        }
-        word(&mut out, t.stages.len() as u32);
-        for (&id, s) in t.stages.iter().zip(&t.artifact.stages) {
-            let module = if let Some(m) = self.modules.get(&id) {
-                *m
-            } else {
-                let m = self.store(module_bytes(s));
-                self.modules.insert(id, m);
-                m
-            };
-            out.extend_from_slice(&module);
-        }
-        self.store(out);
-        self.programs.entry(key).or_default().push((shapes, t));
+        self.programs.entry(key).or_default().push(t);
     }
-    pub(super) fn record_pipeline(&self, t: &Translation, state: Option<&GraphicsState>) {
-        let mut out = vec![PIPELINE];
-        word(&mut out, t.stages.len() as u32);
-        for id in &t.stages {
-            let Some(module) = self.modules.get(id) else {
-                return;
-            };
-            out.extend_from_slice(module);
-        }
-        if let Some(s) = state {
-            s.encode(&mut out);
-        }
-        self.store(out);
+    pub(super) fn record_pipeline(
+        &self,
+        t: &Arc<Translation>,
+        state: Option<&crate::cache::StaticGraphicsState>,
+    ) {
+        let Some(storage) = &self.storage else { return };
+        let storage = storage.clone();
+        let weak = Arc::downgrade(t);
+        let state = state.cloned();
+        t.artifact.on_emitted(move |_| {
+            let Some(t) = weak.upgrade() else { return };
+            let directory = storage.directory.clone();
+            let _ = storage.writer.submit(move |_| {
+                let write = || -> io::Result<()> {
+                    let id = t
+                        .disk
+                        .saved
+                        .get()
+                        .ok_or_else(|| io::Error::other("NVN contract write failed"))?;
+                    let mut out = vec![PIPELINE];
+                    out.extend_from_slice(id);
+                    if let Some(state) = state {
+                        state.encode(&mut out);
+                    }
+                    store(&directory, out)?;
+                    Ok(())
+                };
+                if let Err(e) = write() {
+                    log::warn!("NVN recipe write failed: {e}");
+                }
+            });
+        });
     }
     fn load(
         &mut self,
-        physical: &mut PhysicalPipelines,
         compiler: &PipelineCompiler,
         stop: &AtomicBool,
         service: impl FnMut(),
@@ -500,7 +615,10 @@ impl Archive {
         let mut ui = crate::cache::archive::WarmupUi::new(service);
         let mut modules = HashMap::default();
         let mut records = Vec::new();
-        for file in fs::read_dir(&*self.directory)? {
+        let Some(storage) = &self.storage else {
+            return Ok(());
+        };
+        for file in fs::read_dir(&*storage.directory)? {
             ui.poll();
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
@@ -512,111 +630,114 @@ impl Archive {
             let payload = fs::read(file.path())?;
             let id: Digest = Sha256::digest(&payload).into();
             if hex(&id) != file.file_name().to_string_lossy() {
-                log::warn!("ignored damaged NVN cache record");
+                log::warn!(
+                    "removing damaged NVN cache record: {}",
+                    file.path().display()
+                );
+                fs::remove_file(file.path())?;
                 continue;
             }
             match payload.split_first() {
                 Some((&MODULE, bytes)) => {
                     if let Some(module) = decode_module(&mut Reader(bytes)) {
-                        let index = physical.intern_stage(&module);
-                        self.modules.insert(index, id);
-                        modules.insert(id, (index, module));
+                        modules.insert(id, module);
                     }
                 }
-                Some((&(PROGRAM | PIPELINE), _)) => records.push(payload),
+                Some((&(PROGRAM | PIPELINE), _)) => records.push((id, payload)),
                 _ => {}
             }
         }
-        for payload in records {
-            ui.poll();
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            let mut r = Reader(&payload[1..]);
-            let read_stages = |r: &mut Reader<'_>| -> Option<_> {
-                let stages = r.list(6, |r| modules.get(&digest(r)?).cloned())?;
-                if stages.is_empty() {
-                    return None;
+        let mut translations: HashMap<Digest, Arc<Translation>> = HashMap::default();
+        for tag in [PROGRAM, PIPELINE] {
+            for (record_id, payload) in records.iter().filter(|(_, p)| p[0] == tag) {
+                ui.poll();
+                if stop.load(Ordering::Relaxed) {
+                    break;
                 }
-                let (ids, stages): (StageIds, Vec<_>) = stages.into_iter().unzip();
-                Some((
-                    Arc::new(ShaderArtifact::new(stages.into_boxed_slice())),
-                    ids,
-                ))
-            };
-            let mut load = || -> Option<()> {
-                if payload[0] == PROGRAM {
-                    let key = digest(&mut r)?;
-                    let shapes: Shapes = r
-                        .list(4096, |r| {
-                            Some((
-                                r.u32()?,
-                                r.u32()?,
-                                r.u32()?.try_into().ok()?,
-                                r.u32()?.try_into().ok()?,
-                            ))
-                        })?
-                        .into();
-                    let dynamic_shapes: Box<[DynamicShape]> = r
-                        .list(4096, |r| {
-                            Some(DynamicShape {
-                                stage: r.u32()?,
-                                key: get_handle(r)?,
-                                format: r.u32()?.try_into().ok()?,
-                                kind: r.u32()?.try_into().ok()?,
-                            })
-                        })?
-                        .into();
-                    let mask = r.u32()?;
-                    let inputs = r.list(4096, Input::decode)?;
-                    let (artifact, stages) = read_stages(&mut r)?;
-                    if !r.0.is_empty() {
+                let mut r = Reader(&payload[1..]);
+                let read_stages = |r: &mut Reader<'_>| -> Option<_> {
+                    let stages = r.list(6, |r| modules.get(&digest(r)?).cloned())?;
+                    if stages.is_empty() {
                         return None;
                     }
-                    let vertex_mask = artifact
-                        .stages
-                        .iter()
-                        .any(|s| s.stage == ShaderStage::Vertex)
-                        .then_some(mask);
-                    self.programs.entry(key).or_default().push((
-                        shapes,
-                        Rc::new(Translation {
+                    Some(Arc::new(ShaderArtifact::new(stages.into_boxed_slice())))
+                };
+                let mut load = || -> Option<()> {
+                    if payload[0] == PROGRAM {
+                        let key = digest(&mut r)?;
+                        let slots = r
+                            .list(4096, |r| Some((r.u32()?, r.u32()?)))?
+                            .into_boxed_slice();
+                        let types = InterfaceTypes::decode(&mut r)?;
+                        let texture_facts = r
+                            .list(4096, |r| {
+                                Some((r.u32()?, r.u32()?, TextureFacts::decode(r)?))
+                            })?
+                            .into_boxed_slice();
+                        let dynamic_shapes = r
+                            .list(4096, |r| {
+                                Some(DynamicShape {
+                                    stage: r.u32()?,
+                                    key: get_handle(r)?,
+                                    facts: TextureFacts::decode(r)?,
+                                })
+                            })?
+                            .into_boxed_slice();
+                        let mask = r.u32()?;
+                        let inputs = r.list(4096, Input::decode)?;
+                        let artifact = read_stages(&mut r)?;
+                        if !r.0.is_empty() {
+                            return None;
+                        }
+                        let vertex_mask = artifact
+                            .stages
+                            .iter()
+                            .any(|s| s.stage == ShaderStage::Vertex)
+                            .then_some(mask);
+                        let t = Arc::new(Translation {
+                            id: self.next_id(),
                             descriptors: bindless::Plan::new(&dynamic_shapes, &inputs),
                             dynamic_shapes,
+                            texture_facts,
                             artifact,
-                            stages,
+                            disk: ProgramRecord {
+                                key,
+                                slots,
+                                saved: std::sync::OnceLock::from(*record_id),
+                            },
+                            types,
                             dependencies: Dependencies::new(&inputs),
                             inputs,
                             vertex_mask,
-                        }),
-                    ));
-                } else {
-                    let (shader, stages) = read_stages(&mut r)?;
-                    let state = if r.0.is_empty() {
-                        None
+                        });
+                        t.artifact.retain_code();
+                        translations.insert(*record_id, t.clone());
+                        self.programs.entry(key).or_default().push(t);
                     } else {
-                        Some(GraphicsState::decode(&mut r)?)
-                    };
-                    if !r.0.is_empty() {
-                        return None;
-                    }
-                    if let std::collections::hash_map::Entry::Vacant(e) =
-                        physical.pipelines.entry((stages, state))
-                    {
-                        let recipe = match e.key().1.as_ref() {
-                            Some(s) => PipelineRecipe::Graphics {
-                                shader,
-                                state: s.clone(),
-                            },
-                            None => PipelineRecipe::Compute(shader),
+                        let owner = translations.get(&digest(&mut r)?)?;
+                        let state = if r.0.is_empty() {
+                            None
+                        } else {
+                            Some(crate::cache::StaticGraphicsState::decode(&mut r)?)
                         };
-                        e.insert(compiler.request_with_layout(recipe, true).ok()?);
+                        if !r.0.is_empty() {
+                            return None;
+                        }
+                        let recipe = match &state {
+                            Some(state) => PipelineRecipe::Graphics {
+                                shader: owner.artifact.clone(),
+                                state: state.clone(),
+                            },
+                            None => PipelineRecipe::Compute(owner.artifact.clone()),
+                        };
+                        let pipeline = compiler.request_cached(recipe, true).ok()?;
+                        self.pipelines.insert((owner.id, state), pipeline);
                     }
+                    Some(())
+                };
+                if load().is_none() {
+                    log::debug!("skipped incomplete NVN cache dependency");
                 }
-                Some(())
-            };
-            if load().is_none() {
-                log::debug!("skipped incomplete NVN cache dependency");
             }
         }
         Ok(())
@@ -630,7 +751,7 @@ impl NativeGpuExecution {
         let start = Instant::now();
         let profile = self.device_profile();
         let mut h = Sha256::new();
-        h.update(b"Nixe NVN artifact 5");
+        h.update(b"Nixe NVN artifact 7");
         h.update(ir::artifact::ARTIFACT_ABI_VERSION.to_le_bytes());
         h.update(profile.pipeline_cache_uuid);
         h.update(profile.driver_version.to_le_bytes());
@@ -640,17 +761,18 @@ impl NativeGpuExecution {
             profile.dynamic_state
         ));
         let path = directory.join("nvn").join(hex(&h.finalize().into()));
-        let mut disk = Archive {
-            writer: self.compiler.serialization(),
-            directory: Arc::new(path),
-            modules: Default::default(),
+        let mut disk = ProgramCache {
+            storage: Some(Storage {
+                writer: self.compiler.serialization(),
+                directory: Arc::new(path.clone()),
+            }),
             programs: Default::default(),
+            pipelines: Default::default(),
+            next_id: 0,
         };
-        let mut physical = std::mem::take(&mut self.state.nvn.physical);
         let compiler = self.compiler.clone();
-        let outcome = fs::create_dir_all(&*disk.directory)
-            .and_then(|()| disk.load(&mut physical, &compiler, stop, || self.service_warmup_ui()));
-        self.state.nvn.physical = physical;
+        let outcome = fs::create_dir_all(&path)
+            .and_then(|()| disk.load(&compiler, stop, || self.service_warmup_ui()));
         if let Err(e) = outcome {
             log::warn!("NVN cache unavailable: {e}");
             return;
@@ -658,44 +780,10 @@ impl NativeGpuExecution {
         log::info!(
             "loaded {} NVN shader variants and queued {} Vulkan pipelines in {:?}",
             disk.programs.values().map(Vec::len).sum::<usize>(),
-            self.state.nvn.physical.pipelines.len(),
+            disk.pipelines.len(),
             start.elapsed()
         );
-        self.state.nvn.archive = Some(disk);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn persisted_compute_modules_preserve_layout_and_execution_metadata() {
-        let stage = CompiledStage::new(
-            ShaderStage::Compute,
-            Module {
-                words: Box::new([0x07230203, 0x00010000, 0, 1, 0]),
-                bindings: Box::new([Binding {
-                    resource: ResourceId::new(21),
-                    sampler: Some(ResourceId::new(8)),
-                    binding: 3,
-                    count: 2,
-                    kind: DescriptorKind::CombinedImageSampler,
-                    readable: true,
-                    writable: false,
-                }]),
-                push_constant_bytes: 16,
-            },
-            Some([4, 8, 2]),
-            128,
-            None,
-        );
-        let payload = module_bytes(&stage);
-        let loaded = decode_module(&mut Reader(&payload[1..])).unwrap();
-        assert_eq!(loaded.module, stage.module);
-        assert_eq!(loaded.workgroup_size, stage.workgroup_size);
-        assert_eq!(loaded.shared_memory_bytes, 128);
-        assert!(decode_module(&mut Reader(&payload[1..payload.len() - 1])).is_none());
+        self.state.nvn.programs = disk;
     }
 }
 
@@ -754,5 +842,143 @@ mod native_reflection_tests {
             assert_eq!(bytes, roundtrip);
             assert!(Input::decode(&mut Reader(&bytes[..bytes.len() - 1])).is_none());
         }
+    }
+}
+
+fn store(directory: &std::path::Path, data: Vec<u8>) -> io::Result<Digest> {
+    let id: Digest = Sha256::digest(&data).into();
+    if directory.join(hex(&id)).try_exists()? {
+        return Ok(id);
+    }
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(&data)?;
+    file.persist(directory.join(hex(&id)))?;
+    Ok(id)
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    use nixe_shader_recompiler::{
+        artifact::Bindings,
+        environment::{EnvironmentMetadata, Observations, SnapshotEnvironment},
+        maxwell::{bits::insert, decode::Opcode},
+        types::ProgramOffset,
+    };
+    mod support {
+        use crate as nixe_gpu_vulkan;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/device.rs"
+        ));
+    }
+    #[test]
+    fn damaged_module_is_regenerated_and_recipe_restores_its_canonical_contract()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let monitor = device.validation_monitor();
+        let dir = tempfile::tempdir()?;
+        let compiler = PipelineCompiler::new(
+            &device,
+            &CacheConfiguration {
+                workers: 1,
+                ..Default::default()
+            },
+        )?;
+        let storage = Storage {
+            directory: Arc::new(dir.path().to_path_buf()),
+            writer: compiler.serialization(),
+        };
+        let config = &device.profile().shader_compiler;
+        let make = || {
+            let mut compiler = ir::Compiler::new().unwrap();
+            let mut env = SnapshotEnvironment::new(
+                EnvironmentMetadata {
+                    stage: Stage::Compute,
+                    workgroup_size: [1, 1, 1],
+                    ..Default::default()
+                },
+                Observations {
+                    instructions: [(
+                        ProgramOffset(8),
+                        insert::<16, 4>(Opcode::EXIT.encoding().value, 7) | 15,
+                    )]
+                    .into(),
+                    viewport_transform_state: Some(1),
+                    ..Default::default()
+                },
+            );
+            let id = compiler
+                .translate(&mut env, &config.host, &config.settings)
+                .unwrap();
+            let stage = compiler
+                .emit(
+                    id,
+                    &config.profile,
+                    &Default::default(),
+                    &config.settings,
+                    &mut Bindings::default(),
+                )
+                .unwrap();
+            let artifact = Arc::new(ShaderArtifact::new(Box::new([CompiledStage::from_guest(
+                stage,
+            )
+            .unwrap()])));
+            Arc::new(Translation {
+                id: 1,
+                disk: ProgramRecord::new([7; 32], &Arc::from([])),
+                types: InterfaceTypes::new(&artifact, None),
+                vertex_mask: None,
+                dynamic_shapes: Box::new([]),
+                texture_facts: Box::new([]),
+                descriptors: bindless::Plan::new(&[], &[]),
+                dependencies: Dependencies::new(&[]),
+                inputs: Vec::new(),
+                artifact,
+            })
+        };
+        for round in 0..2 {
+            let mut cache = ProgramCache {
+                storage: Some(storage.clone()),
+                ..Default::default()
+            };
+            let t = make();
+            cache.remember([7; 32], t.clone());
+            cache.record_pipeline(&t, None);
+            compiler
+                .request_with_layout(PipelineRecipe::Compute(t.artifact.clone()), true)?
+                .handle()?;
+            compiler.checkpoint()?;
+            let mut restored = ProgramCache {
+                storage: Some(storage.clone()),
+                ..Default::default()
+            };
+            restored.load(&compiler, &AtomicBool::new(false), || {})?;
+            assert_eq!(restored.programs.len(), 1);
+            assert_eq!(restored.pipelines.len(), 1);
+            let owner = &restored.programs[&[7; 32]][0];
+            assert!(restored.pipelines.contains_key(&(owner.id, None)));
+            if round == 0 {
+                let module = fs::read_dir(dir.path())?
+                    .filter_map(Result::ok)
+                    .map(|f| f.path())
+                    .find(|p| fs::read(p).is_ok_and(|bytes| bytes.first() == Some(&MODULE)))
+                    .unwrap();
+                fs::write(&module, b"damaged")?;
+                let mut damaged = ProgramCache {
+                    storage: Some(storage.clone()),
+                    ..Default::default()
+                };
+                damaged.load(&compiler, &AtomicBool::new(false), || {})?;
+                assert!(!module.exists());
+                assert!(damaged.programs.is_empty());
+            }
+        }
+        compiler.checkpoint()?;
+        drop((compiler, device));
+        monitor.check()?;
+        Ok(())
     }
 }

@@ -14,20 +14,22 @@ impl Drop for ShaderModules {
     }
 }
 impl Compiler {
-    pub(super) fn modules(&self, shader: &ShaderArtifact) -> Result<ShaderModules, CompileError> {
+    pub(super) fn modules(
+        &self,
+        code: &[(ShaderStage, super::super::shader::CodeWords)],
+    ) -> Result<ShaderModules, CompileError> {
         let mut result = ShaderModules {
             owner: Arc::clone(&self.owner),
             handles: Vec::new(),
         };
-        for s in &shader.stages {
+        for (stage, words) in code {
             let h = unsafe {
-                self.owner.device.create_shader_module(
-                    &vk::ShaderModuleCreateInfo::default().code(&s.module.words),
-                    None,
-                )
+                self.owner
+                    .device
+                    .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
             }
             .map_err(|e| VulkanError::vk("native shader module", e))?;
-            result.handles.push((s.stage, h));
+            result.handles.push((*stage, h));
         }
         Ok(result)
     }
@@ -72,7 +74,7 @@ impl Compiler {
         &self,
         modules: &ShaderModules,
         layout: &PipelineLayout,
-        s: &GraphicsState,
+        s: &StaticGraphicsState,
         metrics: &mut PipelineMetrics,
     ) -> Result<vk::Pipeline, CompileError> {
         let mesh = modules
@@ -90,8 +92,7 @@ impl Compiler {
             })
             .collect();
         let bindings: Vec<_> = s
-            .vertex_bindings
-            .iter()
+            .vertex_bindings()
             .map(|b| vk::VertexInputBindingDescription {
                 binding: b.binding,
                 stride: b.stride,
@@ -99,8 +100,7 @@ impl Compiler {
             })
             .collect();
         let attributes: Vec<_> = s
-            .vertex_attributes
-            .iter()
+            .vertex_attributes()
             .map(|a| vk::VertexInputAttributeDescription {
                 location: a.location,
                 binding: a.binding,
@@ -109,10 +109,9 @@ impl Compiler {
             })
             .collect();
         let divisors: Vec<_> = s
-            .vertex_divisors
-            .iter()
+            .vertex_divisors()
             .map(
-                |&(binding, divisor)| vk::VertexInputBindingDivisorDescriptionEXT {
+                |(binding, divisor)| vk::VertexInputBindingDivisorDescriptionEXT {
                     binding,
                     divisor,
                 },
@@ -127,8 +126,8 @@ impl Compiler {
             vertex = vertex.push_next(&mut divisor_info);
         }
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(s.topology)
-            .primitive_restart_enable(s.primitive_restart);
+            .topology(s.topology())
+            .primitive_restart_enable(s.primitive_restart());
         // Neutral tessellation winding uses a lower-left domain. Vulkan's
         // default upper-left origin reverses generated triangles without
         // changing TessCoord; front-face and viewport state are independent.
@@ -136,49 +135,49 @@ impl Compiler {
         let mut domain = vk::PipelineTessellationDomainOriginStateCreateInfo::default()
             .domain_origin(vk::TessellationDomainOrigin::LOWER_LEFT);
         let tessellation = vk::PipelineTessellationStateCreateInfo::default()
-            .patch_control_points(s.patch_points)
+            .patch_control_points(s.patch_points())
             .push_next(&mut domain);
         let mut shading_rate = vk::PipelineViewportShadingRateImageStateCreateInfoNV {
-            viewport_count: s.viewport_count,
+            viewport_count: s.viewport_count(),
             ..Default::default()
         }
         .shading_rate_image_enable(true);
         let mut viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(s.viewport_count)
-            .scissor_count(s.viewport_count);
-        if s.shading_rate_image {
+            .viewport_count(s.viewport_count())
+            .scissor_count(s.viewport_count());
+        if s.shading_rate_image() {
             viewport = viewport.push_next(&mut shading_rate);
         }
         let mut provoking = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
-            .provoking_vertex_mode(s.provoking);
+            .provoking_vertex_mode(s.provoking());
         let mut lines = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
-            .line_rasterization_mode(s.line_mode);
+            .line_rasterization_mode(s.line_mode());
         let mut conservative = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
             .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE);
         let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(s.polygon)
-            .cull_mode(s.cull)
-            .front_face(s.front_face)
+            .polygon_mode(s.polygon())
+            .cull_mode(s.cull())
+            .front_face(s.front_face())
             .line_width(1.)
-            .depth_clamp_enable(s.depth_clamp)
-            .rasterizer_discard_enable(s.raster_discard)
-            .depth_bias_enable(s.depth_bias);
+            .depth_clamp_enable(s.depth_clamp())
+            .rasterizer_discard_enable(s.raster_discard())
+            .depth_bias_enable(s.depth_bias());
         // Native modes replace WebGPU index rotation and line approximations.
         // https://docs.vulkan.org/refpages/latest/refpages/source/VkPipelineRasterizationProvokingVertexStateCreateInfoEXT.html
-        if s.conservative_raster {
+        if s.conservative_raster() {
             raster = raster.push_next(&mut conservative);
         }
-        if s.provoking != vk::ProvokingVertexModeEXT::FIRST_VERTEX {
+        if s.provoking() != vk::ProvokingVertexModeEXT::FIRST_VERTEX {
             raster = raster.push_next(&mut provoking);
         }
-        if s.line_mode != vk::LineRasterizationModeEXT::DEFAULT {
+        if s.line_mode() != vk::LineRasterizationModeEXT::DEFAULT {
             raster = raster.push_next(&mut lines);
         }
-        let samples = [s.sample_mask as u32, (s.sample_mask >> 32) as u32];
+        let samples = [s.sample_mask() as u32, (s.sample_mask() >> 32) as u32];
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(s.samples)
+            .rasterization_samples(s.samples())
             .sample_mask(&samples)
-            .alpha_to_coverage_enable(s.alpha_to_coverage);
+            .alpha_to_coverage_enable(s.alpha_to_coverage());
         let stencil = |s: StencilState| vk::StencilOpState {
             fail_op: s.fail,
             pass_op: s.pass,
@@ -189,22 +188,20 @@ impl Compiler {
             reference: 0,
         };
         let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(s.depth_test)
-            .depth_write_enable(s.depth_write)
-            .depth_compare_op(s.depth_compare)
-            .depth_bounds_test_enable(s.depth_bounds)
-            .stencil_test_enable(s.stencil_test)
-            .front(stencil(s.front))
-            .back(stencil(s.back))
+            .depth_test_enable(s.depth_test())
+            .depth_write_enable(s.depth_write())
+            .depth_compare_op(s.depth_compare())
+            .depth_bounds_test_enable(s.depth_bounds())
+            .stencil_test_enable(s.stencil_test())
+            .front(stencil(s.front()))
+            .back(stencil(s.back()))
             .min_depth_bounds(0.)
             .max_depth_bounds(1.);
         let attachments: Vec<_> = s
-            .colors
-            .iter()
+            .colors()
             .take(
-                s.colors
-                    .iter()
-                    .rposition(|(format, _)| *format != vk::Format::UNDEFINED)
+                s.color_formats()
+                    .rposition(|format| format != vk::Format::UNDEFINED)
                     .map_or(0, |i| i + 1),
             )
             .map(|(_, b)| {
@@ -221,8 +218,8 @@ impl Compiler {
             .collect();
         let color = vk::PipelineColorBlendStateCreateInfo::default()
             .attachments(&attachments)
-            .logic_op_enable(s.logic_enabled)
-            .logic_op(s.logic_op);
+            .logic_op_enable(s.logic_enabled())
+            .logic_op(s.logic_op());
         let mut dynamic_states = self.dynamic_states(s).into_vec();
         if mesh {
             dynamic_states.retain(|&state| {
@@ -237,15 +234,15 @@ impl Compiler {
         }
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
         let mut pass_key = crate::render_pass::Key {
-            samples: s.samples,
-            depth: if s.depth_format != vk::Format::UNDEFINED {
-                s.depth_format
+            samples: s.samples(),
+            depth: if s.depth_format() != vk::Format::UNDEFINED {
+                s.depth_format()
             } else {
-                s.stencil_format
+                s.stencil_format()
             },
             ..Default::default()
         };
-        for (slot, &(format, _)) in pass_key.colors.iter_mut().zip(s.colors.iter()) {
+        for (slot, format) in pass_key.colors.iter_mut().zip(s.color_formats()) {
             *slot = format;
         }
         let render_pass = self.owner.render_pass(pass_key)?;
@@ -271,7 +268,7 @@ impl Compiler {
             .multisample_state(&multisample)
             .color_blend_state(&color)
             .dynamic_state(&dynamic);
-        if s.patch_points != 0 {
+        if s.patch_points() != 0 {
             info = info.tessellation_state(&tessellation);
         }
         if self.feedback {

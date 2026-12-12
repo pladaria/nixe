@@ -20,12 +20,12 @@ impl NativeGpuExecution {
         };
         let mut configuration = self.residency.device().profile().shader_compiler.clone();
         configuration.settings.resolution_info = self.residency.access().resolution();
-        let mut cache = std::mem::take(&mut self.state.ampere);
+        let mut cache = std::mem::take(&mut self.state.ampere.pipelines);
         let profile = self.residency.device().profile_handle();
         cache.load(directory, &compiler, &profile, configuration, stop, || {
             self.service_warmup_ui()
         });
-        self.state.ampere = cache;
+        self.state.ampere.pipelines = cache;
     }
 }
 

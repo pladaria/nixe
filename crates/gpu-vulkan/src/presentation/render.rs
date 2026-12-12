@@ -169,10 +169,7 @@ impl ScreenRenderer {
             self.pipelines.entry((format, program))
         {
             let pending = compiler
-                .request(PipelineRecipe::Graphics {
-                    shader: program.shader(),
-                    state: state(format, program == Program::Ui),
-                })
+                .request_graphics(program.shader(), &state(format, program == Program::Ui))
                 .map_err(|e| VulkanError::Compilation(e.to_string().into()))?;
             entry.insert(pending);
         }

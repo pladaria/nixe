@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bincode = "1.3"
+zstd.workspace = true
 serde = { version = "1", features = ["derive"] }
 sha2.workspace = true
 bytemuck.workspace = true
@@ -14,6 +15,7 @@ nixe-memory.workspace = true
 smallvec = "1"
 parking_lot = "0.12"
 rustc-hash.workspace = true
+indexmap = "2"
 ash.workspace = true
 ash-window.workspace = true
 gpu-allocator.workspace = true

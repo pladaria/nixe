@@ -4,7 +4,7 @@
 use super::super::nvidia_state as native;
 use super::graphics::shading_rate::{self, Mode as ShadingRate};
 use super::*;
-use crate::cache::{BlendState, GraphicsState, StencilState, VertexAttribute, VertexBinding};
+use crate::cache::{BlendState, GraphicsState, StencilState};
 use nixe_shader_recompiler::types::{AttributeType, CompareFunction, InputTopology};
 
 fn fail(r: &Registers, method: u32, why: &str) -> VulkanError {
@@ -158,13 +158,11 @@ impl Default for ShaderState {
 pub(super) fn refresh(
     r: &Registers,
     formats: &TargetFormats,
-    profile: &crate::DeviceProfile,
     shading_rate: ShadingRate,
     state: &mut GraphicsState,
     shader: &mut ShaderState,
     scalars: bool,
     colors: bool,
-    vertices: bool,
 ) -> Result<(), VulkanError> {
     let mesh = super::graphics::mesh::enabled(r);
     if scalars {
@@ -305,16 +303,6 @@ pub(super) fn refresh(
     }
     state.depth_format = formats.depth;
     state.stencil_format = formats.stencil;
-    if vertices {
-        if mesh {
-            state.vertex_attributes = Arc::from([]);
-            state.vertex_bindings = Arc::from([]);
-            state.vertex_divisors = Arc::from([]);
-            shader.types = [AttributeType::Float; 32];
-        } else {
-            vertex_input(r, profile, state, shader)?;
-        }
-    }
     Ok(())
 }
 
@@ -326,6 +314,7 @@ pub(super) fn record_dynamic(
     r: &Registers,
     fixed: &GraphicsState,
     shader: &ShaderState,
+    vertex_input: &Arc<crate::native::VertexInput>,
     pipeline: &NativePipeline,
     flags: &nixe_gpu::native::GraphicsDirty,
 ) -> Result<(), VulkanError> {
@@ -516,9 +505,19 @@ pub(super) fn record_dynamic(
             .dynamic_states
             .contains(&vk::DynamicState::VERTEX_INPUT_EXT)
     {
-        let input = crate::native::VertexInput::host(fixed);
         unsafe {
-            raw.cmd_set_vertex_input(&input.bindings, &input.attributes);
+            raw.cmd_set_vertex_input(vertex_input.clone());
+            // SetVertexInputEXT also writes stride. Reflect exactly that state
+            // so the following buffer bind restores any newer live stride.
+            if profile.dynamic_state.base {
+                let bound = &mut device.submission.slots[index].vertex_bindings;
+                for binding in &vertex_input.bindings {
+                    if let Some(value) = &mut bound[binding.binding as usize] {
+                        value.stride = u64::from(binding.stride);
+                    }
+                }
+            }
+            nixe_gpu::metrics::record(nixe_gpu::metrics::Counter::AmpereVertexInputCommands, 1);
         }
         emitted += 1;
     }
@@ -553,74 +552,5 @@ pub(super) fn record_dynamic(
     flags.take(D::NATIVE_STATE);
     device.submission.statistics.ampere_dynamic_fields_emitted += emitted;
     device.submission.statistics.graphics_updates += u64::from(emitted != 0);
-    Ok(())
-}
-
-fn vertex_input(
-    r: &Registers,
-    profile: &crate::DeviceProfile,
-    state: &mut GraphicsState,
-    shader: &mut ShaderState,
-) -> Result<(), VulkanError> {
-    let mut attributes = Vec::new();
-    let mut bindings = Vec::new();
-    let mut divisors = Vec::new();
-    let mut used = 0u32;
-    for location in 0..32u32 {
-        let word = r.get(0x1160 + location * 4);
-        if word & 64 != 0 {
-            shader.types[location as usize] = AttributeType::Disabled;
-            continue;
-        }
-        if word >> 31 != 0 {
-            return Err(fail(
-                r,
-                0x1160 + location * 4,
-                "vertex red/blue exchange is not implemented",
-            ));
-        }
-        let attr = crate::native::vertex_format::Attribute::from_guest(word);
-        let binding = attr.buffer();
-        shader.types[location as usize] = match attr.kind() {
-            3 => AttributeType::SignedInt,
-            4 => AttributeType::UnsignedInt,
-            5 if profile.emulate_scaled_formats => AttributeType::UnsignedScaled,
-            6 if profile.emulate_scaled_formats => AttributeType::SignedScaled,
-            _ => AttributeType::Float,
-        };
-        attributes.push(VertexAttribute {
-            location,
-            binding,
-            format: attr.format(profile, location)?,
-            offset: attr.offset(),
-        });
-        if used & (1 << binding) == 0 {
-            let instance = boolean(r, 0x1880 + binding * 4)?;
-            let word = r.get(0x1c00 + binding * 16);
-            if word & 0x1000 == 0 {
-                return Err(fail(
-                    r,
-                    0x1c00 + binding * 16,
-                    "active attribute has a disabled vertex stream",
-                ));
-            }
-            bindings.push(VertexBinding {
-                binding,
-                stride: word & 0xfff,
-                rate: if instance {
-                    vk::VertexInputRate::INSTANCE
-                } else {
-                    vk::VertexInputRate::VERTEX
-                },
-            });
-            if instance {
-                divisors.push((binding, r.get(0x1c0c + binding * 16)));
-            }
-            used |= 1 << binding;
-        }
-    }
-    state.vertex_attributes = attributes.into();
-    state.vertex_bindings = bindings.into();
-    state.vertex_divisors = divisors.into();
     Ok(())
 }

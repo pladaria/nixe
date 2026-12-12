@@ -114,6 +114,10 @@ impl<T> ProgramStore<T> {
             })
     }
 
+    pub(crate) fn memory_usage(&self, extra: impl Fn(&T) -> usize) -> usize {
+        self.programs.capacity() * std::mem::size_of::<T>()
+            + self.programs.iter().map(extra).sum::<usize>()
+    }
     pub fn session(&self) -> SessionId {
         self.session
     }

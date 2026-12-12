@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 mod descriptors;
 mod handle;
 mod info;
+mod layout;
+pub(crate) use layout::Category;
+pub use layout::StageLayout;
 mod storage_extent;
 mod varying;
 pub use storage_extent::StorageWriteExtent;
@@ -108,4 +111,22 @@ pub struct StageArtifact {
     pub push_constant_bytes: u32,
     pub interface: StageInterface,
     pub execution: ExecutionMetadata,
+}
+
+impl From<&ShaderInfo> for StageInterface {
+    fn from(info: &ShaderInfo) -> Self {
+        Self {
+            inputs: info.loads.clone(),
+            outputs: info.stores.clone(),
+            passthrough: info.passthrough.clone(),
+            interpolation: info.interpolation,
+            patches: info.uses_patches,
+            fragment_colors: info.stores_frag_color,
+            sample_mask: info.stores_sample_mask,
+            fragment_depth: info.stores_frag_depth,
+            tess_level_outer: info.stores_tess_level_outer,
+            tess_level_inner: info.stores_tess_level_inner,
+            clip_distances: info.used_clip_distances,
+        }
+    }
 }

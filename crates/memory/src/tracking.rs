@@ -906,6 +906,19 @@ impl Machine {
             )
         }
     }
+    /// Consume a subrange of an already retained input after its GPU owner has
+    /// resolved coherence. No new leases or temporary byte allocation is needed.
+    pub fn capture_stream_range(
+        &self,
+        ranges: &crate::CapturedMemory,
+        offset: u64,
+        destination: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        self.validate_capture(ranges)?;
+        let extents = ranges.physical_extents(offset, destination.len() as u64)?;
+        // SAFETY: ranges pins these checked extents throughout the synchronous copy.
+        unsafe { self.capture_stream_extents(extents, destination) }
+    }
     /// # Safety
     /// Every source extent is retained until this synchronous copy finishes,
     /// belongs to this machine, and their total length equals the destination.

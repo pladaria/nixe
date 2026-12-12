@@ -9,7 +9,7 @@ use nixe_shader_recompiler::{
 mod bindless;
 mod disk;
 pub(super) use bindless::{Descriptors, read_cbuf};
-pub(in crate::native) use disk::Archive;
+pub(in crate::native) use disk::ProgramCache;
 #[derive(Clone, Debug)]
 pub(super) enum Input {
     Driver(u32, u32, usize),
@@ -72,7 +72,7 @@ impl std::ops::Deref for Program {
 }
 pub(super) struct Compiled {
     pub usage: Arc<nixe_nvn::ShaderUsage>,
-    translation: Rc<Translation>,
+    translation: Arc<Translation>,
 }
 impl std::ops::Deref for Compiled {
     type Target = Translation;
@@ -82,12 +82,98 @@ impl std::ops::Deref for Compiled {
 }
 pub(super) struct Translation {
     artifact: Arc<crate::cache::ShaderArtifact>,
-    stages: StageIds,
+    id: u64,
+    disk: disk::ProgramRecord,
+    types: InterfaceTypes,
     vertex_mask: Option<u32>,
     dynamic_shapes: Box<[DynamicShape]>,
+    texture_facts: Box<[(u32, u32, TextureFacts)]>,
     pub(super) descriptors: bindless::Plan,
     pub inputs: Vec<Input>,
     pub dependencies: Dependencies,
+}
+/// Only attribute/output types actually consumed by the emitted stages split
+/// a source contract. Guest addresses remain selection/invalidation inputs.
+#[derive(Clone, Debug, Default)]
+struct InterfaceTypes {
+    vertex_mask: u32,
+    color_mask: u8,
+    vertex: [AttributeType; 32],
+    colors: [AttributeType; 8],
+    point_size: Option<u32>,
+}
+impl InterfaceTypes {
+    fn new(shader: &ShaderArtifact, graphics: Option<&GraphicsRuntimeState>) -> Self {
+        let Some(g) = graphics else {
+            return Self::default();
+        };
+        // Legacy-to-generic assignment chooses free slots using all enabled
+        // attribute types, including slots the resulting program does not load.
+        // Generic-only shaders depend just on their actual consumed locations.
+        let legacy = shader.stages.iter().any(|s| {
+            s.stage == nixe_gpu::ShaderStage::Vertex
+                && s.guest.as_ref().is_some_and(|s| s.info.loads.legacy())
+        });
+        let vertex_mask = if legacy {
+            u32::MAX
+        } else {
+            shader.vertex_input_mask().unwrap_or(0)
+        };
+        let color_mask = shader
+            .stages
+            .iter()
+            .filter(|s| s.stage == nixe_gpu::ShaderStage::Fragment)
+            .filter_map(|s| s.guest.as_ref())
+            .fold(0, |mask, s| {
+                mask | s
+                    .info
+                    .stores_frag_color
+                    .iter()
+                    .enumerate()
+                    .fold(0, |mask, (i, &used)| mask | (u8::from(used) << i))
+            });
+        let geometry = shader
+            .stages
+            .iter()
+            .any(|s| s.stage == nixe_gpu::ShaderStage::Geometry);
+        let points = (!geometry && g.input_topology == InputTopology::Points)
+            || shader.stages.iter().any(|s| {
+                s.stage == nixe_gpu::ShaderStage::Geometry
+                    && s.guest.as_ref().is_some_and(|s| {
+                        s.execution.output_topology == Some(OutputTopology::PointList)
+                    })
+            });
+        Self {
+            vertex_mask,
+            color_mask,
+            vertex: std::array::from_fn(|i| {
+                if vertex_mask & (1 << i) != 0 {
+                    g.vertex_input_types[i]
+                } else {
+                    AttributeType::Float
+                }
+            }),
+            colors: std::array::from_fn(|i| {
+                if color_mask & (1 << i) != 0 {
+                    g.color_output_types[i]
+                } else {
+                    AttributeType::Float
+                }
+            }),
+            point_size: points.then(|| g.point_size.to_bits()),
+        }
+    }
+    fn matches(&self, graphics: Option<&GraphicsRuntimeState>) -> bool {
+        let Some(g) = graphics else {
+            return self.vertex_mask == 0 && self.color_mask == 0 && self.point_size.is_none();
+        };
+        (0..32)
+            .all(|i| self.vertex_mask & (1 << i) == 0 || self.vertex[i] == g.vertex_input_types[i])
+            && (0..8).all(|i| {
+                self.color_mask & (1 << i) == 0 || self.colors[i] == g.color_output_types[i]
+            })
+            && self.point_size.is_none_or(|v| v == g.point_size.to_bits())
+    }
 }
 #[derive(Default)]
 pub(super) struct Dependencies {
@@ -140,116 +226,96 @@ impl Dependencies {
         result
     }
 }
-type StageIds = smallvec::SmallVec<[usize; 2]>;
-
-// The graphics owner admits requests in order. Its cached handle represents both
-// an in-flight build and the finished pipeline. Guest resource origins and
-// dynamic parameters remain with the individual Program and Pipeline.
-#[derive(Default)]
-pub(super) struct PhysicalPipelines {
-    modules: rustc_hash::FxHashMap<ModuleKey, usize>,
-    pipelines: rustc_hash::FxHashMap<(StageIds, Option<GraphicsState>), NativePipeline>,
-}
-
-struct ModuleKey(Arc<crate::cache::CompiledStage>);
-impl ModuleKey {
-    fn bindings(
-        &self,
-    ) -> impl Iterator<
-        Item = (
-            u32,
-            u32,
-            nixe_gpu::shader_module::DescriptorKind,
-            bool,
-            bool,
-        ),
-    > {
-        self.0
-            .module
-            .bindings
-            .iter()
-            .map(|b| (b.binding, b.count, b.kind, b.readable, b.writable))
-    }
-}
-impl PartialEq for ModuleKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.stage == other.0.stage
-            && self.0.module.push_constant_bytes == other.0.module.push_constant_bytes
-            && self.0.module.words == other.0.module.words
-            && self.bindings().eq(other.bindings())
-    }
-}
-impl Eq for ModuleKey {}
-impl std::hash::Hash for ModuleKey {
-    fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
-        self.0.stage.hash(hasher);
-        self.0.module.push_constant_bytes.hash(hasher);
-        self.0.module.words.hash(hasher);
-        for item in self.bindings() {
-            item.hash(hasher);
-        }
-    }
-}
-impl PhysicalPipelines {
-    fn intern_stage(&mut self, stage: &Arc<crate::cache::CompiledStage>) -> usize {
-        let next = self.modules.len();
-        *self.modules.entry(ModuleKey(stage.clone())).or_insert(next)
-    }
-    fn intern(&mut self, artifact: &crate::cache::ShaderArtifact) -> StageIds {
-        artifact
-            .stages
-            .iter()
-            .map(|stage| self.intern_stage(stage))
-            .collect()
-    }
-}
 // All stages link and assign descriptor numbers together. Fixed-function
 // pipeline variants with the same compiler inputs share the linked result.
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(super) struct ShaderKey {
     stages: smallvec::SmallVec<[nixe_nvn::Shader; 2]>,
-    shapes: Shapes,
-    vertex_types: [AttributeType; 32],
-    color_types: [AttributeType; 8],
     topology: InputTopology,
-    point_size: u32,
     alpha_test: (CompareFunction, u32),
     minus_one_to_one: bool,
     indirect_count: bool,
+}
+/// Facts queried by the compiler, not raw texture identities. A shader which
+/// only asks whether samples are integral must not split for every float format.
+#[derive(Clone, Copy, Debug, Default)]
+struct TextureFacts {
+    ty: Option<TextureType>,
+    format: Option<TexturePixelFormat>,
+    integer: Option<bool>,
+}
+impl TextureFacts {
+    fn texture_type(sample: Option<&Sampled>) -> ir::Result<TextureType> {
+        let kind = sample.map_or(1, |s| s.texture.target_kind());
+        match kind {
+            0 => Ok(TextureType::Color1D),
+            2 => Ok(TextureType::Color3D),
+            3 => Ok(TextureType::ColorArray1D),
+            4 | 6 => Ok(TextureType::ColorArray2D),
+            1 | 5 => Ok(TextureType::Color2D),
+            7 => Ok(TextureType::Color2DRect),
+            8 => Ok(TextureType::ColorCube),
+            9 => Ok(TextureType::ColorArrayCube),
+            10 => Ok(TextureType::Buffer),
+            n => Err(unsupported(format!("unsupported NVN texture target {n}"))),
+        }
+    }
+    fn pixel_format(sample: Option<&Sampled>) -> ir::Result<TexturePixelFormat> {
+        sample.map_or(Ok(TexturePixelFormat::A8B8G8R8_UNORM), |s| {
+            resources::shader_format(s.texture.format).map_err(|e| unsupported(e.to_string()))
+        })
+    }
+    fn is_integer(format: TexturePixelFormat) -> bool {
+        matches!(
+            format.component_type(),
+            TextureComponentType::Uint | TextureComponentType::Sint
+        )
+    }
+    fn matches_format(&self, format: TexturePixelFormat) -> bool {
+        self.format.is_none_or(|expected| expected == format)
+            && self
+                .integer
+                .is_none_or(|expected| expected == Self::is_integer(format))
+    }
+    fn matches(&self, sample: Option<&Sampled>) -> bool {
+        self.ty
+            .is_none_or(|v| Self::texture_type(sample).ok() == Some(v))
+            && ((self.format.is_none() && self.integer.is_none())
+                || Self::pixel_format(sample).is_ok_and(|format| self.matches_format(format)))
+    }
 }
 #[derive(Clone, Copy)]
 struct DynamicShape {
     stage: u32,
     key: HandleKey,
-    format: u16,
-    kind: u8,
-}
-impl DynamicShape {
-    fn shape(sample: Option<&Sampled>) -> (u16, u8) {
-        sample.map_or((0, 0), |s| (s.texture.format, s.texture.target_kind()))
-    }
+    facts: TextureFacts,
 }
 impl Translation {
     fn matches(
-        translation: &Rc<Self>,
+        translation: &Arc<Self>,
         b: &nixe_nvn::Bindings,
         residency: &mut Residency<'_>,
         descriptors: &mut Descriptors,
     ) -> bool {
+        if !translation
+            .texture_facts
+            .iter()
+            .all(|(s, i, f)| f.matches(b.sampled.get(*s, *i)))
+        {
+            return false;
+        }
         if translation.dynamic_shapes.is_empty() {
             return true;
         }
         let Some(pools) = b.bindless else {
             return false;
         };
-        descriptors.prepare(translation, b, residency).is_ok()
-            && pools.matches_texture_shapes(
-                translation
-                    .dynamic_shapes
-                    .iter()
-                    .zip(&translation.descriptors.shapes)
-                    .map(|(shape, &slot)| (descriptors.get(slot)[0], shape.format, shape.kind)),
-            )
+        descriptors.prepare(translation, b, residency, true).is_ok()
+            && translation
+                .dynamic_shapes
+                .iter()
+                .zip(&translation.descriptors.shapes)
+                .all(|(shape, &slot)| shape.facts.matches(descriptors.resolve(slot, pools)))
     }
 }
 impl Compiled {
@@ -272,29 +338,61 @@ impl Compiled {
         residency: &mut Residency<'_>,
         descriptors: &mut Descriptors,
     ) -> Result<(), VulkanError> {
-        descriptors.prepare(&self.translation, b, residency)
+        descriptors.prepare(&self.translation, b, residency, false)
     }
+}
+/// The compiled contract stores dependency slots. Publish the current raw
+/// descriptor facts to NVN's capture optimization even when formats can share
+/// one semantic shader contract.
+fn projected_usage(
+    usage: &Arc<nixe_nvn::ShaderUsage>,
+    sampled: &nixe_nvn::SampledBindings,
+) -> Arc<nixe_nvn::ShaderUsage> {
+    let current = |s, i| sampled.get(s, i).map_or((s, i, 0, 0), Sampled::shape);
+    if usage
+        .shapes
+        .iter()
+        .all(|&(s, i, f, t)| current(s, i) == (s, i, f, t))
+    {
+        return usage.clone();
+    }
+    Arc::new(nixe_nvn::ShaderUsage {
+        stages: usage.stages.clone(),
+        shapes: usage
+            .shapes
+            .iter()
+            .map(|&(s, i, _, _)| current(s, i))
+            .collect(),
+        sparse_generation: usage.sparse_generation,
+    })
 }
 impl Program {
     pub fn publish_usage(&self, b: &nixe_nvn::Bindings) {
         if b.usage_slot.get().is_none() {
-            let _ = b.usage_slot.set(self.usage.clone());
+            let _ = b.usage_slot.set(projected_usage(&self.usage, &b.sampled));
         }
     }
 }
-struct EnvironmentReader<'a, 'b> {
+struct StageSource<'a> {
     meta: EnvironmentMetadata,
     code: &'a [u8],
     textures: &'a [Sampled],
-    consumed: &'a mut Vec<(u32, u32)>,
-    stage: u32,
-    constants: usize,
-    bindings: &'a nixe_nvn::Bindings<'a>,
-    residency: &'a mut Residency<'b>,
-    dynamic_textures: Vec<(HandleKey, Option<Sampled>)>,
+    shader: &'a nixe_nvn::Shader,
     compute: Option<ComputeLayout>,
     indirect_count: bool,
     mesh: Option<MeshShaderInfo>,
+}
+impl StageSource<'_> {
+    fn index(&self) -> u32 {
+        u32::from(self.shader.stage)
+    }
+}
+struct EnvironmentReader<'a, F> {
+    source: StageSource<'a>,
+    query: F,
+    consumed: Vec<(u32, u32)>,
+    dynamic_textures: Vec<(HandleKey, Option<Sampled>)>,
+    facts: std::collections::BTreeMap<TextureHandle, TextureFacts>,
 }
 fn unsupported(s: impl Into<String>) -> ir::CompileError {
     ir::CompileError::new(ir::diagnostics::FailureCategory::Unsupported, s.into())
@@ -350,30 +448,33 @@ fn handle_slot(bank: CbufIndex, offset: ByteOffset, compute: Option<ComputeLayou
 fn pointer_bank(index: CbufIndex) -> bool {
     matches!(index.0, 3..=18 | 24..=31)
 }
-impl EnvironmentReader<'_, '_> {
+impl<F> EnvironmentReader<'_, F> {
     fn texture(&self, h: TextureHandle) -> Option<&Sampled> {
         if let Some(index) = h.0.checked_sub(1 << 31) {
             return self.dynamic_textures.get(index as usize)?.1.as_ref();
         }
-        self.textures
+        self.source
+            .textures
             .iter()
-            .find(|t| t.stage == self.stage && t.slot == h.0)
+            .find(|t| t.stage == self.source.index() && t.slot == h.0)
     }
 }
-impl Environment for EnvironmentReader<'_, '_> {
+impl<F: FnMut(HandleKey) -> ir::Result<Option<Sampled>>> Environment for EnvironmentReader<'_, F> {
     fn metadata(&self) -> &EnvironmentMetadata {
-        &self.meta
+        &self.source.meta
     }
     fn mesh_shader_info(&self) -> Option<&MeshShaderInfo> {
-        self.mesh.as_ref()
+        self.source.mesh.as_ref()
     }
     fn nvn_storage_table(&self) -> Option<(u32, u8)> {
-        self.compute
+        self.source
+            .compute
             .map(|layout| (layout.storage_base(), layout.storage))
     }
     fn read_instruction(&mut self, a: ProgramOffset) -> ir::Result<u64> {
         let at = a.0 as usize;
-        self.code
+        self.source
+            .code
             .get(at..at + 8)
             .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
             .ok_or_else(|| unsupported(format!("NVN shader read beyond code at {at:#x}")))
@@ -383,15 +484,16 @@ impl Environment for EnvironmentReader<'_, '_> {
         // as a GPU address. NVN2 can place those in a uniform or push block;
         // the actual address can change or be null without changing the shader.
         Ok(if key.index.0 == 0 {
-            driver_pointer(self.stage, key.offset.0, self.compute).is_some()
+            driver_pointer(self.source.index(), key.offset.0, self.source.compute).is_some()
         } else {
             pointer_bank(key.index)
         })
     }
     fn read_cbuf_value(&mut self, i: CbufIndex, o: ByteOffset) -> ir::Result<u32> {
         if i.0 == 1 {
-            let at = self.constants + o.0 as usize;
+            let at = self.source.shader.constants as usize + o.0 as usize;
             return self
+                .source
                 .code
                 .get(at..at + 4)
                 .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
@@ -405,28 +507,21 @@ impl Environment for EnvironmentReader<'_, '_> {
     fn read_texture_handle(&mut self, k: HandleKey) -> ir::Result<TextureHandle> {
         if !k.has_secondary
             && k.shift_left == 0
-            && let Some(s) = handle_slot(k.index, k.offset, self.compute)
+            && let Some(s) = handle_slot(k.index, k.offset, self.source.compute)
         {
-            self.consumed.push((self.stage, s));
+            self.consumed.push((self.source.index(), s));
             return Ok(TextureHandle(s));
         }
-        if self.meta.isa == ShaderIsa::Ampere && k.count == 1 {
-            let index = if let Some(index) =
-                self.dynamic_textures.iter().position(|entry| entry.0 == k)
-            {
-                index
-            } else {
-                let pools = self
-                    .bindings
-                    .bindless
-                    .ok_or_else(|| unsupported("NVN2 pools are not active"))?;
-                let ids = bindless::descriptor_ids(self.residency, self.bindings, self.stage, k)
-                    .map_err(|e| unsupported(e.to_string()))?;
-                let sample = pools.resolve(ids);
-                let index = self.dynamic_textures.len();
-                self.dynamic_textures.push((k, sample));
-                index
-            };
+        if self.source.meta.isa == ShaderIsa::Ampere && k.count == 1 {
+            let index =
+                if let Some(index) = self.dynamic_textures.iter().position(|entry| entry.0 == k) {
+                    index
+                } else {
+                    let sample = (self.query)(k)?;
+                    let index = self.dynamic_textures.len();
+                    self.dynamic_textures.push((k, sample));
+                    index
+                };
             return Ok(TextureHandle((1 << 31) | index as u32));
         }
         Err(unsupported(format!(
@@ -434,36 +529,19 @@ impl Environment for EnvironmentReader<'_, '_> {
         )))
     }
     fn read_texture_type(&mut self, h: TextureHandle) -> ir::Result<TextureType> {
-        let Some(t) = self.texture(h) else {
-            return Ok(TextureType::Color2D);
-        };
-        match t.texture.target_kind() {
-            0 => Ok(TextureType::Color1D),
-            2 => Ok(TextureType::Color3D),
-            3 => Ok(TextureType::ColorArray1D),
-            4 | 6 => Ok(TextureType::ColorArray2D),
-            5 => Ok(TextureType::Color2D),
-            7 => Ok(TextureType::Color2DRect),
-            8 => Ok(TextureType::ColorCube),
-            9 => Ok(TextureType::ColorArrayCube),
-            10 => Ok(TextureType::Buffer),
-            1 => Ok(TextureType::Color2D),
-            t => Err(unsupported(format!("unsupported NVN texture target {t}"))),
-        }
+        let ty = TextureFacts::texture_type(self.texture(h))?;
+        self.facts.entry(h).or_default().ty = Some(ty);
+        Ok(ty)
     }
     fn read_texture_pixel_format(&mut self, h: TextureHandle) -> ir::Result<TexturePixelFormat> {
-        let Some(t) = self.texture(h) else {
-            return Ok(TexturePixelFormat::A8B8G8R8_UNORM);
-        };
-        resources::shader_format(t.texture.format).map_err(|e| unsupported(e.to_string()))
+        let format = TextureFacts::pixel_format(self.texture(h))?;
+        self.facts.entry(h).or_default().format = Some(format);
+        Ok(format)
     }
     fn is_texture_pixel_format_integer(&mut self, h: TextureHandle) -> ir::Result<bool> {
-        self.read_texture_pixel_format(h).map(|f| {
-            matches!(
-                f.component_type(),
-                TextureComponentType::Uint | TextureComponentType::Sint
-            )
-        })
+        let integer = TextureFacts::is_integer(TextureFacts::pixel_format(self.texture(h))?);
+        self.facts.entry(h).or_default().integer = Some(integer);
+        Ok(integer)
     }
     fn read_viewport_transform_state(&mut self) -> ir::Result<u32> {
         Ok(1)
@@ -473,8 +551,11 @@ impl Environment for EnvironmentReader<'_, '_> {
         bank: CbufIndex,
         offset: ByteOffset,
     ) -> ir::Result<Option<ReplaceConstant>> {
-        if self.indirect_count && bank.0 == 0 && offset.0 as usize == DRIVER_BASE_INSTANCE_OFFSET {
-            if self.stage != 0 {
+        if self.source.indirect_count
+            && bank.0 == 0
+            && offset.0 as usize == DRIVER_BASE_INSTANCE_OFFSET
+        {
+            if self.source.index() != 0 {
                 return Err(unsupported(
                     "NVN indirect-count base instance outside the vertex stage",
                 ));
@@ -485,6 +566,53 @@ impl Environment for EnvironmentReader<'_, '_> {
         }
         Ok(None)
     }
+}
+fn translate_stage(
+    source: StageSource<'_>,
+    query: impl FnMut(HandleKey) -> ir::Result<Option<Sampled>>,
+    mut compiler: ir::Compiler,
+    config: &nixe_gpu::shader_compilation::Configuration,
+) -> Result<
+    (
+        ir::TranslatedStage,
+        Vec<(u32, u32)>,
+        Vec<DynamicShape>,
+        Vec<(u32, u32, TextureFacts)>,
+    ),
+    nixe_gpu::compilation::CompileError,
+> {
+    let _ir = nixe_gpu::metrics::timer(nixe_gpu::metrics::Counter::ShaderIrTranslationNanoseconds);
+    nixe_gpu::metrics::record(nixe_gpu::metrics::Counter::ShaderIrTranslations, 1);
+    let mut env = EnvironmentReader {
+        source,
+        query,
+        consumed: Vec::new(),
+        dynamic_textures: Vec::new(),
+        facts: Default::default(),
+    };
+    let stage = env.source.meta.stage;
+    let address = env.source.shader.address;
+    let id = compiler
+        .translate(&mut env, &config.host, &config.settings)
+        .map_err(|error| nixe_gpu::compilation::CompileError::Source {
+            stage: Some(nixe_gpu::shader_compilation::neutral_stage(stage)),
+            source: error.pc,
+            detail: format!("NVN {stage:?} shader at {address:#x}: {error}").into(),
+        })?;
+    let mut dynamic = Vec::new();
+    let mut direct = Vec::new();
+    for (h, facts) in env.facts {
+        if let Some(index) = h.0.checked_sub(1 << 31) {
+            dynamic.push(DynamicShape {
+                stage: env.source.index(),
+                key: env.dynamic_textures[index as usize].0,
+                facts,
+            });
+        } else {
+            direct.push((env.source.index(), h.0, facts));
+        }
+    }
+    Ok((compiler.into_stage(id)?, env.consumed, dynamic, direct))
 }
 pub(super) fn compile(
     native: &mut NativeExecution<'_>,
@@ -537,17 +665,16 @@ pub(super) fn compile(
     }
     let key = ShaderKey {
         stages: draw.shaders.clone(),
-        shapes: draw.pipeline.shapes.clone(),
-        vertex_types: runtime.vertex_input_types,
-        color_types: runtime.color_output_types,
         topology: runtime.input_topology,
-        point_size: runtime.point_size.to_bits(),
         alpha_test: (alpha_test_func, alpha_ref),
         minus_one_to_one: runtime.ndc_minus_one_to_one,
         indirect_count: draw.indirect_count.is_some(),
     };
     let compiled = match native.state.nvn.shaders.get(&key) {
-        Some(cached) if cached.accepts(&draw.bindings, &mut native.residency, descriptors) => {
+        Some(cached)
+            if cached.types.matches(Some(&runtime))
+                && cached.accepts(&draw.bindings, &mut native.residency, descriptors) =>
+        {
             cached.clone()
         }
         _ => {
@@ -559,11 +686,6 @@ pub(super) fn compile(
                 key.indirect_count,
                 descriptors,
             )?);
-            if key.shapes != compiled.usage.shapes {
-                let mut projected = key.clone();
-                projected.shapes = compiled.usage.shapes.clone();
-                native.state.nvn.shaders.insert(projected, compiled.clone());
-            }
             native.state.nvn.shaders.insert(key, compiled.clone());
             compiled
         }
@@ -577,7 +699,6 @@ pub(super) fn compile(
     };
     state.retain_vertex_inputs(vertex_mask);
     let core = link(native, compiled, Some(&state))?;
-    let pipeline = &core.native;
     let [width, height] = draw.extent();
     let vertex_buffer_mask = state
         .vertex_bindings
@@ -589,9 +710,15 @@ pub(super) fn compile(
         parameters.viewports = vec![parameters.viewports[0]; count].into();
         parameters.scissors = vec![parameters.scissors[0]; count].into();
     }
-    native
-        .residency
-        .validate_static_parameters(pipeline, &parameters)?;
+    // `link` consumed this exact state's canonical key. Only the native
+    // dynamic owners need validation here; independent host helpers still
+    // compare their supplied parameters against the selected pipeline.
+    parameters
+        .vertex_input
+        .validate_host(native.residency.device().profile(), &parameters.state)?;
+    parameters
+        .blending
+        .validate(native.residency.device().profile(), &parameters.state)?;
     native.state.nvn.next_pipeline = native
         .state
         .nvn
@@ -673,35 +800,25 @@ fn translate(
         })
     };
     let resolution = native.residency.resolution();
-    let key = native
-        .state
-        .nvn
-        .archive
-        .as_ref()
-        .map(|_| disk::source_key(&sources, graphics, resolution, indirect_count));
-    if let Some((translation, shapes)) = key.as_ref().and_then(|key| {
-        native
-            .state
-            .nvn
-            .archive
-            .as_ref()?
-            .lookup(key, bindings, &mut native.residency, descriptors)
-    }) {
+    let key = disk::source_key(&sources, graphics, resolution, indirect_count);
+    if let Some((translation, shapes)) = native.state.nvn.programs.lookup(
+        &key,
+        graphics,
+        bindings,
+        &mut native.residency,
+        descriptors,
+    ) {
         return Ok(Compiled {
             translation,
             usage: usage(sources, shapes),
         });
     }
-    let _job = native.compiler.compiling_shaders(sources.len());
-    if native.state.nvn.compiler.is_none() {
-        native.state.nvn.compiler = Some(ir::Compiler::new().map_err(error)?);
-    }
-    let compiler = native.state.nvn.compiler.as_mut().unwrap();
-    compiler.reset().map_err(error)?;
+    let job = native.compiler.compiling_shaders(sources.len());
     let mut consumed = Vec::new();
     let mut dynamic_shapes = Vec::new();
+    let mut texture_facts = Vec::new();
     let textures = &bindings.sampled.entries;
-    let mut programs = smallvec::SmallVec::<[(Stage, ir::ProgramId); 2]>::new();
+    let mut stage_sources = Vec::with_capacity(sources.len());
     let mut constants = [Range::default(); nixe_nvn::BUFFER_STAGES];
     let mut config = native.residency.device().profile().shader_compiler.clone();
     config.settings.resolution_info = resolution;
@@ -810,46 +927,92 @@ fn translate(
             has_hle_macro_state: indirect_count,
             ..Default::default()
         };
-        let mut env = EnvironmentReader {
+        stage_sources.push(StageSource {
             meta,
             code,
             textures,
-            consumed: &mut consumed,
-            stage: id as u32,
-            constants: shader.constants as usize,
-            bindings,
-            residency: &mut native.residency,
-            dynamic_textures: Vec::new(),
+            shader,
             compute,
             indirect_count,
             mesh,
-        };
-        programs.push((
-            stage,
-            compiler
-                .translate(&mut env, &config.host, &config.settings)
-                .map_err(|e| {
-                    error(format!(
-                        "NVN {stage:?} shader at {:#x}: {e}",
-                        shader.address
-                    ))
-                })?,
-        ));
-        dynamic_shapes.extend(env.dynamic_textures.iter().map(|(key, sample)| {
-            let (format, kind) = DynamicShape::shape(sample.as_ref());
-            DynamicShape {
-                stage: env.stage,
-                key: *key,
-                format,
-                kind,
-            }
-        }));
+        });
+    }
+    let pools = native.compiler.shader_pools();
+    let ampere = sources
+        .first()
+        .is_some_and(|s| s.shader.isa == ShaderIsa::Ampere as u8);
+    let captured = if ampere && stage_sources.len() >= 2 {
+        bindless::CapturedOperands::capture(
+            bindings,
+            stage_sources.iter().map(StageSource::index),
+            &mut native.residency,
+        )?
+    } else {
+        None
+    };
+    let mut programs = if captured.is_some() || !ampere {
+        let observed = captured.as_ref().map(|operands| {
+            descriptors.synchronize(&native.residency);
+            (operands, std::sync::Mutex::new(descriptors))
+        });
+        let bindless = bindings.bindless;
+        native
+            .compiler
+            .translate_stages(stage_sources, |source| {
+                let stage = source.index();
+                translate_stage(
+                    source,
+                    |key| {
+                        let (operands, observed) = observed.as_ref().ok_or_else(|| {
+                            unsupported("dynamic operands require an NVN2 coherent pool")
+                        })?;
+                        observed
+                            .lock()
+                            .unwrap()
+                            .observe_texture(
+                                stage,
+                                key,
+                                bindless.unwrap(),
+                                |s, k| operands.cbuf(s, k),
+                                &mut |words| operands.read(words),
+                            )
+                            .map_err(|e| unsupported(e.to_string()))
+                    },
+                    pools.take()?,
+                    &config,
+                )
+            })
+            .map_err(error)?
+    } else {
+        let mut programs = Vec::with_capacity(stage_sources.len());
+        for source in stage_sources {
+            let stage = source.index();
+            programs.push(
+                translate_stage(
+                    source,
+                    |key| {
+                        descriptors
+                            .texture(stage, key, bindings, &mut native.residency)
+                            .map_err(|e| unsupported(e.to_string()))
+                    },
+                    pools.take().map_err(error)?,
+                    &config,
+                )
+                .map_err(error)?,
+            );
+        }
+        programs
+    };
+    for (_, used, shapes, facts) in &mut programs {
+        consumed.append(used);
+        dynamic_shapes.append(shapes);
+        texture_facts.append(facts);
     }
     // NVN orders its public stage indices differently from shader linkage.
-    programs.sort_unstable_by_key(|&(stage, _)| stage.graphics_order());
-    let ids: smallvec::SmallVec<[ir::ProgramId; 2]> =
-        programs.into_iter().map(|(_, id)| id).collect();
-    let shader = crate::cache::compile_guest(compiler, &ids, &config, graphics).map_err(error)?;
+    programs.sort_unstable_by_key(|(stage, ..)| stage.program().stage.graphics_order());
+    let ids = programs.into_iter().map(|(stage, ..)| stage).collect();
+    let shader =
+        crate::cache::compile_guest(native.compiler, ids, &config, graphics, job).map_err(error)?;
     let mut inputs = Vec::new();
     let mut texture_base = 0;
     let mut image_base = 0;
@@ -1049,11 +1212,11 @@ fn translate(
     inputs.sort_by_key(|i| i.0);
     consumed.sort_unstable();
     consumed.dedup();
-    let shapes = consumed
+    let shapes: Shapes = consumed
         .into_iter()
         .map(|(stage, slot)| {
-            // Retain absent dependencies so binding a texture later recompiles
-            // specializations that depend on its target or component type.
+            // Retain absent dependency slots so later bindings revalidate the
+            // texture facts actually consumed by the shader contract.
             bindings
                 .sampled
                 .get(stage, slot)
@@ -1061,19 +1224,20 @@ fn translate(
         })
         .collect();
     let inputs: Vec<_> = inputs.into_iter().map(|i| i.1).collect();
-    let translation = Rc::new(Translation {
+    let translation = Arc::new(Translation {
         descriptors: bindless::Plan::new(&dynamic_shapes, &inputs),
         dynamic_shapes: dynamic_shapes.into(),
+        texture_facts: texture_facts.into(),
         vertex_mask: shader.vertex_input_mask(),
-        stages: native.state.nvn.physical.intern(&shader),
+        id: native.state.nvn.programs.next_id(),
+        disk: disk::ProgramRecord::new(key, &shapes),
+        types: InterfaceTypes::new(&shader, graphics),
         artifact: shader,
         dependencies: Dependencies::new(&inputs),
         inputs,
     });
     let usage = usage(sources, shapes);
-    if let (Some(key), Some(archive)) = (key, &mut native.state.nvn.archive) {
-        archive.remember(key, usage.shapes.clone(), translation.clone());
-    }
+    native.state.nvn.programs.remember(key, translation.clone());
     Ok(Compiled { usage, translation })
 }
 fn link(
@@ -1081,30 +1245,43 @@ fn link(
     compiled: Rc<Compiled>,
     graphics: Option<&GraphicsState>,
 ) -> Result<Program, VulkanError> {
-    let state = graphics
-        .cloned()
-        .map(|s| owner.compiler.normalize_graphics(s));
-    let key = (compiled.stages.clone(), state);
-    let native = match owner.state.nvn.physical.pipelines.entry(key) {
-        std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            let shader = compiled.artifact.clone();
-            let recipe = match graphics {
-                Some(state) => PipelineRecipe::Graphics {
-                    shader,
-                    state: state.clone(),
-                },
-                None => PipelineRecipe::Compute(shader),
-            };
-            let pipeline = owner
-                .compiler
-                .request_with_layout(recipe, true)
-                .map_err(error)?;
-            if let Some(archive) = &mut owner.state.nvn.archive {
-                archive.record_pipeline(&compiled.translation, entry.key().1.as_ref());
-            }
-            entry.insert(pipeline).clone()
-        }
+    if let Some(graphics) = graphics {
+        owner
+            .compiler
+            .validate_dynamic_graphics(graphics)
+            .map_err(error)?;
+    }
+    let state = graphics.map(|s| {
+        nixe_gpu::metrics::record(nixe_gpu::metrics::Counter::NvnStaticNormalizations, 1);
+        owner.compiler.normalize_graphics(s)
+    });
+    let key = (compiled.id, state);
+    let native = if let Some(p) = owner.state.nvn.programs.pipelines.get(&key) {
+        p.clone()
+    } else {
+        let recipe = match &key.1 {
+            Some(state) => PipelineRecipe::Graphics {
+                shader: compiled.artifact.clone(),
+                state: state.clone(),
+            },
+            None => PipelineRecipe::Compute(compiled.artifact.clone()),
+        };
+        let pipeline = owner
+            .compiler
+            .request_with_layout(recipe, true)
+            .map_err(error)?;
+        owner
+            .state
+            .nvn
+            .programs
+            .record_pipeline(&compiled.translation, key.1.as_ref());
+        owner
+            .state
+            .nvn
+            .programs
+            .pipelines
+            .insert(key, pipeline.clone());
+        pipeline
     };
     Ok(Program {
         compiled,
@@ -1324,41 +1501,121 @@ fn driver_bank_bytes(stage: u32, bank: u32) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+mod contract_tests {
     use super::*;
-
+    use ir::artifact::{ExecutionMetadata, ShaderInfo, StageArtifact, StageInterface};
+    #[derive(Debug)]
+    struct Valid;
+    impl nixe_nvn::ShaderValidity for Valid {
+        fn is_valid(&self) -> bool {
+            true
+        }
+    }
     #[test]
-    fn stage_identity_distinguishes_native_bindings_and_ignores_guest_resource_ids() {
-        use crate::cache::CompiledStage;
-        use nixe_gpu::{
-            ShaderStage,
-            shader_module::{Binding, DescriptorKind, Module, ResourceId},
+    fn equivalent_contract_publishes_current_descriptor_capture_facts() {
+        let usage = Arc::new(nixe_nvn::ShaderUsage {
+            stages: Box::new([]),
+            shapes: Arc::from([(5, 0, 37, 1)]),
+            sparse_generation: Some(19),
+        });
+        let sampled = nixe_nvn::SampledBindings::default();
+        let current = projected_usage(&usage, &sampled);
+        assert_eq!(&*current.shapes, &[(5, 0, 0, 0)]);
+        assert_eq!(current.sparse_generation, Some(19));
+        assert!(!Arc::ptr_eq(&usage, &current));
+        assert!(Arc::ptr_eq(&current, &projected_usage(&current, &sampled)));
+    }
+    #[test]
+    fn only_queried_texture_facts_constrain_reuse() {
+        use TexturePixelFormat as F;
+        let floating = TextureFacts {
+            integer: Some(false),
+            ..Default::default()
         };
+        for format in [F::A8B8G8R8_UNORM, F::R32_FLOAT, F::R16G16_FLOAT] {
+            assert!(floating.matches_format(format));
+        }
+        assert!(!floating.matches_format(F::R32_UINT));
+        let precise = TextureFacts {
+            format: Some(F::R32_FLOAT),
+            ..Default::default()
+        };
+        assert!(precise.matches_format(F::R32_FLOAT));
+        assert!(!precise.matches_format(F::R16G16_FLOAT));
+        assert!(TextureFacts::default().matches_format(F::R32_UINT));
+        assert!(floating.matches(None));
+    }
+    #[test]
+    fn complete_input_key_ignores_addresses_and_unused_interface_types() {
+        let source = nixe_nvn::StageSource {
+            shader: nixe_nvn::Shader {
+                address: 0x1000,
+                bytes: 8,
+                stage: 0,
+                ..Default::default()
+            },
+            bytes: Arc::from([0u8; 8]),
+            code_digest: [7; 32],
+            version: Arc::new(Valid),
+        };
+        let mut alias = source.clone();
+        alias.shader.address = 0x2000;
+        let mut vertex = ShaderInfo::default();
+        vertex.loads.set(ir::ir::Attribute::Generic0X, true);
+        let mut fragment = ShaderInfo::default();
+        fragment.stores_frag_color[0] = true;
+        let stage = |kind, info: ShaderInfo| {
+            crate::cache::CompiledStage::from_guest(StageArtifact {
+                stage: kind,
+                words: Box::new([0x07230203, 0x00010500, 0, 1, 0]),
+                interface: StageInterface::from(&info),
+                info,
+                bindings: Box::new([]),
+                push_constant_bytes: 0,
+                execution: ExecutionMetadata::default(),
+            })
+            .unwrap()
+        };
+        let shader = ShaderArtifact::new(
+            vec![
+                stage(Stage::VertexB, vertex),
+                stage(Stage::Fragment, fragment),
+            ]
+            .into_boxed_slice(),
+        );
+        let mut a = GraphicsRuntimeState {
+            input_topology: InputTopology::Triangles,
+            ..Default::default()
+        };
+        let types = InterfaceTypes::new(&shader, Some(&a));
+        let key = disk::source_key(&[source], Some(&a), Default::default(), false);
+        a.vertex_input_types[31] = AttributeType::SignedInt;
+        a.color_output_types[7] = AttributeType::UnsignedInt;
+        a.point_size = 17.0;
+        assert_eq!(
+            key,
+            disk::source_key(&[alias.clone()], Some(&a), Default::default(), false)
+        );
+        assert!(types.matches(Some(&a)));
+        a.vertex_input_types[0] = AttributeType::SignedInt;
+        assert!(!types.matches(Some(&a)));
+        a.vertex_input_types[0] = AttributeType::Float;
+        a.color_output_types[0] = AttributeType::UnsignedInt;
+        assert!(!types.matches(Some(&a)));
+        alias.code_digest[0] ^= 1;
+        assert_ne!(
+            key,
+            disk::source_key(&[alias], Some(&a), Default::default(), false)
+        );
 
-        let stage = |guest_resource, descriptor_binding| {
-            Arc::new(CompiledStage::new(
-                ShaderStage::Fragment,
-                Module {
-                    words: Box::new([0x07230203, 0x00010000, 0, 1, 0]),
-                    bindings: Box::new([Binding {
-                        binding: descriptor_binding,
-                        resource: ResourceId::new(guest_resource),
-                        sampler: None,
-                        count: 1,
-                        kind: DescriptorKind::UniformBuffer,
-                        readable: true,
-                        writable: false,
-                    }]),
-                    push_constant_bytes: 0,
-                },
-                None,
-                0,
-                None,
-            ))
-        };
-        let mut physical = PhysicalPipelines::default();
-        let first = physical.intern_stage(&stage(7, 0));
-        assert_eq!(first, physical.intern_stage(&stage(13, 0)));
-        assert_ne!(first, physical.intern_stage(&stage(7, 1)));
+        let mut legacy = ShaderInfo::default();
+        legacy
+            .loads
+            .set(ir::ir::Attribute::ColorFrontDiffuseR, true);
+        let shader = ShaderArtifact::new(vec![stage(Stage::VertexB, legacy)].into_boxed_slice());
+        let types = InterfaceTypes::new(&shader, Some(&a));
+        assert!(types.matches(Some(&a)));
+        a.vertex_input_types[31] = AttributeType::Float;
+        assert!(!types.matches(Some(&a)));
     }
 }

@@ -1,9 +1,7 @@
 //! Prepared native execution. Descriptor reflection supplies the resource roles;
 //! callers cannot omit shader writes from canonical ownership or synchronization.
 use super::*;
-use crate::cache::{
-    BindingRecord, DescriptorResource, GraphicsState, NativePipeline, Sampler, ShaderArtifact,
-};
+use crate::cache::{BindingRecord, DescriptorResource, GraphicsState, NativePipeline, Sampler};
 use std::sync::atomic::{AtomicU64, Ordering};
 mod graphics;
 mod guest;
@@ -21,58 +19,7 @@ pub(crate) use state::{
 };
 pub use state::{GraphicsParameters, HostGraphics};
 
-pub(crate) fn shader_accesses(
-    shader: &ShaderArtifact,
-    layout: &crate::cache::LayoutKey,
-) -> Box<[AccessScope]> {
-    layout
-        .bindings
-        .iter()
-        .map(|b| {
-            let mut read = vk::PipelineStageFlags2::empty();
-            let mut write = vk::PipelineStageFlags2::empty();
-            for stage in &shader.stages {
-                let flags = shader_stage(stage.stage);
-                for binding in stage
-                    .module
-                    .bindings
-                    .iter()
-                    .filter(|r| r.binding == b.binding)
-                {
-                    if binding.readable {
-                        read |= flags;
-                    }
-                    if binding.writable {
-                        write |= flags;
-                    }
-                }
-            }
-            let mut flags = vk::AccessFlags2::empty();
-            if !read.is_empty() {
-                flags |= if matches!(
-                    b.kind,
-                    vk::DescriptorType::SAMPLED_IMAGE
-                        | vk::DescriptorType::COMBINED_IMAGE_SAMPLER
-                        | vk::DescriptorType::UNIFORM_TEXEL_BUFFER
-                ) {
-                    vk::AccessFlags2::SHADER_SAMPLED_READ
-                } else if matches!(
-                    b.kind,
-                    vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
-                ) {
-                    vk::AccessFlags2::UNIFORM_READ
-                } else {
-                    vk::AccessFlags2::SHADER_STORAGE_READ
-                };
-            }
-            if !write.is_empty() {
-                flags |= vk::AccessFlags2::SHADER_STORAGE_WRITE;
-            }
-            AccessScope::new(read | write, flags)
-        })
-        .collect()
-}
-fn shader_stage(stage: nixe_gpu::ShaderStage) -> vk::PipelineStageFlags2 {
+pub(crate) fn shader_stage(stage: nixe_gpu::ShaderStage) -> vk::PipelineStageFlags2 {
     use nixe_gpu::ShaderStage;
     match stage {
         ShaderStage::Vertex => vk::PipelineStageFlags2::VERTEX_SHADER,

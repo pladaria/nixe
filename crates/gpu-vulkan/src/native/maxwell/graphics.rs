@@ -289,7 +289,8 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                 if !pipeline.is_built() {
                     let targets = execution.residency.current_framebuffer()?;
                     let can_skip = execution.may_skip_graphics(
-                        pipeline.graphics.as_ref().unwrap(),
+                        pipeline.graphics.as_ref().unwrap().depth_test(),
+                        pipeline.color_writes,
                         &targets,
                         false,
                         false,
@@ -476,6 +477,7 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                 super::dynamic_state::record(
                     residency,
                     &mut execution.state.dynamic,
+                    &mut execution.state.vertex_inputs,
                     registers,
                     guest_draw,
                     pipeline,

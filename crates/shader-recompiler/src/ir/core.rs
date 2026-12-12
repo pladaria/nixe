@@ -186,6 +186,7 @@ pub struct Ir {
     instructions: Arena<Instruction, InstId>,
     blocks: Arena<Block, BlockId>,
     associated: Arena<AssociatedInsts, AssociatedId>,
+    phi_bytes: usize,
 }
 
 impl Ir {
@@ -195,14 +196,31 @@ impl Ir {
             instructions: Arena::new(session),
             blocks: Arena::new(session),
             associated: Arena::new(session),
+            phi_bytes: 0,
         })
     }
 
+    pub(crate) fn memory_usage(&self) -> usize {
+        self.instructions.capacity() * std::mem::size_of::<Instruction>()
+            + self.blocks.capacity() * std::mem::size_of::<Block>()
+            + self.associated.capacity() * std::mem::size_of::<AssociatedInsts>()
+            + self.phi_bytes
+            + self
+                .blocks
+                .iter()
+                .map(|(_, b)| {
+                    b.instructions.capacity() * std::mem::size_of::<InstId>()
+                        + (b.predecessors.capacity() + b.successors.capacity())
+                            * std::mem::size_of::<BlockId>()
+                })
+                .sum::<usize>()
+    }
     pub fn reset(&mut self) -> Result<()> {
         let session = SessionId::fresh()?;
         self.instructions.reset(session);
         self.blocks.reset(session);
         self.associated.reset(session);
+        self.phi_bytes = 0;
         Ok(())
     }
 
@@ -449,7 +467,10 @@ impl Ir {
         let Operands::Phi(args) = &mut self.inst_mut(id)?.operands else {
             unreachable!()
         };
+        let before = args.capacity();
         args.push((predecessor, value));
+        let added = args.capacity() - before;
+        self.phi_bytes += added * std::mem::size_of::<(BlockId, Value)>();
         Ok(())
     }
 
@@ -490,9 +511,14 @@ impl Ir {
                 "Cannot transition an existing instruction into a phi",
             ));
         }
-        let inst = self.inst_mut(id)?;
+        let inst = self.instructions.get_mut(id)?;
         if inst.opcode == Opcode::Phi {
+            let removed = match &inst.operands {
+                Operands::Phi(args) => args.capacity() * std::mem::size_of::<(BlockId, Value)>(),
+                _ => 0,
+            };
             inst.operands = Operands::Fixed([Value::None; 5]);
+            self.phi_bytes -= removed;
         }
         inst.opcode = opcode;
         Ok(())
@@ -734,6 +760,33 @@ impl Ir {
                 return Err(internal("Syntax condition is not boolean"));
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    #[test]
+    fn phi_capacity_accounting_survives_clear_rewrite_and_reset() -> Result<()> {
+        let mut ir = Ir::new()?;
+        let block = ir.new_block()?;
+        let phi = ir.new_phi(block, Type::U32)?;
+        assert_eq!(ir.phi_bytes, 0);
+        for i in 0..12 {
+            ir.add_phi_operand(phi, block, Value::U32(i))?;
+        }
+        let capacity = ir.phi_bytes;
+        assert!(capacity >= 12 * std::mem::size_of::<(BlockId, Value)>());
+        ir.clear_args(phi)?;
+        assert_eq!(ir.phi_bytes, capacity);
+        ir.replace_opcode(phi, Opcode::Void)?;
+        assert_eq!(ir.phi_bytes, 0);
+        let phi = ir.new_phi(block, Type::U32)?;
+        ir.add_phi_operand(phi, block, Value::U32(1))?;
+        ir.reset()?;
+        assert_eq!(ir.phi_bytes, 0);
+        assert!(ir.inst(phi).is_err());
         Ok(())
     }
 }

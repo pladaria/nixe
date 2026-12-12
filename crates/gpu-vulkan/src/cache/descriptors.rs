@@ -675,7 +675,7 @@ impl DescriptorAllocator {
         let sets_per_pool = layout.sets_per_pool;
         if !self.layouts.contains_key(&layout.set) {
             let mut counts = HashMap::<vk::DescriptorType, u32>::default();
-            for binding in &layout.key.bindings {
+            for binding in layout.key.bindings.iter() {
                 *counts.entry(binding.kind).or_default() += 1;
             }
             let sizes: Vec<_> = counts

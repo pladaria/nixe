@@ -1427,6 +1427,7 @@ dependencies = [
  "ctt-astcenc",
  "half",
  "hashbrown",
+ "libc",
  "nixe-memory",
  "nixe-nvn",
  "nixe-shader-recompiler",
@@ -1470,6 +1471,7 @@ dependencies = [
  "cc",
  "egui",
  "gpu-allocator",
+ "indexmap",
  "libc",
  "libloading",
  "log",
@@ -1490,6 +1492,7 @@ dependencies = [
  "tempfile",
  "toml",
  "x11-dl",
+ "zstd",
 ]
 
 [[package]]

@@ -80,7 +80,6 @@ fn raw_astc_layouts_layers_mips_and_dirty_rectangles() -> Result<(), VulkanError
     let validation = device.validation_monitor();
     let compiler = Arc::new(crate::cache::PipelineCompiler::new(
         &device,
-        Arc::new(nixe_gpu::compilation::CompilePool::with_name(1, "raw-astc-test").unwrap()),
         &crate::cache::CacheConfiguration::default(),
     )?);
     let machine = Machine::new(4 << 20)?;
@@ -345,7 +344,6 @@ fn giant_astc_array_decodes_retained_mips_directly_from_large_addresses() -> Res
     let validation = device.validation_monitor();
     let compiler = Arc::new(crate::cache::PipelineCompiler::new(
         &device,
-        Arc::new(nixe_gpu::compilation::CompilePool::with_name(1, "giant-astc-test").unwrap()),
         &crate::cache::CacheConfiguration::default(),
     )?);
     let machine = Machine::new(2 << 20)?;
@@ -482,7 +480,6 @@ fn layer_batches_reuse_one_intermediate_and_one_mip_major_output() -> Result<(),
     let validation = device.validation_monitor();
     let compiler = Arc::new(crate::cache::PipelineCompiler::new(
         &device,
-        Arc::new(nixe_gpu::compilation::CompilePool::with_name(1, "batched-astc-test").unwrap()),
         &crate::cache::CacheConfiguration::default(),
     )?);
     let machine = Machine::new(1 << 20)?;

@@ -93,13 +93,13 @@ fn record_pipeline_values(
         .contains(&vk::DynamicState::VERTEX_INPUT_EXT)
     {
         unsafe {
-            raw.cmd_set_vertex_input(&p.vertex_input.bindings, &p.vertex_input.attributes);
+            raw.cmd_set_vertex_input(p.vertex_input.clone());
         }
     }
 }
 pub struct GraphicsParameters {
     pub state: Arc<GraphicsState>,
-    pub(crate) vertex_input: crate::native::VertexInput,
+    pub(crate) vertex_input: Arc<crate::native::VertexInput>,
     pub(crate) blending: crate::native::Blending,
     pub viewports: Box<[vk::Viewport]>,
     pub scissors: Box<[vk::Rect2D]>,
@@ -116,7 +116,7 @@ impl GraphicsParameters {
         let state = state.into();
         let count = state.viewport_count as usize;
         Self {
-            vertex_input: crate::native::VertexInput::host(&state),
+            vertex_input: Arc::new(crate::native::VertexInput::host(&state)),
             blending: crate::native::Blending::host(&state),
             state,
             viewports: vec![
@@ -174,11 +174,10 @@ impl Residency<'_> {
     ) -> Result<(), VulkanError> {
         if pipeline.bind_point != vk::PipelineBindPoint::GRAPHICS
             || pipeline.graphics.as_ref()
-                != Some(
-                    &(*parameters.state)
-                        .clone()
-                        .normalized(&pipeline.dynamic_states),
-                )
+                != Some(&crate::cache::StaticGraphicsState::new(
+                    &parameters.state,
+                    &pipeline.dynamic_states,
+                ))
         {
             return Err(VulkanError::InvalidResource(
                 "graphics parameters differ from the compiled static pipeline state",
@@ -186,7 +185,7 @@ impl Residency<'_> {
         }
         parameters
             .vertex_input
-            .validate(self.runtime.device.profile())?;
+            .validate_host(self.runtime.device.profile(), &parameters.state)?;
         parameters
             .blending
             .validate(self.runtime.device.profile(), &parameters.state)

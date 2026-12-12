@@ -20,6 +20,24 @@ impl flow::Address for Location {
 }
 pub type FlowGraph = flow::FlowGraph<Location, ()>;
 
+/// Initial code capture and IR translation share this exact host-policy CFG.
+pub struct Analysis {
+    pub(crate) graph: FlowGraph,
+    pub(crate) compatible: Option<Vec<[u32; 4]>>,
+    pub(crate) nvidia_vertex: bool,
+}
+impl Analysis {
+    pub fn new(env: &mut impl Environment, host: &crate::HostTranslateInfo) -> Result<Self> {
+        let nvidia_vertex =
+            env.metadata().stage == crate::Stage::VertexB && host.nvidia_vertex_workarounds;
+        let (graph, compatible) = analyze_for_host(env, nvidia_vertex)?;
+        Ok(Self {
+            graph,
+            compatible,
+            nvidia_vertex,
+        })
+    }
+}
 pub fn analyze(env: &mut impl Environment) -> Result<FlowGraph> {
     Ok(analyze_for_host(env, false)?.0)
 }

@@ -224,7 +224,7 @@ pub trait Environment {
 /// Ordered maps permit deterministic content-key encoding by the host cache.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Observations {
-    pub instructions: BTreeMap<ProgramOffset, u64>,
+    pub instructions: std::sync::Arc<[(ProgramOffset, u64)]>,
     pub cbuf_words: BTreeMap<CbufWordKey, u32>,
     pub storage_pointer_types: BTreeMap<CbufWordKey, bool>,
     pub texture_handles: BTreeMap<HandleKey, TextureHandle>,
@@ -257,6 +257,22 @@ impl SnapshotEnvironment {
         self.observations
     }
 
+    fn instruction(&self, address: ProgramOffset) -> Option<u64> {
+        let words = &self.observations.instructions;
+        // Contiguous native code is directly addressable. Sparse control flow
+        // and Maxwell instruction scheduling words can leave gaps.
+        if let Some((first, _)) = words.first()
+            && let Some(relative) = address.0.checked_sub(first.0)
+            && let Some(&(pc, word)) = words.get(relative as usize / 8)
+            && pc == address
+        {
+            return Some(word);
+        }
+        words
+            .binary_search_by_key(&address, |&(pc, _)| pc)
+            .ok()
+            .map(|i| words[i].1)
+    }
     fn missing(&self, description: String) -> CompileError {
         let mut error = CompileError::new(FailureCategory::MissingObservation, description);
         error.stage = Some(self.metadata.stage);
@@ -292,17 +308,13 @@ impl Environment for SnapshotEnvironment {
     }
 
     fn read_instruction(&mut self, address: ProgramOffset) -> Result<u64> {
-        self.observations
-            .instructions
-            .get(&address)
-            .copied()
-            .ok_or_else(|| {
-                self.missing(format!(
-                    "Instruction at byte offset {:#x} was not captured",
-                    address.0
-                ))
-                .at(self.metadata.stage, address, None)
-            })
+        self.instruction(address).ok_or_else(|| {
+            self.missing(format!(
+                "Instruction at byte offset {:#x} was not captured",
+                address.0
+            ))
+            .at(self.metadata.stage, address, None)
+        })
     }
 
     fn read_cbuf_value(&mut self, index: CbufIndex, byte_offset: ByteOffset) -> Result<u32> {
@@ -393,18 +405,40 @@ impl Environment for SnapshotEnvironment {
 pub struct RecordingEnvironment<'a, E> {
     source: &'a mut E,
     snapshot: SnapshotEnvironment,
+    captured: BTreeMap<ProgramOffset, u64>,
 }
 
 impl<'a, E: Environment> RecordingEnvironment<'a, E> {
     pub fn new(source: &'a mut E) -> Self {
-        let snapshot = SnapshotEnvironment::new(source.metadata().clone(), Observations::default());
-        Self { source, snapshot }
+        Self::resume(source, Observations::default())
+    }
+    /// Continue capture after an already analyzed CFG. Its control-flow-only
+    /// instructions and branch-table reads remain part of the persisted input,
+    /// including NVIDIA compatibility programs translated from lowered words.
+    pub fn resume(source: &'a mut E, observations: Observations) -> Self {
+        let snapshot = SnapshotEnvironment::new(source.metadata().clone(), observations);
+        Self {
+            source,
+            snapshot,
+            captured: BTreeMap::new(),
+        }
     }
 
-    pub fn into_snapshot(self) -> SnapshotEnvironment {
+    // A resumed capture can discover instructions outside the original CFG.
+    // Keep the shared code untouched until a caller actually needs a snapshot.
+    fn publish_code(&mut self) {
+        if !self.captured.is_empty() {
+            let code = &mut self.snapshot.observations.instructions;
+            self.captured.extend(code.iter().copied());
+            *code = std::mem::take(&mut self.captured).into_iter().collect();
+        }
+    }
+    pub fn into_snapshot(mut self) -> SnapshotEnvironment {
+        self.publish_code();
         self.snapshot
     }
-    pub fn observations(&self) -> &Observations {
+    pub fn observations(&mut self) -> &Observations {
+        self.publish_code();
         &self.snapshot.observations
     }
 }
@@ -454,14 +488,14 @@ impl<E: Environment> Environment for RecordingEnvironment<'_, E> {
     }
 
     fn read_instruction(&mut self, address: ProgramOffset) -> Result<u64> {
-        if let Some(value) = self.snapshot.observations.instructions.get(&address) {
-            return Ok(*value);
+        if let Some(value) = self.snapshot.instruction(address) {
+            return Ok(value);
+        }
+        if let Some(&value) = self.captured.get(&address) {
+            return Ok(value);
         }
         let value = self.source.read_instruction(address)?;
-        self.snapshot
-            .observations
-            .instructions
-            .insert(address, value);
+        self.captured.insert(address, value);
         Ok(value)
     }
 
@@ -515,5 +549,44 @@ impl<E: Environment> Environment for RecordingEnvironment<'_, E> {
 
     fn dump(&self, pipeline_hash: u64, shader_hash: u64) -> Result<()> {
         self.source.dump(pipeline_hash, shader_hash)
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+
+    #[test]
+    fn partial_resume_publishes_all_reads_and_keeps_captured_words() {
+        let mut source = SnapshotEnvironment::new(
+            Default::default(),
+            Observations {
+                instructions: [
+                    (ProgramOffset(0), 11),
+                    (ProgramOffset(8), 22),
+                    (ProgramOffset(32), 33),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        );
+        let mut first = RecordingEnvironment::new(&mut source);
+        assert_eq!(first.read_instruction(ProgramOffset(8)).unwrap(), 22);
+        assert_eq!(
+            &*first.observations().instructions,
+            &[(ProgramOffset(8), 22)]
+        );
+        let saved = first.into_snapshot().into_observations();
+        let mut resumed = RecordingEnvironment::resume(&mut source, saved.clone());
+        assert_eq!(resumed.read_instruction(ProgramOffset(8)).unwrap(), 22);
+        assert!(std::sync::Arc::ptr_eq(
+            &resumed.observations().instructions,
+            &saved.instructions
+        ));
+        assert_eq!(resumed.read_instruction(ProgramOffset(0)).unwrap(), 11);
+        assert_eq!(resumed.observations().instructions.len(), 2);
+        assert!(resumed.read_instruction(ProgramOffset(16)).is_err());
+        assert_eq!(resumed.read_instruction(ProgramOffset(32)).unwrap(), 33);
+        assert_eq!(resumed.into_snapshot(), source);
     }
 }

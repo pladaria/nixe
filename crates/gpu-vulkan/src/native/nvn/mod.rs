@@ -31,11 +31,9 @@ pub(super) struct Cache {
     queues: HashMap<u64, (Box<nixe_nvn::CommandState>, selections::Queue)>,
     driver_banks: shader::DriverBanks,
     shaders: HashMap<shader::ShaderKey, Rc<shader::Compiled>>,
-    physical: shader::PhysicalPipelines,
-    archive: Option<shader::Archive>,
+    programs: shader::ProgramCache,
     sampled: resources::SampledSelections,
     compute: HashMap<(nixe_nvn::Shader, Shapes), Rc<shader::Program>>,
-    compiler: Option<nixe_shader_recompiler::Compiler>,
     reported_unmapped_storage: bool,
 }
 enum ReportClock {
@@ -838,7 +836,7 @@ impl NativeExecution<'_> {
                 &mut selections.graphics,
                 &pipeline,
                 &d.bindings,
-                &descriptors,
+                &mut descriptors,
                 (
                     Some([0; 3]),
                     (d.indirect.is_none() || d.indirect_count.is_some())
@@ -876,7 +874,9 @@ impl NativeExecution<'_> {
             if !pipeline.native.is_built() {
                 let native = d.shaders.iter().any(|s| s.isa == 1);
                 let can_skip = self.may_skip_graphics(
-                    pipeline.native.graphics.as_ref().unwrap(),
+                    // Dynamic depth testing is omitted from the Vulkan cache key.
+                    pipeline.parameters.borrow().state.depth_test,
+                    pipeline.native.color_writes,
                     &targets,
                     native,
                     d.mesh_tasks,
@@ -1015,7 +1015,13 @@ impl NativeExecution<'_> {
                     }
                 }
             };
-            self.nvn_bindings(selected, &pipeline, b, &descriptors, (groups, Some(0), 1))?;
+            self.nvn_bindings(
+                selected,
+                &pipeline,
+                b,
+                &mut descriptors,
+                (groups, Some(0), 1),
+            )?;
             if epoch
                 != (
                     self.residency.device_memory().generation(),

@@ -260,7 +260,7 @@ impl crate::native::pipeline_cache::PipelineCache {
                 fixed.attribute_types = 0;
                 for (location, attribute) in fixed.attributes.iter_mut().enumerate() {
                     let word = r[0x1160 / 4 + location];
-                    super::vertex_input::reject_bgra(word, location as u32)?;
+                    crate::native::vertex_format::reject_bgra(word, location as u32)?;
                     *attribute = Attribute::from_guest(word);
                 }
                 for (binding, divisor) in fixed.divisors.iter_mut().enumerate() {

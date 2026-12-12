@@ -115,10 +115,7 @@ impl Residency<'_> {
         } else {
             let pending = conversion
                 .compiler
-                .request(PipelineRecipe::Graphics {
-                    shader: artifact(stencil),
-                    state: GraphicsState::color(target_format),
-                })
+                .request_graphics(artifact(stencil), &GraphicsState::color(target_format))
                 .map_err(|e| VulkanError::Compilation(e.to_string().into()))?;
             let pipeline = pending;
             conversion.pipelines[stencil as usize] = Some(pipeline.clone());

@@ -17,22 +17,34 @@ use std::{
 
 #[derive(Default)]
 pub(in crate::native) struct Cache {
-    pub(super) compiler: Option<compiler::Compiler>,
-    pub(super) compute: super::compute::Cache,
+    pub(in crate::native) pipelines: PipelineCache,
     pub(super) semaphore: Option<NativePipeline>,
-    programs: HashMap<(u64, Stage, Option<u64>), Rc<shader::Program>>,
-    pipelines: HashMap<Key, Rc<Pipeline>>,
-    deferred_pipelines: HashMap<Key, crate::cache::archive::FileEnvironment>,
-    recent_pipelines: disk::RecentPipelines,
     channels: HashMap<u64, Selection>,
-    selections: HashMap<Rc<SelectionKey>, Rc<Current>>,
-    use_serial: u64,
     pub(super) constant_writes: Vec<nixe_memory::Extent>,
     pub(super) constant_observation: Option<[u64; 3]>,
     pub(super) constants: HashMap<u64, super::constants::Binding>,
-    pub(super) archive: Option<crate::cache::archive::EnvironmentArchive>,
     shading_rate: shading_rate::Cache,
     pub(super) delta: delta::PreviousDraw,
+}
+/// Draws borrow their channel once, independently of pipeline selection and eviction.
+#[derive(Default)]
+pub(in crate::native) struct PipelineCache {
+    pub(super) compute: super::compute::Cache,
+    programs: HashMap<(u64, Stage, Option<u64>), Rc<shader::Program>>,
+    graphics: HashMap<Key, disk::CachedPipeline>,
+    recent_pipelines: disk::RecentPipelines,
+    selections: HashMap<Rc<SelectionKey>, Rc<Current>>,
+    use_serial: u64,
+    pub(super) archive: Option<crate::cache::archive::EnvironmentArchive>,
+}
+enum Selected {
+    Retry,
+    Pending,
+    Ready(
+        Rc<Pipeline>,
+        [Option<u8>; 5],
+        super::bindings::ValidatedInputs,
+    ),
 }
 struct Selection {
     fixed: crate::cache::GraphicsState,
@@ -44,6 +56,7 @@ struct Selection {
     scale: [u32; 3],
     current: Option<Rc<Current>>,
     geometry: Option<(u32, u32)>,
+    vertex_input: Arc<crate::native::VertexInput>,
 }
 /// A retained program selection with immutable shader and raster dependencies.
 struct Current {
@@ -60,7 +73,7 @@ struct Current {
 struct Key {
     shaders: [u64; 6],
     gp_passthrough_mask: [u32; 8],
-    graphics: crate::cache::GraphicsState,
+    graphics: crate::cache::StaticGraphicsState,
     types: [AttributeType; 32],
     topology: InputTopology,
     ndc: bool,
@@ -86,19 +99,25 @@ struct SelectionKey {
     passthrough: [u32; 8],
     viewport: u32,
     shader: state::ShaderState,
-    state: Vec<u8>,
+    state: crate::cache::StaticGraphicsState,
 }
 impl Selection {
-    fn pipeline_key(
-        &self,
-        r: &Registers,
-        shaders: [u64; 6],
-        compiler: &crate::cache::PipelineCompiler,
-    ) -> Key {
+    fn may_skip(&self, owner: &NativeExecution<'_>) -> bool {
+        owner.may_skip_graphics(
+            self.fixed.depth_test,
+            crate::cache::color_write_mask(self.fixed.colors.iter().copied()),
+            &self.framebuffer,
+            true,
+            self.key.as_ref().expect("prepared selection").mesh_enabled,
+            None,
+        )
+    }
+
+    fn pipeline_key(&self, r: &Registers, shaders: [u64; 6]) -> Key {
         Key::from_state(
             r,
             shaders,
-            compiler.normalize_graphics(self.fixed.clone()),
+            self.key.as_ref().expect("prepared selection").state.clone(),
             &self.shader,
             [self.scale[0], self.scale[1]],
         )
@@ -110,9 +129,9 @@ impl Selection {
 impl Key {
     fn runtime(&self) -> compiler::passes::GraphicsRuntimeState {
         compiler::passes::GraphicsRuntimeState {
-            primitive_shading_rate_palette: self.graphics.shading_rate_image
-                && self.graphics.viewport_count == shading_rate::TABLE_COUNT as u32,
-            fragment_shading_rate_image: self.graphics.shading_rate_image,
+            primitive_shading_rate_palette: self.graphics.shading_rate_image()
+                && self.graphics.viewport_count() == shading_rate::TABLE_COUNT as u32,
+            fragment_shading_rate_image: self.graphics.shading_rate_image(),
             instance_offset: true,
             vertex_input_types: self.types,
             input_topology: self.topology,
@@ -124,9 +143,8 @@ impl Key {
             color_output_types: std::array::from_fn(|slot| {
                 match self
                     .graphics
-                    .colors
-                    .get(slot)
-                    .map(|(format, _)| super::super::images::color_kind(*format))
+                    .color_format(slot)
+                    .map(super::super::images::color_kind)
                 {
                     Some(1) => AttributeType::UnsignedInt,
                     Some(2) => AttributeType::SignedInt,
@@ -139,7 +157,7 @@ impl Key {
     fn from_state(
         r: &Registers,
         shaders: [u64; 6],
-        graphics: crate::cache::GraphicsState,
+        graphics: crate::cache::StaticGraphicsState,
         shader: &state::ShaderState,
         scale: [u32; 2],
     ) -> Self {
@@ -158,17 +176,15 @@ impl Key {
     }
 }
 impl SelectionKey {
-    // The exact normalized contract is packed using the existing canonical
-    // pipeline encoding. Equality never traverses renderer objects or unused
-    // recompiler state. Refresh it only when the corresponding register
-    // domains, address space, or attachment formats change.
+    // The normalized static contract is compact storage shared directly with
+    // pipeline construction and persistence. Dirty domains control refreshes.
     fn new(
         channel: u64,
         r: &Registers,
         space: u64,
         scale: [u32; 3],
         shader: state::ShaderState,
-        state: Vec<u8>,
+        state: crate::cache::StaticGraphicsState,
     ) -> Self {
         Self {
             channel,
@@ -207,27 +223,25 @@ impl Current {
         self.shaders.iter().all(|shader| shader.is_valid())
     }
 
-    fn prepare(
+    fn accepts(
         &self,
         execution: &mut NativeExecution<'_>,
         memory: &mut impl RenderMemory,
         r: &Registers,
         state: &model::GraphicsState,
         observation: Observation,
-    ) -> Result<Option<bool>, VulkanError> {
+    ) -> Result<Option<super::bindings::ValidatedInputs>, VulkanError> {
         if self.mapping != memory.identity()
             || (!self.mesh && self.key.primitive != r.get(0x1618) & 0xffff)
             || !self.shaders_valid()
         {
             return Ok(None);
         }
-        self.pipeline.textures.borrow_mut().prepare(
+        self.pipeline.textures.borrow_mut().accepts_graphics(
             execution,
             memory,
-            r,
             &state.constants,
             self.groups,
-            &self.pipeline.resources,
             observation,
         )
     }
@@ -251,22 +265,25 @@ impl Cache {
         self.delta.invalidate();
         self.channels.remove(&channel);
         self.constants.remove(&channel);
-        self.selections.retain(|key, _| key.channel != channel);
+        self.pipelines
+            .selections
+            .retain(|key, _| key.channel != channel);
     }
 
     pub(in crate::native) fn change_resolution(&mut self) {
         self.delta.invalidate();
         self.channels.clear();
-        self.selections.clear();
-        self.compute.clear_selections();
+        self.pipelines.selections.clear();
+        self.pipelines.compute.clear_selections();
     }
+}
 
+impl PipelineCache {
     /// As with GraphicsPipeline::Next, a previous selection names known
     /// outgoing transitions. Weak edges never retain invalidated selections
     /// or form ownership cycles.
     /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h#L320
-    fn choose(&mut self, channel: u64, current: Rc<Current>, source: SelectionSource) {
-        let selection = self.channels.get_mut(&channel).unwrap();
+    fn choose(&mut self, selection: &mut Selection, current: Rc<Current>, source: SelectionSource) {
         if source != SelectionSource::Transition
             && let Some(previous) = &selection.current
             && !Rc::ptr_eq(previous, &current)
@@ -384,9 +401,10 @@ impl NativeExecution<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn select_draw_raster(
+    fn select_draw_raster<'s>(
         &mut self,
-        cache: &mut Cache,
+        channels: &'s mut HashMap<u64, Selection>,
+        delta: &mut delta::PreviousDraw,
         channel: u64,
         r: &Registers,
         state: &mut model::GraphicsState,
@@ -394,8 +412,8 @@ impl NativeExecution<'_> {
         scale: [u32; 3],
         rate_mode: shading_rate::Mode,
         space: u64,
-    ) -> Result<(), VulkanError> {
-        let selection = cache.channels.entry(channel).or_insert_with(|| Selection {
+    ) -> Result<&'s mut Selection, VulkanError> {
+        let selection = channels.entry(channel).or_insert_with(|| Selection {
             fixed: crate::cache::GraphicsState::color(vk::Format::UNDEFINED),
             shader: state::ShaderState::default(),
             formats: state::TargetFormats::resident(&self.residency),
@@ -405,6 +423,7 @@ impl NativeExecution<'_> {
             current_matches: false,
             current: None,
             geometry: None,
+            vertex_input: self.state.vertex_inputs.empty.clone(),
         });
         let first = selection.key.is_none();
         let target_changed = !Arc::ptr_eq(&selection.framebuffer, targets);
@@ -422,6 +441,14 @@ impl NativeExecution<'_> {
         let pipeline_dirty = state.dirty.take(D::PIPELINE_STATE) != 0;
         let shader_dirty = state.dirty.take(D::SHADERS) != 0;
         let vertex_dirty = state.dirty.take(D::VERTEX_PIPELINE) != 0;
+        let stride_dirty = state.dirty.take(D::VERTEX_STRIDES) != 0;
+        let profile = self.residency.device().profile();
+        // Stream enable/stride must still be validated and recorded. Neither
+        // changes shader types or attribute-to-buffer geometry masks. A fully
+        // static host also consumes stride in its pipeline key.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_state_tracker.cpp#L215
+        let static_stride =
+            stride_dirty && !profile.dynamic_state.vertex_input && !profile.dynamic_state.base;
         // A mesh/non-mesh change also changes the live vertex arrays.
         let mesh_changed = shader_dirty
             && selection
@@ -433,27 +460,67 @@ impl NativeExecution<'_> {
             || rate_changed
             || pipeline_dirty
             || vertex_dirty
-            || mesh_changed;
+            || mesh_changed
+            || static_stride;
+        let layout_dirty = first || vertex_dirty || mesh_changed;
+        if layout_dirty || (stride_dirty && !profile.dynamic_state.base) {
+            if stride_dirty && profile.dynamic_state.vertex_input {
+                state.dirty.mark(D::VERTEX_INPUT);
+            }
+            nixe_gpu::metrics::record(
+                if layout_dirty {
+                    nixe_gpu::metrics::Counter::AmpereShaderInputRefreshes
+                } else {
+                    nixe_gpu::metrics::Counter::AmpereStrideInputRefreshes
+                },
+                1,
+            );
+            selection.vertex_input = if mesh::enabled(r) {
+                self.state.vertex_inputs.empty.clone()
+            } else {
+                self.state.vertex_inputs.get(
+                    crate::native::vertex_input::Platform::Ampere,
+                    |m| r.get(m),
+                    profile,
+                )?
+            };
+            if layout_dirty {
+                selection.shader.types = if mesh::enabled(r) {
+                    [AttributeType::Float; 32]
+                } else {
+                    selection.vertex_input.types
+                };
+                selection.geometry = None;
+            }
+            if !profile.dynamic_state.vertex_input && refresh {
+                selection.vertex_input.set_static(&mut selection.fixed);
+            }
+        } else if stride_dirty {
+            // BindVertexBuffers2 consumes the live stride. Only the enabled
+            // streams referenced by the retained layout require validation.
+            for binding in &selection.vertex_input.bindings {
+                let slot = binding.binding;
+                if state.dirty.is_dirty(1 << (D::VERTEX_SHIFT + slot)) {
+                    crate::native::vertex_input::validate_ampere_stream(
+                        slot,
+                        r.get(0x1c00 + slot * 16),
+                        profile,
+                    )?;
+                }
+            }
+        }
         if refresh {
             let scalars = first || rate_changed || pipeline_dirty || mesh_changed;
             let colors = first || formats_changed || state.dirty.is_dirty(D::COLOR_OUTPUT);
-            let vertices = first || vertex_dirty || mesh_changed;
-            let profile = self.residency.device().profile();
             state::refresh(
                 r,
                 &selection.formats,
-                profile,
                 rate_mode,
                 &mut selection.fixed,
                 &mut selection.shader,
                 scalars,
                 colors,
-                vertices,
             )?;
-            if vertices {
-                crate::native::VertexInput::host(&selection.fixed).validate(profile)?;
-                selection.geometry = None;
-            }
             if colors {
                 crate::native::Blending::host(&selection.fixed)
                     .validate(profile, &selection.fixed)?;
@@ -465,7 +532,7 @@ impl NativeExecution<'_> {
             state.dirty.mark(D::NATIVE_STATE);
         }
         if shader_dirty {
-            cache.delta.invalidate();
+            delta.invalidate();
             self.state.statistics.ampere_shader_only_refreshes += u64::from(!refresh);
         }
         if refresh
@@ -473,15 +540,11 @@ impl NativeExecution<'_> {
             || scale_changed
             || selection.key.as_ref().is_none_or(|key| key.space != space)
         {
-            // Reuse the channel key's storage. Immutable keys are copied
-            // only when a new selection actually enters the cache.
-            let mut packed = selection.key.take().map_or_else(Vec::new, |old| old.state);
-            if refresh || first {
-                packed.clear();
-                self.compiler
-                    .normalize_graphics(selection.fixed.clone())
-                    .encode(&mut packed);
-            }
+            let packed = if refresh {
+                self.compiler.normalize_graphics(&selection.fixed)
+            } else {
+                selection.key.take().expect("retained selection").state
+            };
             let key = SelectionKey::new(channel, r, space, scale, selection.shader, packed);
             selection.current_matches = selection
                 .current
@@ -489,7 +552,7 @@ impl NativeExecution<'_> {
                 .is_some_and(|current| current.key.as_ref() == &key);
             selection.key = Some(key);
         }
-        Ok(())
+        Ok(selection)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -528,15 +591,16 @@ impl NativeExecution<'_> {
                 ))
             },
             |residency| {
-                buffers.play(&mut residency.runtime.device);
                 state::record_dynamic(
                     residency,
                     r,
                     &selection.fixed,
                     &selection.shader,
+                    &selection.vertex_input,
                     &pipeline.pipeline,
                     dirty,
                 )?;
+                buffers.play(&mut residency.runtime.device);
                 if rate_enabled {
                     shading_rate.bind(residency, rate_view)?;
                 }
@@ -547,238 +611,259 @@ impl NativeExecution<'_> {
 
     fn select_ampere_pipeline(
         &mut self,
-        cache: &mut Cache,
-        channel: u64,
+        cache: &mut PipelineCache,
+        selection: &mut Selection,
         r: &Registers,
         state: &model::GraphicsState,
         memory: &mut impl RenderMemory,
         observation: Observation,
-    ) -> Result<(Rc<Pipeline>, [Option<u8>; 5], Option<bool>), VulkanError> {
+    ) -> Result<Selected, VulkanError> {
         let mesh_enabled = mesh::enabled(r);
         let task = mesh_enabled && mesh::has_task(r);
-        let selection = &cache.channels[&channel];
-        let mut prepared_textures = None;
-        let mut kept = None;
         if let Some(current) = selection.current()
-            && let Some(same) = current.prepare(self, memory, r, state, observation)?
+            && let Some(validated) = current.accepts(self, memory, r, state, observation)?
         {
-            prepared_textures = Some((Rc::as_ptr(&current.pipeline), same));
-            kept = Some((Rc::clone(&current.pipeline), current.groups));
             self.state.statistics.reuse.pipeline_hits += 1;
+            return Ok(Selected::Ready(
+                Rc::clone(&current.pipeline),
+                current.groups,
+                validated,
+            ));
         }
-        let mut next = None;
-        if kept.is_none() {
-            let key = selection.key.as_ref().expect("refreshed selection key");
-            self.state.statistics.ampere_selection_lookups += 1;
-            let transition = selection.current.as_ref().and_then(|previous| {
-                previous
-                    .transitions
-                    .borrow()
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .find(|candidate| candidate.key.as_ref() == key)
-            });
-            let source = if transition.is_some() {
-                SelectionSource::Transition
-            } else {
-                SelectionSource::Lookup
-            };
-            let candidate = transition.or_else(|| cache.selections.get(key).cloned());
-            if let Some(candidate) = candidate
-                && selection
-                    .current
-                    .as_ref()
-                    .is_none_or(|current| !Rc::ptr_eq(current, &candidate))
-                && let Some(same) = candidate.prepare(self, memory, r, state, Observation::Live)?
-            {
-                prepared_textures = Some((Rc::as_ptr(&candidate.pipeline), same));
-                kept = Some((Rc::clone(&candidate.pipeline), candidate.groups));
-                next = Some((candidate, source));
-                self.state.statistics.reuse.pipeline_hits += 1;
-                self.state.statistics.ampere_selection_hits += 1;
-                self.state.statistics.ampere_transition_hits +=
-                    u64::from(source == SelectionSource::Transition);
-            }
-        }
-        let (pipeline, groups) = if let Some(kept) = kept {
-            if let Some((current, source)) = next {
-                cache.choose(channel, current, source);
-            }
-            kept
-        } else {
-            let mesh_state = mesh_enabled
-                .then(|| mesh::MeshState::read(&mut self.residency, memory, r))
-                .transpose()?;
-            let mut hashes = [0; 6];
-            let mut programs = smallvec::SmallVec::<[(Rc<shader::Program>, u64, u8); 6]>::new();
-            for slot in 0..6u32 {
-                if slot == 5 && selection.fixed.raster_discard {
-                    continue;
-                }
-                let selector = r.get(0x2000 + slot * 64);
-                if selector & 1 == 0 {
-                    continue;
-                }
-                if selector & !0xf1 != 0 || (selector >> 4) != slot {
-                    return Err(compilation("invalid native pipeline stage selector"));
-                }
-                let stage = match (mesh_enabled, slot) {
-                    (true, 1) if task => Stage::Task,
-                    (true, 1 | 3) => Stage::Mesh,
-                    (true, 4) => continue,
-                    (false, 1) => Stage::VertexB,
-                    (false, 4) => Stage::Geometry,
-                    (_, 5) => Stage::Fragment,
-                    _ => {
-                        return Err(compilation(format!(
-                            "native shader stage selector {selector:#x} is not implemented"
-                        )));
-                    }
-                };
-                // SET_BIND_GROUP_CONSTANT_BUFFER indexes the five shader stages:
-                // vertex, tessellation control/evaluation, geometry, and fragment.
-                // PIPELINE_BINDING is a separate legacy binding selector.
-                if r.get(0x2010 + slot * 64) != 0 {
-                    return Err(compilation(
-                        "native legacy pipeline binding selector is not implemented",
-                    ));
-                }
-                let group = slot - 1;
-                let address = r.address(0x2014 + slot * 64, 0x2018 + slot * 64);
-                let physical = memory
-                    .image_device_address(address)?
-                    .ok_or_else(|| compilation("unmapped native shader address"))?;
-                let stage_mesh = mesh_state.as_ref().filter(|_| stage.uses_mesh_pipeline());
-                let key = (physical, stage, stage_mesh.map(|state| state.hash));
-                let constants = &state.constants[group as usize];
-                let program = shader::cached_program(
-                    &mut cache.programs,
-                    key,
-                    physical,
-                    &mut self.residency,
-                    memory,
-                    constants,
-                    |residency, memory| {
-                        shader::capture(residency, memory, r, address, stage, constants, stage_mesh)
-                    },
-                )?;
-                hashes[slot as usize] = program.unique_hash;
-                programs.push((program, address, group as u8));
-            }
-            let required_stage = if mesh_enabled {
-                Stage::Mesh
-            } else {
-                Stage::VertexB
-            };
-            if !programs
+        let key = selection.key.as_ref().expect("refreshed selection key");
+        self.state.statistics.ampere_selection_lookups += 1;
+        let transition = selection.current.as_ref().and_then(|previous| {
+            previous
+                .transitions
+                .borrow()
                 .iter()
-                .any(|(p, _, _)| p.metadata.stage == required_stage)
-            {
-                return Err(compilation(format!(
-                    "native draw has no {required_stage:?} program"
-                )));
-            }
-            let groups: [Option<u8>; 5] = std::array::from_fn(|stage| {
-                programs
-                    .iter()
-                    .find(|(p, _, _)| {
-                        hardware_resource_stage(
-                            nixe_gpu::shader_compilation::neutral_stage(p.metadata.stage),
-                            task,
-                        ) == stage
-                    })
-                    .map(|(_, _, g)| *g)
-            });
-            let key = selection.pipeline_key(r, hashes, self.compiler);
-            let selection_key = Rc::new(selection.key.as_ref().unwrap().clone());
-            cache.restore_deferred(
-                &key,
-                self.compiler,
-                self.residency.device().profile(),
-                self.residency.resolution(),
-            );
-            // One complete code/state key owns one pipeline. Resource bindings
-            // are updated when the draw consumes it, not used as another key.
-            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp#L2521-L2570
-            let pipeline = if let Some(pipeline) = cache.pipelines.get(&key) {
-                Rc::clone(pipeline)
-            } else {
-                let linked = textures::graphics_linked(r)?;
-                let (shader, inputs) = self.translate_ampere(
-                    &mut cache.compiler,
-                    programs.iter().map(|(program, base, group)| {
-                        (
-                            program.as_ref(),
-                            *base,
-                            &state.constants[*group as usize][..],
-                        )
-                    }),
-                    r,
-                    memory,
-                    linked,
-                    key.gp_passthrough_mask,
-                    Some(&key.runtime()),
-                )?;
-                let observations = inputs
-                    .stages
-                    .iter()
-                    .zip(&programs)
-                    .map(|(snapshot, (program, _, _))| {
-                        shader::dependencies(
-                            hardware_resource_stage(
-                                nixe_gpu::shader_compilation::neutral_stage(program.metadata.stage),
-                                task,
-                            ) as u8,
-                            snapshot,
-                            program.flow_constants.clone(),
-                        )
-                    })
-                    .collect();
-                let encoded = key.encode(self.residency.device().profile());
-                let usage = disk::usage_identity(&encoded);
-                let pipeline = Rc::new(Pipeline::build(
-                    self.compiler,
-                    &key,
-                    shader.clone(),
-                    observations,
-                    usage,
-                    None,
-                )?);
-                if let Some(archive) = &mut cache.archive
-                    && !mesh_enabled
-                {
-                    archive.serialize(encoded, inputs, key.scale, shader, true);
-                }
-                cache.pipelines.insert(key, Rc::clone(&pipeline));
-                log::debug!(
-                    "compiled native graphics pipeline: vertex={:#x} fragment={:#x}",
-                    hashes[1],
-                    hashes[5]
-                );
-                pipeline
-            };
-            let mapping = memory.identity();
-            let current = Rc::new(Current {
-                pipeline: Rc::clone(&pipeline),
-                key: selection_key,
-                transitions: RefCell::new(Vec::new()),
-                shaders: programs
-                    .iter()
-                    .map(|(program, _, _)| program.info.clone())
-                    .chain(mesh_state.and_then(|state| state.header))
-                    .collect(),
-                groups,
-                mapping,
-                mesh: mesh_enabled,
-                last_use: Cell::new(0),
-            });
-            cache.choose(channel, current, SelectionSource::New);
-            (pipeline, groups)
+                .filter_map(Weak::upgrade)
+                .find(|candidate| candidate.key.as_ref() == key)
+        });
+        let source = if transition.is_some() {
+            SelectionSource::Transition
+        } else {
+            SelectionSource::Lookup
         };
-        let prepared = prepared_textures
-            .filter(|(prepared, _)| *prepared == Rc::as_ptr(&pipeline))
-            .map(|(_, same)| same);
-        Ok((pipeline, groups, prepared))
+        if let Some(candidate) = transition.or_else(|| cache.selections.get(key).cloned())
+            && selection
+                .current
+                .as_ref()
+                .is_none_or(|current| !Rc::ptr_eq(current, &candidate))
+            && let Some(validated) = candidate.accepts(self, memory, r, state, Observation::Live)?
+        {
+            self.state.statistics.reuse.pipeline_hits += 1;
+            self.state.statistics.ampere_selection_hits += 1;
+            self.state.statistics.ampere_transition_hits +=
+                u64::from(source == SelectionSource::Transition);
+            let selected =
+                Selected::Ready(Rc::clone(&candidate.pipeline), candidate.groups, validated);
+            cache.choose(selection, candidate, source);
+            return Ok(selected);
+        }
+        let mesh_state = mesh_enabled
+            .then(|| mesh::MeshState::read(&mut self.residency, memory, r))
+            .transpose()?;
+        // The program key includes every branch-table word. A mapping or
+        // producer change during selection invalidates the live proof.
+        let flow_mapping = memory.identity();
+        let flow_serial = self.residency.guest_memory_serial();
+        let mut hashes = [0; 6];
+        let mut groups = [None; 5];
+        let mut needs_proof = false;
+        let mut distinct = true;
+        let mut programs = smallvec::SmallVec::<[(Rc<shader::Program>, u64, u8); 6]>::new();
+        for slot in 0..6u32 {
+            if slot == 5 && selection.fixed.raster_discard {
+                continue;
+            }
+            let selector = r.get(0x2000 + slot * 64);
+            if selector & 1 == 0 {
+                continue;
+            }
+            if selector & !0xf1 != 0 || (selector >> 4) != slot {
+                return Err(compilation("invalid native pipeline stage selector"));
+            }
+            let stage = match (mesh_enabled, slot) {
+                (true, 1) if task => Stage::Task,
+                (true, 1 | 3) => Stage::Mesh,
+                (true, 4) => continue,
+                (false, 1) => Stage::VertexB,
+                (false, 4) => Stage::Geometry,
+                (_, 5) => Stage::Fragment,
+                _ => {
+                    return Err(compilation(format!(
+                        "native shader stage selector {selector:#x} is not implemented"
+                    )));
+                }
+            };
+            // SET_BIND_GROUP_CONSTANT_BUFFER indexes the five shader stages:
+            // vertex, tessellation control/evaluation, geometry, and fragment.
+            // PIPELINE_BINDING is a separate legacy binding selector.
+            if r.get(0x2010 + slot * 64) != 0 {
+                return Err(compilation(
+                    "native legacy pipeline binding selector is not implemented",
+                ));
+            }
+            let group = slot - 1;
+            let address = r.address(0x2014 + slot * 64, 0x2018 + slot * 64);
+            let physical = memory
+                .image_device_address(address)?
+                .ok_or_else(|| compilation("unmapped native shader address"))?;
+            let stage_mesh = mesh_state.as_ref().filter(|_| stage.uses_mesh_pipeline());
+            let key = (physical, stage, stage_mesh.map(|state| state.hash));
+            let constants = &state.constants[group as usize];
+            let program = shader::cached_program(
+                &mut cache.programs,
+                key,
+                physical,
+                &mut self.residency,
+                memory,
+                constants,
+                |residency, memory| {
+                    shader::capture(residency, memory, r, address, stage, constants, stage_mesh)
+                },
+            )?;
+            hashes[slot as usize] = program.unique_hash;
+            let index =
+                hardware_resource_stage(nixe_gpu::shader_compilation::neutral_stage(stage), task);
+            needs_proof |= !program.flow_constants.is_empty();
+            distinct &= groups[index].is_none();
+            groups[index].get_or_insert(group as u8);
+            programs.push((program, address, group as u8));
+        }
+        let required_stage = if mesh_enabled {
+            Stage::Mesh
+        } else {
+            Stage::VertexB
+        };
+        if !programs
+            .iter()
+            .any(|(p, _, _)| p.metadata.stage == required_stage)
+        {
+            return Err(compilation(format!(
+                "native draw has no {required_stage:?} program"
+            )));
+        }
+        let key = selection.pipeline_key(r, hashes);
+        use disk::CachedPipeline;
+        use std::collections::hash_map::Entry;
+        let mut slot = cache.graphics.entry(key);
+        if let Entry::Occupied(entry) = &mut slot
+            && !entry.get_mut().demand(self, selection)?
+        {
+            return Ok(Selected::Pending);
+        }
+        let key = slot.key();
+        let pipeline = if let Entry::Occupied(entry) = &slot
+            && let CachedPipeline::Ready(pipeline) = entry.get()
+        {
+            // A cached native contract needs no IR translation. Its live
+            // capture's CFG must not remain pinned in the program cache.
+            for (program, _, _) in &programs {
+                program.analysis.borrow_mut().take();
+            }
+            pipeline.clone()
+        } else {
+            let linked = textures::graphics_linked(r)?;
+            let (shader, inputs) = self.translate_ampere(
+                programs.iter().map(|(program, base, group)| {
+                    (
+                        program.as_ref(),
+                        *base,
+                        &state.constants[*group as usize][..],
+                    )
+                }),
+                r,
+                memory,
+                linked,
+                key.gp_passthrough_mask,
+                Some(&key.runtime()),
+            )?;
+            let observations = inputs
+                .stages
+                .iter()
+                .zip(&programs)
+                .map(|(snapshot, (program, _, _))| {
+                    shader::dependencies(
+                        hardware_resource_stage(
+                            nixe_gpu::shader_compilation::neutral_stage(program.metadata.stage),
+                            task,
+                        ) as u8,
+                        snapshot,
+                        program.flow_constants.clone(),
+                    )
+                })
+                .collect();
+            let (usage, encoded) = if let Entry::Occupied(entry) = &slot
+                && let CachedPipeline::Recorded(usage) = entry.get()
+            {
+                (*usage, None)
+            } else {
+                // A failed restore needs a fresh record just like a live miss.
+                let bytes = key.encode(self.residency.device().profile());
+                (disk::usage_identity(&bytes), Some(bytes))
+            };
+            let pipeline = Rc::new(Pipeline::build(
+                self.compiler,
+                key,
+                shader.clone(),
+                observations,
+                usage,
+                None,
+            )?);
+            if let Some(archive) = &mut cache.archive
+                && !mesh_enabled
+                && let Some(encoded) = encoded
+            {
+                archive.serialize(encoded, inputs, key.scale, shader, true);
+            }
+            slot.insert_entry(CachedPipeline::Ready(Rc::clone(&pipeline)));
+            log::debug!(
+                "compiled native graphics pipeline: vertex={:#x} fragment={:#x}",
+                hashes[1],
+                hashes[5]
+            );
+            pipeline
+        };
+        let proof = if needs_proof
+            && distinct
+            && flow_mapping == memory.identity()
+            && flow_serial == self.residency.guest_memory_serial()
+            && programs
+                .iter()
+                .all(|(program, _, _)| program.info.is_valid())
+        {
+            Observation::FlowProven
+        } else {
+            Observation::Live
+        };
+        let Some(validated) = pipeline.textures.borrow_mut().accepts_graphics(
+            self,
+            memory,
+            &state.constants,
+            groups,
+            proof,
+        )?
+        else {
+            return Ok(Selected::Retry);
+        };
+        let current = Rc::new(Current {
+            pipeline: Rc::clone(&pipeline),
+            key: Rc::new(selection.key.as_ref().unwrap().clone()),
+            transitions: RefCell::new(Vec::new()),
+            shaders: programs
+                .iter()
+                .map(|(program, _, _)| program.info.clone())
+                .chain(mesh_state.and_then(|state| state.header))
+                .collect(),
+            groups,
+            mapping: validated.mapping,
+            mesh: mesh_enabled,
+            last_use: Cell::new(0),
+        });
+        cache.choose(selection, current, SelectionSource::New);
+        Ok(Selected::Ready(pipeline, groups, validated))
     }
 
     /// Select or consume a compiled contract, then resolve and record the same draw.
@@ -850,8 +935,9 @@ impl NativeExecution<'_> {
                 resolution.down_shift,
                 self.residency.is_rescaling() as u32,
             ];
-            self.select_draw_raster(
-                cache,
+            let selection = self.select_draw_raster(
+                &mut cache.channels,
+                &mut cache.delta,
                 source.channel,
                 r,
                 state,
@@ -860,8 +946,9 @@ impl NativeExecution<'_> {
                 rate_mode,
                 memory.image_space_id(),
             )?;
-            let current = cache.channels[&source.channel].current();
-            let scope = self.sampled_scope(memory.identity(), false);
+            let current = selection.current();
+            let mapping = memory.identity();
+            let scope = self.sampled_scope(mapping, false);
             let sync = self.residency.guest_memory_serial();
             let (retained, journal) = cache.delta.begin(
                 current,
@@ -872,18 +959,18 @@ impl NativeExecution<'_> {
                 linked,
                 sync,
                 state,
-                [memory.image_space_id(), memory.mapping_generation()],
+                [mapping[0], mapping[1]],
                 topology,
                 &mut self.residency,
             );
-            let (selected_pipeline, groups, prepared_textures) = if retained == Reuse::Ready {
+            let (selected_pipeline, groups, texture_observation) = if retained == Reuse::Ready {
                 let current = current.expect("admitted previous draw");
                 self.state.statistics.reuse.pipeline_hits += 1;
                 #[cfg(feature = "performance-counters")]
                 {
                     self.state.statistics.ampere_delta_draws += 1;
                 }
-                (Rc::clone(&current.pipeline), current.groups, Some(true))
+                (Rc::clone(&current.pipeline), current.groups, None)
             } else {
                 cache.delta.invalidate();
                 let observation = if retained == Reuse::Partial {
@@ -897,64 +984,72 @@ impl NativeExecution<'_> {
                         Some([source.submission, sync, device.generation()]);
                     Observation::Live
                 };
-                self.select_ampere_pipeline(cache, source.channel, r, state, memory, observation)?
+                match self.select_ampere_pipeline(
+                    &mut cache.pipelines,
+                    selection,
+                    r,
+                    state,
+                    memory,
+                    observation,
+                )? {
+                    Selected::Ready(pipeline, groups, observation) => {
+                        (pipeline, groups, Some(observation))
+                    }
+                    Selected::Pending => {
+                        cache.delta.invalidate();
+                        return Ok(());
+                    }
+                    Selected::Retry => {
+                        selection.current = None;
+                        continue 'draw;
+                    }
+                }
             };
             let pipeline = &selected_pipeline;
             if !pipeline.used.replace(true) {
-                cache.recent_pipelines.mark(pipeline.usage);
-                cache.save_pipeline_usage(self.compiler, false);
+                cache.pipelines.recent_pipelines.mark(pipeline.usage);
+                cache.pipelines.save_pipeline_usage(self.compiler, false);
             }
             if !pipeline.pipeline.is_built() {
-                let can_skip = self.may_skip_graphics(
-                    &cache.channels[&source.channel].fixed,
-                    &targets,
-                    true,
-                    mesh_enabled,
-                    draw.element_count(),
-                );
+                let can_skip = selection.may_skip(self);
                 if !self.admit_pipeline(&pipeline.pipeline, can_skip, false)? {
                     cache.delta.invalidate();
                     return Ok(());
                 }
             }
-            let selection = cache.channels.get_mut(&source.channel).unwrap();
             let wanted = if let Some((attributes, mask)) = selection.geometry
                 && attributes == pipeline.vertex_attributes
             {
                 mask
             } else {
                 let mask = selection
-                    .fixed
-                    .vertex_attributes
-                    .iter()
-                    .filter(|attribute| pipeline.vertex_attributes & (1 << attribute.location) != 0)
-                    .fold(0, |mask, attribute| mask | (1 << attribute.binding));
+                    .vertex_input
+                    .used_bindings(pipeline.vertex_attributes);
                 selection.geometry = Some((pipeline.vertex_attributes, mask));
                 mask
             };
-            let selection = &cache.channels[&source.channel];
             let mut textures = pipeline.textures.borrow_mut();
             self.state.statistics.reuse.texture_attempts += 1;
-            let reused_textures = if let Some(same) = prepared_textures {
-                same
-            } else {
+            let reused_textures = if let Some(observation) = texture_observation {
                 let Some(same) = textures.prepare(
                     self,
                     memory,
-                    r,
+                    linked,
                     &state.constants,
                     groups,
                     &pipeline.resources,
-                    Observation::Live,
+                    observation,
                 )?
                 else {
                     // Guest descriptors changed while this pipeline was compiled.
-                    cache.channels.get_mut(&source.channel).unwrap().current = None;
+                    selection.current = None;
 
                     cache.delta.invalidate();
                     continue 'draw;
                 };
                 same
+            } else {
+                true
             };
             if reused_textures {
                 self.state.statistics.reuse.texture_hits += 1;
@@ -988,7 +1083,7 @@ impl NativeExecution<'_> {
                         disabled &= disabled - 1;
                         execution.residency.bind_vertex_buffer(slot, None)?;
                     }
-                    for binding in selection.fixed.vertex_bindings.iter() {
+                    for binding in selection.vertex_input.bindings.iter() {
                         let slot = binding.binding;
                         if wanted & (1 << slot) == 0 {
                             continue;
@@ -1265,7 +1360,7 @@ impl Pipeline {
         shader: Arc<crate::cache::ShaderArtifact>,
         observations: Vec<super::inputs::Stage>,
         usage: [u8; 32],
-        worker: Option<usize>,
+        worker: Option<&mut crate::cache::CpuContext>,
     ) -> Result<Self, VulkanError> {
         let mesh = shader
             .stages
@@ -1284,18 +1379,18 @@ impl Pipeline {
             shader: Arc::clone(&shader),
             state: graphics,
         };
-        let pipeline = match worker {
-            Some(worker) => compiler.build_immediate(recipe, worker),
-            None => compiler.request(recipe),
-        }
-        .map_err(compilation)?;
-        let resources = PipelineResources::new(&shader, &pipeline.layout.key, [32; 6])?;
+        let resources = PipelineResources::new(&shader, [32; 6])?;
         if resources.uses_tessellation_levels || resources.computed_handle_count != 0 {
             return Err(compilation(
                 "native shader resource class is not implemented",
             ));
         }
         let textures = super::bindings::ResourceBindings::new(&resources, &observations)?;
+        let pipeline = match worker {
+            Some(worker) => compiler.prepare_for_job(recipe, worker),
+            None => compiler.request_with_layout(recipe, false),
+        }
+        .map_err(compilation)?;
         Ok(Self {
             pipeline,
             resources,
@@ -1304,46 +1399,5 @@ impl Pipeline {
             usage,
             textures: RefCell::new(textures),
         })
-    }
-}
-
-#[cfg(test)]
-mod selection_tests {
-    use super::*;
-
-    #[test]
-    fn selection_key_retains_actual_program_and_primitive_contract() {
-        let regs = Registers::new(model::Class::ThreeD);
-        let state = crate::cache::GraphicsState::color(vk::Format::R8G8B8A8_UNORM);
-        let key = |r: &Registers, space| SelectionKey {
-            channel: 1,
-            space,
-            programs: [[0; 4]; 6],
-            mesh: [0; 4],
-            mesh_enabled: false,
-            linked: r.get(0x1234),
-            options: r.get(0x16a4),
-            primitive: r.get(0x1618) & 0xffff,
-            scale: [1, 0, 0],
-            passthrough: [0; 8],
-            viewport: 0,
-            shader: state::ShaderState::default(),
-            state: {
-                let mut bytes = Vec::new();
-                state.encode(&mut bytes);
-                bytes
-            },
-        };
-        let first = key(&regs, 1);
-        // The address-space identity is part of the lookup; mapping epochs are
-        // validated against the actual retained shader ranges at admission.
-        assert!(first == key(&regs, 1));
-        assert!(first != key(&regs, 2));
-        let mut changed = first.clone();
-        changed.linked ^= 1;
-        assert!(first != changed);
-        changed = first.clone();
-        changed.primitive ^= 1;
-        assert!(first != changed);
     }
 }

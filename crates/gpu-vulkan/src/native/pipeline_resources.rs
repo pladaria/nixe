@@ -2,7 +2,7 @@
 //! Handles, NVN pointers and TIC/TSC contents are still read when Configure runs.
 //! https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
 use crate::VulkanError;
-use crate::cache::{LayoutKey, ShaderArtifact, binding_origins};
+use crate::cache::ShaderArtifact;
 use nixe_gpu::{ShaderStage, nvidia::TextureDimension};
 use nixe_shader_recompiler::{artifact::ResourceSource as S, types::TextureType as T};
 
@@ -154,7 +154,6 @@ pub(crate) struct PipelineResources {
 impl PipelineResources {
     pub(super) fn new(
         shader: &ShaderArtifact,
-        layout: &LayoutKey,
         uniform_limits: [u32; 6],
     ) -> Result<Self, VulkanError> {
         let fail = VulkanError::InvalidResource;
@@ -192,12 +191,11 @@ impl PipelineResources {
                 }
             }
         }
-        for (descriptor, origin) in binding_origins(shader, layout)?.iter().enumerate() {
+        for (descriptor, origin) in shader.abi()?.origins.iter().enumerate() {
             let stage = select_stage(origin.stage);
             let metadata = shader
                 .stages
-                .iter()
-                .find(|s| s.stage == origin.stage)
+                .get(origin.stage_index)
                 .and_then(|s| s.guest.as_ref())
                 .ok_or(fail("guest pipeline requires guest shader metadata"))?;
             let source = &metadata.bindings[origin.descriptor].source;

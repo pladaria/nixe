@@ -1,8 +1,8 @@
 # Vulkan shader, descriptor and pipeline ownership
 
-The cache architecture follows Eden's `PipelineCache`, `ShaderCache` and
-`DescriptorLayoutBuilder` at revision
-`d85005b2b27ebdbe785316886cdf04c2894d550e`.
+Guest lookup follows Eden's `PipelineCache` and `ShaderCache`. Shared device
+layouts and staged compilation follow Lichii at revision
+`d17f0eee8befc4de714c16dcd47c9aa1fdbd941b`.
 
 ## Lookup and construction
 
@@ -21,10 +21,35 @@ native state independently of the channel's persistent resource selections.
 
 On a guest miss, the graphics owner records the environment while translating the
 shader once into reusable compiler arenas. Those programs directly supply linkage
-and SPIR-V emission. The new pipeline owns its Vulkan shader modules, layout,
-resource metadata and executable. Construction workers build one complete Vulkan
+and SPIR-V emission. The new pipeline owns its Vulkan shader modules,
+resource metadata and executable, and references a shared device layout. Construction workers build one complete Vulkan
 pipeline; native recording waits for that executable at its ordered bind. Published
 results use a lock-free read, and shader errors retain the stage and guest PC.
+
+Static graphics contracts use one compact representation for selection, native
+construction and persistence. Mutable guest state and dynamic parameters remain
+separate. Dynamically excluded arrays and blend records are absent from static
+storage rather than reconstructed as empty heap objects.
+
+Variants sharing deferred emission depend on the first pipeline's CPU phase
+in the existing compiler scheduler. Dependents consume no worker or admission budget before that
+CPU phase completes. First demand promotes the source as well as the dependent;
+cancellation retires the normal pipeline future. Each temporary preparation group
+keeps its exact emitted stage/word batch; dependent driver continuations borrow
+that published batch without rebuilding it or locking its stages again. Those
+groups release raw words after their driver jobs, without pinning a permanent
+uncompressed copy. Emitted word allocations move into their immutable shared
+owner without a whole-buffer copy.
+
+Dynamic vertex input uses a device-owned, bounded cache of immutable validated
+native descriptions. Current LLE selections and recording commands share that
+owner. Shader attribute types and geometry bindings derive from the same
+observation; only hosts needing static vertex state construct static arrays.
+Guest-specific stream and instance rules remain part of the complete cache key.
+Pending Ampere graphics selection validates shader inputs before draw admission,
+then prepares physical sampled resources only for admitted draws. The validated
+observation is consumed directly unless its memory mapping or published write
+serial changes.
 
 The tables perform hit detection before translation or construction. Host utility
 pipelines belong to their presentation, conversion or readback owners.
@@ -38,7 +63,13 @@ writes persistent records and drains before the final driver-cache checkpoint.
 Layout keys reflect live dense set-zero bindings, stage visibility and push ranges.
 Constant buffers use uniform descriptors and storage buffers use storage descriptors.
 Reflection retains combined image/sampler arrays and uniform/storage texel buffers.
-Descriptor resource origins remain independent of shared Vulkan layout identity.
+Device-owned entries share equivalent descriptor-set layouts, pipeline layouts,
+update templates and descriptor index plans. Identity includes expanded binding
+order, array elements, descriptor kinds, stages, push ranges and template bind
+point/policy. Device-limit checks and Vulkan layout calls occur on a miss.
+Descriptor resource origins and access scopes remain independent of shared
+Vulkan layout identity. NVN2's draw-local descriptor snapshot shares resolved
+metadata between shader-contract validation and resource preparation.
 Guest host parameters use the fixed SPIR-V ABI shared with the renderer; draw and
 dispatch fill stack constants directly, without interpreting reflected layouts.
 
@@ -106,9 +137,17 @@ checks content hashes before restoring linked modules. It rebuilds a damaged
 module from the guest environment and preserves complete environment records
 before an interrupted append.
 
-Startup streams records directly into reconstruction work and supports cancellation.
-It restores matching linked stages and reconstructs each compatible pipeline on a worker.
-A missing or damaged stage triggers translation from its saved environment.
+Startup indexes record keys and offsets. Admitted workers read and verify the
+record on the indexed file generation, then restore matching linked stages.
+An Ampere linked hit without captured constant words skips control-flow
+analysis. Stages with constants still recover precise branch dependencies.
+Missing or damaged stages use the saved environment for translation.
+
+Deferred Ampere graphics entries keep only the usage identity after admission
+closes. On first use, the live draw claims a queued build or joins the running
+builder. Eligible draws share a single frame budget across CPU construction and
+Vulkan compilation. Required producers wait for their result. A failed restore
+allows the live path to replace the damaged recipe.
 Runtime misses append their environments when every instruction belongs to the cached code span, as Eden's
 `CanBeSerialized` rule requires. Disk jobs consume owned environments without
 cloning instruction or constant-buffer maps. Driver checkpoints use Eden's threshold of 128 new pipelines and an

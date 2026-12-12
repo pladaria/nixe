@@ -868,6 +868,11 @@ unsafe impl nixe_gpu_ampere::RenderMemory for GpuMemory<'_> {
         }
         Ok(range)
     }
+    fn capture_mapped_memory(&self, address: u64, bytes: u64) -> Option<CapturedMemory> {
+        self.capture_mapped(address, bytes)
+            .ok()
+            .map(|capture| capture.ranges)
+    }
     fn capture_memory(
         &mut self,
         address: u64,
@@ -919,6 +924,27 @@ mod tests {
     use super::*;
     use nixe_gpu::native::ImageAddressSpace;
     use nixe_gpu_ampere::RenderMemory;
+
+    #[test]
+    fn speculative_shader_capture_never_commits_an_unused_bank_tail() {
+        let machine = nixe_memory::Machine::new(4 << 20).unwrap();
+        let account = machine.account(1 << 20).unwrap();
+        let device = DeviceMemory::new(machine, 32);
+        let mut map = GpuAddressSpace::new(DeviceHeapMemory::new(device), AddressSpaceId::new(1));
+        map.create_region(VA_START, 2 * PAGE_SIZE, account).unwrap();
+        map.commit_native_pages(VA_START, PAGE_SIZE).unwrap();
+        let map = RwLock::new(map);
+        let mut memory = GpuMemory::new(&map);
+        let tail = VA_START + PAGE_SIZE;
+        let generation = memory.mapping_generation();
+        assert!(memory.capture_mapped_memory(tail - 4, 8).is_none());
+        assert_eq!(memory.mapping_generation(), generation);
+        assert_eq!(memory.image_device_address(tail).unwrap(), None);
+        assert_eq!(memory.capture_memory(tail - 4, 4).unwrap().bytes(), 4);
+        assert!(memory.capture_memory(tail + PAGE_SIZE, 4).is_err());
+        assert_eq!(memory.capture_memory(tail, 4).unwrap().bytes(), 4);
+        assert!(memory.capture_mapped_memory(tail - 4, 8).is_some());
+    }
 
     #[test]
     fn native_image_maps_the_requested_backing_and_avoids_reserved_gpu_ranges() {

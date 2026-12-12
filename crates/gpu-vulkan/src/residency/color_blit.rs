@@ -37,10 +37,7 @@ pub fn color_blit_pipeline(
             ),
         ])))
     });
-    compiler.request(PipelineRecipe::Graphics {
-        shader: Arc::clone(shader),
-        state: GraphicsState::color(format),
-    })
+    compiler.request_graphics(Arc::clone(shader), &GraphicsState::color(format))
 }
 impl Residency<'_> {
     #[allow(clippy::too_many_arguments)]

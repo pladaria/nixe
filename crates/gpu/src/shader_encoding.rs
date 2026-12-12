@@ -12,6 +12,7 @@ trait Decode: Sized {
 }
 struct Reader<'a> {
     remaining: &'a [u8],
+    linked: bool,
 }
 impl Reader<'_> {
     fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
@@ -217,6 +218,42 @@ record!(EnvironmentMetadata {
     has_hle_macro_state
 });
 
+// Keep the ordered (offset, word) encoding while sharing frozen stage code.
+impl Encode for std::sync::Arc<[(ProgramOffset, u64)]> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        (self.len() as u32).encode(out);
+        for (pc, word) in self.iter() {
+            pc.encode(out);
+            word.encode(out);
+        }
+    }
+}
+impl Decode for std::sync::Arc<[(ProgramOffset, u64)]> {
+    fn decode(input: &mut Reader<'_>) -> Option<Self> {
+        let n = input.count()?;
+        let (encoded, rest) = input.remaining.split_at_checked(n.checked_mul(12)?)?;
+        input.remaining = rest;
+        // The next field is the captured constant count. Linked stages without
+        // constants need no CFG, but still validate every instruction offset.
+        let skip = input.linked && rest.starts_with(&0u32.to_le_bytes());
+        let mut words = Vec::with_capacity(if skip { 0 } else { n });
+        let mut last = None;
+        for pair in encoded.chunks_exact(12) {
+            let pc = ProgramOffset(u32::from_le_bytes(pair[..4].try_into().ok()?));
+            if last.is_some_and(|prev| prev >= pc) {
+                return None;
+            }
+            last = Some(pc);
+            if !skip {
+                words.push((pc, u64::from_le_bytes(pair[4..].try_into().ok()?)));
+            }
+        }
+        if skip {
+            return Some(Default::default());
+        }
+        Some(words.into())
+    }
+}
 record!(Observations {
     instructions,
     cbuf_words,
@@ -239,8 +276,15 @@ pub fn encode_inputs(inputs: &crate::shader_compilation::ShaderInputs) -> Vec<u8
     }
     bytes
 }
-pub fn decode_inputs(bytes: &[u8]) -> Option<crate::shader_compilation::ShaderInputs> {
-    let mut input = Reader { remaining: bytes };
+/// Linked replay retains dependencies only. Translation always needs complete stages.
+pub fn decode_inputs(
+    bytes: &[u8],
+    linked: bool,
+) -> Option<crate::shader_compilation::ShaderInputs> {
+    let mut input = Reader {
+        remaining: bytes,
+        linked,
+    };
     if &input.take::<8>()? != b"NXCAPT01"
         || u32::decode(&mut input)? != SCHEMA
         || u32::decode(&mut input)? != ARTIFACT_ABI_VERSION
@@ -259,6 +303,49 @@ pub fn decode_inputs(bytes: &[u8]) -> Option<crate::shader_compilation::ShaderIn
         .is_empty()
         .then_some(crate::shader_compilation::ShaderInputs {
             stages,
-            serializable: true,
+            serializable: !linked,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn linked_input_keeps_flow_code_and_validates_skipped_words() {
+        let mut facts = Observations {
+            instructions: [(ProgramOffset(8), 3), (ProgramOffset(40), 9)].into(),
+            ..Default::default()
+        };
+        let plain = SnapshotEnvironment::new(Default::default(), facts.clone());
+        facts.cbuf_words.insert(
+            CbufWordKey {
+                index: CbufIndex(1),
+                offset: ByteOffset(8),
+            },
+            5,
+        );
+        let flow = SnapshotEnvironment::new(Default::default(), facts);
+        let inputs = crate::shader_compilation::ShaderInputs {
+            stages: Box::new([plain, flow]),
+            serializable: true,
+        };
+        let mut bytes = encode_inputs(&inputs);
+        assert_eq!(decode_inputs(&bytes, false).unwrap().stages, inputs.stages);
+        let linked = decode_inputs(&bytes, true).unwrap();
+        assert!(!linked.serializable);
+        assert!(linked.stages[0].observations().instructions.is_empty());
+        assert_eq!(linked.stages[1], inputs.stages[1]);
+        let mut encoded = Vec::new();
+        inputs.stages[0]
+            .observations()
+            .instructions
+            .encode(&mut encoded);
+        let at = bytes
+            .windows(encoded.len())
+            .position(|v| v == encoded)
+            .unwrap();
+        bytes[at + 16..at + 20].copy_from_slice(&8u32.to_le_bytes());
+        assert!(decode_inputs(&bytes, true).is_none());
+        assert!(decode_inputs(&bytes, false).is_none());
+    }
 }

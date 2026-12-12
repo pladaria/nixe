@@ -51,13 +51,11 @@ impl RecentPipelines {
         }
         usage
     }
-    fn preload(&self, key: &[u8], count: usize) -> bool {
-        if self.uses.is_empty() {
-            count < MAX_FIRST_WARMUP
+    fn age(&self, usage: &[u8; 32], count: usize) -> u8 {
+        if self.uses.is_empty() && count < MAX_FIRST_WARMUP {
+            0
         } else {
-            self.uses
-                .get(&<[u8; 32]>::from(Sha256::digest(key)))
-                .is_some_and(|&age| age < PREWARM_AGE)
+            self.uses.get(usage).copied().unwrap_or(u8::MAX)
         }
     }
     pub(super) fn mark(&mut self, key: [u8; 32]) {
@@ -102,17 +100,7 @@ fn background_limit(boot: usize) -> usize {
     }
     #[cfg(not(target_os = "android"))]
     {
-        let total = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|text| {
-                text.lines().find_map(|line| {
-                    line.strip_prefix("MemTotal:")?
-                        .split_whitespace()
-                        .next()?
-                        .parse::<u64>()
-                        .ok()
-                })
-            });
+        let total = crate::cache::host_memory_bytes().map(|bytes| bytes / 1024);
         let kept = total
             .filter(|&kib| kib != 0)
             .map_or(4096, |kib| (kib / 4 / 300) as usize);
@@ -146,7 +134,7 @@ pub(in crate::native::ampere) fn compute_key(hash: u64, profile: &DeviceProfile)
 }
 impl Key {
     pub(super) fn encode(&self, profile: &DeviceProfile) -> Vec<u8> {
-        let tag = if self.graphics.shading_rate_image {
+        let tag = if self.graphics.shading_rate_image() {
             GRAPHICS_SHADING_RATE
         } else {
             GRAPHICS
@@ -185,7 +173,7 @@ impl Key {
         for mask in &mut gp_passthrough_mask {
             *mask = r.u32()?;
         }
-        let graphics = crate::cache::GraphicsState::decode(r)?;
+        let graphics = crate::cache::StaticGraphicsState::decode(r)?;
         let mut types = [AttributeType::Float; 32];
         for kind in &mut types {
             *kind = AttributeType::try_from(r.u32()?).ok()?;
@@ -219,7 +207,7 @@ impl Key {
     }
 }
 enum DiskKey {
-    Graphics(Box<Key>),
+    Graphics(Box<Key>, [u8; 32]),
     Compute(u64),
 }
 impl DiskKey {
@@ -232,12 +220,12 @@ impl DiskKey {
         let result = match tag {
             GRAPHICS | GRAPHICS_SHADING_RATE => {
                 let key = Key::decode(&mut r, scale)?;
-                if key.graphics.shading_rate_image != (tag == GRAPHICS_SHADING_RATE)
-                    || (key.graphics.shading_rate_image && !profile.shading_rate_image)
+                if key.graphics.shading_rate_image() != (tag == GRAPHICS_SHADING_RATE)
+                    || (key.graphics.shading_rate_image() && !profile.shading_rate_image)
                 {
                     return None;
                 }
-                Self::Graphics(Box::new(key))
+                Self::Graphics(Box::new(key), usage_identity(bytes))
             }
             COMPUTE => Self::Compute(r.u64()?),
             _ => return None,
@@ -251,37 +239,63 @@ enum Loaded {
 }
 fn restore_record(
     key: DiskKey,
-    record: crate::cache::archive::FileEnvironment,
+    record: crate::cache::archive::LoadedEnvironment,
     compiler: &crate::cache::PipelineCompiler,
     configuration: &Configuration,
-    worker: Option<usize>,
+    worker: &mut crate::cache::CpuContext,
 ) -> Result<Loaded, VulkanError> {
-    let usage = usage_identity(record.key());
-    let mut inputs = record.inputs().map_err(compilation)?;
+    let linked = record.linked_shader();
+    let mut inputs = record.inputs(linked.is_some()).map_err(compilation)?;
     let mut observations = Vec::with_capacity(inputs.stages.len());
+    let mut analyses = Vec::new();
     for snapshot in &mut inputs.stages {
         if snapshot.metadata().isa != ShaderIsa::Ampere {
             return Err(compilation("non-native environment in native cache"));
         }
-        let mut recorded = RecordingEnvironment::new(snapshot);
-        compiler::ampere::flow::analyze(&mut recorded).map_err(compilation)?;
-        let flow = recorded.into_snapshot().into_observations().cbuf_words;
+        // A linked shader only needs its branch-table proofs and pointer roles.
+        // No captured constant words means there can be no branch-table reads.
+        let flow = if linked.is_some() && snapshot.observations().cbuf_words.is_empty() {
+            Default::default()
+        } else {
+            let instructions = snapshot.observations().instructions.clone();
+            let mut recorded = RecordingEnvironment::resume(
+                snapshot,
+                Observations {
+                    instructions,
+                    ..Default::default()
+                },
+            );
+            let analysis =
+                compiler::ampere::flow::Analysis::new(&mut recorded, &configuration.host)
+                    .map_err(compilation)?;
+            if linked.is_none() {
+                analyses.push(Some(analysis));
+            }
+            recorded.into_snapshot().into_observations().cbuf_words
+        };
         observations.push(shader::dependencies(
             nixe_gpu::shader_compilation::neutral_stage(snapshot.metadata().stage) as u8,
             snapshot,
-            flow,
+            super::super::inputs::FlowRun::pack(flow),
         ));
     }
-    let runtime = match &key {
-        DiskKey::Graphics(k) => Some(k.runtime()),
-        DiskKey::Compute(_) => None,
+    let (shader, linked) = if let Some(shader) = linked {
+        (shader, None)
+    } else {
+        let runtime = match &key {
+            DiskKey::Graphics(k, _) => Some(k.runtime()),
+            DiskKey::Compute(_) => None,
+        };
+        let (shader, entry) = record
+            .translate(compiler, configuration, runtime.as_ref(), inputs, analyses)
+            .map_err(compilation)?;
+        (shader, Some(entry))
     };
-    let shader = record
-        .shader(compiler, configuration, runtime.as_ref(), Some(inputs))
-        .map_err(compilation)?;
-    match key {
-        DiskKey::Graphics(key) => {
-            let pipeline = Pipeline::build(compiler, &key, shader, observations, usage, worker)?;
+    let saved = shader.clone();
+    let result = match key {
+        DiskKey::Graphics(key, usage) => {
+            let pipeline =
+                Pipeline::build(compiler, &key, shader, observations, usage, Some(worker))?;
             Ok(Loaded::Graphics(key, Box::new(pipeline)))
         }
         DiskKey::Compute(hash)
@@ -293,14 +307,126 @@ fn restore_record(
                 compiler,
                 shader,
                 observations.remove(0),
-                worker,
+                Some(worker),
             )?;
             Ok(Loaded::Compute(hash, Box::new(pipeline)))
         }
         DiskKey::Compute(_) => Err(compilation("invalid native compute environment")),
+    }?;
+    if let Some(linked) = linked {
+        compiler.store_linked(linked, saved);
+    }
+    Ok(result)
+}
+/// A key has exactly one owner throughout indexing, CPU construction and native
+/// compilation. The renderer converts Send-owned metadata to Rc only on demand.
+/// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp#L1892-L1945
+pub(super) enum CachedPipeline {
+    Recorded([u8; 32]),
+    Invalid,
+    Building {
+        usage: [u8; 32],
+        result: Arc<Construction>,
+        job: Option<nixe_gpu::compilation::JobHandle>,
+    },
+    Ready(Rc<Pipeline>),
+}
+#[derive(Default)]
+pub(super) struct Construction {
+    result: std::sync::Mutex<Option<Result<Box<Pipeline>, VulkanError>>>,
+    ready: std::sync::Condvar,
+}
+impl Construction {
+    fn pending(&self) -> bool {
+        self.result
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|r| r.as_ref().is_ok_and(|p| !p.pipeline.is_built()))
     }
 }
-impl Cache {
+/// Cancellation, stop and worker unwind all publish a result to demand waiters.
+struct Completion(Option<Arc<Construction>>);
+impl Completion {
+    fn complete(mut self, result: Result<Box<Pipeline>, VulkanError>) {
+        let owner = self.0.take().unwrap();
+        *owner.result.lock().unwrap() = Some(result);
+        owner.ready.notify_all();
+    }
+}
+impl Drop for Completion {
+    fn drop(&mut self) {
+        if let Some(owner) = self.0.take() {
+            *owner.result.lock().unwrap() = Some(Err(compilation(
+                "cached pipeline construction stopped or panicked",
+            )));
+            owner.ready.notify_all();
+        }
+    }
+}
+impl CachedPipeline {
+    /// A queued prebuild yields ownership to the ordinary live path. A running
+    /// prebuild is the only builder, even when this draw runs out of budget.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_pipeline_cache_prebuild.h#L140-L175
+    pub(super) fn demand(
+        &mut self,
+        owner: &mut NativeExecution<'_>,
+        selection: &Selection,
+    ) -> Result<bool, VulkanError> {
+        let Self::Building { result, job, usage } = self else {
+            return Ok(true);
+        };
+        let built = {
+            let mut lock = result.result.lock().unwrap();
+            if lock.is_none()
+                && let Some(job) = job.take()
+            {
+                // Cancellation drops Completion, which publishes under this lock.
+                drop(lock);
+                if job.claim_or_promote() {
+                    *self = Self::Recorded(*usage);
+                    return Ok(true);
+                }
+                lock = result.result.lock().unwrap();
+            }
+            // The archive excludes mesh programs. Required producers still join.
+            if lock.is_some() {
+                lock.take()
+            } else if selection.may_skip(owner) {
+                let mut built = None;
+                if !owner.bounded_wait(false, |timeout| {
+                    let (mut guard, _) = result
+                        .ready
+                        .wait_timeout_while(lock, timeout, |value| value.is_none())
+                        .unwrap();
+                    built = guard.take();
+                    Ok(built.is_some())
+                })? {
+                    return Ok(false);
+                }
+                built
+            } else {
+                result
+                    .ready
+                    .wait_while(lock, |value| value.is_none())
+                    .unwrap()
+                    .take()
+            }
+        };
+        *self = match built.unwrap().and_then(|pipeline| {
+            pipeline.pipeline.mark_requested().map_err(compilation)?;
+            Ok(pipeline)
+        }) {
+            Ok(pipeline) => Self::Ready(Rc::from(pipeline)),
+            Err(error) => {
+                log::warn!("cached native graphics pipeline: {error}");
+                Self::Invalid
+            }
+        };
+        Ok(true)
+    }
+}
+impl PipelineCache {
     pub(in crate::native) fn save_pipeline_usage(
         &mut self,
         compiler: &crate::cache::PipelineCompiler,
@@ -325,46 +451,15 @@ impl Cache {
             }
         }
         if force {
-            let used = self.pipelines.values().filter(|p| p.used.get()).count();
+            let used = self
+                .graphics
+                .values()
+                .filter(|p| matches!(p, CachedPipeline::Ready(p) if p.used.get()))
+                .count();
             log::info!(
-                "Native graphics pipeline use: {used}/{}, deferred keys={}",
-                self.pipelines.len(),
-                self.deferred_pipelines.len()
+                "Native graphics pipeline use: {used}/{}",
+                self.graphics.len()
             );
-        }
-    }
-    pub(super) fn restore_deferred(
-        &mut self,
-        key: &Key,
-        compiler: &crate::cache::PipelineCompiler,
-        profile: &DeviceProfile,
-        resolution: nixe_shader_recompiler::profile::ResolutionScaling,
-    ) {
-        let Some(record) = self.deferred_pipelines.remove(key) else {
-            return;
-        };
-        let mut configuration = profile.shader_compiler.clone();
-        configuration.settings.resolution_info = resolution;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            restore_record(
-                DiskKey::Graphics(Box::new(key.clone())),
-                record,
-                compiler,
-                &configuration,
-                None,
-            )
-        }))
-        .unwrap_or_else(|_| {
-            Err(compilation(
-                "deferred native pipeline construction panicked",
-            ))
-        });
-        match result {
-            Ok(Loaded::Graphics(_, pipeline)) => {
-                self.pipelines.insert(key.clone(), Rc::from(pipeline));
-            }
-            Ok(Loaded::Compute(..)) => unreachable!("deferred graphics recipe"),
-            Err(e) => log::warn!("deferred native graphics pipeline: {e}"),
         }
     }
     pub(in crate::native) fn load(
@@ -382,7 +477,7 @@ impl Cache {
             configuration.settings.resolution_info.down_shift,
         ];
         let mut graphics_queued = 0;
-        let mut deferred = 0;
+        let mut order = Vec::new();
         self.recent_pipelines = RecentPipelines::open(directory);
         let configuration = Arc::new(configuration);
         self.archive = EnvironmentArchive::warmup(
@@ -395,31 +490,26 @@ impl Cache {
             self,
             |cache, record| {
                 let key = DiskKey::decode(record.key(), profile, scale)?;
-                if let DiskKey::Graphics(graphics) = &key {
-                    if compiler.normalize_graphics(graphics.graphics.clone()) != graphics.graphics {
+                if let DiskKey::Graphics(graphics, usage) = &key {
+                    if !compiler.static_state_is_normalized(&graphics.graphics) {
                         return None;
                     }
-                    if !cache
-                        .recent_pipelines
-                        .preload(record.key(), graphics_queued)
-                    {
-                        cache
-                            .deferred_pipelines
-                            .insert((**graphics).clone(), record.deferred());
-                        deferred += 1;
+                    let age = cache.recent_pipelines.age(usage, graphics_queued);
+                    if age >= PREWARM_AGE {
+                        order.push((age, std::cmp::Reverse(record.position()), key, record));
                         return None;
                     }
                     graphics_queued += 1;
                 }
                 Some((key, record))
             },
-            |key, record, compiler, configuration, worker| {
-                restore_record(key, record, compiler, configuration, Some(worker))
-            },
+            restore_record,
             |cache, pipeline| {
                 match pipeline {
                     Loaded::Graphics(key, pipeline) => {
-                        cache.pipelines.insert(*key, Rc::from(pipeline));
+                        cache
+                            .graphics
+                            .insert(*key, CachedPipeline::Ready(Rc::from(pipeline)));
                     }
                     Loaded::Compute(hash, pipeline) => {
                         cache
@@ -431,65 +521,93 @@ impl Cache {
                 true
             },
         );
-        // A NativePipeline already owns an asynchronous build future. Construct
-        // the cached binding contract once and queue its native build, instead
-        // of retaining a separate scheduled-pipeline cache or doing this work
-        // when a draw first needs it. Recent sessions were awaited above.
-        let mut order: Vec<_> = self
-            .deferred_pipelines
-            .iter()
-            .map(|(key, record)| {
-                let age = self
-                    .recent_pipelines
-                    .uses
-                    .get(&usage_identity(record.key()))
-                    .copied()
-                    .unwrap_or(u8::MAX);
-                (age, std::cmp::Reverse(record.position()), key.clone())
-            })
-            .collect();
-        order.sort_unstable_by_key(|(age, position, _)| (*age, *position));
-        let limit = background_limit(self.pipelines.len());
+        // Stages stay shared across the admitted jobs and are released when
+        // the last job finishes. Unadmitted records keep only their usage ID.
+        order.sort_unstable_by_key(|(age, position, ..)| (*age, *position));
+        let limit = background_limit(self.graphics.len());
         let mut background = 0;
         let mut older = Vec::new();
         let mut ui = crate::cache::archive::WarmupUi::new(service);
-        for (age, _, key) in order.into_iter().take(limit) {
+        for (age, _, disk, record) in order {
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
+            let DiskKey::Graphics(key, usage) = disk else {
+                unreachable!()
+            };
+            if background >= limit {
+                self.graphics.insert(*key, CachedPipeline::Recorded(usage));
+                continue;
+            }
             ui.poll();
-            let record = self.deferred_pipelines.remove(&key).unwrap();
-            match restore_record(
-                DiskKey::Graphics(Box::new(key.clone())),
-                record,
+            let result = Arc::new(Construction::default());
+            let complete = Completion(Some(result.clone()));
+            let configuration = configuration.clone();
+            let source_key = key.clone();
+            // The first draw may prepare resources while Vulkan builds. Demand
+            // checks the driver result before adopting the optional pipeline.
+            match record.queue(
                 compiler,
-                &configuration,
-                None,
+                stop,
+                move |record, owner, context| {
+                    restore_record(
+                        DiskKey::Graphics(source_key, usage),
+                        record,
+                        owner,
+                        &configuration,
+                        context,
+                    )
+                    .map(|loaded| match loaded {
+                        Loaded::Graphics(_, pipeline) => pipeline,
+                        Loaded::Compute(..) => unreachable!("background graphics recipe"),
+                    })
+                },
+                move |_, loaded| complete.complete(loaded),
             ) {
-                Ok(Loaded::Graphics(_, pipeline)) => {
+                Ok(job) => {
                     if age < MAX_AGE {
-                        older.push(pipeline.pipeline.clone());
+                        older.push(result.clone());
                     }
-                    self.pipelines.insert(key, Rc::from(pipeline));
+                    self.graphics.insert(
+                        *key,
+                        CachedPipeline::Building {
+                            usage,
+                            result,
+                            job: Some(job),
+                        },
+                    );
                     background += 1;
                 }
-                Ok(Loaded::Compute(..)) => unreachable!("background graphics recipe"),
-                Err(error) => log::warn!("background native graphics pipeline: {error}"),
+                Err(error) => log::warn!("background native graphics admission: {error}"),
             }
         }
         // Match OlderUsedPipelinesWait: wait up to one minute from the start
         // of loading for older used entries, then let their futures continue.
-        while !stop.load(std::sync::atomic::Ordering::Relaxed)
-            && began.elapsed() < std::time::Duration::from_secs(60)
-            && older.iter().any(|pipeline| !pipeline.is_built())
-        {
-            ui.poll();
-            std::thread::sleep(std::time::Duration::from_millis(16));
-        }
-        log::info!(
-            "scheduled {background} cached native graphics pipelines in the background; {} remain demand-loaded (initially deferred {deferred})",
-            self.deferred_pipelines.len()
+        wait_older(
+            &mut older,
+            began,
+            std::time::Duration::from_secs(60),
+            stop,
+            || ui.poll(),
         );
+        log::info!("scheduled {background} cached native graphics pipelines in the background");
+    }
+}
+
+fn wait_older(
+    older: &mut Vec<Arc<Construction>>,
+    began: std::time::Instant,
+    timeout: std::time::Duration,
+    stop: &AtomicBool,
+    mut service: impl FnMut(),
+) {
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) && began.elapsed() < timeout {
+        older.retain(|entry| entry.pending());
+        if older.is_empty() {
+            break;
+        }
+        service();
+        std::thread::sleep(std::time::Duration::from_millis(16));
     }
 }
 
@@ -497,13 +615,68 @@ impl Cache {
 mod usage_tests {
     use super::*;
     #[test]
+    fn unused_cpu_construction_does_not_gate_boot_and_demand_joins_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let jobs =
+            nixe_gpu::compilation::ShaderJobs::configured(1, 0, "archive-construction-test", 64)?;
+        let result = Arc::new(Construction::default());
+        let complete = Completion(Some(result.clone()));
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = runs.clone();
+        let (entered, running) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let job = jobs.submit_cpu(nixe_gpu::compilation::Priority::Background, 0, move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            entered.send(()).unwrap();
+            blocked
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            complete.complete(Err(compilation("archive fixture")));
+            Ok(())
+        })?;
+        running.recv_timeout(std::time::Duration::from_secs(5))?;
+        assert!(!job.claim_or_promote());
+        let queued = jobs.submit_cpu(nixe_gpu::compilation::Priority::Background, 0, |_| {
+            panic!("claimed prebuild ran twice")
+        })?;
+        assert!(queued.claim_or_promote());
+        assert!(!queued.claim_or_promote());
+        let now = std::time::Instant::now();
+        wait_older(
+            &mut Vec::new(),
+            now,
+            std::time::Duration::from_millis(100),
+            &AtomicBool::new(false),
+            || {},
+        );
+        assert!(now.elapsed() < std::time::Duration::from_millis(50));
+        assert!(result.result.lock().unwrap().is_none());
+        release.send(())?;
+        jobs.wait_for_requests();
+        let error = match result.result.lock().unwrap().take().unwrap() {
+            Ok(_) => panic!("fixture succeeded"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("archive fixture"));
+        jobs.wait_for_requests();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(jobs.statistics().cancelled, 1);
+        Ok(())
+    }
+    #[test]
+    fn cancelled_construction_publishes_to_demand_waiters() {
+        let result = Arc::new(Construction::default());
+        drop(Completion(Some(result.clone())));
+        assert!(result.result.lock().unwrap().as_ref().unwrap().is_err());
+    }
+    #[test]
     fn checkpoints_age_prior_sessions_once_and_retain_recent_keys() {
         let dir = tempfile::tempdir().unwrap();
         let one = usage_identity(b"one");
         let two = usage_identity(b"two");
         let mut usage = RecentPipelines::open(dir.path());
-        assert!(usage.preload(b"new", MAX_FIRST_WARMUP - 1));
-        assert!(!usage.preload(b"new", MAX_FIRST_WARMUP));
+        assert!(usage.age(&one, MAX_FIRST_WARMUP - 1) < PREWARM_AGE);
+        assert!(usage.age(&one, MAX_FIRST_WARMUP) >= PREWARM_AGE);
         usage.uses.insert(one, 0);
         usage.uses.insert(two, 1);
         usage.mark(two);
@@ -516,8 +689,8 @@ mod usage_tests {
         assert_eq!(usage.uses[&one], 1);
         assert!(usage.checkpoint(true).is_some());
         let restored = RecentPipelines::open(dir.path());
-        assert!(restored.preload(b"one", MAX_FIRST_WARMUP));
-        assert!(restored.preload(b"two", MAX_FIRST_WARMUP));
-        assert!(!restored.preload(b"unknown", 0));
+        assert!(restored.age(&one, MAX_FIRST_WARMUP) < PREWARM_AGE);
+        assert!(restored.age(&two, MAX_FIRST_WARMUP) < PREWARM_AGE);
+        assert!(restored.age(&usage_identity(b"unknown"), 0) >= PREWARM_AGE);
     }
 }

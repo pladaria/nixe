@@ -395,32 +395,27 @@ impl Dispatch {
             });
         }
     }
-    /// Scheduler capture owns both descriptor arrays before the GPU owner can
-    /// reuse its channel slots. pNext stays null in these native descriptions.
+    /// The immutable description stays alive through queued native recording.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L7086-L7116
     pub(crate) unsafe fn cmd_set_vertex_input(
         &mut self,
-        bindings: &[vk::VertexInputBindingDescription2EXT<'static>],
-        attributes: &[vk::VertexInputAttributeDescription2EXT<'static>],
+        input: std::sync::Arc<crate::native::VertexInput>,
     ) {
-        unsafe {
-            self.recorder.record_pair(
-                bindings,
-                attributes,
-                move |context, bindings, attributes| {
-                    (context
-                        .functions
-                        .vertex_input
-                        .expect("enabled dynamic vertex input"))(
-                        context.command,
-                        bindings.len() as u32,
-                        bindings.as_ptr(),
-                        attributes.len() as u32,
-                        attributes.as_ptr(),
-                    );
-                    Ok(())
-                },
-            );
-        }
+        self.recorder.record(move |context| {
+            unsafe {
+                (context
+                    .functions
+                    .vertex_input
+                    .expect("enabled dynamic vertex input"))(
+                    context.command,
+                    input.bindings.len() as u32,
+                    input.bindings.as_ptr(),
+                    input.attributes.len() as u32,
+                    input.attributes.as_ptr(),
+                );
+            }
+            Ok(())
+        });
     }
     pub unsafe fn cmd_bind_vertex_buffers(
         &mut self,

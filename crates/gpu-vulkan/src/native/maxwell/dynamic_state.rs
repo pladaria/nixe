@@ -6,7 +6,6 @@ use ash::vk;
 
 #[derive(Default)]
 pub(crate) struct DynamicState {
-    vertex_input: super::vertex_input::VertexInput,
     blending: super::blending::Blending,
 }
 
@@ -46,6 +45,7 @@ impl CommandState {
 pub(in crate::native) fn record(
     residency: &mut crate::residency::Residency<'_>,
     channel_state: &mut DynamicState,
+    vertex_inputs: &mut crate::native::vertex_input::VertexInputs,
     state: &MaxwellThreeDState,
     draw: &MaxwellThreeDDrawState,
     pipeline: &NativePipeline,
@@ -309,11 +309,12 @@ pub(in crate::native) fn record(
             }
         }
         if profile.dynamic_state.vertex_input && needs(D::VERTEX_INPUT | D::VERTEX_BUFFERS) {
-            channel_state.vertex_input.refresh(state, profile)?;
-            raw.cmd_set_vertex_input(
-                &channel_state.vertex_input.bindings,
-                &channel_state.vertex_input.attributes,
-            );
+            let input = vertex_inputs.get(
+                crate::native::vertex_input::Platform::Maxwell,
+                |m| state.register_words()[m as usize / 4],
+                profile,
+            )?;
+            raw.cmd_set_vertex_input(input);
         }
         if profile.dynamic_state.blending() && needs(D::COLOR_OUTPUT | D::TARGET_FORMAT) {
             channel_state.blending.refresh(

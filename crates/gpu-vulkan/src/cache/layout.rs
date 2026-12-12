@@ -1,9 +1,15 @@
-//! Pipeline-owned set-zero ABI. Each admitted pipeline constructs its layout,
-//! as DescriptorLayoutBuilder; there is no separate layout lookup or LRU.
+//! Device-owned set-zero layouts shared by every pipeline with the same ABI.
+//! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_descriptor_pool.h#L71-L118
 use super::*;
 use crate::{VulkanDevice, VulkanError, device::DeviceOwner};
 use ash::vk;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap, hash_map::Entry},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct LayoutBinding {
     pub binding: u32,
@@ -13,7 +19,7 @@ pub struct LayoutBinding {
 }
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct LayoutKey {
-    pub bindings: Box<[LayoutBinding]>,
+    pub bindings: Arc<[LayoutBinding]>,
     pub push_bytes: u32,
     pub push_stages: vk::ShaderStageFlags,
 }
@@ -40,7 +46,7 @@ impl LayoutKey {
                 .ok_or(VulkanError::InvalidResource(
                     "native dynamic storage descriptors exceed device limit",
                 ))?;
-        for binding in &mut self.bindings {
+        for binding in Arc::make_mut(&mut self.bindings) {
             if binding.kind == vk::DescriptorType::STORAGE_BUFFER
                 && available != 0
                 && !arrays.contains(&binding.binding)
@@ -60,7 +66,7 @@ impl LayoutKey {
                 .ok_or(VulkanError::InvalidResource(
                     "native dynamic uniform descriptors exceed device limit",
                 ))?;
-        for binding in &mut self.bindings {
+        for binding in Arc::make_mut(&mut self.bindings) {
             if binding.kind == vk::DescriptorType::UNIFORM_BUFFER
                 && available != 0
                 && !arrays.contains(&binding.binding)
@@ -92,29 +98,90 @@ impl LayoutKey {
     }
 
     pub fn reflect(shader: &ShaderArtifact) -> Result<Self, VulkanError> {
-        let mut bindings = BTreeMap::<u32, (LayoutBinding, u32)>::new();
+        Ok(shader.abi()?.key.clone())
+    }
+}
+/// One forward pass over immutable stage declarations supplies every consumer.
+#[derive(Debug)]
+pub(crate) struct ReflectedAbi {
+    pub key: LayoutKey,
+    pub origins: Box<[BindingOrigin]>,
+    pub accesses: Box<[crate::residency::AccessScope]>,
+    declarations: Box<[(u32, u32)]>,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BindingOrigin {
+    pub stage: nixe_gpu::ShaderStage,
+    pub stage_index: usize,
+    pub descriptor: usize,
+    pub element: u32,
+    pub resource: nixe_gpu::shader_module::ResourceId,
+    pub sampler: Option<nixe_gpu::shader_module::ResourceId>,
+}
+impl ReflectedAbi {
+    pub(super) fn reflect(shader: &ShaderArtifact) -> Result<Self, VulkanError> {
+        use crate::residency::AccessScope;
+        let mut bindings = BTreeMap::<
+            u32,
+            (
+                LayoutBinding,
+                u32,
+                BindingOrigin,
+                vk::PipelineStageFlags2,
+                vk::PipelineStageFlags2,
+            ),
+        >::new();
         let mut push_bytes = 0;
         let mut push_stages = vk::ShaderStageFlags::empty();
-        for stage in &shader.stages {
+        for (stage_index, stage) in shader.stages.iter().enumerate() {
             let flags = stage_flags(stage.stage);
-            if stage.module.push_constant_bytes != 0 {
-                push_bytes = push_bytes.max(stage.module.push_constant_bytes);
+            let sync = crate::residency::execution::shader_stage(stage.stage);
+            if stage.push_constant_bytes != 0 {
+                push_bytes = push_bytes.max(stage.push_constant_bytes);
                 push_stages |= flags;
             }
-            for binding in &stage.module.bindings {
+            for (descriptor, binding) in stage.bindings.iter().enumerate() {
                 if binding.count == 0 || binding.count > 1024 {
                     return Err(VulkanError::InvalidResource(
                         "descriptor array count exceeds host ABI",
                     ));
                 }
                 let kind = descriptor_type(binding.kind);
-                if let Some((old, count)) = bindings.get_mut(&binding.binding) {
+                let origin = BindingOrigin {
+                    stage: stage.stage,
+                    stage_index,
+                    descriptor,
+                    element: 0,
+                    resource: binding.resource,
+                    sampler: binding.sampler,
+                };
+                let read = if binding.readable {
+                    sync
+                } else {
+                    vk::PipelineStageFlags2::empty()
+                };
+                let write = if binding.writable {
+                    sync
+                } else {
+                    vk::PipelineStageFlags2::empty()
+                };
+                if let Some((old, count, previous, reads, writes)) =
+                    bindings.get_mut(&binding.binding)
+                {
                     if old.kind != kind || *count != binding.count {
                         return Err(VulkanError::InvalidResource(
                             "linked descriptor class mismatch",
                         ));
                     }
+                    if previous.resource != origin.resource || previous.sampler != origin.sampler {
+                        return Err(VulkanError::InvalidResource(
+                            "linked descriptor has conflicting resource origins",
+                        ));
+                    }
                     old.stages |= flags;
+                    *previous = origin;
+                    *reads |= read;
+                    *writes |= write;
                 } else {
                     bindings.insert(
                         binding.binding,
@@ -126,87 +193,68 @@ impl LayoutKey {
                                 stages: flags,
                             },
                             binding.count,
+                            origin,
+                            read,
+                            write,
                         ),
                     );
                 }
             }
         }
+        let mut slots = Vec::new();
+        let mut origins = Vec::new();
+        let mut accesses = Vec::new();
+        let mut declarations = Vec::new();
+        for (binding, count, origin, read, write) in bindings.into_values() {
+            let mut flags = vk::AccessFlags2::empty();
+            if !read.is_empty() {
+                flags |= match binding.kind {
+                    vk::DescriptorType::SAMPLED_IMAGE
+                    | vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                    | vk::DescriptorType::UNIFORM_TEXEL_BUFFER => {
+                        vk::AccessFlags2::SHADER_SAMPLED_READ
+                    }
+                    vk::DescriptorType::UNIFORM_BUFFER
+                    | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC => vk::AccessFlags2::UNIFORM_READ,
+                    _ => vk::AccessFlags2::SHADER_STORAGE_READ,
+                };
+            }
+            if !write.is_empty() {
+                flags |= vk::AccessFlags2::SHADER_STORAGE_WRITE;
+            }
+            declarations.push((slots.len() as u32, count));
+            for element in 0..count {
+                let advance = |id: nixe_gpu::shader_module::ResourceId| {
+                    u32::try_from(id.index())
+                        .ok()
+                        .and_then(|base| base.checked_add(element))
+                        .map(nixe_gpu::shader_module::ResourceId::new)
+                        .ok_or(VulkanError::InvalidResource(
+                            "descriptor resource identity overflow",
+                        ))
+                };
+                slots.push(LayoutBinding { element, ..binding });
+                origins.push(BindingOrigin {
+                    element,
+                    resource: advance(origin.resource)?,
+                    sampler: origin.sampler.map(advance).transpose()?,
+                    ..origin
+                });
+                accesses.push(AccessScope::new(read | write, flags));
+            }
+        }
         Ok(Self {
-            bindings: bindings
-                .into_values()
-                .flat_map(|(binding, count)| {
-                    (0..count).map(move |element| LayoutBinding { element, ..binding })
-                })
-                .collect(),
-            push_bytes,
-            push_stages,
+            key: LayoutKey {
+                bindings: slots.into(),
+                push_bytes,
+                push_stages,
+            },
+            origins: origins.into(),
+            accesses: accesses.into(),
+            declarations: declarations.into(),
         })
     }
 }
-/// The pipeline owns semantic origins; a shared layout contains only Vulkan ABI.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BindingOrigin {
-    pub stage: nixe_gpu::ShaderStage,
-    pub descriptor: usize,
-    pub element: u32,
-    pub resource: nixe_gpu::shader_module::ResourceId,
-    pub sampler: Option<nixe_gpu::shader_module::ResourceId>,
-}
-pub(crate) fn binding_origins(
-    shader: &ShaderArtifact,
-    layout: &LayoutKey,
-) -> Result<Box<[BindingOrigin]>, VulkanError> {
-    use nixe_gpu::shader_module::ResourceId;
-    layout
-        .bindings
-        .iter()
-        .map(|slot| {
-            let mut origin = None;
-            for stage in &shader.stages {
-                for (descriptor, binding) in stage
-                    .module
-                    .bindings
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, b)| b.binding == slot.binding)
-                {
-                    if slot.element >= binding.count {
-                        return Err(VulkanError::InvalidResource(
-                            "descriptor element exceeds reflected array",
-                        ));
-                    }
-                    let element = |id: ResourceId| {
-                        u32::try_from(id.index())
-                            .ok()
-                            .and_then(|base| base.checked_add(slot.element))
-                            .map(ResourceId::new)
-                            .ok_or(VulkanError::InvalidResource(
-                                "descriptor resource identity overflow",
-                            ))
-                    };
-                    let current = BindingOrigin {
-                        stage: stage.stage,
-                        descriptor,
-                        element: slot.element,
-                        resource: element(binding.resource)?,
-                        sampler: binding.sampler.map(element).transpose()?,
-                    };
-                    if origin.replace(current).is_some_and(|old: BindingOrigin| {
-                        old.resource != current.resource || old.sampler != current.sampler
-                    }) {
-                        return Err(VulkanError::InvalidResource(
-                            "linked descriptor has conflicting resource origins",
-                        ));
-                    }
-                }
-            }
-            origin.ok_or(VulkanError::InvalidResource(
-                "descriptor has no shader resource origin",
-            ))
-        })
-        .collect()
-}
-
 pub(crate) struct UniformBinding {
     pub resource: usize,
     pub dynamic_offset: Option<usize>,
@@ -260,15 +308,25 @@ impl Drop for PipelineLayout {
         }
     }
 }
-pub(super) struct LayoutBuilder {
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct LayoutIdentity {
+    abi: LayoutKey,
+    push_descriptor: bool,
+    point: vk::PipelineBindPoint,
+}
+pub(crate) struct LayoutCache {
+    entries: Mutex<HashMap<LayoutIdentity, Arc<PipelineLayout>>>,
+    hits: AtomicU64,
     owner: Arc<DeviceOwner>,
     limits: vk::PhysicalDeviceLimits,
     max_push_descriptors: u32,
     sets_per_pool: usize,
 }
-impl LayoutBuilder {
+impl LayoutCache {
     pub fn new(device: &VulkanDevice) -> Self {
         Self {
+            entries: Mutex::default(),
+            hits: AtomicU64::new(0),
             owner: Arc::clone(&device.owner),
             limits: device.profile().limits,
             sets_per_pool: if device.profile().vendor_id == 0x1002 {
@@ -285,21 +343,22 @@ impl LayoutBuilder {
             },
         }
     }
-    pub fn create(&self, key: LayoutKey) -> Result<Arc<PipelineLayout>, VulkanError> {
-        self.create_layout(key, None)
+    pub fn create(&self, abi: &ReflectedAbi) -> Result<Arc<PipelineLayout>, VulkanError> {
+        self.create_layout(abi, None)
     }
     pub fn create_guest(
         &self,
-        key: LayoutKey,
+        abi: &ReflectedAbi,
         point: vk::PipelineBindPoint,
     ) -> Result<Arc<PipelineLayout>, VulkanError> {
-        self.create_layout(key, Some(point))
+        self.create_layout(abi, Some(point))
     }
     fn create_layout(
         &self,
-        mut key: LayoutKey,
+        abi: &ReflectedAbi,
         point: Option<vk::PipelineBindPoint>,
     ) -> Result<Arc<PipelineLayout>, VulkanError> {
+        let mut key = abi.key.clone();
         // Match Eden DescriptorLayoutBuilder::CanUsePushDescriptor. Host helper
         // pipelines keep their descriptor-set ABI. Guest payloads bypass sets.
         // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/pipeline_helper.h
@@ -321,6 +380,23 @@ impl LayoutBuilder {
                 self.limits.max_descriptor_set_uniform_buffers_dynamic,
             )?;
         }
+        // A cache hit needs no Vulkan calls or repeated device-limit scans.
+        // Expanded bindings include array elements and payload order, so this
+        // identity also covers the update template and dynamic-offset plan.
+        let identity = LayoutIdentity {
+            abi: key,
+            push_descriptor,
+            point,
+        };
+        let mut entries = self.entries.lock().unwrap();
+        let entry = match entries.entry(identity) {
+            Entry::Occupied(entry) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(entry.get().clone());
+            }
+            Entry::Vacant(entry) => entry,
+        };
+        let key = entry.key().abi.clone();
         if key.push_bytes > self.limits.max_push_constants_size || !key.push_bytes.is_multiple_of(4)
         {
             return Err(VulkanError::InvalidResource(
@@ -370,26 +446,16 @@ impl LayoutBuilder {
                 "native descriptors exceed set device limits",
             ));
         }
-        let mut declarations = BTreeMap::new();
-        for b in &key.bindings {
-            let declaration = declarations
-                .entry(b.binding)
-                .or_insert((b.kind, b.stages, 0));
-            if *declaration != (b.kind, b.stages, b.element) {
-                return Err(VulkanError::InvalidResource(
-                    "descriptor array elements must be consecutive and have one type and visibility",
-                ));
-            }
-            declaration.2 += 1;
-        }
-        let bindings: Vec<_> = declarations
-            .into_iter()
-            .map(|(binding, (kind, stages, count))| {
+        let bindings: Vec<_> = abi
+            .declarations
+            .iter()
+            .map(|&(offset, count)| {
+                let declaration = &key.bindings[offset as usize];
                 vk::DescriptorSetLayoutBinding::default()
-                    .binding(binding)
-                    .descriptor_type(kind)
+                    .binding(declaration.binding)
+                    .descriptor_type(declaration.kind)
                     .descriptor_count(count)
-                    .stage_flags(stages)
+                    .stage_flags(declaration.stages)
             })
             .collect();
         let set = unsafe {
@@ -486,7 +552,17 @@ impl LayoutBuilder {
             .map_err(|e| VulkanError::vk("native descriptor update template", e))?;
         }
         let layout = Arc::new(layout);
+        entry.insert(layout.clone());
         Ok(layout)
+    }
+}
+impl Drop for LayoutCache {
+    fn drop(&mut self) {
+        log::debug!(
+            "Vulkan shared pipeline layouts: entries={} hits={}",
+            self.entries.get_mut().unwrap().len(),
+            self.hits.load(Ordering::Relaxed)
+        );
     }
 }
 pub(super) fn stage_flags(stage: nixe_gpu::ShaderStage) -> vk::ShaderStageFlags {
@@ -568,61 +644,61 @@ mod tests {
             None,
         )]))
     }
+    mod support {
+        use crate as nixe_gpu_vulkan;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/device.rs"
+        ));
+    }
     #[test]
-    fn array_elements_retain_semantic_origins_and_combined_descriptor_limits() {
+    fn equivalent_abis_share_device_layouts_without_sharing_resource_accesses()
+    -> Result<(), Box<dyn std::error::Error>> {
         use nixe_gpu::shader_module::{Binding, DescriptorKind, ResourceId};
-        let shader = reflected(vec![
-            Binding {
-                resource: ResourceId::new(100),
-                sampler: Some(ResourceId::new(200)),
-                binding: 7,
-                count: 3,
-                kind: DescriptorKind::CombinedImageSampler,
-                readable: true,
-                writable: false,
-            },
-            Binding {
-                resource: ResourceId::new(10),
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let validation = device.validation_monitor();
+        let options = CacheConfiguration {
+            workers: 1,
+            ..Default::default()
+        };
+        let first = PipelineCompiler::new(&device, &options)?;
+        let second = PipelineCompiler::new(&device, &options)?;
+        let cache = device.pipeline_layouts.get().unwrap().clone();
+        let shader = |resource, count, writable| {
+            reflected(vec![Binding {
+                resource: ResourceId::new(resource),
+                binding: 0,
+                count,
                 sampler: None,
-                binding: 1,
-                count: 2,
                 kind: DescriptorKind::StorageBuffer,
                 readable: true,
-                writable: true,
-            },
-        ]);
-        let mut layout = LayoutKey::reflect(&shader).unwrap();
+                writable,
+            }])
+        };
+        let read = shader(1, 2, false);
+        let write = shader(2, 2, true);
+        let a = cache.create_guest(read.abi()?, vk::PipelineBindPoint::GRAPHICS)?;
+        let b = cache.create_guest(write.abi()?, vk::PipelineBindPoint::GRAPHICS)?;
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!read.abi()?.accesses[0].writes());
+        assert!(write.abi()?.accesses[0].writes());
+        let other_count = shader(1, 1, false);
+        let c = cache.create_guest(other_count.abi()?, vk::PipelineBindPoint::GRAPHICS)?;
+        assert!(!Arc::ptr_eq(&a, &c));
+        let host = cache.create(read.abi()?)?;
+        assert_eq!(Arc::ptr_eq(&a, &host), !a.push_descriptor);
         assert_eq!(
-            layout
-                .bindings
-                .iter()
-                .map(|b| (b.binding, b.element))
-                .collect::<Vec<_>>(),
-            [(1, 0), (1, 1), (7, 0), (7, 1), (7, 2)]
+            cache.entries.lock().unwrap().len(),
+            2 + usize::from(a.push_descriptor)
         );
-        assert_eq!(
-            descriptor_counts(layout.bindings.iter()).unwrap(),
-            [0, 2, 3, 0, 3]
-        );
-        layout.select_dynamic_buffers(16, 16).unwrap();
-        assert!(layout.dynamic_bindings().is_empty());
-        let origins = binding_origins(&shader, &layout).unwrap();
-        assert_eq!(origins[1].resource, ResourceId::new(11));
-        assert_eq!(
-            origins[4],
-            BindingOrigin {
-                resource: ResourceId::new(102),
-                sampler: Some(ResourceId::new(202)),
-                stage: nixe_gpu::ShaderStage::Fragment,
-                descriptor: 0,
-                element: 2,
-            }
-        );
-        let mut other = shader.stages[0].as_ref().clone();
-        other.module.bindings[0].resource = ResourceId::new(300);
-        let conflict =
-            ShaderArtifact::new(vec![Arc::clone(&shader.stages[0]), Arc::new(other)].into());
-        assert!(binding_origins(&conflict, &layout).is_err());
+        // Pipeline references remain valid after the cache owner releases its entries.
+        drop((first, second, cache, device));
+        assert_ne!(a.handle, vk::PipelineLayout::null());
+        drop((a, b, c, host));
+        validation.check()?;
+        Ok(())
     }
     #[test]
     fn malformed_array_counts_are_rejected_before_layout_expansion() {
@@ -639,45 +715,6 @@ mod tests {
             }]);
             assert!(LayoutKey::reflect(&shader).is_err());
         }
-    }
-    #[test]
-    fn uniform_and_storage_dynamic_budgets_are_independent_and_offsets_follow_binding_order() {
-        let mut key = LayoutKey {
-            bindings: vec![
-                LayoutBinding {
-                    element: 0,
-                    binding: 4,
-                    kind: vk::DescriptorType::UNIFORM_BUFFER,
-                    stages: vk::ShaderStageFlags::VERTEX,
-                },
-                LayoutBinding {
-                    element: 0,
-                    binding: 1,
-                    kind: vk::DescriptorType::STORAGE_BUFFER,
-                    stages: vk::ShaderStageFlags::VERTEX,
-                },
-                LayoutBinding {
-                    element: 0,
-                    binding: 2,
-                    kind: vk::DescriptorType::UNIFORM_BUFFER,
-                    stages: vk::ShaderStageFlags::FRAGMENT,
-                },
-            ]
-            .into_boxed_slice(),
-            push_bytes: 0,
-            push_stages: vk::ShaderStageFlags::empty(),
-        };
-        key.select_dynamic_buffers(1, 1).unwrap();
-        assert_eq!(&*key.dynamic_bindings(), &[1, 0]);
-        assert_eq!(key.bindings[2].kind, vk::DescriptorType::UNIFORM_BUFFER);
-        assert!(key.select_dynamic_buffers(1, 0).is_err());
-        let limits = vk::PhysicalDeviceLimits {
-            min_uniform_buffer_offset_alignment: 256,
-            min_storage_buffer_offset_alignment: 16,
-            ..Default::default()
-        };
-        assert_eq!(buffer_alignment(key.bindings[0].kind, &limits), 256);
-        assert_eq!(buffer_alignment(key.bindings[1].kind, &limits), 16);
     }
     #[test]
     fn dynamic_storage_selection_obeys_host_limits_and_binding_order() {

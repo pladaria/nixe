@@ -38,14 +38,14 @@ impl Blending {
     pub(crate) fn refresh(
         &mut self,
         r: &Regs,
-        state: &GraphicsState,
+        state: &crate::cache::StaticGraphicsState,
         dirty: u128,
         profile: &DeviceProfile,
     ) -> Result<(), VulkanError> {
         // Eden records all eight independent native slots. Hardware changes
         // to an inactive slot are therefore ready when an RT is enabled.
         self.count = self.attachments.len();
-        if state.colors.len() > self.attachments.len()
+        if state.color_count() > self.attachments.len()
             || self.count > profile.limits.max_color_attachments as usize
         {
             return Err(VulkanError::InvalidResource(
@@ -53,10 +53,7 @@ impl Blending {
             ));
         }
         for slot in 0..self.attachments.len() {
-            let format = state
-                .colors
-                .get(slot)
-                .map_or(vk::Format::UNDEFINED, |&(f, _)| f);
+            let format = state.color_format(slot).unwrap_or(vk::Format::UNDEFINED);
             // Native slots follow the corresponding RT register and image-view
             // slot, as Eden UpdateBlending/Framebuffer::CreateFramebuffer.
             let target = slot;

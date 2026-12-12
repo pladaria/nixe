@@ -90,11 +90,11 @@ fn resource_id(
 }
 
 pub fn artifact_bindings(
-    artifact: &nixe_shader_recompiler::StageArtifact,
+    stage: nixe_shader_recompiler::Stage,
+    resources: &[nixe_shader_recompiler::artifact::ResourceBinding],
 ) -> nixe_shader_recompiler::Result<Box<[Binding]>> {
     use nixe_shader_recompiler::artifact::{ResourceAccess as A, ResourceSource as S};
-    artifact
-        .bindings
+    resources
         .iter()
         .map(|binding| {
             if binding.set.0 != 0 || binding.count == 0 || binding.count > 1024 {
@@ -113,14 +113,9 @@ pub fn artifact_bindings(
                 S::RescalingUniform => DescriptorKind::UniformBuffer,
             };
             Ok(Binding {
-                resource: guest_resource(
-                    artifact.stage,
-                    &binding.source,
-                    binding.resource_index.0,
-                    0,
-                )?,
+                resource: guest_resource(stage, &binding.source, binding.resource_index.0, 0)?,
                 sampler: if kind == DescriptorKind::CombinedImageSampler {
-                    Some(guest_sampler(artifact.stage, binding.resource_index.0, 0)?)
+                    Some(guest_sampler(stage, binding.resource_index.0, 0)?)
                 } else {
                     None
                 },

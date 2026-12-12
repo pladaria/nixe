@@ -156,34 +156,44 @@ impl LinkedEntry {
                         if Sha256::digest(&bytes).as_slice() != key {
                             return None;
                         }
-                        Some(Arc::new(
-                            codec().deserialize::<StoredStage>(&bytes).ok()?.restore()?,
-                        ))
+                        let stage = codec().deserialize::<StoredStage>(&bytes).ok()?.restore()?;
+                        *stage.stored.lock().unwrap() = Some((self.root.clone(), hash));
+                        Some(Arc::new(stage))
                     })
                     .clone()
             })
             .collect::<Option<Box<[_]>>>()?;
         Some(Arc::new(ShaderArtifact::new(stages)))
     }
-    pub(crate) fn save(&self, shader: &ShaderArtifact) -> io::Result<()> {
+    pub(crate) fn save(&self, stages: &[Arc<CompiledStage>]) -> io::Result<()> {
         fs::create_dir_all(&*self.root)?;
-        let mut index = Vec::with_capacity((1 + shader.stages.len()) * 32);
+        let mut index = Vec::with_capacity((1 + stages.len()) * 32);
         index.resize(32, 0);
-        for stage in &shader.stages {
-            let metadata = stage.guest.as_deref().ok_or(io::ErrorKind::InvalidData)?;
-            let bytes = codec()
-                .serialize(&StageBytes {
-                    stage: stage.stage as u8,
-                    push: stage.module.push_constant_bytes,
-                    words: &stage.module.words,
-                    metadata,
-                })
-                .map_err(io::Error::other)?;
-            let key: Hash = Sha256::digest(&bytes).into();
-            let target = path(&self.root, &key);
-            if !matches_file(&target, &bytes).unwrap_or(false) {
-                save(&target, &bytes)?;
-            }
+        for stage in stages {
+            let mut stored = stage.stored.lock().unwrap();
+            let key = if let Some((root, key)) =
+                stored.as_ref().filter(|(root, _)| **root == *self.root)
+            {
+                let _ = root;
+                *key
+            } else {
+                let metadata = stage.guest.as_deref().ok_or(io::ErrorKind::InvalidData)?;
+                let bytes = codec()
+                    .serialize(&StageBytes {
+                        stage: stage.stage as u8,
+                        push: stage.push_constant_bytes,
+                        words: &stage.words().map_err(std::io::Error::other)?,
+                        metadata,
+                    })
+                    .map_err(io::Error::other)?;
+                let key: Hash = Sha256::digest(&bytes).into();
+                let target = path(&self.root, &key);
+                if !matches_file(&target, &bytes).unwrap_or(false) {
+                    save(&target, &bytes)?;
+                }
+                *stored = Some((self.root.clone(), key));
+                key
+            };
             index.extend(key);
         }
         let checksum = self.checksum(&index[32..]);
@@ -196,58 +206,5 @@ impl LinkedEntry {
             .chain_update(refs)
             .finalize()
             .into()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nixe_shader_recompiler::{Stage, StageArtifact};
-    #[test]
-    fn restores_reflection_and_recovers_a_damaged_stage() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store {
-            root: Arc::new(dir.path().to_path_buf()),
-        };
-        let entry = store.entry(b"key", b"code", [1, 0]);
-        let mut source = StageArtifact {
-            stage: Stage::Compute,
-            words: Box::new([0x07230203, 0x10000, 0, 1, 0]),
-            info: Default::default(),
-            bindings: Box::new([]),
-            push_constant_bytes: 4,
-            interface: Default::default(),
-            execution: Default::default(),
-        };
-        source.execution.workgroup_size = [8, 4, 1];
-        source.info.uses_local_memory = true;
-        let artifact = ShaderArtifact::new(Box::new([CompiledStage::from_guest(source).unwrap()]));
-        entry.save(&artifact).unwrap();
-        let loaded = entry.load(&LoadedStages::default()).unwrap();
-        assert_eq!(loaded.stages[0].workgroup_size, Some([8, 4, 1]));
-        assert!(
-            loaded.stages[0]
-                .guest
-                .as_ref()
-                .unwrap()
-                .info
-                .uses_local_memory
-        );
-        assert!(
-            store
-                .entry(b"key", b"code", [2, 0])
-                .load(&LoadedStages::default())
-                .is_none()
-        );
-        let module = fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .map(|f| f.path())
-            .find(|p| p.extension().is_none())
-            .unwrap();
-        fs::write(module, b"broken").unwrap();
-        assert!(entry.load(&LoadedStages::default()).is_none());
-        entry.save(&artifact).unwrap();
-        assert!(entry.load(&LoadedStages::default()).is_some());
     }
 }

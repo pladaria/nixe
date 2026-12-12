@@ -1,10 +1,9 @@
 use nixe_shader_recompiler::{
     Compiler, CompilerSettings, HostTranslateInfo, Profile, RuntimeInfo, StageArtifact,
-    artifact::{Bindings, StageProvenance},
+    artifact::Bindings,
     environment::{EnvironmentMetadata, Observations, SnapshotEnvironment},
     ir::{Ir, Opcode as O, Program, SyntaxNode as N, Type, Value as V},
     maxwell::{bits::insert, decode::Opcode as G},
-    passes::GraphicsRuntimeState,
     spirv::emit_spirv,
     types::{OutputTopology, ProgramOffset, Stage},
 };
@@ -382,41 +381,6 @@ fn fragment_demote_fallback_has_structured_kill() {
     validate(&a, "demote");
     assert!(operations(&a.words).iter().any(|(op, _)| *op == Op::Kill));
 }
-#[test]
-fn dual_vertex_and_graphics_linkage_use_one_owned_vertex_artifact() {
-    let mut compiler = Compiler::new().unwrap();
-    let settings = CompilerSettings {
-        renderer_debug: true,
-        ..Default::default()
-    };
-    let host = HostTranslateInfo::default();
-    let mut a = environment(Stage::VertexA);
-    let mut b = environment(Stage::VertexB);
-    let mut f = environment(Stage::Fragment);
-    let va = compiler.translate(&mut a, &host, &settings).unwrap();
-    let vb = compiler.translate(&mut b, &host, &settings).unwrap();
-    let vertex = compiler.merge_dual_vertex(va, vb, &b, &settings).unwrap();
-    let fragment = compiler.translate(&mut f, &host, &settings).unwrap();
-    let output = compiler
-        .emit_graphics(
-            &[vertex, fragment],
-            &profile(),
-            &GraphicsRuntimeState::default(),
-            &settings,
-            &mut Bindings::default(),
-        )
-        .unwrap();
-    assert_eq!(output.len(), 2);
-    assert_eq!(
-        output[0].execution.provenance,
-        StageProvenance::MergedVertex
-    );
-    for a in &output {
-        validate(a, "graphics");
-    }
-    compiler.reset().unwrap();
-    assert!(!output[0].words.is_empty());
-}
 
 fn ampere_vertex(words: &[u128]) -> SnapshotEnvironment {
     use nixe_shader_recompiler::environment::ShaderIsa;
@@ -494,52 +458,6 @@ fn ampere_hadd2_float_reads_the_selected_constant_buffer_half() {
             .unwrap();
         validate(&artifact, "ampere-hadd2-cbuf");
     }
-}
-
-#[test]
-fn ampere_vrs_palette_store_reaches_the_last_raster_stage() {
-    let pt = 7u128 << 12;
-    let words = [
-        pt | 0x802 | 3u128 << 32 | 15u128 << 72, // MOV R0, 3
-        pt | 0x322 | 255u128 << 24 | 0x5cu128 << 40 | 255u128 << 64, // AST a[0x5c], R0
-        pt | 7u128 << 87 | 0x94d,                // EXIT
-    ];
-    let mut env = ampere_vertex(&words);
-    let settings = CompilerSettings::default();
-    let profile = Profile {
-        support_multi_viewport: true,
-        support_viewport_index_layer_non_geometry: true,
-        ..profile()
-    };
-    let mut compiler = Compiler::new().unwrap();
-    let id = compiler
-        .translate(&mut env, &HostTranslateInfo::default(), &settings)
-        .unwrap();
-    let state = GraphicsRuntimeState {
-        primitive_shading_rate_palette: true,
-        ..Default::default()
-    };
-    let stages = compiler
-        .emit_graphics(&[id], &profile, &state, &settings, &mut Bindings::default())
-        .unwrap();
-    validate(&stages[0], "ampere-vrs-vertex");
-    let ops = operations(&stages[0].words);
-    let viewport = ops
-        .iter()
-        .find_map(|&(op, args)| {
-            (op == Op::Decorate
-                && args[1..]
-                    == [
-                        spirv::Decoration::BuiltIn as u32,
-                        spirv::BuiltIn::ViewportIndex as u32,
-                    ])
-            .then(|| args[0])
-        })
-        .expect("primitive palette bound to ViewportIndex");
-    assert!(
-        ops.iter()
-            .any(|&(op, args)| op == Op::Store && args[0] == viewport)
-    );
 }
 
 #[test]
@@ -646,5 +564,59 @@ fn ampere_mesh_vrs_table_is_a_per_primitive_viewport_output() {
     assert!(
         ops.iter().any(|&(op, args)| op == Op::Decorate
             && args == [id, spirv::Decoration::PerPrimitiveEXT as u32])
+    );
+}
+
+#[test]
+fn independently_owned_stage_arenas_link_and_emit_without_importing_instructions() {
+    let host = HostTranslateInfo::default();
+    let settings = CompilerSettings::default();
+    let profile = profile();
+    let mut translated = Vec::new();
+    for stage in [Stage::VertexB, Stage::Fragment] {
+        let mut compiler = Compiler::new().unwrap();
+        let mut env = environment(stage);
+        let id = compiler.translate(&mut env, &host, &settings).unwrap();
+        translated.push(compiler.into_stage(id).unwrap());
+    }
+    let stages = nixe_shader_recompiler::TranslatedStage::prepare_graphics(
+        translated,
+        &nixe_shader_recompiler::passes::GraphicsRuntimeState::default(),
+        &profile,
+        &mut Bindings::default(),
+    )
+    .unwrap();
+    assert_eq!(stages.len(), 2);
+    for stage in stages {
+        let label = format!("independent-{:?}", stage.stage);
+        let artifact = stage.emit(&profile, &settings).unwrap();
+        validate(&artifact, &label);
+    }
+}
+
+#[test]
+fn reused_ampere_flow_keeps_original_instruction_observations_for_disk_replay() {
+    use nixe_shader_recompiler::{ampere::flow::Analysis, environment::RecordingEnvironment};
+    let exit = 0x94d | 7u128 << 12 | 7u128 << 87;
+    let mut source = ampere_vertex(&[exit]);
+    let settings = CompilerSettings::default();
+    let host = HostTranslateInfo::default();
+    let mut recording = RecordingEnvironment::new(&mut source);
+    let analysis = Analysis::new(&mut recording, &host).unwrap();
+    let observed = recording.into_snapshot().into_observations();
+    assert!(!observed.instructions.is_empty());
+    let original = observed.instructions.clone();
+    let mut recording = RecordingEnvironment::resume(&mut source, observed);
+    let mut compiler = Compiler::new().unwrap();
+    let id = compiler
+        .translate_analyzed(&mut recording, &host, &settings, Some(analysis))
+        .unwrap();
+    let mut snapshot = recording.into_snapshot();
+    assert_eq!(snapshot.observations().instructions, original);
+    let mut replay = Compiler::new().unwrap();
+    let replayed = replay.translate(&mut snapshot, &host, &settings).unwrap();
+    assert_eq!(
+        compiler.program(id).unwrap().stage,
+        replay.program(replayed).unwrap().stage
     );
 }

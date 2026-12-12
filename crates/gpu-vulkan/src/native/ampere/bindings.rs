@@ -72,6 +72,13 @@ impl HeaderBounds {
     }
 }
 
+/// The one semantic observation selected for this draw, consumed after admission.
+/// A changed mapping or published memory serial requires a new observation.
+pub(super) struct ValidatedInputs {
+    pub(super) mapping: [u64; 3],
+    serial: u64,
+    mode: Observation,
+}
 pub(super) struct ResourceBindings {
     inputs: Inputs,
     entries: Vec<Entry>,
@@ -179,23 +186,61 @@ impl ResourceBindings {
     ) -> [u64; 6] {
         execution.sampled_scope(memory.identity(), compute)
     }
+    /// Selection validates shader-dependent values before pipeline admission.
+    /// Physical image preparation runs only after that admission succeeds.
+    pub fn accepts_graphics(
+        &mut self,
+        execution: &mut NativeExecution<'_>,
+        memory: &mut impl RenderMemory,
+        constants: &[[Option<(u64, u32)>; 32]; 5],
+        groups: [Option<u8>; 5],
+        observation: Observation,
+    ) -> Result<Option<ValidatedInputs>, VulkanError> {
+        let matches = self.inputs.matches(
+            &mut execution.residency,
+            memory,
+            &|stage| &constants[groups[stage as usize].expect("active descriptor stage") as usize],
+            observation,
+        )?;
+        Ok(matches.then(|| ValidatedInputs {
+            mapping: memory.identity(),
+            serial: execution.residency.guest_memory_serial(),
+            mode: observation,
+        }))
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         execution: &mut NativeExecution<'_>,
         memory: &mut impl RenderMemory,
-        r: &Registers,
+        linked: bool,
         constants: &[[Option<(u64, u32)>; 32]; 5],
         groups: [Option<u8>; 5],
         resources: &PipelineResources,
-        observation: Observation,
+        validated: ValidatedInputs,
     ) -> Result<Option<bool>, VulkanError> {
+        let mut observation = validated.mode;
+        if validated.mapping != memory.identity()
+            || validated.serial != execution.residency.guest_memory_serial()
+        {
+            observation = Observation::Live;
+            if !self.inputs.matches(
+                &mut execution.residency,
+                memory,
+                &|stage| {
+                    &constants[groups[stage as usize].expect("active descriptor stage") as usize]
+                },
+                observation,
+            )? {
+                return Ok(None);
+            }
+        }
         self.prepare_bindings(
             execution,
             memory,
             |stage| &constants[groups[stage as usize].expect("active descriptor stage") as usize],
             resources,
-            textures::graphics_linked(r)?,
+            linked,
             false,
             observation,
         )
@@ -209,6 +254,19 @@ impl ResourceBindings {
         linked: bool,
         flow_proven: bool,
     ) -> Result<Option<bool>, VulkanError> {
+        let observation = if flow_proven {
+            Observation::FlowProven
+        } else {
+            Observation::Live
+        };
+        if !self.inputs.matches(
+            &mut execution.residency,
+            memory,
+            &|_| constants,
+            observation,
+        )? {
+            return Ok(None);
+        }
         self.prepare_bindings(
             execution,
             memory,
@@ -216,13 +274,10 @@ impl ResourceBindings {
             resources,
             linked,
             true,
-            if flow_proven {
-                Observation::FlowProven
-            } else {
-                Observation::Live
-            },
+            observation,
         )
     }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_bindings<'b>(
         &mut self,
@@ -238,12 +293,6 @@ impl ResourceBindings {
         let force = self.bindings.begin(identity);
         if force && observation == Observation::Retained {
             observation = Observation::Live;
-        }
-        if !self
-            .inputs
-            .matches(&mut execution.residency, memory, &constants, observation)?
-        {
-            return Ok(None);
         }
         let mut same = !force;
         let retained = observation == Observation::Retained;
@@ -315,6 +364,16 @@ impl ResourceBindings {
         }
         let changed_scope = identity != Self::identity(execution, memory, compute);
         if retained && changed_scope {
+            // Lazy backing or descriptor publication invalidated the retained
+            // observation. Recheck only this actual coherence change.
+            if !self.inputs.matches(
+                &mut execution.residency,
+                memory,
+                &constants,
+                Observation::Live,
+            )? {
+                return Ok(None);
+            }
             return self.prepare_bindings(
                 execution,
                 memory,

@@ -46,7 +46,7 @@ pub(super) struct Cache {
     pub(super) pipelines: HashMap<(u64, u32, u32), Rc<Pipeline>>,
 }
 pub(super) struct Pipeline {
-    native: NativePipeline,
+    pub(super) native: NativePipeline,
     resources: PipelineResources,
     textures: RefCell<super::bindings::ResourceBindings>,
 }
@@ -113,17 +113,17 @@ impl NativeExecution<'_> {
     ) -> Result<(), VulkanError> {
         self.flush_ampere_work()?;
         self.residency.device_mut().realize_deferred_clear()?;
-        let mut cache = std::mem::take(&mut self.state.ampere);
+        let mut cache = std::mem::take(&mut self.state.ampere.pipelines);
         let retained = self.residency.runtime.constructing.len();
         let result = self.execute_ampere_dispatch(&mut cache, launch, registers, memory);
         self.residency.runtime.constructing.truncate(retained);
-        self.state.ampere = cache;
+        self.state.ampere.pipelines = cache;
         result
     }
 
     fn select_ampere_compute(
         &mut self,
-        cache: &mut graphics::Cache,
+        cache: &mut graphics::PipelineCache,
         launch: &model::compute::Launch,
         registers: &Registers,
         memory: &mut impl RenderMemory,
@@ -227,6 +227,7 @@ impl NativeExecution<'_> {
                     .prepare_compute(self, memory, constants, &candidate.resources, linked, true)?
                     .is_some();
             if accepts {
+                program.analysis.borrow_mut().take();
                 prepared = !self.residency.texture_cache.has_deleted_images;
                 pipeline = Some(Rc::clone(candidate));
             } else {
@@ -242,7 +243,6 @@ impl NativeExecution<'_> {
             pipeline
         } else {
             let (shader, inputs) = self.translate_ampere(
-                &mut cache.compiler,
                 std::iter::once((program.as_ref(), launch.program, &constants[..])),
                 registers,
                 memory,
@@ -290,7 +290,7 @@ impl NativeExecution<'_> {
 
     fn execute_ampere_dispatch(
         &mut self,
-        cache: &mut graphics::Cache,
+        cache: &mut graphics::PipelineCache,
         launch: &model::compute::Launch,
         registers: &Registers,
         memory: &mut impl RenderMemory,
@@ -395,21 +395,21 @@ impl Pipeline {
         compiler: &crate::cache::PipelineCompiler,
         shader: Arc<crate::cache::ShaderArtifact>,
         observations: super::inputs::Stage,
-        worker: Option<usize>,
+        worker: Option<&mut crate::cache::CpuContext>,
     ) -> Result<Self, VulkanError> {
-        let recipe = PipelineRecipe::Compute(Arc::clone(&shader));
-        let native = match worker {
-            Some(worker) => compiler.build_immediate(recipe, worker),
-            None => compiler.request(recipe),
-        }
-        .map_err(compilation)?;
-        let resources = PipelineResources::new(&shader, &native.layout.key, [8; 6])?;
+        let resources = PipelineResources::new(&shader, [8; 6])?;
         if resources.computed_handle_count != 0 {
             return Err(compilation(
                 "native compute image resource class is not implemented",
             ));
         }
         let textures = super::bindings::ResourceBindings::new(&resources, &[observations])?;
+        let recipe = PipelineRecipe::Compute(Arc::clone(&shader));
+        let native = match worker {
+            Some(worker) => compiler.prepare_for_job(recipe, worker),
+            None => compiler.request(recipe),
+        }
+        .map_err(compilation)?;
         Ok(Self {
             native,
             resources,

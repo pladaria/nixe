@@ -156,50 +156,6 @@ impl GraphicsState {
             .copied()
             .collect();
     }
-
-    pub(crate) fn normalized(mut self, dynamic: &[vk::DynamicState]) -> Self {
-        if dynamic.contains(&vk::DynamicState::CULL_MODE) {
-            self.cull = vk::CullModeFlags::NONE;
-            self.front_face = vk::FrontFace::COUNTER_CLOCKWISE;
-            self.depth_test = false;
-            self.depth_write = false;
-            self.depth_compare = vk::CompareOp::ALWAYS;
-            self.depth_bounds = false;
-            self.stencil_test = false;
-            self.front = StencilState::default();
-            self.back = StencilState::default();
-        }
-        if dynamic.contains(&vk::DynamicState::PRIMITIVE_TOPOLOGY)
-            && dynamic.contains(&vk::DynamicState::PRIMITIVE_RESTART_ENABLE)
-        {
-            self.topology = topology_class(self.topology);
-        }
-        if dynamic.contains(&vk::DynamicState::PRIMITIVE_RESTART_ENABLE) {
-            self.primitive_restart = false;
-            self.raster_discard = false;
-            self.depth_bias = false;
-        }
-        if dynamic.contains(&vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT) {
-            self.depth_clamp = false;
-        }
-        if dynamic.contains(&vk::DynamicState::VERTEX_INPUT_EXT) {
-            self.vertex_bindings = Arc::from([]);
-            self.vertex_attributes = Arc::from([]);
-            self.vertex_divisors = Arc::from([]);
-        } else if dynamic.contains(&vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE) {
-            for binding in Arc::make_mut(&mut self.vertex_bindings) {
-                binding.stride = 0;
-            }
-        }
-        if dynamic.contains(&vk::DynamicState::COLOR_BLEND_ENABLE_EXT) {
-            self.colors = self
-                .colors
-                .iter()
-                .map(|&(format, _)| (format, BlendState::opaque()))
-                .collect();
-        }
-        self
-    }
 }
 
 /// Eden collapses triangle assembly variants only when both EDS1 and EDS2
@@ -231,4 +187,17 @@ pub(crate) fn restart_supported(topology: vk::PrimitiveTopology, support: [bool;
         | vk::PrimitiveTopology::TRIANGLE_LIST_WITH_ADJACENCY => support[0],
         _ => true,
     }
+}
+
+/// Active color outputs used by asynchronous draw admission and write history.
+pub(crate) fn color_write_mask(colors: impl Iterator<Item = (vk::Format, BlendState)>) -> u8 {
+    colors
+        .enumerate()
+        .fold(0, |mask, (index, (format, blend))| {
+            mask | if format != vk::Format::UNDEFINED && !blend.write_mask.is_empty() {
+                1 << index
+            } else {
+                0
+            }
+        })
 }

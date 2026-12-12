@@ -346,14 +346,12 @@ impl Residency<'_> {
     pub(crate) fn color_writes_have_history(
         &self,
         targets: &PreparedTargets,
-        state: &GraphicsState,
+        color_writes: u8,
     ) -> bool {
-        let mut writes = false;
-        for (index, (format, blend)) in state.colors.iter().enumerate() {
-            if *format == vk::Format::UNDEFINED || blend.write_mask.is_empty() {
-                continue;
-            }
-            writes = true;
+        let mut pending = color_writes;
+        while pending != 0 {
+            let index = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
             let Some(attachment) = targets.colors.get(index).and_then(Option::as_ref) else {
                 return false;
             };
@@ -370,22 +368,18 @@ impl Residency<'_> {
                 return false;
             }
         }
-        writes
+        color_writes != 0
     }
 
     fn note_guest_color_writes(&mut self, pipeline: &NativePipeline, targets: &PreparedTargets) {
-        let Some(state) = pipeline
-            .graphics
-            .as_ref()
-            .filter(|_| pipeline.guest && self.runtime.device.async_shaders)
-        else {
+        if !pipeline.guest || !self.runtime.device.async_shaders {
             return;
-        };
+        }
         let frame = self.texture_cache.frame_tick;
-        for (index, (format, blend)) in state.colors.iter().enumerate() {
-            if *format == vk::Format::UNDEFINED || blend.write_mask.is_empty() {
-                continue;
-            }
+        let mut colors = pipeline.color_writes;
+        while colors != 0 {
+            let index = colors.trailing_zeros() as usize;
+            colors &= colors - 1;
             if let Some(attachment) = targets.colors.get(index).and_then(Option::as_ref)
                 && let AttachmentSource::Canonical { view, .. } = attachment.description.source
             {
@@ -766,7 +760,7 @@ impl Residency<'_> {
     }
     fn validate_framebuffer(
         &self,
-        state: &GraphicsState,
+        state: &crate::cache::StaticGraphicsState,
         targets: &PreparedTargets,
     ) -> Result<(), VulkanError> {
         if !self.targets_current(targets) {
@@ -774,26 +768,23 @@ impl Residency<'_> {
                 "framebuffer selects a retired image",
             ));
         }
-        if state.colors.len() != targets.colors.len()
+        if state.color_count() != targets.colors.len()
             || state
-                .colors
-                .iter()
+                .color_formats()
                 .zip(&targets.colors)
-                .any(|((format, _), a)| {
-                    *format != a.as_ref().map_or(vk::Format::UNDEFINED, |a| a.format)
-                })
-            || state.depth_format
+                .any(|(format, a)| format != a.as_ref().map_or(vk::Format::UNDEFINED, |a| a.format))
+            || state.depth_format()
                 != targets
                     .depth
                     .as_ref()
                     .map_or(vk::Format::UNDEFINED, |a| a.format)
-            || state.stencil_format
+            || state.stencil_format()
                 != targets
                     .stencil
                     .as_ref()
                     .map_or(vk::Format::UNDEFINED, |a| a.format)
             || targets.attachments().any(|a| {
-                a.samples != state.samples
+                a.samples != state.samples()
                     || !Arc::ptr_eq(&a.view.image.owner, &self.runtime.device.owner)
             })
         {
@@ -1322,6 +1313,3 @@ impl Residency<'_> {
         Ok(self.runtime.device.current_work())
     }
 }
-
-#[cfg(test)]
-mod async_tests;

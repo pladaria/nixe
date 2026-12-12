@@ -13,8 +13,9 @@ mod sampled;
 
 pub(crate) mod maxwell;
 pub(crate) use maxwell::blending::Blending;
-pub(crate) use maxwell::vertex_input::VertexInput;
+mod vertex_input;
 pub use maxwell::{MaxwellVulkanRasterizer, NativeFrontendStatistics};
+pub(crate) use vertex_input::VertexInput;
 mod ampere;
 pub(crate) mod image_planes;
 pub(crate) mod images;
@@ -76,6 +77,7 @@ struct NativeState {
     ampere: ampere::graphics::Cache,
     nvn: nvn::Cache,
     dynamic: maxwell::dynamic_state::DynamicState,
+    vertex_inputs: vertex_input::VertexInputs,
     current_context: Option<u64>,
     blit_pipelines: HashMap<vk::Format, NativePipeline>,
     masked_clear_pipelines: crate::residency::execution::MaskedClearPipelines,
@@ -114,11 +116,7 @@ impl NativeGpuExecution {
         resident_bytes: u64,
         downloads: crate::BufferDownloadPolicy,
     ) -> Result<Self, VulkanError> {
-        let driver_pool = Arc::new(
-            CompilePool::with_name(configuration.workers, "gpu-pipeline")
-                .map_err(|e| VulkanError::Loader(e.to_string().into()))?,
-        );
-        let pipelines = Arc::new(PipelineCompiler::new(&device, driver_pool, &configuration)?);
+        let pipelines = Arc::new(PipelineCompiler::new(&device, &configuration)?);
         let descriptors = DescriptorCache::new(&device);
         let make_sampler = |filter| {
             vk::SamplerCreateInfo::default()
@@ -165,6 +163,7 @@ impl NativeGpuExecution {
                 ampere: Default::default(),
                 nvn: Default::default(),
                 dynamic: Default::default(),
+                vertex_inputs: Default::default(),
                 current_context: None,
                 blit_pipelines: HashMap::default(),
                 masked_clear_pipelines: Default::default(),
@@ -542,6 +541,10 @@ impl NativeGpuExecution {
 }
 impl Drop for NativeGpuExecution {
     fn drop(&mut self) {
+        // Background CPU jobs retain this compiler while constructing native
+        // metadata. Stop/join them while the renderer still owns it, before
+        // field destruction can release its final Arc on a compiler worker.
+        self.compiler.stop();
         self.residency.runtime.fences.stop();
         self.residency.memory().disable_cpu_write_collection();
     }
@@ -1008,7 +1011,10 @@ impl GpuExecution for NativeGpuExecution {
             .fences
             .wait_pending()
             .map_err(runtime)?;
-        self.state.ampere.save_pipeline_usage(&self.compiler, true);
+        self.state
+            .ampere
+            .pipelines
+            .save_pipeline_usage(&self.compiler, true);
         self.execution().teardown()
     }
 }

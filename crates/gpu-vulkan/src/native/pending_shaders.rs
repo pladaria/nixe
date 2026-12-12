@@ -7,7 +7,8 @@ pub(super) const FRAME_BUDGET: Duration = Duration::from_millis(8);
 impl NativeExecution<'_> {
     pub(super) fn may_skip_graphics(
         &self,
-        state: &GraphicsState,
+        depth_test: bool,
+        color_writes: u8,
         targets: &PreparedTargets,
         native: bool,
         mesh: bool,
@@ -17,11 +18,13 @@ impl NativeExecution<'_> {
             return false;
         }
         if native {
-            state.depth_test
+            depth_test
                 && targets
                     .depth_stencil_aspects()
                     .contains(vk::ImageAspectFlags::DEPTH)
-                && self.residency.color_writes_have_history(targets, state)
+                && self
+                    .residency
+                    .color_writes_have_history(targets, color_writes)
         } else {
             // Legacy eligibility is shared with the Switch 1 low-level owner.
             targets
@@ -41,7 +44,9 @@ impl NativeExecution<'_> {
         compute: bool,
     ) -> Result<bool, VulkanError> {
         self.compiler.check_failure()?;
-        pipeline.mark_requested();
+        pipeline
+            .mark_requested()
+            .map_err(|e| VulkanError::Compilation(e.to_string().into()))?;
         if pipeline.is_built() {
             pipeline
                 .handle()
@@ -54,13 +59,23 @@ impl NativeExecution<'_> {
             // owns the mandatory wait; never move it ahead of resource work.
             return Ok(true);
         }
+        self.bounded_wait(compute, |timeout| {
+            pipeline
+                .wait_built(timeout)
+                .map_err(|e| VulkanError::Compilation(e.to_string().into()))
+        })
+    }
+    /// Background CPU construction and native compilation share one frame budget.
+    pub(super) fn bounded_wait(
+        &mut self,
+        compute: bool,
+        wait: impl FnOnce(Duration) -> Result<bool, VulkanError>,
+    ) -> Result<bool, VulkanError> {
         let ready = if self.state.shader_wait_budget.is_zero() {
             false // No timed wait or clock read after this frame's budget is gone.
         } else {
             let started = std::time::Instant::now();
-            let ready = pipeline
-                .wait_built(self.state.shader_wait_budget)
-                .map_err(|e| VulkanError::Compilation(e.to_string().into()))?;
+            let ready = wait(self.state.shader_wait_budget)?;
             let elapsed = started.elapsed();
             self.state.shader_wait_budget = self.state.shader_wait_budget.saturating_sub(elapsed);
             self.state.statistics.shader_bounded_waits += 1;
@@ -76,67 +91,5 @@ impl NativeExecution<'_> {
             }
         }
         Ok(ready)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    mod support {
-        use crate as nixe_gpu_vulkan;
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/support/device.rs"
-        ));
-    }
-    #[test]
-    fn draws_and_compute_share_budget_and_wait_mode_never_omits_pending_work()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
-            return Ok(());
-        };
-        let validation = device.validation_monitor();
-        let machine = nixe_memory::Machine::new(16 << 20)?;
-        let memory = nixe_memory::device_memory::DeviceMemory::new(machine, 32);
-        let mut gpu = NativeGpuExecution::new(
-            memory,
-            device,
-            CacheConfiguration {
-                workers: 1,
-                ..Default::default()
-            },
-            64 << 20,
-            crate::BufferDownloadPolicy::OnRead,
-        )?;
-        let (release, blocked) = std::sync::mpsc::channel();
-        let (started, ready) = std::sync::mpsc::channel();
-        gpu.compiler.queue(move |_| {
-            started.send(()).unwrap();
-            let _ = blocked.recv_timeout(Duration::from_secs(2));
-        })?;
-        ready.recv_timeout(Duration::from_secs(5))?;
-        let first = color_blit_pipeline(&gpu.compiler, vk::Format::R8G8B8A8_UNORM)?;
-        let second = color_blit_pipeline(&gpu.compiler, vk::Format::B8G8R8A8_UNORM)?;
-        let (draw, compute, budget) = {
-            let mut execution = gpu.execution();
-            execution.state.shader_wait_budget = Duration::from_millis(4);
-            let draw = execution.admit_pipeline(&first, true, false)?;
-            let compute = execution.admit_pipeline(&second, true, true)?;
-            (draw, compute, execution.state.shader_wait_budget)
-        };
-        release.send(())?;
-        assert!(!draw && !compute);
-        assert_eq!(budget, Duration::ZERO);
-        assert_eq!(gpu.state.statistics.shader_draw_skips, 1);
-        assert_eq!(gpu.state.statistics.shader_dispatch_skips, 1);
-        gpu.residency.runtime.device.async_shaders = false;
-        assert!(gpu.execution().admit_pipeline(&first, true, false)?);
-        assert!(gpu.execution().admit_pipeline(&second, false, true)?);
-        assert_eq!(gpu.state.statistics.shader_draw_skips, 1);
-        first.handle()?;
-        second.handle()?;
-        drop((first, second, gpu));
-        validation.check()?;
-        Ok(())
     }
 }

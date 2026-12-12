@@ -68,6 +68,7 @@ pub struct VulkanDevice {
     pub(crate) submission: QueueState,
     pub(crate) dispatch: Dispatch,
     pub(crate) objects: Arc<crate::cache::NativeObjects>,
+    pub(crate) pipeline_layouts: std::sync::OnceLock<Arc<crate::cache::LayoutCache>>,
     pub(crate) queue: vk::Queue,
     pub(crate) profile: Arc<DeviceProfile>,
     queues: QueueSelection,
@@ -341,6 +342,7 @@ impl VulkanDevice {
             &mut dispatch,
         )?;
         Ok(Self {
+            pipeline_layouts: std::sync::OnceLock::new(),
             async_shaders: options.async_shaders,
             scaling_filter: options.scaling_filter,
             anti_aliasing: options.anti_aliasing,

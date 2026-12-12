@@ -1,5 +1,5 @@
 //! Native cold caches and prepared references. No wgpu identities or policies.
-pub use nixe_gpu::compilation::{CompileError, CompilePool};
+pub use nixe_gpu::compilation::{CompileError, CpuContext, JobHandle, Priority, ShaderJobs};
 impl From<crate::VulkanError> for CompileError {
     fn from(e: crate::VulkanError) -> Self {
         Self::Failed(e.to_string().into())
@@ -14,6 +14,7 @@ mod shader;
 pub(crate) use shader::GuestStageMetadata;
 pub use shader::{CompiledStage, ShaderArtifact};
 mod layout;
+pub(crate) use layout::LayoutCache;
 pub use layout::{LayoutBinding, LayoutKey, PipelineLayout};
 mod directory;
 mod driver;
@@ -24,9 +25,9 @@ mod pipeline;
 pub(crate) use pipeline::encoding;
 pub use pipeline::{
     BlendState, GraphicsState, NativePipeline, PipelineCompiler, PipelineMetrics, PipelineRecipe,
-    StencilState, VertexAttribute, VertexBinding,
+    StaticGraphicsState, StencilState, VertexAttribute, VertexBinding,
 };
-pub(crate) use pipeline::{NativePipelineData, restart_supported};
+pub(crate) use pipeline::{NativePipelineData, color_write_mask, restart_supported};
 mod descriptors;
 mod update_queue;
 pub use descriptors::{
@@ -65,4 +66,5 @@ impl Default for CacheConfiguration {
     }
 }
 
-pub(crate) use layout::binding_origins;
+/// Shared host memory admission input; unavailable hosts use bounded defaults.
+pub(crate) use nixe_gpu::compilation::host_memory_bytes;
