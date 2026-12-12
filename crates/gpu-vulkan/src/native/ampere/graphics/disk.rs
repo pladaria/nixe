@@ -377,7 +377,10 @@ impl CachedPipeline {
         };
         let built = {
             let mut lock = result.result.lock().unwrap();
+            let can_skip = lock.is_none() && selection.may_skip(owner);
+            // Leave an unused prebuild in place when this draw cannot wait.
             if lock.is_none()
+                && (!can_skip || !owner.state.shader_wait_budget.is_zero())
                 && let Some(job) = job.take()
             {
                 // Cancellation drops Completion, which publishes under this lock.
@@ -390,7 +393,7 @@ impl CachedPipeline {
             }
             if lock.is_some() {
                 lock.take()
-            } else if selection.may_skip(owner) {
+            } else if can_skip {
                 let mut built = None;
                 if !owner.bounded_wait(false, |timeout| {
                     let (mut guard, _) = result

@@ -327,6 +327,9 @@ impl ShaderArtifact {
             .map(|stage| stage.words().map(|code| (stage.stage, code)))
             .collect()
     }
+    pub(super) fn has_deferred_emission(&self) -> bool {
+        self.emission.bytes.load(Ordering::Acquire) != 0
+    }
     pub(crate) fn ir_bytes(&self) -> u64 {
         self.emission.bytes.load(Ordering::Acquire) as u64
             + self

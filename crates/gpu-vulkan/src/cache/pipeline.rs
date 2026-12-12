@@ -35,6 +35,7 @@ pub struct PipelineMetrics {
 pub type NativePipeline = super::NativeObject<NativePipelineData>;
 pub struct NativePipelineData {
     pub(crate) guest: bool,
+    worker_only: bool,
     requested: std::sync::atomic::AtomicBool,
     pub(crate) owner: Arc<DeviceOwner>,
     job: OnceLock<JobHandle>,
@@ -59,19 +60,15 @@ impl NativePipelineData {
         if self.requested.load(Ordering::Acquire) {
             return Ok(());
         }
-        // First demand and completion share this lock. Concurrent consumers
-        // promote once, including draws whose timed wait budget is exhausted.
+        // First use makes a later failure observable, even for a skipped draw.
+        // Only a consumer that actually waits raises the job's priority.
         let _lock = self.build_lock.lock().unwrap();
         // A failed optional prebuild can still yield to the live path. Once
         // requested, a later failure is published by complete instead.
         if let Some(result) = self.build.get() {
             return result.as_ref().map(|_| ()).map_err(Arc::clone);
         }
-        if !self.requested.swap(true, Ordering::AcqRel)
-            && let Some(job) = self.job.get()
-        {
-            job.promote();
-        }
+        self.requested.store(true, Ordering::Release);
         Ok(())
     }
     fn complete(
@@ -97,14 +94,18 @@ impl NativePipelineData {
         } else {
             if demand {
                 self.mark_requested()?;
+                // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/pipeline_build.h#L187-L221
+                if let Some(job) = self.job.get() {
+                    if self.worker_only {
+                        job.promote();
+                    } else {
+                        job.run_or_wait();
+                    }
+                }
             }
-            let lock = self.build_lock.lock().unwrap();
-            drop(
-                self.build_ready
-                    .wait_while(lock, |_| self.build.get().is_none())
-                    .unwrap(),
-            );
-            self.build.get().unwrap()
+            // Also covers cancellation, where the builder is dropped outside
+            // the scheduler lock after the queued job has been removed.
+            self.build.wait()
         };
         build.as_ref().map_err(Arc::clone)
     }
@@ -117,8 +118,10 @@ impl NativePipelineData {
         &self,
         timeout: std::time::Duration,
     ) -> Result<bool, Arc<CompileError>> {
-        if self.build.get().is_none() {
-            self.mark_requested()?;
+        if !timeout.is_zero() && self.build.get().is_none() {
+            if let Some(job) = self.job.get() {
+                job.promote();
+            }
             let lock = self.build_lock.lock().unwrap();
             let (lock, _) = self
                 .build_ready
@@ -600,6 +603,11 @@ impl PipelineCompiler {
         };
         let pipeline = self.objects.pipeline(NativePipelineData {
             guest: guest_layout || shader.stages.iter().any(|s| s.guest.is_some()),
+            // Graphics builds with deferred SPIR-V emission stay on workers.
+            // Compute dispatches and already emitted graphics can run at bind.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp#L1799-L1805
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp#L922-L938
+            worker_only: state.is_some() && shader.has_deferred_emission(),
             requested: std::sync::atomic::AtomicBool::new(false),
             owner: Arc::clone(&self.compiler.owner),
             job: OnceLock::new(),
@@ -1039,6 +1047,69 @@ impl Compiler {
                 "raster sample count must be one supported power-of-two flag".into(),
             ));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    mod support {
+        use crate as nixe_gpu_vulkan;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/device.rs"
+        ));
+    }
+
+    #[test]
+    fn only_a_wait_promotes_but_skipped_builds_still_report_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let validation = device.validation_monitor();
+        let compiler = PipelineCompiler::new(
+            &device,
+            &CacheConfiguration {
+                workers: 1,
+                ..Default::default()
+            },
+        )?;
+        let (release, gate) = mpsc::channel();
+        compiler
+            .pool
+            .submit_driver(Priority::NeedNow, 0, move |_| {
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })?;
+        let skipped = crate::residency::semaphore_pipeline(&compiler)?;
+        let timed = crate::residency::semaphore_pipeline(&compiler)?;
+        skipped.mark_requested()?;
+        timed.mark_requested()?;
+        assert!(!skipped.wait_built(Duration::ZERO)?);
+        assert!(!timed.wait_built(Duration::from_micros(1))?);
+
+        // A marker behind the timed wait must still precede the skipped job.
+        let (sent, order) = mpsc::channel();
+        compiler
+            .pool
+            .submit_driver(Priority::NeedNow, 0, move |_| {
+                sent.send((timed.is_built(), skipped.is_built())).unwrap();
+                skipped.job.get().unwrap().cancel();
+                Ok(())
+            })?;
+        release.send(())?;
+        compiler.pool.wait_for_requests();
+        assert_eq!(order.try_recv()?, (true, false));
+        assert_eq!(
+            compiler.compiler.failure.get().unwrap().as_ref(),
+            &CompileError::Stopped
+        );
+        drop(compiler);
+        validation.check()?;
         Ok(())
     }
 }

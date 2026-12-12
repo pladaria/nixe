@@ -62,10 +62,23 @@ struct Request {
     bytes: u64,
     queued: Instant,
     submitted: Instant,
-    running: bool,
     cancelled: bool,
     blocked_on: Option<u64>,
     dependents: Vec<u64>,
+    waiting: bool,
+}
+impl Request {
+    fn runnable(&self) -> bool {
+        self.work.is_some() && self.blocked_on.is_none()
+    }
+    // Taking the closure is the queued-to-running transition. Any older
+    // priority queue entry for this job is now stale.
+    fn start(&mut self, stats: &mut JobStatistics, now: Instant) -> Work {
+        stats.in_flight_bytes = stats.in_flight_bytes.saturating_add(self.bytes);
+        stats.peak_in_flight_bytes = stats.peak_in_flight_bytes.max(stats.in_flight_bytes);
+        stats.queue_ns += now.duration_since(self.queued).as_nanos() as u64;
+        self.work.take().unwrap()
+    }
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct JobStatistics {
@@ -105,7 +118,7 @@ impl Default for State {
 struct Shared {
     state: Mutex<State>,
     ready: [Condvar; 2],
-    idle: Condvar,
+    changed: Condvar,
     budget: u64,
     has_driver: bool,
 }
@@ -122,24 +135,49 @@ impl JobHandle {
         let mut state = shared.state.lock().unwrap();
         promote(&shared, &mut state, self.id);
     }
+    /// Mandatory consumers take queued stages, including the driver handoff
+    /// of an already running CPU job. Never run code under the queue lock.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/shader_jobs.cpp#L347-L375
+    pub fn run_or_wait(&self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let mut state = shared.state.lock().unwrap();
+        promote(&shared, &mut state, self.id);
+        while let Some(job) = state.jobs.get(&self.id) {
+            // A shared source only owes us its CPU phase. Its own pipeline
+            // stays on the driver queue while we build the requested one.
+            let id = job.blocked_on.unwrap_or(self.id);
+            if let Some(work) = state.claim(id) {
+                drop(state);
+                run_work(&shared, usize::MAX, id, work, id == self.id);
+                state = shared.state.lock().unwrap();
+            } else {
+                state.jobs.get_mut(&self.id).unwrap().waiting = true;
+                state = shared.changed.wait(state).unwrap();
+            }
+        }
+    }
     /// First demand takes over a queued CPU build or promotes its sole owner.
-    /// The same lock covers start_job and the handoff to the driver queue.
-    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/shader_jobs.cpp#L347-L370
+    /// The same lock covers claiming a job and the handoff to the driver queue.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_pipeline_cache_prebuild.h#L151-L166
     pub fn claim_or_promote(&self) -> bool {
         let Some(shared) = self.shared.upgrade() else {
             return false;
         };
         let mut state = shared.state.lock().unwrap();
-        if !state.jobs.get(&self.id).is_some_and(|job| {
-            job.phase == 0 && !job.running && job.blocked_on.is_none() && job.dependents.is_empty()
-        }) {
+        if !state
+            .jobs
+            .get(&self.id)
+            .is_some_and(|job| job.phase == 0 && job.runnable() && job.dependents.is_empty())
+        {
             promote(&shared, &mut state, self.id);
             return false;
         }
         let job = state.jobs.remove(&self.id);
         state.statistics.cancelled += 1;
         if state.jobs.is_empty() {
-            shared.idle.notify_all();
+            shared.changed.notify_all();
         }
         wake_budget(&shared, &mut state);
         drop(state);
@@ -158,16 +196,14 @@ impl JobHandle {
                 continue;
             };
             pending.append(&mut job.dependents);
-            if job.running {
+            if job.work.is_none() {
                 job.cancelled = true;
             } else if let Some(job) = state.jobs.remove(&id) {
                 dead.push(job);
                 state.statistics.cancelled += 1;
             }
         }
-        if state.jobs.is_empty() {
-            shared.idle.notify_all();
-        }
+        shared.changed.notify_all();
         drop(state);
         drop(dead); // Captures may complete pipeline futures; never under the queue lock.
     }
@@ -349,7 +385,7 @@ impl ShaderJobs {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             ready: std::array::from_fn(|_| Condvar::new()),
-            idle: Condvar::new(),
+            changed: Condvar::new(),
             budget,
             has_driver: driver_workers != 0,
         });
@@ -422,16 +458,9 @@ impl ShaderJobs {
         // claims its newest still-queued stages and only waits for running ones.
         // This also makes nested cached translation safe on a one-worker pool.
         for handle in handles.iter().rev() {
-            let work = {
-                let mut state = self.shared.state.lock().unwrap();
-                let queued = !state.stopping
-                    && state.jobs.get(&handle.id).is_some_and(|job| {
-                        !job.running && job.phase == 0 && job.blocked_on.is_none()
-                    });
-                queued.then(|| start_job(&mut state, handle.id, Instant::now()))
-            };
-            if let Some((id, work, _)) = work {
-                run_work(&self.shared, 0, usize::MAX, id, work);
+            let work = self.shared.state.lock().unwrap().claim(handle.id);
+            if let Some(work) = work {
+                run_work(&self.shared, usize::MAX, handle.id, work, false);
             }
         }
         drop(join);
@@ -504,7 +533,7 @@ impl ShaderJobs {
                 bytes,
                 queued: now,
                 submitted: now,
-                running: false,
+                waiting: false,
                 cancelled: false,
                 blocked_on,
                 dependents: Vec::new(),
@@ -540,7 +569,7 @@ impl ShaderJobs {
         let state = self.shared.state.lock().unwrap();
         drop(
             self.shared
-                .idle
+                .changed
                 .wait_while(state, |s| !s.jobs.is_empty())
                 .unwrap(),
         );
@@ -559,7 +588,7 @@ fn promote(shared: &Shared, state: &mut State, mut id: u64) {
             id = source;
             continue;
         }
-        if !job.running {
+        if job.work.is_some() {
             let phase = job.phase;
             state.queues[phase][Priority::NeedNow as usize].push_back(id);
             shared.ready[phase].notify_all();
@@ -574,9 +603,10 @@ fn release_cpu_dependents(shared: &Shared, state: &mut State, source: u64, depen
         };
         if job.blocked_on == Some(source) {
             job.blocked_on = None;
-            if !job.running {
-                state.queues[job.phase][job.priority as usize].push_back(id);
-                shared.ready[job.phase].notify_one();
+            state.queues[job.phase][job.priority as usize].push_back(id);
+            shared.ready[job.phase].notify_one();
+            if std::mem::take(&mut job.waiting) {
+                shared.changed.notify_all();
             }
         }
     }
@@ -586,17 +616,14 @@ fn front(state: &mut State, phase: usize, priority: usize) -> Option<u64> {
     loop {
         let id = *state.queues[phase][priority].front()?;
         if state.jobs.get(&id).is_some_and(|job| {
-            !job.running
-                && job.blocked_on.is_none()
-                && job.phase == phase
-                && job.priority as usize == priority
+            job.runnable() && job.phase == phase && job.priority as usize == priority
         }) {
             return Some(id);
         }
         state.queues[phase][priority].pop_front();
     }
 }
-fn pick(state: &mut State, phase: usize, budget: u64) -> Option<(u64, Work, u64)> {
+fn pick(state: &mut State, phase: usize, budget: u64) -> Option<(u64, Work)> {
     let now = Instant::now();
     let need = front(state, phase, 0);
     let soon = front(state, phase, 1);
@@ -618,7 +645,7 @@ fn pick(state: &mut State, phase: usize, budget: u64) -> Option<(u64, Work, u64)
         }
     });
     if let Some((priority, id)) = selected {
-        let job = &state.jobs[&id];
+        let job = state.jobs.get_mut(&id).unwrap();
         if priority != 0
             && state.statistics.in_flight_bytes != 0
             && job.bytes > budget.saturating_sub(state.statistics.in_flight_bytes)
@@ -630,20 +657,16 @@ fn pick(state: &mut State, phase: usize, budget: u64) -> Option<(u64, Work, u64)
         if priority != 0 {
             state.aged_last[phase] = aged && priority == 2;
         }
-        return Some(start_job(state, id, now));
+        return Some((id, job.start(&mut state.statistics, now)));
     }
     None
 }
-fn start_job(state: &mut State, id: u64, now: Instant) -> (u64, Work, u64) {
-    let job = state.jobs.get_mut(&id).unwrap();
-    job.running = true;
-    state.statistics.in_flight_bytes = state.statistics.in_flight_bytes.saturating_add(job.bytes);
-    state.statistics.peak_in_flight_bytes = state
-        .statistics
-        .peak_in_flight_bytes
-        .max(state.statistics.in_flight_bytes);
-    state.statistics.queue_ns += now.duration_since(job.queued).as_nanos() as u64;
-    (id, job.work.take().unwrap(), job.bytes)
+impl State {
+    fn claim(&mut self, id: u64) -> Option<Work> {
+        let job = self.jobs.get_mut(&id)?;
+        job.runnable()
+            .then(|| job.start(&mut self.statistics, Instant::now()))
+    }
 }
 fn wake_budget(shared: &Shared, state: &mut State) {
     if std::mem::take(&mut state.budget_held) {
@@ -658,7 +681,7 @@ fn worker(shared: Arc<Shared>, phase: usize, index: usize) {
         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
     }
     loop {
-        let (id, work, _bytes) = {
+        let (id, work) = {
             let mut state = shared.state.lock().unwrap();
             loop {
                 if state.stopping {
@@ -670,10 +693,11 @@ fn worker(shared: Arc<Shared>, phase: usize, index: usize) {
                 state = shared.ready[phase].wait(state).unwrap();
             }
         };
-        run_work(&shared, phase, index, id, work);
+        run_work(&shared, index, id, work, false);
     }
 }
-fn run_work(shared: &Arc<Shared>, phase: usize, index: usize, id: u64, work: Work) {
+fn run_work(shared: &Arc<Shared>, index: usize, id: u64, work: Work, run_driver_here: bool) {
+    let phase = usize::from(matches!(work, Work::Driver(_)));
     let outer = NESTED_BATCH_NS.replace(0);
     let started = Instant::now();
     let mut context = CpuContext {
@@ -693,41 +717,41 @@ fn run_work(shared: &Arc<Shared>, phase: usize, index: usize, id: u64, work: Wor
     .unwrap_or_else(|_| Err(CompileError::Failed("shader job panicked".into())));
     let elapsed =
         (started.elapsed().as_nanos() as u64).saturating_sub(NESTED_BATCH_NS.replace(outer));
-    let mut state = shared.state.lock().unwrap();
-    let held = state.jobs[&id].bytes;
+    let mut guard = shared.state.lock().unwrap();
+    let state = &mut *guard;
+    let source = context
+        .blocked_on
+        .filter(|source| state.jobs.get(source).is_some_and(|job| job.phase == 0));
+    let job = state.jobs.get_mut(&id).unwrap();
+    let held = job.bytes;
+    let waiting = std::mem::take(&mut job.waiting);
+    let dependents = std::mem::take(&mut job.dependents);
+    let cancelled = job.cancelled || state.stopping;
     state.statistics.in_flight_bytes -= held;
     if phase == 0 {
         state.statistics.cpu_ns += elapsed
     } else {
         state.statistics.driver_ns += elapsed
     }
-    let cancelled = state.jobs[&id].cancelled || state.stopping;
-    let dependents = if phase == 0 {
-        std::mem::take(&mut state.jobs.get_mut(&id).unwrap().dependents)
-    } else {
-        Vec::new()
-    };
+    let mut next = None;
     if result.is_ok()
         && !cancelled
         && let Some(driver) = context.driver.take()
     {
-        let source = context
-            .blocked_on
-            .filter(|source| state.jobs.get(source).is_some_and(|job| job.phase == 0));
-        let job = state.jobs.get_mut(&id).unwrap();
         job.blocked_on = source;
         job.phase = 1;
         job.bytes = context.driver_bytes;
         job.work = Some(Work::Driver(driver));
-        job.running = false;
         job.queued = Instant::now();
         let priority = job.priority as usize;
         if let Some(source) = source {
             state.jobs.get_mut(&source).unwrap().dependents.push(id);
             state.statistics.cpu_dependencies += 1;
             if priority == Priority::NeedNow as usize {
-                promote(shared, &mut state, source);
+                promote(shared, state, source);
             }
+        } else if run_driver_here {
+            next = Some(job.start(&mut state.statistics, job.queued));
         } else {
             state.queues[1][priority].push_back(id);
             shared.ready[1].notify_one();
@@ -743,16 +767,19 @@ fn run_work(shared: &Arc<Shared>, phase: usize, index: usize, id: u64, work: Wor
         }
     }
     if phase == 0 {
-        release_cpu_dependents(shared, &mut state, id, dependents);
+        release_cpu_dependents(shared, state, id, dependents);
     }
     if held != 0 {
-        wake_budget(shared, &mut state);
+        wake_budget(shared, state);
     }
-    if state.jobs.is_empty() {
-        shared.idle.notify_all()
+    if waiting || state.jobs.is_empty() {
+        shared.changed.notify_all()
     }
-    drop(state);
+    drop(guard);
     drop(context); // Completion captures are released outside scheduler locks.
+    if let Some(driver) = next {
+        run_work(shared, index, id, driver, false);
+    }
 }
 
 impl ShaderJobs {
@@ -762,7 +789,7 @@ impl ShaderJobs {
         let queued: Vec<_> = state
             .jobs
             .iter()
-            .filter_map(|(&id, job)| (!job.running).then_some(id))
+            .filter_map(|(&id, job)| job.work.is_some().then_some(id))
             .collect();
         let mut dead = Vec::new();
         for id in queued {
@@ -772,9 +799,7 @@ impl ShaderJobs {
             }
         }
         self.shared.ready.iter().for_each(Condvar::notify_all);
-        if state.jobs.is_empty() {
-            self.shared.idle.notify_all()
-        }
+        self.shared.changed.notify_all();
         drop(state);
         drop(dead);
     }
@@ -806,6 +831,101 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     const TIMEOUT: Duration = Duration::from_secs(5);
+    #[test]
+    fn mandatory_bind_claims_only_its_source_and_own_driver()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let jobs = ShaderJobs::configured(1, 1, "claim", 1)?;
+        let (started, ready) = mpsc::channel();
+        let (release_cpu, cpu) = mpsc::channel();
+        let (release_driver, driver) = mpsc::channel();
+        let sent = started.clone();
+        jobs.submit_cpu(Priority::NeedNow, 1, move |_| {
+            sent.send(()).unwrap();
+            cpu.recv_timeout(TIMEOUT).unwrap();
+            Ok(())
+        })?;
+        jobs.submit_driver(Priority::NeedNow, 1, move |_| {
+            started.send(()).unwrap();
+            driver.recv_timeout(TIMEOUT).unwrap();
+            Ok(())
+        })?;
+        ready.recv_timeout(TIMEOUT)?;
+        ready.recv_timeout(TIMEOUT)?;
+        let caller = thread::current().id();
+        let source = jobs.submit_cpu(Priority::Background, 8, move |cpu| {
+            assert_eq!(thread::current().id(), caller);
+            cpu.driver(8, move |_| {
+                assert_ne!(thread::current().id(), caller);
+                Ok(())
+            });
+            Ok(())
+        })?;
+        let dependent = jobs.submit_after_cpu(&source, Priority::Soon, 8, move |_| {
+            assert_eq!(thread::current().id(), caller);
+            Ok(())
+        })?;
+        dependent.run_or_wait();
+        dependent.run_or_wait();
+        assert_eq!(jobs.statistics().completed, 1);
+        let owned = jobs.submit_cpu(Priority::Soon, 8, move |cpu| {
+            assert_eq!(thread::current().id(), caller);
+            cpu.driver(16, move |_| {
+                assert_eq!(thread::current().id(), caller);
+                Ok(())
+            });
+            Ok(())
+        })?;
+        owned.run_or_wait();
+        assert_eq!(jobs.statistics().in_flight_bytes, 2);
+        assert_eq!(jobs.statistics().peak_in_flight_bytes, 18);
+        release_cpu.send(())?;
+        release_driver.send(())?;
+        jobs.wait_for_requests();
+        assert_eq!(jobs.statistics().completed, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn running_cpu_hands_driver_to_one_waiter() -> Result<(), Box<dyn std::error::Error>> {
+        let jobs = ShaderJobs::configured(1, 1, "handoff", 64)?;
+        let (sent, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        jobs.submit_driver(Priority::NeedNow, 1, move |_| {
+            sent.send(()).unwrap();
+            blocked.recv_timeout(TIMEOUT).unwrap();
+            Ok(())
+        })?;
+        started.recv_timeout(TIMEOUT)?;
+        let (sent, started) = mpsc::channel();
+        let (emit, gate) = mpsc::channel();
+        let (ran, observed) = mpsc::channel();
+        let job = jobs.submit_cpu(Priority::Soon, 1, move |cpu| {
+            sent.send(()).unwrap();
+            gate.recv_timeout(TIMEOUT).unwrap();
+            cpu.driver(1, move |_| {
+                ran.send(thread::current().id()).unwrap();
+                Ok(())
+            });
+            Ok(())
+        })?;
+        started.recv_timeout(TIMEOUT)?;
+        thread::scope(|s| {
+            let a = s.spawn(|| job.run_or_wait());
+            let b = s.spawn(|| job.run_or_wait());
+            let start = Instant::now();
+            while !jobs.shared.state.lock().unwrap().jobs[&job.id].waiting {
+                assert!(start.elapsed() < TIMEOUT);
+                thread::yield_now();
+            }
+            emit.send(()).unwrap();
+            let id = observed.recv_timeout(TIMEOUT).unwrap();
+            assert!(id == a.thread().id() || id == b.thread().id());
+        });
+        release.send(())?;
+        jobs.wait_for_requests();
+        assert_eq!(jobs.statistics().completed, 2);
+        Ok(())
+    }
     #[test]
     fn parallel_stages_borrow_inputs_and_caller_participates()
     -> Result<(), Box<dyn std::error::Error>> {
