@@ -236,36 +236,35 @@ impl ImageStorage {
         row_bytes.div_ceil(64).next_multiple_of(1 << alignment)
     }
 
+    fn same_gob_order(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::BlockLinear { .. }, Self::BlockLinear { .. })
+                | (
+                    Self::BlockLinearAmpere { .. },
+                    Self::BlockLinearAmpere { .. }
+                )
+        )
+    }
+    fn block_shape_log2(self) -> (u8, u8) {
+        match self {
+            Self::BlockLinear {
+                block_height_log2,
+                block_depth_log2,
+                ..
+            }
+            | Self::BlockLinearAmpere {
+                block_height_log2,
+                block_depth_log2,
+                ..
+            } => (block_height_log2, block_depth_log2),
+            Self::Pitch { .. } => unreachable!("pitched images do not contain GOBs"),
+        }
+    }
     /// Compare GOB order and block height/depth without requiring identical
     /// row alignment. Subcopy admission compares the actual row widths.
     pub fn same_block_shape(self, other: Self) -> bool {
-        match (self, other) {
-            (
-                Self::BlockLinear {
-                    block_height_log2: ah,
-                    block_depth_log2: ad,
-                    ..
-                },
-                Self::BlockLinear {
-                    block_height_log2: bh,
-                    block_depth_log2: bd,
-                    ..
-                },
-            )
-            | (
-                Self::BlockLinearAmpere {
-                    block_height_log2: ah,
-                    block_depth_log2: ad,
-                    ..
-                },
-                Self::BlockLinearAmpere {
-                    block_height_log2: bh,
-                    block_depth_log2: bd,
-                    ..
-                },
-            ) => ah == bh && ad == bd,
-            _ => false,
-        }
+        self.same_gob_order(other) && self.block_shape_log2() == other.block_shape_log2()
     }
 
     /// @SPECULATIVE: native GOB byte order follows observed Switch 2 surfaces;
@@ -739,41 +738,58 @@ impl Footprint {
             ranges: Vec::new(),
             bytes: Vec::with_capacity(src.rect.width as usize * src.rect.height as usize),
         };
-        for (index, span) in self.mapping.spans().iter().enumerate() {
-            let mut error = None;
-            self.visit(index, span.start, span.bytes, |copy| {
-                let y = (copy.native - dst.native_base) / dst.native_row_pitch;
-                let x = (copy.native - dst.native_base) % dst.native_row_pitch;
-                let mut sx = x - u64::from(dst.rect.x) + u64::from(src.rect.x);
-                let sy = y - u64::from(dst.rect.y) + u64::from(src.rect.y);
-                let mut remaining = copy.bytes;
-                while remaining != 0 {
-                    let count = match src.storage {
-                        ImageStorage::Pitch { .. } => remaining,
-                        _ => remaining.min(16 - sx % 16),
+        let left = u64::from(dst.rect.x);
+        let top = u64::from(dst.rect.y);
+        let right = left + u64::from(dst.rect.width);
+        let bottom = top + u64::from(dst.rect.height);
+        // Both layouts group 64-byte by 8-row GOBs vertically. Copy whole
+        // GOBs up to the next block boundary on either side. At cropped
+        // edges and between different byte orders only linear runs agree.
+        let aligned = src.storage.same_gob_order(dst.storage)
+            && src.rect.x % 64 == dst.rect.x % 64
+            && src.rect.y % 8 == dst.rect.y % 8;
+        for span in self.mapping.spans() {
+            let mut at = self.start.max(span.logical);
+            let end = self.end.min(span.logical + span.bytes);
+            while at < end {
+                let offset = at - dst.base;
+                let (x, y, linear) = dst.coordinates(offset);
+                let gob = aligned && offset.is_multiple_of(512);
+                if x < left || x >= right || y < top || y >= bottom {
+                    at += if gob && (x >= right || x + 64 <= left || y >= bottom || y + 8 <= top) {
+                        512
+                    } else if x < left {
+                        linear.min(left - x)
+                    } else {
+                        linear
                     };
-                    let offset = src.base + src.offset(sx, sy);
-                    let data = offset
-                        .checked_sub(source_start)
-                        .and_then(|offset| bytes.get(offset as usize..(offset + count) as usize));
-                    let Some(data) = data else {
-                        error = Some(MemoryError::Invalid("copy source snapshot is incomplete"));
-                        return false;
-                    };
-                    result.bytes.extend_from_slice(data);
-                    remaining -= count;
-                    sx += count;
+                    continue;
                 }
-                let start = span.logical + copy.start.get() - span.start.get();
-                if let Some(last) = result.ranges.last_mut().filter(|r| r.end == start) {
-                    last.end += copy.bytes;
+                let sx = x - left + u64::from(src.rect.x);
+                let sy = y - top + u64::from(src.rect.y);
+                let count = if gob && x + 64 <= right && y + 8 <= bottom {
+                    let sh = 8u64 << src.storage.block_shape_log2().0;
+                    let dh = 8u64 << dst.storage.block_shape_log2().0;
+                    (bottom - y).min(sh - sy % sh).min(dh - y % dh) / 8 * 512
                 } else {
-                    result.ranges.push(start..start + copy.bytes);
+                    let row = linear.min(right - x);
+                    match src.storage {
+                        ImageStorage::Pitch { .. } => row,
+                        _ => row.min(16 - sx % 16),
+                    }
                 }
-                true
-            })?;
-            if let Some(error) = error {
-                return Err(error);
+                .min(end - at);
+                let data = (src.base + src.offset(sx, sy))
+                    .checked_sub(source_start)
+                    .and_then(|i| bytes.get(i as usize..(i + count) as usize))
+                    .ok_or(MemoryError::Invalid("copy source snapshot is incomplete"))?;
+                result.bytes.extend_from_slice(data);
+                if let Some(last) = result.ranges.last_mut().filter(|r| r.end == at) {
+                    last.end += count;
+                } else {
+                    result.ranges.push(at..at + count);
+                }
+                at += count;
             }
         }
         Ok(result)
@@ -1780,6 +1796,61 @@ mod tests {
                 let (decoded_x, decoded_y, _) = image.coordinates(image.offset(x, y));
                 assert_eq!((decoded_x, decoded_y), (x, y));
             }
+        }
+    }
+
+    #[test]
+    fn tiled_dma_preserves_cropped_edges_across_block_heights() {
+        use nixe_memory::Machine;
+        let memory = Machine::new(1 << 20).unwrap();
+        let allocation = memory.account(1 << 20).unwrap().allocate(1 << 20).unwrap();
+        let range = AllocationRange::new(allocation.pin(), 0, 1 << 20).unwrap();
+        // Split a GOB across physical spans.
+        let mapping = PhysicalMapping::new(&[
+            range.slice(65536, 557).unwrap(),
+            range.slice(0, 65536).unwrap(),
+        ])
+        .unwrap();
+        let layout = |x, y, block_height_log2| {
+            ImageFootprint::packed_rect(
+                [224, 144],
+                0,
+                1,
+                ImageStorage::BlockLinearAmpere {
+                    row_alignment_log2: 0,
+                    block_height_log2,
+                    block_depth_log2: 0,
+                },
+                ByteRect {
+                    x,
+                    y,
+                    width: 137,
+                    height: 101,
+                },
+            )
+        };
+        let plane = |image| Footprint::new(mapping.clone(), WriteDomain::Image(image)).unwrap();
+        let dst = layout(0, 0, 3);
+        let source: Vec<_> = (0..mapping.bytes()).map(|i| (i % 251) as u8).collect();
+        for src in [layout(64, 8, 4), layout(7, 3, 2)] {
+            let write = plane(dst).repack_bytes(&plane(src), 0, &source).unwrap();
+            let mut expected = vec![255; source.len()];
+            for y in 0..101 {
+                for x in 0..137 {
+                    expected[dst.offset(x, y) as usize] = source
+                        [src.offset(x + u64::from(src.rect.x), y + u64::from(src.rect.y)) as usize];
+                }
+            }
+            let mut actual = vec![255; source.len()];
+            let mut bytes = write.bytes.as_slice();
+            for run in write.ranges {
+                let target = &mut actual[run.start as usize..run.end as usize];
+                let (data, rest) = bytes.split_at(target.len());
+                target.copy_from_slice(data);
+                bytes = rest;
+            }
+            assert!(bytes.is_empty());
+            assert_eq!(actual, expected);
         }
     }
 
