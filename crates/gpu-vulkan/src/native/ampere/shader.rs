@@ -347,32 +347,108 @@ pub(super) fn read_into(
     let source = memory
         .read_span(address, count as u64)
         .map_err(compilation)?;
+    read_from_span(residency, memory, address, bytes, source)
+}
+
+fn read_from_span(
+    residency: &mut Residency<'_>,
+    memory: &mut impl RenderMemory,
+    address: u64,
+    bytes: &mut [u8],
+    source: Option<ReadSpan>,
+) -> Result<(), VulkanError> {
+    let count = bytes.len();
     if let Some((device, host)) = source.and_then(|span| span.at(address, count as u64)) {
         residency.flush_read_span(device, count as u64, Some(host))?;
         // The active RenderMemory guard owns the translation and its physical backing.
         unsafe { host.read_into(bytes) };
-        Ok(())
-    } else {
-        let capture = memory
-            .capture_memory(address, count as u64)
-            .map_err(|error| {
-                compilation(format!(
-                    "native memory read at {address:#x}, {count} bytes: {error}"
-                ))
-            })?;
-        residency
-            .read_captured_memory(&capture, bytes)
-            .map_err(|error| {
-                compilation(format!(
-                    "coherent native read at {address:#x}, {count} bytes: {error}"
-                ))
-            })
+        return Ok(());
+    }
+    let capture = memory
+        .capture_memory(address, count as u64)
+        .map_err(|error| {
+            compilation(format!(
+                "native memory read at {address:#x}, {count} bytes: {error}"
+            ))
+        })?;
+    residency
+        .read_captured_memory(&capture, bytes)
+        .map_err(|error| {
+            compilation(format!(
+                "coherent native read at {address:#x}, {count} bytes: {error}"
+            ))
+        })
+}
+
+const PAGE_BYTES: usize = nixe_memory::PAGE_SIZE as usize;
+const INSTRUCTIONS: usize = PAGE_BYTES / 16;
+
+/// Snapshot each coherent page once during analysis. Only instructions reached
+/// by control flow contribute to the program hash, extent and replay data.
+/// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/shader_environment.cpp#L550-L596
+struct InstructionPage {
+    words: Box<[[u64; 2]; INSTRUCTIONS]>,
+    used: [u64; INSTRUCTIONS / 64],
+    complete: bool,
+}
+
+#[derive(Default)]
+struct InstructionCapture {
+    pages: BTreeMap<u64, InstructionPage>,
+    count: usize,
+}
+
+impl InstructionCapture {
+    fn read(
+        &mut self,
+        base: u64,
+        offset: ProgramOffset,
+        fetch: impl FnOnce(u64, &mut InstructionPage, usize) -> Result<(), VulkanError>,
+    ) -> shader::Result<u64> {
+        let address = base
+            .checked_add(u64::from(offset.0 & !15))
+            .ok_or_else(|| error("native shader address overflow"))?;
+        let index = (address as usize % PAGE_BYTES) / 16;
+        let page = self
+            .pages
+            .entry(address / nixe_memory::PAGE_SIZE)
+            .or_insert_with(|| InstructionPage {
+                words: Box::new([[0; 2]; INSTRUCTIONS]),
+                used: [0; INSTRUCTIONS / 64],
+                complete: false,
+            });
+        let bit = 1u64 << (index % 64);
+        if page.used[index / 64] & bit == 0 {
+            if !page.complete {
+                fetch(address, page, index).map_err(error)?;
+            }
+            page.used[index / 64] |= bit;
+            self.count += 1;
+        }
+        Ok(u64::from_le(page.words[index][(offset.0 as usize / 8) % 2]))
+    }
+
+    fn finish(self, base: u64) -> Arc<[(ProgramOffset, u64)]> {
+        let mut words = Vec::with_capacity(self.count * 2);
+        for (number, page) in self.pages {
+            for (group, mut bits) in page.used.into_iter().enumerate() {
+                while bits != 0 {
+                    let i = group * 64 + bits.trailing_zeros() as usize;
+                    let address = number * nixe_memory::PAGE_SIZE + i as u64 * 16;
+                    let pc = (address - (base & !15)) as u32;
+                    let [lo, hi] = page.words[i].map(u64::from_le);
+                    words.extend([(ProgramOffset(pc), lo), (ProgramOffset(pc + 8), hi)]);
+                    bits &= bits - 1;
+                }
+            }
+        }
+        words.into()
     }
 }
 
 pub(super) struct EnvironmentReader<'a, 'b, M> {
     pub metadata: EnvironmentMetadata,
-    capture: Option<&'a mut BTreeMap<ProgramOffset, u64>>,
+    capture: Option<InstructionCapture>,
     flow: BTreeMap<CbufWordKey, u32>,
     pub base: u64,
     pub registers: &'a Registers,
@@ -442,22 +518,25 @@ impl<M: RenderMemory> Environment for EnvironmentReader<'_, '_, M> {
             .capture
             .as_mut()
             .ok_or_else(|| error(format!("uncaptured instruction at {:#x}", offset.0)))?;
-        if let Some(&word) = code.get(&offset) {
-            return Ok(word);
-        }
-        let instruction = offset.0 & !15;
-        let address = self
-            .base
-            .checked_add(u64::from(instruction))
-            .ok_or_else(|| error("native shader address overflow"))?;
-        let bytes = read::<16>(self.residency, self.memory, address).map_err(error)?;
-        for (half, word) in bytes.chunks_exact(8).enumerate() {
-            code.insert(
-                ProgramOffset(instruction + half as u32 * 8),
-                u64::from_le_bytes(word.try_into().unwrap()),
-            );
-        }
-        Ok(code[&offset])
+        code.read(self.base, offset, |address, page, index| {
+            // Asking only for the instruction avoids committing speculative backing.
+            let span = self.memory.read_span(address, 16).map_err(compilation)?;
+            let start = address & !(nixe_memory::PAGE_SIZE - 1);
+            if address.is_multiple_of(16)
+                && page.used == [0; INSTRUCTIONS / 64]
+                && let Some((device, host)) = span.and_then(|s| s.at(start, nixe_memory::PAGE_SIZE))
+                && self
+                    .residency
+                    .owner_read_is_clean(device, nixe_memory::PAGE_SIZE, Some(host))
+            {
+                // SAFETY: the live read span covers the complete clean page.
+                unsafe { host.read_into(bytemuck::cast_slice_mut(&mut page.words[..])) };
+                page.complete = true;
+                return Ok(());
+            }
+            let bytes = bytemuck::bytes_of_mut(&mut page.words[index]);
+            read_from_span(self.residency, self.memory, address, bytes, span)
+        })
     }
     fn read_cbuf_value(&mut self, index: CbufIndex, offset: ByteOffset) -> shader::Result<u32> {
         let key = CbufWordKey { index, offset };
@@ -587,11 +666,10 @@ pub(super) fn capture_program(
     constants: &[Option<(u64, u32)>],
     linked: bool,
 ) -> Result<Program, VulkanError> {
-    let mut code = BTreeMap::new();
     let mut env = EnvironmentReader {
         metadata,
         storage_pointers: None,
-        capture: Some(&mut code),
+        capture: Some(InstructionCapture::default()),
         flow: BTreeMap::new(),
         base: address,
         constants,
@@ -612,15 +690,16 @@ pub(super) fn capture_program(
     let analyzed = shader::ampere::flow::Analysis::new(&mut env, &host);
     drop(cfg);
     let flow_constants = env.flow;
-    let code = env.capture.take().unwrap();
     let analysis = analyzed.map_err(|e| {
         compilation(format!(
             "native shader={address:#x} stage={:?}: {e}",
             env.metadata.stage
         ))
     })?;
-    let size = code
-        .last_key_value()
+    let code = env.capture.take().unwrap();
+    let instructions = code.finish(address);
+    let size = instructions
+        .last()
         .ok_or_else(|| compilation("empty native shader"))?
         .0
         .0 as usize
@@ -635,7 +714,7 @@ pub(super) fn capture_program(
     let mut hash = rustc_hash::FxHasher::default();
     ShaderIsa::Ampere.hash(&mut hash);
     env.metadata.hash(&mut hash);
-    code.hash(&mut hash);
+    instructions.hash(&mut hash);
     flow_constants.hash(&mut hash);
     let unique_hash = hash.finish();
     // Physical invalidation is shared by captures with different launch state.
@@ -663,7 +742,7 @@ pub(super) fn capture_program(
         info,
         unique_hash,
         metadata: env.metadata,
-        instructions: std::mem::take(code).into_iter().collect(),
+        instructions,
         flow_constants: FlowRun::pack(flow_constants),
         storage_pointers: RefCell::default(),
         analysis: RefCell::new(Some(analysis)),
@@ -688,5 +767,59 @@ pub(super) fn dependencies(
         } else {
             BTreeMap::new()
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instruction_capture_records_only_reached_words_in_program_order() {
+        let base = 0x1f80;
+        let mut code = InstructionCapture::default();
+        let mut loads = Vec::new();
+        for offset in [0x100, 0x108, 0x70, 0x80, 0x78, 0x100] {
+            let word = code
+                .read(base, ProgramOffset(offset), |address, page, _| {
+                    let start = address & !(nixe_memory::PAGE_SIZE - 1);
+                    loads.push(start);
+                    for (i, pair) in page.words.iter_mut().enumerate() {
+                        let lo = start + i as u64 * 16;
+                        *pair = [lo.to_le(), (lo + 8).to_le()];
+                    }
+                    page.complete = true;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(word, base + u64::from(offset));
+        }
+        assert_eq!(loads, [0x2000, 0x1000]);
+        let expected = [0x70, 0x78, 0x80, 0x88, 0x100, 0x108]
+            .map(|pc| (ProgramOffset(pc), base + u64::from(pc)));
+        let words = code.finish(base);
+        assert_eq!(&*words, &expected);
+        let mut previous = rustc_hash::FxHasher::default();
+        BTreeMap::from(expected).hash(&mut previous);
+        let mut current = rustc_hash::FxHasher::default();
+        words.hash(&mut current);
+        assert_eq!(current.finish(), previous.finish());
+    }
+
+    #[test]
+    fn partial_page_captures_each_instruction_once() {
+        let mut code = InstructionCapture::default();
+        let mut loads = Vec::new();
+        for offset in [8, 0, 16, 24, 40, 32, 8] {
+            let word = code
+                .read(0x2ff0, ProgramOffset(offset), |address, page, i| {
+                    loads.push(address);
+                    page.words[i] = [1u64.to_le(), 2u64.to_le()];
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(word, 1 + u64::from((offset / 8) % 2));
+        }
+        assert_eq!(loads, [0x2ff0, 0x3000, 0x3010]);
     }
 }

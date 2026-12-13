@@ -1,7 +1,7 @@
 //! Full pitch-to-tiled DMA uploads. RAM and the sampled image receive the same
 //! source snapshot. Other GPU images retain their untouched texels until use.
 use super::*;
-use nixe_gpu::physical::WriteDomain;
+use nixe_gpu::physical::{ImageFootprint, WriteDomain};
 use nixe_memory::{ArenaOffset, Extent};
 use smallvec::SmallVec;
 use std::sync::Weak;
@@ -47,6 +47,23 @@ struct CopyRun {
     source: usize,
     destination: usize,
     bytes: usize,
+    /// Packed source stride, native stride and actual bytes for a single aspect.
+    aspect: Option<[u8; 3]>,
+}
+
+impl CopyRun {
+    fn write(&self, source: &[u8], out: &mut [u8]) {
+        let out = &mut out[self.destination..self.destination + self.bytes];
+        let source = &source[self.source..];
+        if let Some([packed, native, bytes]) = self.aspect {
+            for (i, dst) in out.chunks_exact_mut(native as usize).enumerate() {
+                let start = i * packed as usize;
+                dst[..bytes as usize].copy_from_slice(&source[start..start + bytes as usize]);
+            }
+        } else {
+            out.copy_from_slice(&source[..self.bytes]);
+        }
+    }
 }
 
 struct Patch {
@@ -58,10 +75,77 @@ struct Patch {
 }
 
 impl Patch {
+    /// Matching GOB byte order preserves a 64-byte by 8-row rectangle even
+    /// across different row pitches, block heights, depth slices and formats.
+    /// Return the covered physical length. Unaligned fragments still require
+    /// exact byte intersections, including writes to a partial packed element.
+    fn shared_gobs(
+        src: ImageFootprint,
+        dst: ImageFootprint,
+        source: u64,
+        target: u64,
+        bytes: u64,
+        runs: &mut Vec<CopyRun>,
+    ) -> u64 {
+        let packed = u64::from(dst.packed_bytes);
+        let native = u64::from(dst.native_element_bytes);
+        let x0 = u64::from(src.rect.x) * u64::from(src.packed_bytes);
+        let x1 = x0 + u64::from(src.rect.width) * u64::from(src.packed_bytes);
+        if !src.storage.same_gob_order(dst.storage)
+            || src.packed_bytes != src.aspect_bytes
+            || src.native_element_bytes != src.packed_bytes
+            || !64u64.is_multiple_of(packed)
+            || !x0.is_multiple_of(packed)
+            || !x1.is_multiple_of(packed)
+            || !source.is_multiple_of(512)
+            || !target.is_multiple_of(512)
+        {
+            return 0;
+        }
+        let aspect = (dst.aspect_bytes != dst.packed_bytes || native != packed).then_some([
+            dst.packed_bytes as u8,
+            dst.native_element_bytes as u8,
+            dst.aspect_bytes as u8,
+        ]);
+        let y0 = u64::from(src.rect.y);
+        let y1 = y0 + u64::from(src.rect.height);
+        let covered = bytes / 512 * 512;
+        for offset in (0..covered).step_by(512) {
+            let (dx, dy, _) = dst.coordinates(target + offset);
+            if dy >= u64::from(dst.rows) {
+                continue;
+            }
+            let (sx, sy, _) = src.coordinates(source + offset);
+            let left = x0.saturating_sub(sx);
+            let right = 64
+                .min(x1.saturating_sub(sx))
+                .min((u64::from(dst.columns) * packed).saturating_sub(dx));
+            if left >= right {
+                continue;
+            }
+            let bottom = 8.min(y1.saturating_sub(sy)).min(u64::from(dst.rows) - dy);
+            for row in y0.saturating_sub(sy)..bottom {
+                runs.push(CopyRun {
+                    source: ((sy + row - y0) * src.native_row_pitch
+                        + (sx + left - x0)
+                        + u64::from(dst.aspect_offset)) as usize,
+                    destination: ((dy + row) * dst.native_row_pitch + (dx + left) / packed * native)
+                        as usize,
+                    bytes: ((right - left) / packed * native) as usize,
+                    aspect,
+                });
+            }
+        }
+        covered
+    }
+
     fn build(upload: &Arc<UploadLayout>, entry: &ImageEntry) -> Result<Option<Self>, VulkanError> {
         if entry.description.samples != vk::SampleCountFlags::TYPE_1 || entry.decoded.is_some() {
             return Ok(None);
         }
+        let WriteDomain::Image(src) = upload.plane.domain() else {
+            unreachable!("DMA upload needs an image")
+        };
         let mut patch = Self {
             ranges: Arc::clone(&upload.ranges),
             upload: Arc::downgrade(upload),
@@ -94,8 +178,27 @@ impl Patch {
                     if t.allocation != s.allocation {
                         continue;
                     }
-                    let start = s.start.get().max(t.start.get());
+                    let start = (s.start.get() + src.base.saturating_sub(s.logical))
+                        .max(t.start.get() + domain.base.saturating_sub(t.logical));
                     let stop = (s.start.get() + s.bytes).min(t.start.get() + t.bytes);
+                    if start >= stop {
+                        continue;
+                    }
+                    let source = s.logical + (start - s.start.get());
+                    let dest = t.logical + (start - t.start.get());
+                    let size = (stop - start)
+                        .min(upload.plane.bounds().end.saturating_sub(source))
+                        .min(bounds.end.saturating_sub(dest));
+                    let stop = start + size;
+                    let start = start
+                        + Self::shared_gobs(
+                            src,
+                            domain,
+                            source - src.base,
+                            dest - domain.base,
+                            size,
+                            &mut runs,
+                        );
                     if start >= stop {
                         continue;
                     }
@@ -110,6 +213,7 @@ impl Patch {
                                         as usize,
                                     destination: (dst.native - plane.offset) as usize,
                                     bytes: dst.bytes as usize,
+                                    aspect: None,
                                 });
                                 true
                             }) {
@@ -144,6 +248,8 @@ impl Patch {
                     }
                     run.destination = offset + run.destination - start;
                     if let Some(last) = patch.copies.last_mut()
+                        && last.aspect.is_none()
+                        && run.aspect.is_none()
                         && last.source + last.bytes == run.source
                         && last.destination + last.bytes == run.destination
                     {
@@ -432,8 +538,7 @@ impl Residency<'_> {
                             out.fill(0);
                         }
                         for run in &patch.copies {
-                            out[run.destination..run.destination + run.bytes]
-                                .copy_from_slice(&source[run.source..run.source + run.bytes]);
+                            run.write(&source, out);
                         }
                         Ok(())
                     })?;
@@ -638,5 +743,87 @@ impl Residency<'_> {
         self.runtime.statistics.dma_image_uploads += 1;
         self.runtime.statistics.gpu_copied_bytes += bytes;
         Ok(true)
+    }
+}
+
+#[test]
+fn shared_gobs_match_physical_bytes_for_cropped_and_packed_aliases() {
+    use nixe_gpu::physical::{ByteRect, ImageStorage};
+    for ampere in [false, true] {
+        let tiled = |height, depth| {
+            if ampere {
+                ImageStorage::BlockLinearAmpere {
+                    row_alignment_log2: 0,
+                    block_height_log2: height,
+                    block_depth_log2: depth,
+                }
+            } else {
+                ImageStorage::BlockLinear {
+                    row_alignment_log2: 0,
+                    block_height_log2: height,
+                    block_depth_log2: depth,
+                }
+            }
+        };
+        let src = ImageFootprint::packed_rect(
+            [192, 32],
+            0,
+            1,
+            tiled(2, 0),
+            ByteRect {
+                x: 8,
+                y: 3,
+                width: 176,
+                height: 27,
+            },
+        );
+        let data: Vec<_> = (0..192 * 27).map(|i| (i % 251 + 1) as u8).collect();
+        let mut physical = vec![0; 6144];
+        for y in 0..27 {
+            for x in 0..176 {
+                physical[src.offset(x + 8, y + 3) as usize] = data[(y * 192 + x) as usize];
+            }
+        }
+        for (packed, lane, bytes, native) in [
+            (4, 0, 3, 4),
+            (4, 3, 1, 1),
+            (4, 1, 3, 4),
+            (4, 0, 1, 1),
+            (8, 0, 8, 8),
+        ] {
+            let width = 128 / packed;
+            let mut dst = ImageFootprint::packed_rect(
+                [width, 16],
+                1,
+                packed,
+                tiled(0, 1),
+                ByteRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height: 16,
+                },
+            );
+            dst.aspect_offset = lane;
+            dst.aspect_bytes = bytes;
+            dst.native_element_bytes = native;
+            dst.native_row_pitch = u64::from(width * native);
+            let mut runs = Vec::new();
+            assert_eq!(Patch::shared_gobs(src, dst, 512, 0, 4096, &mut runs), 4096);
+            let mut actual = vec![0; 16 * dst.native_row_pitch as usize];
+            for run in runs {
+                run.write(&data, &mut actual);
+            }
+            for y in 0..16 {
+                for x in 0..width {
+                    let i = 512 + dst.offset(u64::from(x * packed + lane), y) as usize;
+                    let j = y as usize * dst.native_row_pitch as usize + (x * native) as usize;
+                    assert_eq!(
+                        &actual[j..j + bytes as usize],
+                        &physical[i..i + bytes as usize]
+                    );
+                }
+            }
+        }
     }
 }

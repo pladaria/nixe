@@ -236,7 +236,7 @@ impl ImageStorage {
         row_bytes.div_ceil(64).next_multiple_of(1 << alignment)
     }
 
-    fn same_gob_order(self, other: Self) -> bool {
+    pub fn same_gob_order(self, other: Self) -> bool {
         matches!(
             (self, other),
             (Self::BlockLinear { .. }, Self::BlockLinear { .. })

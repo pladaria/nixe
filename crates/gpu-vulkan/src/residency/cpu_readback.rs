@@ -190,7 +190,7 @@ impl Residency<'_> {
         aliased
     }
 
-    fn owner_read_is_clean(
+    pub(crate) fn owner_read_is_clean(
         &mut self,
         address: u64,
         bytes: u64,
