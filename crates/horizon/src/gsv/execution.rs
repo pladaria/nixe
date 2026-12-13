@@ -18,7 +18,6 @@ use std::{
 mod commands;
 mod control;
 mod dependencies;
-mod dma;
 mod frontend;
 mod qmd;
 mod renderer;

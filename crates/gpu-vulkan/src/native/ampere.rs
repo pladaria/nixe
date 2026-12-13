@@ -150,14 +150,26 @@ impl model::Rasterizer for NativeGpuExecution {
         source: model::Source,
         copy: &nixe_gpu::native::MemoryCopy,
         memory: &mut impl RenderMemory,
-    ) -> model::Result<bool> {
+    ) -> model::Result<()> {
         self.state.ampere.delta.invalidate();
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
             .map_err(|e| e.to_string().into_boxed_str())?;
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.residency.runtime.device.realize_deferred_clear()?;
-                native.residency.accelerate_dma(copy, memory)
+                if native.residency.accelerate_dma(copy, memory)? {
+                    return Ok(());
+                }
+                let capture = |surface: &nixe_gpu::native::MemoryCopySurface| {
+                    memory
+                        .capture_mapped_memory(surface.address, surface.bytes)
+                        .ok_or(VulkanError::InvalidResource("unmapped Ampere DMA surface"))
+                };
+                native.residency.copy_dma_ram(
+                    copy,
+                    capture(&copy.source)?,
+                    capture(&copy.destination)?,
+                )
             })
             .map_err(|e| e.to_string().into())
     }

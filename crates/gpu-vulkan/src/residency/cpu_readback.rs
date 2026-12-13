@@ -359,20 +359,18 @@ impl Residency<'_> {
         }
         self.invalidate_cpu_ranges(ranges.iter(), RamWrite::Engine)
     }
-    fn flush_captured_read(
+    pub(super) fn flush_captured_read(
         &mut self,
-        capture: &nixe_memory::CapturedMemory,
+        extents: impl Iterator<Item = nixe_memory::Extent>,
     ) -> Result<(), VulkanError> {
         // device_ranges already returns every alias. Preserve their publication
         // order without a second reverse lookup for each mapped device span.
-        for index in 0..capture.len() {
-            for extent in capture[index].physical_extents() {
-                for (address, bytes) in self.runtime.device_memory.device_ranges(extent) {
-                    if self.buffer_cache.download_cpu_read_ranges
-                        || self.has_read_producer(address, bytes)
-                    {
-                        self.flush_producers(address, bytes)?;
-                    }
+        for extent in extents {
+            for (address, bytes) in self.runtime.device_memory.device_ranges(extent) {
+                if self.buffer_cache.download_cpu_read_ranges
+                    || self.has_read_producer(address, bytes)
+                {
+                    self.flush_producers(address, bytes)?;
                 }
             }
         }
@@ -394,7 +392,8 @@ impl Residency<'_> {
     ) -> Result<(), VulkanError> {
         self.runtime.device.realize_deferred_clear()?;
         for input in inputs {
-            self.flush_captured_read(input.capture())?;
+            let capture = input.capture();
+            self.flush_captured_read(capture.physical_extents(0, capture.bytes())?)?;
         }
         Ok(())
     }
@@ -415,7 +414,7 @@ impl Residency<'_> {
             ));
         }
         self.runtime.device.realize_deferred_clear()?;
-        self.flush_captured_read(capture)?;
+        self.flush_captured_read(capture.physical_extents(0, capture.bytes())?)?;
         let mut offset = 0;
         for index in 0..capture.len() {
             let range = &capture[index];

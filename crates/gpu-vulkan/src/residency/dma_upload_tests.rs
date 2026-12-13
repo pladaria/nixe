@@ -128,6 +128,65 @@ fn flush_verdict_skips_irrelevant_owners_and_preserves_alias_writes()
 }
 
 #[test]
+fn dma_gathers_gpu_written_aliases_before_overlapping_rows() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4096)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let span = AllocationRange::new(allocation.pin(), 0, 4096)?;
+    let (a, b) = (0x10000, 0x20000);
+    let _a = memory.map(a, Arc::from([span.clone()]), true)?;
+    let _b = memory.map(b, Arc::from([span.clone()]), true)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let original = std::array::from_fn::<_, 256, _>(|i| i as u8);
+    let src = r.device_buffer(a, 256, vk::BufferUsageFlags::TRANSFER_SRC, true, false)?;
+    r.write_buffer(src.buffer, src.offset, &original)?;
+    let surface = |address, y| MemoryCopySurface {
+        address,
+        bytes: 256,
+        layout: ImageFootprint::packed_rect(
+            [64, 4],
+            0,
+            1,
+            ImageStorage::Pitch { row_pitch: 64 },
+            ByteRect {
+                x: 5,
+                y,
+                width: 52,
+                height: 3,
+            },
+        ),
+    };
+    let copy = MemoryCopy {
+        source: surface(b, 0),
+        destination: surface(a, 1),
+    };
+    let captured = || nixe_memory::CapturedMemory::new([span.slice(0, 256)?]);
+    r.copy_dma_ram(&copy, captured()?, captured()?)?;
+    let mut expected = original;
+    for row in 0..3 {
+        let start = row * 64 + 5;
+        expected[start + 64..start + 116].copy_from_slice(&original[start..start + 52]);
+    }
+    let mut result = [0; 256];
+    memory.reader().read_block_unsafe(b, &mut result)?;
+    assert_eq!(result, expected);
+    drop(r);
+    drop(cache);
+    validation.check()?;
+    Ok(())
+}
+
+#[test]
 fn mirrored_dma_destinations_require_native_readback() -> Result<(), VulkanError> {
     use nixe_memory::device_memory::DeviceMemoryInterface;
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
@@ -1285,27 +1344,16 @@ fn check_alias(
             layout: dst_layout,
         },
     };
-    let expected_dma = Footprint::new(
-        memory.read_mapping(dst, 512)?,
-        nixe_gpu::physical::WriteDomain::Image(dst_layout),
-    )?
-    .repack_bytes(
-        Footprint::new(
-            memory.read_mapping(src, 384)?,
-            nixe_gpu::physical::WriteDomain::Image(layout),
-        )?
-        .as_ref(),
-        0,
-        &source,
-    )?;
-    let mut expected = [0x3c; 2048];
-    let mut at = 0;
-    for range in &expected_dma.ranges {
-        let len = (range.end - range.start) as usize;
-        expected[range.start as usize..range.end as usize]
-            .copy_from_slice(&expected_dma.bytes[at..at + len]);
-        at += len;
-    }
+    let copied_over = |clear| {
+        let mut pixels = [clear; 2048];
+        for y in 0..6 {
+            for x in 0..64 {
+                pixels[dst_layout.offset(x, y) as usize] = source[(y * 64 + x) as usize];
+            }
+        }
+        pixels
+    };
+    let expected = copied_over(0x3c);
     assert!(r.accelerate_dma(&copy, &SPACE)?);
     assert_eq!(
         r.statistics().dma_mapped_uploads,
@@ -1390,14 +1438,7 @@ fn check_alias(
     if format.is_depth_stencil() {
         r.scale_image(other, true, false)?;
     }
-    let mut reference = [0x30; 2048];
-    let mut at = 0;
-    for range in &expected_dma.ranges {
-        let n = (range.end - range.start) as usize;
-        reference[range.start as usize..range.end as usize]
-            .copy_from_slice(&expected_dma.bytes[at..at + n]);
-        at += n;
-    }
+    let mut reference = copied_over(0x30);
     reference[800..804].copy_from_slice(&[1, 2, 3, 4]);
     let caches = Arc::clone(r.caches);
     drop(r);

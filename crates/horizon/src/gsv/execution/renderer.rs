@@ -231,7 +231,30 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
         space: &Space,
         operation: &nixe_gpu::native::MemoryCopy,
     ) -> Result<()> {
-        dma::copy(&mut self.gpu, &self.waiters, space, source, operation)
+        let mut memory = GpuMemory::new(space);
+        let destination = &operation.destination;
+        memory
+            .commit(operation.source.address, operation.source.bytes)
+            .and_then(|()| memory.commit(destination.address, destination.bytes))
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        self.gpu.copy_memory(source, operation, &mut memory)?;
+        if !self.waiters.active() {
+            return Ok(());
+        }
+        let capture = memory
+            .capture_mapped(destination.address, destination.bytes)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        drop(memory);
+        let backing = nixe_memory::PhysicalMapping::new(&capture.ranges.into_ranges())
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        let footprint = nixe_gpu::physical::Footprint::new(
+            backing,
+            nixe_gpu::physical::WriteDomain::Image(destination.layout),
+        )
+        .map_err(|e| e.to_string().into_boxed_str())?;
+        self.waiters.written_gpu(&footprint, |capture| {
+            read_owner(&mut self.gpu, &capture.ranges, 4)
+        })
     }
     pub fn blit(
         &mut self,

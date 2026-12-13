@@ -119,13 +119,13 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
         address: u64,
         bytes: &[u8],
     ) -> Result<Option<u64>>;
-    /// Return false when the exact layout requires coherent CPU copying.
+    /// Complete the copy on the cache owner, including coherent RAM transfers.
     fn copy_memory(
         &mut self,
         source: Source,
         copy: &nixe_gpu::native::MemoryCopy,
         memory: &mut impl RenderMemory,
-    ) -> Result<bool>;
+    ) -> Result<()>;
     fn reduce_report(
         &mut self,
         source: Source,

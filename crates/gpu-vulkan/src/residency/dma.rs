@@ -2,7 +2,8 @@
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/buffer_cache/buffer_cache.h#L200-L275
 use super::*;
 use nixe_gpu::native::{ImageAddressSpace, MemoryCopy, MemoryCopySurface};
-use nixe_gpu::physical::ImageStorage;
+use nixe_gpu::physical::{ImageStorage, WriteDomain};
+use nixe_memory::{AccessOperation, AccessResult, CapturedMemory, PhysicalMapping};
 
 fn failure(error: impl std::fmt::Display) -> VulkanError {
     VulkanError::Compilation(error.to_string().into())
@@ -48,6 +49,50 @@ impl Residency<'_> {
             self.dma_cpu_fallback();
         }
         Ok(accelerated)
+    }
+    /// Read directly from retained source spans after resolving their producers.
+    /// One reusable output holds all source bytes in destination order until
+    /// publication, so physical aliases never overwrite a later input.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/guest_memory.h#L120-L166
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_dma.cpp#L397-L454
+    pub(crate) fn copy_dma_ram(
+        &mut self,
+        copy: &MemoryCopy,
+        source: CapturedMemory,
+        destination: CapturedMemory,
+    ) -> Result<(), VulkanError> {
+        let source = source.into_ranges();
+        let destination = destination.into_ranges();
+        let src = Footprint::new(
+            PhysicalMapping::new(&source)?,
+            WriteDomain::Image(copy.source.layout),
+        )?;
+        let dst = Footprint::new(
+            PhysicalMapping::new(&destination)?,
+            WriteDomain::Image(copy.destination.layout),
+        )?;
+        let bounds = src.bounds();
+        let inputs = src.mapping().pin(bounds.start, bounds.end - bounds.start)?;
+        self.flush_captured_read(
+            inputs
+                .iter()
+                .flat_map(nixe_memory::AllocationRange::physical_extents),
+        )?;
+        let scratch = &mut self.runtime.dma_scratch;
+        self.runtime
+            .memory
+            .read_resources(&inputs, |reader| dst.repack_bytes(&src, reader, scratch))?;
+        let mut ranges = Vec::new();
+        for run in &scratch.ranges {
+            dst.mapping()
+                .pin_into(run.start, run.end - run.start, &mut ranges)?;
+        }
+        let mut write = AccessOperation::Write(std::mem::take(&mut scratch.bytes));
+        let AccessResult::Written(bytes) = self.access_memory(&ranges, &mut write)? else {
+            return Err(VulkanError::InvalidResource("invalid DMA write completion"));
+        };
+        self.runtime.dma_scratch.bytes = bytes;
+        Ok(())
     }
     /// Byte copies can use existing native subresources without changing their
     /// encoded storage. Resolve both geometries before issuing any transfer;

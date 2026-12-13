@@ -420,6 +420,7 @@ pub(crate) struct ResidencyRuntime {
     descriptor_queue: crate::cache::UpdateDescriptorQueue,
     compute_pass_descriptor_queue: crate::cache::UpdateDescriptorQueue,
     dma_copy_regions: Vec<vk::BufferImageCopy>,
+    dma_scratch: nixe_gpu::physical::PackedWrite,
     descriptor_offsets: Vec<u32>,
     streamed_uses: Vec<usize>,
 }
@@ -497,6 +498,7 @@ impl VulkanResidency {
                     crate::cache::UpdateDescriptorQueue::COMPUTE_FRAME_PAYLOAD_SIZE,
                 ),
                 dma_copy_regions: Vec::new(),
+                dma_scratch: Default::default(),
                 descriptor_offsets: Vec::new(),
                 streamed_uses: Vec::new(),
             },

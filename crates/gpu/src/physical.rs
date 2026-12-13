@@ -316,6 +316,7 @@ pub struct ByteIntersection {
     pub native: u64,
 }
 /// Bytes packed in the same order as exact logical destination runs.
+#[derive(Default)]
 pub struct PackedWrite {
     pub ranges: Vec<std::ops::Range<u64>>,
     pub bytes: Vec<u8>,
@@ -706,15 +707,17 @@ impl ImageFootprint {
     }
 }
 impl Footprint {
-    /// Reorder a byte-addressed rectangular copy into destination storage order.
-    /// The returned runs exclude padding; adjacent runs share one memory access.
-    /// Taking the source snapshot first also preserves overlapping-copy semantics.
+    /// Gather a rectangular DMA directly into destination order. The caller
+    /// publishes only after this returns, even if the two mappings alias.
     pub fn repack_bytes(
         &self,
         source: &Self,
-        source_start: u64,
-        bytes: &[u8],
-    ) -> Result<PackedWrite, MemoryError> {
+        reader: &nixe_memory::ResourceReader<'_>,
+        result: &mut PackedWrite,
+    ) -> Result<(), MemoryError> {
+        if reader.machine() != source.mapping.machine() {
+            return Err(MemoryError::Invalid("DMA input belongs to another machine"));
+        }
         let (WriteDomain::Image(dst), WriteDomain::Image(src)) = (self.domain, source.domain)
         else {
             return Err(MemoryError::Invalid(
@@ -734,10 +737,16 @@ impl Footprint {
         {
             return Err(MemoryError::Invalid("incompatible byte-copy footprints"));
         }
-        let mut result = PackedWrite {
-            ranges: Vec::new(),
-            bytes: Vec::with_capacity(src.rect.width as usize * src.rect.height as usize),
-        };
+        let pixels = src.rect.width as usize * src.rect.height as usize;
+        result.ranges.clear();
+        result.bytes.resize(pixels, 0);
+        let mut read = source.mapped_reader(reader);
+        if src == dst && source.end - source.start == pixels as u64 {
+            read(source.start, &mut result.bytes)?;
+            result.ranges.push(self.bounds());
+            return Ok(());
+        }
+        let mut output = result.bytes.as_mut_slice();
         let left = u64::from(dst.rect.x);
         let top = u64::from(dst.rect.y);
         let right = left + u64::from(dst.rect.width);
@@ -779,11 +788,11 @@ impl Footprint {
                     }
                 }
                 .min(end - at);
-                let data = (src.base + src.offset(sx, sy))
-                    .checked_sub(source_start)
-                    .and_then(|i| bytes.get(i as usize..(i + count) as usize))
-                    .ok_or(MemoryError::Invalid("copy source snapshot is incomplete"))?;
-                result.bytes.extend_from_slice(data);
+                let (data, rest) = output
+                    .split_at_mut_checked(count as usize)
+                    .ok_or(MemoryError::Invalid("DMA destination exceeds rectangle"))?;
+                read(src.base + src.offset(sx, sy), data)?;
+                output = rest;
                 if let Some(last) = result.ranges.last_mut().filter(|r| r.end == at) {
                     last.end += count;
                 } else {
@@ -792,7 +801,10 @@ impl Footprint {
                 at += count;
             }
         }
-        Ok(result)
+        if !output.is_empty() {
+            return Err(MemoryError::Invalid("incomplete DMA destination mapping"));
+        }
+        Ok(())
     }
     pub fn new(
         mapping: Arc<PhysicalMapping>,
@@ -1242,8 +1254,17 @@ impl Footprint {
         native_start: u64,
         destination: &mut [u8],
     ) -> Result<(), MemoryError> {
+        domain.capture(self.mapped_reader(reader), native_start, destination)
+    }
+
+    /// Keep a validated region across all consecutive reads of its physical
+    /// span. Fragmented input and cropped DMA share the same logical offsets.
+    fn mapped_reader<'a>(
+        &'a self,
+        reader: &'a nixe_memory::ResourceReader<'_>,
+    ) -> impl FnMut(u64, &mut [u8]) -> Result<(), MemoryError> + 'a {
         let mut region: Option<(std::ops::Range<u64>, nixe_memory::ResourceRead<'_>)> = None;
-        let read = |mut logical: u64, mut destination: &mut [u8]| {
+        move |mut logical: u64, mut destination: &mut [u8]| {
             while !destination.is_empty() {
                 if let Some((range, read)) = &region
                     && range.contains(&logical)
@@ -1292,8 +1313,7 @@ impl Footprint {
                 ));
             }
             Ok(())
-        };
-        domain.capture(read, native_start, destination)
+        }
     }
     /// The index supplies the candidate mapping span. This routine proves only
     /// the actual covered intersection, never the resource's bounding interval.
@@ -1832,8 +1852,20 @@ mod tests {
         let plane = |image| Footprint::new(mapping.clone(), WriteDomain::Image(image)).unwrap();
         let dst = layout(0, 0, 3);
         let source: Vec<_> = (0..mapping.bytes()).map(|i| (i % 251) as u8).collect();
-        for src in [layout(64, 8, 4), layout(7, 3, 2)] {
-            let write = plane(dst).repack_bytes(&plane(src), 0, &source).unwrap();
+        let pins = mapping.pin(0, mapping.bytes()).unwrap();
+        let mut write = PackedWrite::default();
+        for src in [layout(64, 8, 4), layout(7, 3, 2), dst] {
+            memory.write_resolved(&pins, &source).unwrap();
+            let input = plane(src);
+            let bounds = input.bounds();
+            let inputs = mapping
+                .pin(bounds.start, bounds.end - bounds.start)
+                .unwrap();
+            memory
+                .read_resources(&inputs, |reader| {
+                    plane(dst).repack_bytes(&input, reader, &mut write)
+                })
+                .unwrap();
             let mut expected = vec![255; source.len()];
             for y in 0..101 {
                 for x in 0..137 {
@@ -1843,7 +1875,7 @@ mod tests {
             }
             let mut actual = vec![255; source.len()];
             let mut bytes = write.bytes.as_slice();
-            for run in write.ranges {
+            for run in &write.ranges {
                 let target = &mut actual[run.start as usize..run.end as usize];
                 let (data, rest) = bytes.split_at(target.len());
                 target.copy_from_slice(data);
