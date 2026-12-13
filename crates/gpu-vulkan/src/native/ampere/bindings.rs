@@ -433,7 +433,7 @@ impl ResourceBindings {
                 &mut execution.residency.texture_cache.bindings.channel,
                 compute,
             );
-            if let Some(record) = table.entries.get(index as usize)
+            if let Some(record) = table.entries.get(index)
                 && record.observation_epoch == epoch
                 && record.changes == table.changes
                 && record.mapping == DescriptorMapping::Guarded(memory.mapping_generation())
@@ -446,7 +446,7 @@ impl ResourceBindings {
             &mut execution.residency.texture_cache.bindings.channel,
             compute,
         );
-        let record = &mut table.entries[index as usize];
+        let record = table.entries.record_mut(index);
         record.observation_epoch = epoch;
         if !compute {
             bounds.include(record, &execution.residency.runtime.device_memory);
@@ -559,8 +559,10 @@ impl ResourceBindings {
                 .bindings
                 .channel
                 .image_descriptors[usize::from(stage == 5)]
-            .entries[index as usize]
-                .bytes;
+            .entries
+            .get(index)
+            .unwrap()
+            .bytes;
             execution.bind_descriptor_texel(
                 stage,
                 slot,

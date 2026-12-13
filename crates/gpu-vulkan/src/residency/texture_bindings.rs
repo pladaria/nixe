@@ -11,7 +11,7 @@ pub(crate) struct DescriptorTable<T> {
     pub(crate) maximum: u32,
     pub(crate) changes: u64,
     pub(crate) next_revision: u64,
-    pub(crate) entries: Vec<DescriptorRecord<T>>,
+    pub(crate) entries: DescriptorRecords<T>,
 }
 impl<T> Default for DescriptorTable<T> {
     fn default() -> Self {
@@ -21,7 +21,7 @@ impl<T> Default for DescriptorTable<T> {
             maximum: 0,
             changes: 1,
             next_revision: 0,
-            entries: Vec::new(),
+            entries: DescriptorRecords { pages: Vec::new() },
         }
     }
 }
@@ -31,8 +31,7 @@ impl<T> DescriptorTable<T> {
         let maximum = pool.map_or(0, |p| p.1);
         if self.table != table || self.address_space != Some(space) || self.maximum != maximum {
             // A different pool no longer owns these retained fragmented inputs.
-            // Keep the allocation capacity, but release obsolete physical pins.
-            self.entries.clear();
+            self.entries.pages.clear();
             self.table = table;
             self.address_space = Some(space);
             self.maximum = maximum;
@@ -49,8 +48,8 @@ impl<T> DescriptorTable<T> {
 impl<T: BoundDescriptor> DescriptorTable<T> {
     /// Preparing one image can invalidate other views after their descriptor
     /// bytes were read. Validate the bound selection again at its actual use.
-    pub(crate) fn selection(&mut self, index: u32) -> Option<&mut T> {
-        let entry = &mut self.entries[index as usize];
+    pub(crate) fn selection(&mut self, index: u32) -> &mut DescriptorRecord<T> {
+        let entry = self.entries.record_mut(index);
         if entry.changes != self.changes {
             if let Some(value) = &mut entry.value {
                 value.invalidate_selection();
@@ -63,9 +62,46 @@ impl<T: BoundDescriptor> DescriptorTable<T> {
             entry.changes = self.changes;
             entry.observation_epoch = 0;
         }
-        entry.value.as_mut()
+        entry
     }
 }
+
+// Lichii reserves compact descriptor and ID arrays up front. Our records also
+// own translations and native views. Allocate 64 at a time so a high TIC or TSC
+// index neither initializes the gaps nor moves the records of earlier draws.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/descriptor_table.h
+const PAGE_SLOTS: usize = 64;
+pub(crate) struct DescriptorRecords<T> {
+    pages: Vec<Box<[DescriptorRecord<T>]>>,
+}
+impl<T> DescriptorRecords<T> {
+    pub(crate) fn get(&self, index: u32) -> Option<&DescriptorRecord<T>> {
+        let i = index as usize;
+        self.pages.get(i / PAGE_SLOTS)?.get(i % PAGE_SLOTS)
+    }
+
+    pub(crate) fn record_mut(&mut self, index: u32) -> &mut DescriptorRecord<T> {
+        let i = index as usize;
+        &mut self.pages[i / PAGE_SLOTS][i % PAGE_SLOTS]
+    }
+
+    // Only install after the pool limit and physical source were checked.
+    pub(super) fn install(&mut self, index: u32) -> &mut DescriptorRecord<T> {
+        let i = index as usize;
+        let page = i / PAGE_SLOTS;
+        if page >= self.pages.len() {
+            self.pages.resize_with(page + 1, Box::default);
+        }
+        let records = &mut self.pages[page];
+        if records.is_empty() {
+            *records = std::iter::repeat_with(DescriptorRecord::default)
+                .take(PAGE_SLOTS)
+                .collect();
+        }
+        &mut records[i % PAGE_SLOTS]
+    }
+}
+
 /// A channel/pool index owns one live descriptor and its physical read location.
 /// Pipeline bindings keep revisions, not copies of these bytes or translations.
 pub(crate) struct DescriptorRecord<T> {

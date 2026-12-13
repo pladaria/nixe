@@ -119,20 +119,14 @@ impl NativeExecution<'_> {
         tiling: nixe_gpu::nvidia::TextureTiling,
     ) -> Result<Option<usize>, VulkanError> {
         let bank = usize::from(compute);
-        self.residency
-            .texture_cache
-            .bindings
-            .channel
-            .image_descriptors[bank]
-            .selection(index);
-        let bytes = self
+        let entry = self
             .residency
             .texture_cache
             .bindings
             .channel
             .image_descriptors[bank]
-            .entries[index as usize]
-            .bytes;
+            .selection(index);
+        let bytes = entry.bytes;
         let words = std::array::from_fn(|i| {
             u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
         });
@@ -141,18 +135,10 @@ impl NativeExecution<'_> {
         // Null selections still retain their descriptor bytes in the channel.
         // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/texture_cache/texture_cache.h#L540-L569
         if address == 0 || address >= 1 << 40 {
-            let table = &mut self
-                .residency
-                .texture_cache
-                .bindings
-                .channel
-                .image_descriptors[bank];
-            if table.entries[index as usize].value.is_none() {
-                table.entries[index as usize].value = Some(ImageDescriptor {
-                    views: [None; 4],
-                    info: None,
-                });
-            }
+            entry.value.get_or_insert(ImageDescriptor {
+                views: [None; 4],
+                info: None,
+            });
             return Ok(None);
         }
         let dimension = nixe_gpu::nvidia::texture_dimension(words).ok_or_else(|| {
@@ -186,25 +172,10 @@ impl NativeExecution<'_> {
             Dimension::OneArray | Dimension::TwoArray | Dimension::CubeArray
         );
         let view_kind = usize::from(arrayed);
-        let current = self
-            .residency
-            .texture_cache
-            .bindings
-            .channel
-            .image_descriptors[bank]
-            .entries
-            .get(index as usize)
-            .is_some_and(|entry| entry.value.is_some());
-        if !current {
+        if entry.value.is_none() {
             let info = nixe_gpu::nvidia::sampled_image_info(dimension, index, bytes, tiling)
                 .map_err(|error| failed(format_args!("{error}; TIC={words:08x?}")))?;
-            let table = &mut self
-                .residency
-                .texture_cache
-                .bindings
-                .channel
-                .image_descriptors[bank];
-            table.entries[index as usize].value = Some(ImageDescriptor {
+            entry.value = Some(ImageDescriptor {
                 views: [None; 4],
                 info: Some(info),
             });
@@ -220,30 +191,19 @@ impl NativeExecution<'_> {
         depth: bool,
     ) -> Result<ImageViewId, VulkanError> {
         let bank = usize::from(compute);
-        self.residency
+        let entry = self
+            .residency
             .texture_cache
             .bindings
             .channel
             .image_descriptors[bank]
             .selection(index);
         let view_kind = view_kind | (usize::from(depth) << 1);
-        if let Some(view) = self
-            .residency
-            .texture_cache
-            .bindings
-            .channel
-            .image_descriptors[bank]
-            .entries[index as usize]
-            .value
-            .as_ref()
-            .unwrap()
-            .views[view_kind]
-            .and_then(|selection| {
-                self.residency
-                    .texture_cache
-                    .resolve_view_selection(selection)
-            })
-        {
+        if let Some(view) = entry.value.as_ref().unwrap().views[view_kind].and_then(|selection| {
+            self.residency
+                .texture_cache
+                .resolve_view_selection(selection)
+        }) {
             return self.prepare_shader_texture_view(view);
         }
         let nixe_gpu::nvidia::SampledImageInfo {
@@ -255,7 +215,9 @@ impl NativeExecution<'_> {
             .bindings
             .channel
             .image_descriptors[bank]
-            .entries[index as usize]
+            .entries
+            .get(index)
+            .unwrap()
             .value
             .as_ref()
             .unwrap()
@@ -311,7 +273,8 @@ impl NativeExecution<'_> {
             .bindings
             .channel
             .image_descriptors[bank]
-            .entries[index as usize]
+            .entries
+            .record_mut(index)
             .value
             .as_mut()
             .unwrap()
@@ -329,7 +292,7 @@ impl NativeExecution<'_> {
             .bindings
             .channel
             .sampler_descriptors[usize::from(compute)];
-        let entry = &mut table.entries[index as usize];
+        let entry = table.entries.record_mut(index);
         if entry.value.is_none() {
             let description =
                 nixe_gpu::nvidia::decode_sampler(index, entry.bytes).map_err(failed)?;
@@ -357,7 +320,9 @@ impl NativeExecution<'_> {
             .bindings
             .channel
             .sampler_descriptors[bank]
-            .entries[index as usize]
+            .entries
+            .get(index)
+            .unwrap()
             .value
             .as_ref()
             .unwrap();
@@ -396,7 +361,8 @@ impl NativeExecution<'_> {
             .bindings
             .channel
             .sampler_descriptors[bank]
-            .entries[index as usize]
+            .entries
+            .record_mut(index)
             .value
             .as_mut()
             .unwrap()

@@ -16,7 +16,7 @@ impl<T: BoundDescriptor> DescriptorTable<T> {
         _statistics: &mut ResidencyStatistics,
     ) -> &mut DescriptorRecord<T> {
         let changes = self.changes;
-        let entry = &mut self.entries[index as usize];
+        let entry = self.entries.record_mut(index);
         let changed = entry.revision == 0 || bytes != entry.bytes;
         if changed {
             #[cfg(feature = "performance-counters")]
@@ -96,7 +96,7 @@ impl Residency<'_> {
             // has already passed admission at this index.
             let cached = table_ref
                 .entries
-                .get(index as usize)
+                .get(index)
                 .filter(|entry| entry.mapping == mapping)
                 .and_then(|entry| entry.source.clone());
             let relocated = cached.is_none();
@@ -125,12 +125,7 @@ impl Residency<'_> {
                         // Locating lazy native backing can replace the address-space guard.
                         mapping = identity(memory, &self.runtime.device_memory);
                     }
-                    if table_ref.entries.len() <= index as usize {
-                        table_ref
-                            .entries
-                            .resize_with(index as usize + 1, Default::default);
-                    }
-                    let entry = &mut table_ref.entries[index as usize];
+                    let entry = table_ref.entries.install(index);
                     entry.mapping = mapping;
                     entry.source = Some(source.clone());
                     source

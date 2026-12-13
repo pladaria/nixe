@@ -108,10 +108,12 @@ impl NativeExecution<'_> {
                 .bindings
                 .channel
                 .image_descriptors[usize::from(compute)]
-            .entries[tic as usize]
-                .value
-                .as_ref()
-                .unwrap();
+            .entries
+            .get(tic)
+            .unwrap()
+            .value
+            .as_ref()
+            .unwrap();
             if slot.storage_format.is_some()
                 && selected.views[kind | (usize::from(slot.depth) << 1)]
                     .and_then(|selection| {

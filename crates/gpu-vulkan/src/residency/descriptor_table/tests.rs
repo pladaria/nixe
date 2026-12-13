@@ -118,3 +118,32 @@ fn live_descriptor_reads_follow_publication_and_concurrent_remaps() -> Result<()
     validation.check()?;
     Ok(())
 }
+
+#[test]
+fn sparse_descriptor_indices_keep_live_records_until_the_pool_changes() {
+    let mut table = DescriptorTable::<ImageDescriptor>::default();
+    let last = (1 << 20) - 1;
+    let pool = Some((0x10000, last));
+    table.synchronize(1, pool);
+
+    table.entries.install(63).bytes = [1; 32];
+    let first = std::ptr::from_ref(table.entries.get(63).unwrap());
+    table.entries.install(64).bytes = [2; 32];
+    table.entries.install(last).bytes = [3; 32];
+    assert!(table.entries.get(last / 2).is_none());
+    assert_eq!(std::ptr::from_ref(table.entries.get(63).unwrap()), first);
+    assert_eq!(table.selection(63).bytes, [1; 32]);
+    assert_eq!(table.selection(64).bytes, [2; 32]);
+
+    let revision = table.selection(last).revision;
+    table.synchronize(1, pool);
+    assert_eq!(table.selection(last).revision, revision);
+    table.invalidate();
+    assert!(table.selection(last).revision > revision);
+    assert_eq!(table.selection(last).bytes, [3; 32]);
+
+    table.synchronize(2, pool);
+    assert!(table.entries.get(63).is_none());
+    assert!(table.entries.get(last).is_none());
+    assert_eq!(table.entries.install(last).revision, 0);
+}
