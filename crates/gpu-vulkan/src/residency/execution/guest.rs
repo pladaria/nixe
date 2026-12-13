@@ -538,7 +538,7 @@ impl Residency<'_> {
                 self.runtime
                     .device
                     .dispatch
-                    .cmd_dispatch(groups[0], groups[1], groups[2]);
+                    .cmd_dispatch(groups, crate::dispatch::DispatchInputs::PriorWrites);
             }
         }
         self.runtime.device.submission.compute_writes_pending = true;

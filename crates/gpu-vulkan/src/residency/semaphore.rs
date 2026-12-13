@@ -169,7 +169,10 @@ impl Residency<'_> {
             Some(update),
         )?;
         unsafe {
-            self.runtime.device.dispatch.cmd_dispatch(1, 1, 1);
+            self.runtime
+                .device
+                .dispatch
+                .cmd_dispatch([1, 1, 1], crate::dispatch::DispatchInputs::PriorWrites);
         }
         self.finish_buffer_write(range.buffer, range.offset, 4, None)?;
         self.runtime.statistics.native_semaphore_reductions += 1;

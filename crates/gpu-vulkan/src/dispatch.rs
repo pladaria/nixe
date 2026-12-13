@@ -13,6 +13,12 @@ pub(crate) use slot::CommandSlot;
 use worker::Recorder;
 pub(crate) use worker::{QueueSubmission, RecordingHandle};
 
+/// Which dependencies a direct compute dispatch still needs at recording time.
+pub(crate) enum DispatchInputs {
+    PriorWrites,
+    AlreadyVisible,
+}
+
 #[derive(Clone, Copy)]
 struct Functions {
     submit: vk::PFN_vkQueueSubmit2,

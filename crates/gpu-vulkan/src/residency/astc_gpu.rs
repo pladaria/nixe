@@ -5,6 +5,7 @@ use super::*;
 use crate::cache::{
     DescriptorEntry, NativePipeline, PipelineCompiler, PipelineRecipe, ShaderArtifact,
 };
+use crate::dispatch::DispatchInputs;
 use nixe_gpu::{
     ShaderStage,
     shader_module::{Binding, DescriptorKind, ResourceId},
@@ -608,6 +609,10 @@ impl Residency<'_> {
                 .dispatch
                 .barrier(&vk::DependencyInfo::default().image_memory_barriers(&[before]));
         }
+        // Upload slices are host-written before submission. Each job writes a
+        // distinct mip, layer or tile. Synchronize the batch at its boundaries,
+        // as in ASTCDecoderPass::AssembleInto and TranscodeAstcBatches.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_compute_pass.cpp#L665-L809
         for (job, view) in batch.jobs.iter().zip(&views) {
             let r = &job.regions[0];
             let p = source_planes[r.plane];
@@ -663,9 +668,12 @@ impl Residency<'_> {
             )?;
             unsafe {
                 device.dispatch.cmd_dispatch(
-                    rect.width.div_ceil(8),
-                    rect.height.div_ceil(8),
-                    job.regions.len() as u32,
+                    [
+                        rect.width.div_ceil(8),
+                        rect.height.div_ceil(8),
+                        job.regions.len() as u32,
+                    ],
+                    DispatchInputs::AlreadyVisible,
                 );
             }
             self.runtime.statistics.astc_decode_dispatches += 1;
@@ -714,6 +722,8 @@ impl Residency<'_> {
         let device = &mut self.runtime.device;
         device.retire_image_views(views.clone(), device.current_work())?;
         if let Some(encoder) = encode.as_ref() {
+            // The decode barrier covers all views. Output slices are disjoint
+            // and copy_buffer_to_image makes their writes visible to transfer.
             let bc3 = !decoded_texture::opaque_astc_format(d.format);
             for (job, view) in batch.jobs.iter().zip(&views) {
                 let size = job.regions[0].rect.extent;
@@ -754,9 +764,12 @@ impl Residency<'_> {
                 )?;
                 unsafe {
                     device.dispatch.cmd_dispatch(
-                        size.width.div_ceil(4).div_ceil(8),
-                        size.height.div_ceil(4).div_ceil(8),
-                        job.regions.len() as u32,
+                        [
+                            size.width.div_ceil(4).div_ceil(8),
+                            size.height.div_ceil(4).div_ceil(8),
+                            job.regions.len() as u32,
+                        ],
+                        DispatchInputs::AlreadyVisible,
                     );
                 }
                 self.runtime.statistics.astc_encode_dispatches += 1;

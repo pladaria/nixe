@@ -289,7 +289,9 @@ impl Residency<'_> {
         )?;
         unsafe {
             device.submission.retain_buffer(result);
-            device.dispatch.cmd_dispatch(1, 1, 1);
+            device
+                .dispatch
+                .cmd_dispatch([1, 1, 1], crate::dispatch::DispatchInputs::PriorWrites);
             device
                 .dispatch
                 .barrier(&vk::DependencyInfo::default().buffer_memory_barriers(&[

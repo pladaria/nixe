@@ -636,11 +636,13 @@ impl Dispatch {
             Ok(())
         });
     }
-    pub unsafe fn cmd_dispatch(&mut self, x: u32, y: u32, z: u32) {
+    pub(crate) unsafe fn cmd_dispatch(&mut self, [x, y, z]: [u32; 3], inputs: DispatchInputs) {
         self.recorder.record(move |context| {
             let command = context.command;
             let device = &context.device;
-            unsafe { dispatch_dependency(context) };
+            if matches!(inputs, DispatchInputs::PriorWrites) {
+                unsafe { dispatch_dependency(context) };
+            }
             unsafe { device.cmd_dispatch(command, x, y, z) };
             Ok(())
         });

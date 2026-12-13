@@ -1073,7 +1073,9 @@ impl Residency<'_> {
             let device = &mut self.runtime.device;
             unsafe {
                 match dispatch {
-                    Dispatch::Direct([x, y, z]) => device.dispatch.cmd_dispatch(x, y, z),
+                    Dispatch::Direct(groups) => device
+                        .dispatch
+                        .cmd_dispatch(groups, crate::dispatch::DispatchInputs::PriorWrites),
                     Dispatch::Indirect { offset, .. } => device
                         .dispatch
                         .cmd_dispatch_indirect(indirect.unwrap(), offset),

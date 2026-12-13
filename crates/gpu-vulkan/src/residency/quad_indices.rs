@@ -412,7 +412,10 @@ impl Residency<'_> {
         )?;
         let device = &mut self.runtime.device;
         unsafe {
-            device.dispatch.cmd_dispatch(indices.div_ceil(1024), 1, 1);
+            device.dispatch.cmd_dispatch(
+                [indices.div_ceil(1024), 1, 1],
+                crate::dispatch::DispatchInputs::PriorWrites,
+            );
         }
         // Physical source storage stays alive through this compute command even
         // if a subsequent cache merge replaces its logical buffer slot.
