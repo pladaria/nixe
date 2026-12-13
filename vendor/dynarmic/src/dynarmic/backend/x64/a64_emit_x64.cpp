@@ -466,12 +466,7 @@ void A64EmitX64::EmitHostCall(IR::LocationDescriptor return_target) {
 
     // RET lands here with the caller's rsp restored. Patch this link just as
     // any other block exit so invalidation removes stale targets.
-    patch_information[return_target].jmp.push_back(code.getCurr());
-    if (const auto next = GetBasicBlock(return_target)) {
-        EmitPatchJmp(return_target, next->entrypoint);
-    } else {
-        EmitPatchJmp(return_target);
-    }
+    Link(return_target, PatchKind::Jmp);
 
     code.L(frame);
     code.lea(rsp, ptr[rsp - (HostCallFrameSize - 8)]);
@@ -944,21 +939,11 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
         code.jne(stopped, code.T_NEAR);
         code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
 
-        patch_information[terminal.next].jg.push_back(code.getCurr());
-        if (const auto next_bb = GetBasicBlock(terminal.next)) {
-            EmitPatchJg(terminal.next, next_bb->entrypoint);
-        } else {
-            EmitPatchJg(terminal.next);
-        }
+        Link(terminal.next, PatchKind::Jg);
     } else {
         code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
 
-        patch_information[terminal.next].jz.push_back(code.getCurr());
-        if (const auto next_bb = GetBasicBlock(terminal.next)) {
-            EmitPatchJz(terminal.next, next_bb->entrypoint);
-        } else {
-            EmitPatchJz(terminal.next);
-        }
+        Link(terminal.next, PatchKind::Jz);
     }
 
     code.L(stopped);
@@ -977,12 +962,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
         return;
     }
 
-    patch_information[terminal.next].jmp.push_back(code.getCurr());
-    if (auto next_bb = GetBasicBlock(terminal.next)) {
-        EmitPatchJmp(terminal.next, next_bb->entrypoint);
-    } else {
-        EmitPatchJmp(terminal.next);
-    }
+    Link(terminal.next, PatchKind::Jmp);
 }
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor initial_location, bool is_single_step) {
@@ -1191,8 +1171,7 @@ void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
     code.EnsurePatchLocationSize(patch_location, 10);
 }
 
-void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
-    EmitX64::Unpatch(location);
+void A64EmitX64::InvalidateFastDispatch(const IR::LocationDescriptor& location) {
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
         code.DisableWriting();
         auto* set = &(*fast_dispatch_table_lookup)(location.Value());

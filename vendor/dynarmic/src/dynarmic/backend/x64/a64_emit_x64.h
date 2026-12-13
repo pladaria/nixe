@@ -154,7 +154,7 @@ protected:
     void EmitCompactPatch(const IR::LocationDescriptor& target, CodePtr target_code_ptr, int condition);
 
     // Patching
-    void Unpatch(const IR::LocationDescriptor& target_desc) override;
+    void InvalidateFastDispatch(const IR::LocationDescriptor& target_desc) override;
     void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;

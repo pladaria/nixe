@@ -71,11 +71,11 @@ bool IsZeroExtendedU32Producer(const IR::Inst* inst) {
 }
 
 std::optional<EmitX64::BlockDescriptor> EmitX64::GetBasicBlock(IR::LocationDescriptor descriptor) const {
-    const auto iter = block_descriptors.find(descriptor);
-    if (iter == block_descriptors.end()) {
+    const auto& table = blocks[BlockShard(descriptor)];
+    const auto it = table.find(descriptor);
+    if (it == table.end() || !it->second.entrypoint)
         return std::nullopt;
-    }
-    return iter->second;
+    return BlockDescriptor{it->second.entrypoint, it->second.size};
 }
 
 void EmitX64::EmitVoid(EmitContext&, IR::Inst*) {
@@ -102,17 +102,11 @@ void EmitX64::EmitCallHostFunction(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, IR::LocationDescriptor target) {
     using namespace Xbyak::util;
 
-    const auto iter = block_descriptors.find(target);
-    CodePtr target_code_ptr = iter != block_descriptors.end()
-                                ? iter->second.entrypoint
-                                : code.GetReturnFromRunCodeAddress();
-
     code.mov(index_reg.cvt32(), dword[r15 + code.GetJitStateInfo().offsetof_rsb_ptr]);
 
     code.mov(loc_desc_reg, target.Value());
 
-    patch_information[target].mov_rcx.push_back(code.getCurr());
-    EmitPatchMovRcx(target_code_ptr);
+    Link(target, PatchKind::MovRcx);
 
     code.mov(qword[r15 + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
     code.mov(qword[r15 + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_codeptrs], rcx);
@@ -370,11 +364,12 @@ EmitX64::BlockDescriptor EmitX64::RegisterBlock(const IR::LocationDescriptor& de
         if (cold_size)
             PerfMapRegister(cold_begin, static_cast<const u8*>(cold_begin) + cold_size, name + "_cold");
     }
-    Patch(descriptor, entrypoint);
-
-    BlockDescriptor block_desc{entrypoint, size + cold_size};
-    block_descriptors.insert({IR::LocationDescriptor{descriptor.Value()}, block_desc});
-    return block_desc;
+    auto& block = blocks[BlockShard(descriptor)][descriptor];
+    ASSERT(size + cold_size <= UINT32_MAX);
+    block.entrypoint = entrypoint;
+    block.size = static_cast<u32>(size + cold_size);
+    Patch(descriptor, block);
+    return {entrypoint, block.size};
 }
 
 void EmitX64::EmitTerminal(const IR::Terminal& terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
@@ -398,37 +393,43 @@ void EmitX64::EmitTerminal(const IR::Term::LeafTerminal& terminal, IR::LocationD
                terminal);
 }
 
-void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr) {
-    const CodePtr save_code_ptr = code.getCurr();
-    const PatchInformation& patch_info = patch_information[target_desc];
-
-    for (CodePtr location : patch_info.jg) {
-        code.SetCodePtr(location);
-        EmitPatchJg(target_desc, target_code_ptr);
+void EmitX64::EmitPatch(IR::LocationDescriptor target, PatchKind kind, CodePtr entrypoint) {
+    switch (kind) {
+    case PatchKind::Jg:
+        EmitPatchJg(target, entrypoint);
+        break;
+    case PatchKind::Jz:
+        EmitPatchJz(target, entrypoint);
+        break;
+    case PatchKind::Jmp:
+        EmitPatchJmp(target, entrypoint);
+        break;
+    case PatchKind::MovRcx:
+        EmitPatchMovRcx(entrypoint);
+        break;
     }
-
-    for (CodePtr location : patch_info.jz) {
-        code.SetCodePtr(location);
-        EmitPatchJz(target_desc, target_code_ptr);
-    }
-
-    for (CodePtr location : patch_info.jmp) {
-        code.SetCodePtr(location);
-        EmitPatchJmp(target_desc, target_code_ptr);
-    }
-
-    for (CodePtr location : patch_info.mov_rcx) {
-        code.SetCodePtr(location);
-        EmitPatchMovRcx(target_code_ptr);
-    }
-
-    code.SetCodePtr(save_code_ptr);
 }
 
-void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
-    if (patch_information.count(target_desc)) {
-        Patch(target_desc, nullptr);
+void EmitX64::Link(IR::LocationDescriptor target, PatchKind kind) {
+    auto& block = blocks[BlockShard(target)][target];
+    const size_t offset = code.getCurr() - code.getCode();
+    ASSERT(offset <= UINT32_MAX && links.size() < (UINT32_MAX >> 2));
+    links.push_back({static_cast<u32>(offset), block.incoming});
+    block.incoming = (static_cast<u32>(links.size()) << 2) | static_cast<u32>(kind);
+    EmitPatch(target, kind, block.entrypoint);
+}
+
+void EmitX64::Patch(IR::LocationDescriptor target, const BlockEntry& block) {
+    if (!block.incoming)
+        return;
+    const CodePtr saved = code.getCurr();
+    for (u32 link = block.incoming; link;) {
+        const auto& site = links[(link >> 2) - 1];
+        code.SetCodePtr(code.getCode() + site.offset);
+        EmitPatch(target, static_cast<PatchKind>(link & 3), block.entrypoint);
+        link = site.previous;
     }
+    code.SetCodePtr(saved);
 }
 
 void EmitX64::AddFastmemPatch(CodePtr site, CodePtr resume, void (*callback)(), const DoNotFastmemMarker& marker, bool recompile) {
@@ -469,8 +470,9 @@ const EmitX64::FastmemPatchInfo* EmitX64::FindFastmemPatch(u64 offset) const {
 }
 
 void EmitX64::ClearCache() {
-    block_descriptors.clear();
-    patch_information.clear();
+    for (auto& table : blocks)
+        table.clear();
+    links.clear();
     fastmem_patches.clear();
 
     PerfMapClear(code.GetCodeBegin(), code.getCode() + code.GetTotalCodeSize());
@@ -483,14 +485,17 @@ void EmitX64::InvalidateBasicBlocks(const LocationDescriptorSet& locations) {
     };
 
     for (const auto& descriptor : locations) {
-        const auto it = block_descriptors.find(descriptor);
-        if (it == block_descriptors.end()) {
+        auto& table = blocks[BlockShard(descriptor)];
+        const auto it = table.find(descriptor);
+        if (it == table.end() || !it->second.entrypoint)
             continue;
-        }
 
-        Unpatch(descriptor);
-
-        block_descriptors.erase(it);
+        // The callers remain live and must relink when this target returns.
+        auto& block = it.value();
+        block.entrypoint = nullptr;
+        block.size = 0;
+        Patch(descriptor, block);
+        InvalidateFastDispatch(descriptor);
     }
 }
 

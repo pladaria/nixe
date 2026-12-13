@@ -165,3 +165,39 @@ fn native_cache_zero_clears_the_aligned_guest_cache_line() {
         u128::from_le_bytes([0x55; 16])
     );
 }
+
+#[test]
+fn live_branches_relink_after_repeated_target_invalidation() {
+    let (space, process) = fixture(&[0xd2800540, 0xd4000001]); // MOV X0, #42; SVC.
+    // Keep eight independent callers on a different page from the target.
+    let callers =
+        std::array::from_fn::<_, 8, _>(|i| GuestVirtualAddress::new(DATA.get() + 8 * i as u64));
+    for pc in callers {
+        let imm19 = ((CODE.get().wrapping_sub(pc.get()) >> 2) & 0x7ffff) as u32;
+        write(&space, pc, &(0xb4000000 | imm19 << 5).to_le_bytes()); // CBZ X0, target
+        write(
+            &space,
+            GuestVirtualAddress::new(pc.get() + 4),
+            &0xd4000001_u32.to_le_bytes(),
+        );
+    }
+    space
+        .protect(DATA, PAGE_SIZE, MemoryPermissions::READ_EXECUTE)
+        .unwrap();
+    let mut jit = process.create_thread().unwrap();
+    for pc in callers {
+        assert_eq!(value_at(&mut jit, pc), 42);
+    }
+    for value in [43_u32, 44] {
+        space
+            .protect(CODE, PAGE_SIZE, MemoryPermissions::READ)
+            .unwrap();
+        write(&space, ALIAS, &(0xd2800000 | value << 5).to_le_bytes());
+        space
+            .protect(CODE, PAGE_SIZE, MemoryPermissions::READ_EXECUTE)
+            .unwrap();
+        for pc in callers {
+            assert_eq!(value_at(&mut jit, pc), u64::from(value));
+        }
+    }
+}

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <bit>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <string>
@@ -172,14 +173,10 @@ protected:
     virtual void EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) = 0;
 
     // Patching
-    struct PatchInformation {
-        std::vector<CodePtr> jg;
-        std::vector<CodePtr> jz;
-        std::vector<CodePtr> jmp;
-        std::vector<CodePtr> mov_rcx;
-    };
-    void Patch(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr);
-    virtual void Unpatch(const IR::LocationDescriptor& target_desc);
+    enum class PatchKind : u32 { Jg, Jz, Jmp, MovRcx };
+    void Link(IR::LocationDescriptor target, PatchKind kind);
+    void EmitPatch(IR::LocationDescriptor target, PatchKind kind, CodePtr entrypoint);
+    virtual void InvalidateFastDispatch(const IR::LocationDescriptor& target_desc) = 0;
     virtual void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
     virtual void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) = 0;
@@ -201,10 +198,29 @@ protected:
     boost::container::stable_vector<DeferredEmit> deferred_emits;
     boost::container::stable_vector<DeferredEmit> cold_emits;
     ExceptionHandler exception_handler;
-    // Power-of-two buckets need mixed upper address/FPCR bits. Identity hashes
-    // can otherwise grow without resolving long chains of equal low PC bits.
-    tsl::robin_map<IR::LocationDescriptor, BlockDescriptor, CodeCacheHash> block_descriptors;
-    tsl::robin_map<IR::LocationDescriptor, PatchInformation, CodeCacheHash> patch_information;
+
+private:
+    // Look up pending links and compiled code together. Grow only one small
+    // table at a time, keeping the full PC and FPCR in each table's hash.
+    struct BlockEntry {
+        CodePtr entrypoint{};
+        u32 size{};
+        u32 incoming{};
+    };
+    static u8 BlockShard(IR::LocationDescriptor target) {
+        return static_cast<u8>(target.Value() >> 6);
+    }
+    std::array<tsl::robin_map<IR::LocationDescriptor, BlockEntry, CodeCacheHash>, 256> blocks;
+
+    // Like Lichii, encode each patch by offset and kind. Tag the one-based
+    // link index instead of the offset so the whole code arena is addressable.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/dynarmic/src/dynarmic/backend/x64/emit_x64.cpp#L387-L443
+    struct LinkSite {
+        u32 offset;
+        u32 previous;
+    };
+    std::deque<LinkSite> links;
+    void Patch(IR::LocationDescriptor target, const BlockEntry& block);
 };
 
 }  // namespace Dynarmic::Backend::X64
