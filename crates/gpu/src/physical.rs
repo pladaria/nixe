@@ -653,7 +653,10 @@ impl ImageFootprint {
         }
         Ok((row_bytes, size))
     }
-    fn coordinates(self, offset: u64) -> (u64, u64, u64) {
+    /// Inverse of `offset` within validated storage. Returns byte X, row Y
+    /// and the consecutive byte count. Padding and other depth slices can
+    /// produce coordinates outside the image.
+    pub fn coordinates(self, offset: u64) -> (u64, u64, u64) {
         match self.storage {
             ImageStorage::Pitch { row_pitch } => (
                 offset % row_pitch,

@@ -1,5 +1,6 @@
 //! Encoded bytes stay canonical. A decoded, read-only sampled representation
 //! observes those bytes but never claims to contain re-encodable GPU producers.
+use super::astc_mips::MipBudget;
 use super::*;
 use nixe_gpu::ImageFormat;
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,24 +35,103 @@ pub(super) fn opaque_astc_format(format: vk::Format) -> bool {
     )
 }
 
-// ASTC LDR endpoint modes without alpha. A mixed endpoint-mode header can
-// place bits near the weights, so leave that case to the alpha-capable encoder.
+// The last 2, 5 or 8 mixed endpoint-mode bits precede the weights. Index
+// their packed length by the 11-bit block mode, as in DecodeBlock in
+// shaders/src/astc-decode.inc. Zero denotes an invalid weight grid.
 // https://registry.khronos.org/DataFormat/specs/1.4/dataformat.1.4.html#ASTC
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/textures/astc.cpp#L2041-L2138
+static ASTC_WEIGHT_BITS: [u8; 2048] = {
+    let mut bits = [0; 2048];
+    let mut mode = 0;
+    while mode < bits.len() {
+        bits[mode] = weight_bits(mode);
+        mode += 1;
+    }
+    bits
+};
+
+const fn weight_bits(mode: usize) -> u8 {
+    if mode & 15 == 0 || (mode & 3 == 0 && mode & 0x1c0 == 0x1c0) {
+        return 0;
+    }
+    let a = (mode >> 5) & 3;
+    let b = (mode >> 7) & 3;
+    let grid = if mode & 3 != 0 {
+        match (mode >> 2) & 3 {
+            0 => (b + 4) * (a + 2),
+            1 | 2 => (b + 8) * (a + 2),
+            _ if b < 2 => (a + 2) * (b + 6),
+            _ => (a + 2) * b,
+        }
+    } else {
+        match b {
+            0 | 1 => 12 * (a + 2),
+            2 => (a + 6) * ((mode >> 9) + 6),
+            _ => 6 * 10,
+        }
+    };
+    // The 6..9 by 6..9 layout uses both plane and precision bits for height.
+    let flags = if mode & 0x183 == 0x100 { 0 } else { mode >> 9 };
+    let count = grid * (1 + (flags >> 1));
+    let r = if mode & 3 != 0 {
+        (mode & 3) << 1
+    } else {
+        (mode & 12) >> 1
+    };
+    let quant = (r | ((mode >> 4) & 1)) - 2 + 6 * (flags & 1);
+    // ASTC integer sequence coding packs five trits in 8 bits or three
+    // quints in 7 bits in addition to the whole bits per weight.
+    let (num, den) = [
+        (1, 1),
+        (8, 5),
+        (2, 1),
+        (7, 3),
+        (13, 5),
+        (3, 1),
+        (10, 3),
+        (18, 5),
+        (4, 1),
+        (13, 3),
+        (23, 5),
+        (5, 1),
+    ][quant];
+    let bits = (count * num).div_ceil(den);
+    if count > 64 || bits < 24 || bits > 96 {
+        0
+    } else {
+        bits as u8
+    }
+}
+
 fn astc_block_is_opaque(block: &[u8]) -> bool {
     let header = u32::from_le_bytes(block[..4].try_into().unwrap());
     if header & 0x1ff == 0x1fc {
-        return header & 0xe00 == 0xc00 && block[14..16] == [0xff, 0xff];
+        // HDR and invalid void extents decode to opaque magenta in LDR.
+        return header & 0xe00 != 0xc00 || block[14..16] == [0xff, 0xff];
     }
-    let mode = if header >> 11 & 3 == 0 {
-        (header >> 13) & 15
-    } else {
-        let endpoint_modes = (header >> 23) & 63;
-        if endpoint_modes & 3 != 0 {
-            return false;
-        }
-        endpoint_modes >> 2
-    };
-    matches!(mode, 0 | 1 | 6 | 8 | 9)
+    let opaque = |mode: u32| !matches!(mode, 4 | 5 | 10 | 12..=15);
+    let partitions = ((header >> 11) & 3) + 1;
+    if partitions == 1 {
+        return opaque((header >> 13) & 15);
+    }
+    let base = (header >> 23) & 63;
+    let class = base & 3;
+    if class == 0 {
+        return opaque(base >> 2);
+    }
+    let weights = u32::from(ASTC_WEIGHT_BITS[(header & 0x7ff) as usize]);
+    if weights == 0 {
+        return true;
+    }
+    let offset = 128 - weights - (3 * partitions - 4);
+    let byte = (offset / 8) as usize;
+    let extra = u16::from_le_bytes([block[byte], block[byte + 1]]) >> (offset % 8);
+    let fields = (base >> 2) | (u32::from(extra) << 4);
+    // One class selector per partition, followed by two mode bits each.
+    (0..partitions).all(|i| {
+        let group = class - 1 + ((fields >> i) & 1);
+        opaque(group * 4 + ((fields >> (partitions + 2 * i)) & 3))
+    })
 }
 
 pub(super) fn codec(format: vk::Format) -> Option<ImageFormat> {
@@ -117,74 +197,45 @@ fn decoded_format(format: ImageFormat) -> (vk::Format, u32) {
     }
 }
 impl Residency<'_> {
-    fn astc_is_opaque(
-        &self,
-        geometry: &[Arc<Footprint>],
-        planes: &[ImagePlane],
-    ) -> Result<bool, VulkanError> {
-        if planes.iter().filter_map(|p| p.end()).max().unwrap_or(0) > 64 << 20 {
+    fn astc_is_opaque(geometry: &[Arc<Footprint>]) -> Result<bool, VulkanError> {
+        // Bound the bytes actually inspected, including layout padding.
+        if geometry
+            .iter()
+            .try_fold(64_u64 << 20, |remaining, f| {
+                let bounds = f.bounds();
+                remaining.checked_sub(bounds.end - bounds.start)
+            })
+            .is_none()
+        {
             return Ok(false);
         }
+        let mut bytes = [0; 4096];
         for f in geometry {
             let image = super::astc_plan::domain(f);
             if image.rect.x != 0
                 || image.rect.y != 0
                 || image.rect.width != image.columns
                 || image.rect.height != image.rows
+                || matches!(image.storage, nixe_gpu::physical::ImageStorage::Pitch { row_pitch } if row_pitch % 16 != 0)
             {
                 return Ok(false);
             }
             let bounds = f.bounds();
             let _pins = f.mapping().pin(bounds.start, bounds.end - bounds.start)?;
-            let opaque = (|| -> Result<bool, nixe_memory::MemoryError> {
-                if let nixe_gpu::physical::ImageStorage::Pitch { .. } = image.storage {
-                    let mut row = [0u8; 4096];
-                    for y in 0..image.rows {
-                        let start = image.base + image.offset(0, u64::from(y));
-                        let count = u64::from(image.columns) * 16;
-                        let mut x = 0;
-                        while x < count {
-                            let n = (count - x).min(row.len() as u64) as usize;
-                            f.mapping().capture_stream(start + x, &mut row[..n])?;
-                            if !row[..n].chunks_exact(16).all(astc_block_is_opaque) {
-                                return Ok(false);
-                            }
-                            x += n as u64;
-                        }
-                    }
-                    return Ok(true);
-                }
-                // Inspect original GOB bytes, not an untiled CPU image. Interior
-                // GOBs contain only valid blocks; boundary masks skip padding.
-                let offsets: [usize; 32] = std::array::from_fn(|i| {
-                    (image.offset((i as u64 % 4) * 16, i as u64 / 4) - image.offset(0, 0)) as usize
-                });
-                let mut gob = [0u8; 512];
-                for y in (0..image.rows).step_by(8) {
-                    for x in (0..image.columns).step_by(4) {
-                        let start = image.base + image.offset(u64::from(x) * 16, u64::from(y));
-                        let bytes = (bounds.end - start).min(512) as usize;
-                        f.mapping().capture_stream(start, &mut gob[..bytes])?;
-                        if x + 4 <= image.columns && y + 8 <= image.rows {
-                            if !gob.chunks_exact(16).all(astc_block_is_opaque) {
-                                return Ok(false);
-                            }
-                        } else {
-                            for iy in 0..8.min(image.rows - y) {
-                                for ix in 0..4.min(image.columns - x) {
-                                    let at = offsets[(iy * 4 + ix) as usize];
-                                    if !astc_block_is_opaque(&gob[at..at + 16]) {
-                                        return Ok(false);
-                                    }
-                                }
-                            }
+            // Read consecutive physical blocks in either layout. Only inspect
+            // coordinates on a potential alpha hit to exclude row and tile
+            // padding, and interleaved depth slices that belong to other planes.
+            for start in bounds.clone().step_by(bytes.len()) {
+                let n = (bounds.end - start).min(bytes.len() as u64) as usize;
+                f.mapping().capture_stream(start, &mut bytes[..n])?;
+                for (i, block) in bytes[..n].chunks_exact(16).enumerate() {
+                    if !astc_block_is_opaque(block) {
+                        let (x, y, _) = image.coordinates(start - image.base + i as u64 * 16);
+                        if x < u64::from(image.columns) * 16 && y < u64::from(image.rows) {
+                            return Ok(false);
                         }
                     }
                 }
-                Ok(true)
-            })()?;
-            if !opaque {
-                return Ok(false);
             }
         }
         Ok(true)
@@ -212,15 +263,18 @@ impl Residency<'_> {
 
     fn astc_sampling_description(
         &self,
-        format: ImageFormat,
+        srgb: bool,
         description: NativeImageDescription,
         sparse: bool,
-        opaque: bool,
-    ) -> Option<NativeImageDescription> {
-        let srgb = format.astc_profile()?;
+        geometry: &[Arc<Footprint>],
+    ) -> Result<(NativeImageDescription, u32, u32, Option<MipBudget>), VulkanError> {
         if !self.can_transcode_astc() {
-            return None;
+            return Err(VulkanError::InvalidResource(
+                "ASTC imports require the native GPU decoder",
+            ));
         }
+        // @SIMPLIFICATION: BC1/BC3 approximate ASTC sampling. Large arrays
+        // retain GPU-decoded RGBA. Encoded guest bytes stay canonical.
         let candidates = if srgb {
             [
                 vk::Format::BC1_RGB_SRGB_BLOCK,
@@ -238,7 +292,7 @@ impl Residency<'_> {
             || self.runtime.device.profile().core.texture_compression_bc == 0
         {
             2
-        } else if opaque {
+        } else if !sparse && Self::astc_is_opaque(geometry)? {
             0
         } else {
             1
@@ -260,17 +314,16 @@ impl Residency<'_> {
                 d.flags |=
                     vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY;
             }
-            if d.image_type == vk::ImageType::TYPE_2D {
-                let (block, bytes) =
-                    super::format::copy_block(d.format, vk::ImageAspectFlags::COLOR)?;
-                d = super::astc_mips::MipBudget::new(
-                    d,
-                    block,
-                    bytes,
-                    self.runtime.device.astc_max_image_bytes,
-                )
-                .host_description(d);
-            }
+            let limit = self.runtime.device.astc_max_image_bytes;
+            let (block, bytes) =
+                super::format::copy_block(d.format, vk::ImageAspectFlags::COLOR).unwrap();
+            let plan = if d.image_type == vk::ImageType::TYPE_2D && limit != 0 {
+                let plan = MipBudget::new(d, block, bytes, limit);
+                d = plan.host_description(d);
+                Some(plan)
+            } else {
+                None
+            };
             let Ok(properties) = self.sampled_format_properties(d) else {
                 continue;
             };
@@ -305,9 +358,11 @@ impl Residency<'_> {
                     continue;
                 }
             }
-            return Some(result);
+            return Ok((result, block.width, bytes, plan));
         }
-        None
+        Err(VulkanError::InvalidResource(
+            "native GPU ASTC target format is unavailable",
+        ))
     }
 
     /// Copy encoded blocks between tiled allocations. A decoded image is only
@@ -366,8 +421,9 @@ impl Residency<'_> {
         planes: Vec<ImagePlane>,
         guest_source: Option<texture_cache::ImageRegistration>,
     ) -> Result<ImageId, VulkanError> {
+        let format = codec(description.format);
         let support = self.sampled_format_properties(description);
-        let enabled = if codec(description.format).is_some_and(|f| f.astc_profile().is_some()) {
+        let enabled = if format.is_some_and(|f| f.astc_profile().is_some()) {
             self.runtime
                 .device
                 .profile()
@@ -386,7 +442,7 @@ impl Residency<'_> {
             }
             _ => {}
         }
-        let format = codec(description.format).ok_or(VulkanError::InvalidResource(
+        let format = format.ok_or(VulkanError::InvalidResource(
             "host sampled format unavailable and no exact decoder exists",
         ))?;
         if description.usage.intersects(
@@ -402,51 +458,21 @@ impl Residency<'_> {
         target.usage = vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::TRANSFER_SRC;
-        let sparse = super::sparse_image::uses_sparse_image(
-            description,
-            guest_source.as_ref().map(|source| &source.info),
-            &geometry,
-        );
-        if format.astc_profile().is_some() && !self.can_transcode_astc() {
-            return Err(VulkanError::InvalidResource(
-                "ASTC imports require the native GPU decoder",
-            ));
-        }
-        let opaque = !super::astc_gpu::rgba_target(description)
-            && self.can_transcode_astc()
-            && format.astc_profile().is_some()
-            && self.runtime.device.profile().core.texture_compression_bc != 0
-            && !sparse
-            && self.astc_is_opaque(&geometry, &planes)?;
-        let compressed = self.astc_sampling_description(format, target, sparse, opaque);
-        let (block_width, bytes) = if let Some(native) = compressed {
-            // @SIMPLIFICATION: BC1/BC3 approximate ASTC sampling; large arrays
-            // retain GPU-decoded RGBA instead. Encoded guest bytes stay canonical.
-            target = native;
-            let (block, bytes) =
-                super::format::copy_block(target.format, vk::ImageAspectFlags::COLOR).unwrap();
-            (block.width, bytes)
+        let (mut target, block_width, bytes, plan) = if let Some(srgb) = format.astc_profile() {
+            let sparse = super::sparse_image::uses_sparse_image(
+                description,
+                guest_source.as_ref().map(|source| &source.info),
+                &geometry,
+            );
+            self.astc_sampling_description(srgb, target, sparse, &geometry)?
         } else {
-            if format.astc_profile().is_some() {
-                return Err(VulkanError::InvalidResource(
-                    "native GPU ASTC target format is unavailable",
-                ));
-            }
             let (native, bytes) = decoded_format(format);
             target.format = native;
-            (1, bytes)
+            (target, 1, bytes, None)
         };
         let mut first_guest_mip = 0;
-        let (geometry, planes) = if format.astc_profile().is_some()
-            && description.image_type == vk::ImageType::TYPE_2D
-            && self.runtime.device.astc_max_image_bytes != 0
-        {
-            let block = vk::Extent2D {
-                width: block_width,
-                height: block_width,
-            };
+        let (geometry, planes) = if let Some(plan) = plan {
             let limit = self.runtime.device.astc_max_image_bytes;
-            let plan = super::astc_mips::MipBudget::new(target, block, bytes, limit);
             if plan.kept_bytes > limit {
                 log::warn!(
                     "ASTC host mip budget: {:?} {}x{}x{} needs at least {} MiB for its lowest mip (limit {} MiB)",
@@ -624,5 +650,30 @@ impl Residency<'_> {
                 .copy_buffer_to_image(buffer, image, layout, &[region]);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::astc_block_is_opaque;
+
+    #[test]
+    fn mixed_astc_modes_preserve_alpha_in_every_partition() {
+        // Synthetic blocks checked with astcenc_get_block_info. The first
+        // two use dual planes. The endpoint modes are in partition order.
+        for (bits, opaque) in [
+            (0xbac860e422aae8427dc559fc4f394c02_u128, true), // 9, 8
+            (0x5ecef113bf1f7fb3a909cfeecf32ac02, false),     // 9, 10
+            (0xefc9a903dba1786c64bd80726322b301, true),      // 8, 6, 6
+            (0x7b70740cff66999d020b774cd74cf301, false),     // 9, 10, 5
+            (0x565e35eb7d4a896ca00ea97c432bfb11, true),      // 8, 6, 6, 6
+            (0xda063add0f0874d963354ec8437f3b01, false),     // 8, 6, 4, 4
+        ] {
+            assert_eq!(
+                astc_block_is_opaque(&bits.to_le_bytes()),
+                opaque,
+                "{bits:x}"
+            );
+        }
     }
 }
