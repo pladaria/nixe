@@ -134,13 +134,9 @@ impl NupArchive {
             .files
             .get(index)
             .ok_or_else(|| invalid("file index is out of bounds"))?;
-        let source: StorageRef = Arc::new(SubStorage::new(
-            self.source.clone(),
-            file.stored_offset,
-            file.stored_size,
-        )?);
+        let source = SubStorage::new(self.source.clone(), file.stored_offset, file.stored_size)?;
         if file.codec == NupCodec::Raw {
-            return Ok(source);
+            return Ok(Arc::new(source));
         }
         Ok(Arc::new(cache::CompressedFile {
             source,
