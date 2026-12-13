@@ -297,7 +297,6 @@ void A64EmitX64::ClearCache() {
     EmitX64::ClearCache();
     block_ranges.ClearCache();
     ClearFastDispatchTable();
-    fastmem_patch_info.clear();
     exit_stubs.clear();
     ASSERT(pending_exit_stubs.empty() && !emitting_block);
 }

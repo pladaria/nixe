@@ -41,13 +41,14 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
 }
 
 std::optional<FakeCall> AxxEmitX64::ResolveFastmemFault(u64 rip_, bool (*recover_alias)(void*), void* context) {
-    const auto iter = fastmem_patch_info.find(rip_);
-    if (iter == fastmem_patch_info.end()) {
+    const u64 base = std::bit_cast<u64>(code.getCode());
+    const auto* patch = FindFastmemPatch(rip_ - base);
+    if (!patch) {
         return std::nullopt;
     }
     FakeCall result{
-        .call_rip = iter->second.callback,
-        .ret_rip = iter->second.resume_rip,
+        .call_rip = base + patch->callback,
+        .ret_rip = base + patch->resume_rip,
     };
 
     const bool recovered = recover_alias && recover_alias(context);
@@ -56,8 +57,8 @@ std::optional<FakeCall> AxxEmitX64::ResolveFastmemFault(u64 rip_, bool (*recover
         ++conf.diagnostics->fastmem_retained;
     }
 #endif
-    if (iter->second.recompile && !recovered) {
-        const auto marker = iter->second.marker;
+    if (patch->recompile && !recovered) {
+        const DoNotFastmemMarker marker{patch->location, static_cast<unsigned>(patch->inst_name)};
         RememberFastmemFault(marker);
 #ifdef DYNARMIC_A64_FAULT_DIAGNOSTICS
         if (conf.diagnostics && GetBasicBlock(std::get<0>(marker))) {
@@ -151,23 +152,13 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst, const std::
                 const auto stub = code.getCurr<void (*)()>();
                 code.lea(vaddr, code.ptr[vaddr + FoldedDisp(*displacement)]);
                 code.jmp(reinterpret_cast<const void*>(wrapped_fn), code.T_NEAR);
-                fastmem_patch_info.emplace(
-                    mcl::bit_cast<u64>(location),
-                    FastmemPatchInfo{mcl::bit_cast<u64>(resume), mcl::bit_cast<u64>(stub),
-                                     *fastmem_marker, conf.recompile_on_fastmem_failure});
+                AddFastmemPatch(location, resume, stub, *fastmem_marker, conf.recompile_on_fastmem_failure);
                 return;
             }
             code.L(*abort);
             code.call(wrapped_fn);
 
-            fastmem_patch_info.emplace(
-                mcl::bit_cast<u64>(location),
-                FastmemPatchInfo{
-                    mcl::bit_cast<u64>(code.getCurr()),
-                    mcl::bit_cast<u64>(wrapped_fn),
-                    *fastmem_marker,
-                    conf.recompile_on_fastmem_failure,
-                });
+            AddFastmemPatch(location, code.getCurr(), wrapped_fn, *fastmem_marker, conf.recompile_on_fastmem_failure);
 
             EmitCheckMemoryAbort(ctx, inst, end);
             code.jmp(*end, code.T_NEAR);
@@ -282,23 +273,13 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst, const std:
                 const auto stub = code.getCurr<void (*)()>();
                 code.lea(vaddr, code.ptr[vaddr + FoldedDisp(*displacement)]);
                 code.jmp(reinterpret_cast<const void*>(wrapped_fn), code.T_NEAR);
-                fastmem_patch_info.emplace(
-                    mcl::bit_cast<u64>(location),
-                    FastmemPatchInfo{mcl::bit_cast<u64>(resume), mcl::bit_cast<u64>(stub),
-                                     *fastmem_marker, conf.recompile_on_fastmem_failure});
+                AddFastmemPatch(location, resume, stub, *fastmem_marker, conf.recompile_on_fastmem_failure);
                 return;
             }
             code.L(*abort);
             code.call(wrapped_fn);
 
-            fastmem_patch_info.emplace(
-                mcl::bit_cast<u64>(location),
-                FastmemPatchInfo{
-                    mcl::bit_cast<u64>(code.getCurr()),
-                    mcl::bit_cast<u64>(wrapped_fn),
-                    *fastmem_marker,
-                    conf.recompile_on_fastmem_failure,
-                });
+            AddFastmemPatch(location, code.getCurr(), wrapped_fn, *fastmem_marker, conf.recompile_on_fastmem_failure);
 
             EmitCheckMemoryAbort(ctx, inst, end);
             code.jmp(*end, code.T_NEAR);
@@ -471,14 +452,7 @@ void AxxEmitX64::EmitExclusiveReadMemoryInline(AxxEmitContext& ctx, IR::Inst* in
 
         const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
 
-        fastmem_patch_info.emplace(
-            mcl::bit_cast<u64>(location),
-            FastmemPatchInfo{
-                mcl::bit_cast<u64>(code.getCurr()),
-                mcl::bit_cast<u64>(wrapped_fn),
-                *fastmem_marker,
-                conf.recompile_on_exclusive_fastmem_failure,
-            });
+        AddFastmemPatch(location, code.getCurr(), wrapped_fn, *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure);
 
         code.L(*end);
 
@@ -635,14 +609,7 @@ void AxxEmitX64::EmitExclusiveWriteMemoryInline(AxxEmitContext& ctx, IR::Inst* i
             code.call(wrapped_fn);
 
             if (fastmem_marker) {
-                fastmem_patch_info.emplace(
-                    mcl::bit_cast<u64>(location),
-                    FastmemPatchInfo{
-                        mcl::bit_cast<u64>(code.getCurr()),
-                        mcl::bit_cast<u64>(wrapped_fn),
-                        *fastmem_marker,
-                        conf.recompile_on_exclusive_fastmem_failure,
-                    });
+                AddFastmemPatch(location, code.getCurr(), wrapped_fn, *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure);
             }
 
             code.cmp(al, 0);

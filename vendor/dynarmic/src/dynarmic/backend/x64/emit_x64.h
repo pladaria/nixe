@@ -123,6 +123,23 @@ protected:
         }
     };
 
+    // All three code addresses refer to this emitter's code arena, including
+    // callbacks in the prelude and resume locations in the cold region.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/dynarmic/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc#L33-L81
+    struct FastmemPatchInfo {
+        u32 rip;
+        u32 resume_rip;
+        u32 callback;
+        u32 inst_name : 31;
+        u32 recompile : 1;
+        IR::LocationDescriptor location;
+    };
+    void AddFastmemPatch(CodePtr site, CodePtr resume, void (*callback)(), const DoNotFastmemMarker& marker, bool recompile);
+    const FastmemPatchInfo* FindFastmemPatch(u64 offset) const;
+    // Index by emitted code, bounding reallocations and fault searches to 64 KiB of code.
+    static constexpr unsigned fastmem_region_shift = 16;
+    std::vector<std::vector<FastmemPatchInfo>> fastmem_patches;
+
     // Microinstruction emitters
 #define OPCODE(name, type, ...) void Emit##name(EmitContext& ctx, IR::Inst* inst);
 #define A32OPC(...)

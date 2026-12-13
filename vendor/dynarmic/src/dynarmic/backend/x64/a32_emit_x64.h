@@ -95,13 +95,6 @@ protected:
     std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const override;
 
     // Fastmem information
-    struct FastmemPatchInfo {
-        u64 resume_rip;
-        u64 callback;
-        DoNotFastmemMarker marker;
-        bool recompile;
-    };
-    tsl::robin_map<u64, FastmemPatchInfo> fastmem_patch_info;
     // Eden uses a hash set for faulted instruction sites; no ordering is consumed.
     // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/dynarmic/src/dynarmic/backend/x64/a64_emit_x64.h
     tsl::robin_set<DoNotFastmemMarker, FastmemMarkerHash> do_not_fastmem;

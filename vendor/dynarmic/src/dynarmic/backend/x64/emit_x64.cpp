@@ -8,6 +8,7 @@
 
 #include "dynarmic/backend/x64/emit_x64.h"
 
+#include <algorithm>
 #include <iterator>
 
 #include <mcl/assert.hpp>
@@ -430,9 +431,47 @@ void EmitX64::Unpatch(const IR::LocationDescriptor& target_desc) {
     }
 }
 
+void EmitX64::AddFastmemPatch(CodePtr site, CodePtr resume, void (*callback)(), const DoNotFastmemMarker& marker, bool recompile) {
+    const u64 base = std::bit_cast<u64>(code.getCode());
+    const auto offset = [base](auto address) {
+        const u64 delta = std::bit_cast<u64>(address) - base;
+        ASSERT(delta <= UINT32_MAX);
+        return static_cast<u32>(delta);
+    };
+    const auto [location, name] = marker;
+    ASSERT(name < (1u << 31));
+    const FastmemPatchInfo patch{offset(site), offset(resume), offset(callback), name, recompile, location};
+    const size_t region = patch.rip >> fastmem_region_shift;
+    if (region >= fastmem_patches.size()) {
+        fastmem_patches.resize(region + 1);
+    }
+    auto& entries = fastmem_patches[region];
+    // Exclusive reads register immediately. Cold fallbacks for earlier sites
+    // in the same block can arrive later. Keep the first entry for a site.
+    if (entries.empty() || entries.back().rip < patch.rip) {
+        entries.push_back(patch);
+        return;
+    }
+    const auto pos = std::ranges::lower_bound(entries, patch.rip, {}, &FastmemPatchInfo::rip);
+    if (pos->rip != patch.rip) {
+        entries.insert(pos, patch);
+    }
+}
+
+const EmitX64::FastmemPatchInfo* EmitX64::FindFastmemPatch(u64 offset) const {
+    const u64 region = offset >> fastmem_region_shift;
+    if (region >= fastmem_patches.size()) {
+        return nullptr;
+    }
+    const auto& entries = fastmem_patches[region];
+    const auto pos = std::ranges::lower_bound(entries, offset, {}, &FastmemPatchInfo::rip);
+    return pos != entries.end() && pos->rip == offset ? &*pos : nullptr;
+}
+
 void EmitX64::ClearCache() {
     block_descriptors.clear();
     patch_information.clear();
+    fastmem_patches.clear();
 
     PerfMapClear(code.GetCodeBegin(), code.getCode() + code.GetTotalCodeSize());
 }

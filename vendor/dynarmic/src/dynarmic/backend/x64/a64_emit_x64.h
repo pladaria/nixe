@@ -110,13 +110,6 @@ protected:
     std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const override;
 
     // Fastmem information
-    struct FastmemPatchInfo {
-        u64 resume_rip;
-        u64 callback;
-        DoNotFastmemMarker marker;
-        bool recompile;
-    };
-    tsl::robin_map<u64, FastmemPatchInfo> fastmem_patch_info;
     tsl::robin_map<IR::LocationDescriptor, FastmemFaultSites, CodeCacheHash> fastmem_faults;
     bool WasFastmemFaulted(const A64EmitContext& ctx, const DoNotFastmemMarker& marker) const {
         const auto& sites = ctx.fastmem_fault_sites;
