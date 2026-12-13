@@ -103,22 +103,34 @@ const fn weight_bits(mode: usize) -> u8 {
     }
 }
 
-fn astc_block_is_opaque(block: &[u8]) -> bool {
+// Endpoint modes 4, 5, 10 and 12..=15 can carry alpha.
+const ASTC_ALPHA_MODES: u32 = 0xf430;
+
+// Single-partition blocks store the mode at bit 13. Multiple partitions
+// share the mode at bit 25 unless the two class bits select mixed modes.
+// Mixed modes and void extents need bytes outside the header.
+#[inline]
+fn astc_header_mode(header: u32) -> (u32, bool) {
+    let single = header & (3 << 11) == 0;
+    let mode = (header >> if single { 13 } else { 25 }) & 15;
+    let mixed = !single & (header & (3 << 23) != 0);
+    (mode, mixed | (header & 0x1ff == 0x1fc))
+}
+
+#[inline(always)]
+fn astc_block_is_opaque(block: &[u8; 16]) -> bool {
     let header = u32::from_le_bytes(block[..4].try_into().unwrap());
+    let (mode, special) = astc_header_mode(header);
+    if !special {
+        return ASTC_ALPHA_MODES & (1 << mode) == 0;
+    }
     if header & 0x1ff == 0x1fc {
         // HDR and invalid void extents decode to opaque magenta in LDR.
         return header & 0xe00 != 0xc00 || block[14..16] == [0xff, 0xff];
     }
-    let opaque = |mode: u32| !matches!(mode, 4 | 5 | 10 | 12..=15);
     let partitions = ((header >> 11) & 3) + 1;
-    if partitions == 1 {
-        return opaque((header >> 13) & 15);
-    }
     let base = (header >> 23) & 63;
     let class = base & 3;
-    if class == 0 {
-        return opaque(base >> 2);
-    }
     let weights = u32::from(ASTC_WEIGHT_BITS[(header & 0x7ff) as usize]);
     if weights == 0 {
         return true;
@@ -130,8 +142,54 @@ fn astc_block_is_opaque(block: &[u8]) -> bool {
     // One class selector per partition, followed by two mode bits each.
     (0..partitions).all(|i| {
         let group = class - 1 + ((fields >> i) & 1);
-        opaque(group * 4 + ((fields >> (partitions + 2 * i)) & 3))
+        let mode = group * 4 + ((fields >> (partitions + 2 * i)) & 3);
+        ASTC_ALPHA_MODES & (1 << mode) == 0
     })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn astc_alpha_groups(groups: &[[[u8; 16]; 8]], in_image: &impl Fn(usize) -> bool) -> bool {
+    use std::arch::x86_64::_mm256_movemask_ps;
+
+    for (group, blocks) in groups.iter().enumerate() {
+        // Put the alpha bit in each lane's sign bit. Only possible alpha
+        // and special blocks need the full check, in physical block order.
+        let lanes = blocks.map(|block| {
+            let (mode, special) =
+                astc_header_mode(u32::from_le_bytes(block[..4].try_into().unwrap()));
+            (ASTC_ALPHA_MODES.reverse_bits() << mode) | (u32::from(special) << 31)
+        });
+        let mut mask = _mm256_movemask_ps(bytemuck::cast(lanes)) as u32;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            if !astc_block_is_opaque(&blocks[i]) && in_image(group * 8 + i) {
+                return true;
+            }
+            mask &= mask - 1;
+        }
+    }
+    false
+}
+
+fn astc_has_alpha(bytes: &[u8], in_image: impl Fn(usize) -> bool) -> bool {
+    let blocks = bytes.as_chunks::<16>().0;
+    #[cfg(target_arch = "x86_64")]
+    let blocks = if blocks.len() >= 8 && std::is_x86_feature_detected!("avx2") {
+        let (groups, tail) = blocks.as_chunks::<8>();
+        // SAFETY: Runtime detection covers AVX2 and OS support for YMM state.
+        if unsafe { astc_alpha_groups(groups, &in_image) } {
+            return true;
+        }
+        tail
+    } else {
+        blocks
+    };
+    let offset = bytes.len() / 16 - blocks.len();
+    blocks
+        .iter()
+        .enumerate()
+        .any(|(i, b)| !astc_block_is_opaque(b) && in_image(offset + i))
 }
 
 pub(super) fn codec(format: vk::Format) -> Option<ImageFormat> {
@@ -228,13 +286,11 @@ impl Residency<'_> {
             for start in bounds.clone().step_by(bytes.len()) {
                 let n = (bounds.end - start).min(bytes.len() as u64) as usize;
                 f.mapping().capture_stream(start, &mut bytes[..n])?;
-                for (i, block) in bytes[..n].chunks_exact(16).enumerate() {
-                    if !astc_block_is_opaque(block) {
-                        let (x, y, _) = image.coordinates(start - image.base + i as u64 * 16);
-                        if x < u64::from(image.columns) * 16 && y < u64::from(image.rows) {
-                            return Ok(false);
-                        }
-                    }
+                if astc_has_alpha(&bytes[..n], |i| {
+                    let (x, y, _) = image.coordinates(start - image.base + i as u64 * 16);
+                    x < u64::from(image.columns) * 16 && y < u64::from(image.rows)
+                }) {
+                    return Ok(false);
                 }
             }
         }
@@ -655,7 +711,29 @@ impl Residency<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::astc_block_is_opaque;
+    use super::{astc_block_is_opaque, astc_has_alpha};
+
+    #[test]
+    fn astc_scan_skips_padding_and_checks_partial_groups_in_order() {
+        let opaque = 0xbac860e422aae8427dc559fc4f394c02_u128.to_le_bytes();
+        let alpha = 0x5ecef113bf1f7fb3a909cfeecf32ac02_u128.to_le_bytes();
+        let mut blocks = [opaque; 19];
+        blocks[0] = (4_u128 << 13).to_le_bytes();
+        blocks[7] = 0xdfc_u128.to_le_bytes(); // LDR void extent with zero alpha.
+        blocks[8] = 0xdfc_u128.to_le_bytes();
+        blocks[8][14..].fill(0xff);
+        blocks[12] = alpha;
+        blocks[18] = (10_u128 << 25 | 1 << 11).to_le_bytes();
+        let bytes = blocks.as_flattened();
+        let seen = std::cell::Cell::new(0_u32);
+        assert!(astc_has_alpha(bytes, |i| {
+            seen.set(seen.get() | (1 << i));
+            i >= 8
+        }));
+        assert_eq!(seen.get(), 1 | (1 << 7) | (1 << 12));
+        assert!(astc_has_alpha(bytes, |i| i == 18));
+        assert!(!astc_has_alpha(&bytes[..bytes.len() - 1], |i| i >= 16));
+    }
 
     #[test]
     fn mixed_astc_modes_preserve_alpha_in_every_partition() {

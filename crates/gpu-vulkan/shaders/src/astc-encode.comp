@@ -43,30 +43,19 @@ float Distance2(vec3 a, vec3 b) {
     return dot(d, d);
 }
 
-// BC1 colour block. With punch_through (BC1 only), texels with alpha < 0.5 use the transparent
-// index of the three-colour mode; otherwise the four-colour mode is used (BC3 always decodes so).
-uvec2 EncodeColor(in vec4 texels[16], bool punch_through) {
+// BC3 and opaque BC1 RGB share the same four-colour representation.
+uvec2 EncodeColor(in vec4 texels[16]) {
     vec3 lo = vec3(1.0);
     vec3 hi = vec3(0.0);
     for (int i = 0; i < 16; ++i) {
-        if (punch_through && texels[i].a < 0.5) {
-            continue;
-        }
         lo = min(lo, texels[i].rgb);
         hi = max(hi, texels[i].rgb);
-    }
-    if (any(greaterThan(lo, hi))) {
-        // Every texel transparent: colour0 == colour1 selects three-colour mode, index 3.
-        return uvec2(0u, 0xFFFFFFFFu);
     }
     const vec3 center = (lo + hi) * 0.5;
     const vec3 extent = hi - lo;
     const int major = extent.g >= extent.r && extent.g >= extent.b ? 1 : (extent.r >= extent.b ? 0 : 2);
     vec3 covariance = vec3(0.0);
     for (int i = 0; i < 16; ++i) {
-        if (punch_through && texels[i].a < 0.5) {
-            continue;
-        }
         const vec3 d = texels[i].rgb - center;
         covariance += d * d[major];
     }
@@ -84,39 +73,28 @@ uvec2 EncodeColor(in vec4 texels[16], bool punch_through) {
 
     uint q0 = Pack565(e0);
     uint q1 = Pack565(e1);
-    // Four-colour mode needs colour0 > colour1, three-colour mode colour0 <= colour1.
-    if (punch_through ? q0 > q1 : q0 < q1) {
+    if (q0 < q1) {
         const uint t = q0;
         q0 = q1;
         q1 = t;
     }
-    if (!punch_through && q0 == q1) {
+    if (q0 == q1) {
         return uvec2(q0 | (q1 << 16), 0u);
     }
     vec3 palette[4];
     palette[0] = Unpack565(q0);
     palette[1] = Unpack565(q1);
-    if (punch_through) {
-        palette[2] = (palette[0] + palette[1]) * 0.5;
-        palette[3] = vec3(0.0);
-    } else {
-        palette[2] = (2.0 * palette[0] + palette[1]) / 3.0;
-        palette[3] = (palette[0] + 2.0 * palette[1]) / 3.0;
-    }
-    const int entries = punch_through ? 3 : 4;
+    palette[2] = (2.0 * palette[0] + palette[1]) / 3.0;
+    palette[3] = (palette[0] + 2.0 * palette[1]) / 3.0;
     uint indices = 0u;
     for (int i = 0; i < 16; ++i) {
         uint best = 0u;
-        if (punch_through && texels[i].a < 0.5) {
-            best = 3u;
-        } else {
-            float best_distance = Distance2(texels[i].rgb, palette[0]);
-            for (int p = 1; p < entries; ++p) {
-                const float distance = Distance2(texels[i].rgb, palette[p]);
-                if (distance < best_distance) {
-                    best_distance = distance;
-                    best = uint(p);
-                }
+        float best_distance = Distance2(texels[i].rgb, palette[0]);
+        for (int p = 1; p < 4; ++p) {
+            const float distance = Distance2(texels[i].rgb, palette[p]);
+            if (distance < best_distance) {
+                best_distance = distance;
+                best = uint(p);
             }
         }
         indices |= best << (2 * i);
@@ -165,20 +143,20 @@ void main() {
     vec4 texels[16];
     const ivec2 base = ivec2(id.xy) * 4;
     const ivec2 last = ivec2(width, height) - 1;
-    bool any_transparent = false;
     for (int y = 0; y < 4; ++y) {
         for (int x = 0; x < 4; ++x) {
             // Edge blocks repeat the last row/column so padding doesn't widen the endpoints.
             const ivec2 coord = min(base + ivec2(x, y), last);
             texels[y * 4 + x] = imageLoad(source, ivec3(coord, int(id.z)));
-            any_transparent = any_transparent || texels[y * 4 + x].a < 0.5;
         }
     }
     const uint block = (id.z * blocks_y + id.y) * blocks_x + id.x;
+    // The host selects BC1 RGB only for an opaque ASTC image.
+    const uvec2 color = EncodeColor(texels);
     if (bc3 != 0u) {
         blocks[out_offset + block * 2u] = EncodeAlpha(texels);
-        blocks[out_offset + block * 2u + 1u] = EncodeColor(texels, false);
+        blocks[out_offset + block * 2u + 1u] = color;
     } else {
-        blocks[out_offset + block] = EncodeColor(texels, any_transparent);
+        blocks[out_offset + block] = color;
     }
 }
