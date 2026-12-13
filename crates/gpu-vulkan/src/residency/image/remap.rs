@@ -79,24 +79,7 @@ fn remapped_rects(
 }
 
 impl Residency<'_> {
-    pub(in crate::residency) fn refresh_nvn_image_mappings(
-        &mut self,
-        changed: &RangeSet,
-    ) -> Result<(), VulkanError> {
-        let images = self
-            .texture_cache
-            .images_in_gpu_ranges(crate::native::NVN_IMAGE_SPACE_ID, changed.iter());
-        let mut invalidate = SmallVec::<[ImageId; 16]>::new();
-        for id in images {
-            if !self.patch_nvn_image_mapping(id, changed)? {
-                invalidate.push(id);
-            }
-        }
-        self.texture_cache.invalidate_remapped_images(invalidate);
-        Ok(())
-    }
-
-    fn patch_nvn_image_mapping(
+    pub(in crate::residency) fn patch_nvn_image_mapping(
         &mut self,
         id: ImageId,
         changed: &RangeSet,
@@ -116,7 +99,6 @@ impl Residency<'_> {
             || entry.rescaled
             || entry.scaled.is_some()
             || entry.decoded.is_some()
-            || entry.sparse.is_some()
             || self
                 .buffer_cache
                 .nvn_sample_producer(address, size)

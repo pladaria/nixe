@@ -72,6 +72,9 @@ impl GpuExecution for MissingGpuExecution {
         match *self {}
     }
 
+    fn release_fences(&mut self) -> Result<(), BackendRuntimeError> {
+        match *self {}
+    }
     fn queue_device_access(&mut self, _: DeviceAccessRequest) -> Result<(), BackendRuntimeError> {
         match *self {}
     }

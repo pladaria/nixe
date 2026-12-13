@@ -734,19 +734,27 @@ impl Residency<'_> {
     /// image. Retain its views, record the precise new byte ranges and let
     /// preparation bind/upload only the affected host tiles on consumption.
     /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L3894-L3936
-    pub(crate) fn add_sparse_image_mappings(
+    pub(crate) fn refresh_image_mappings(
         &mut self,
         space: &(impl ImageAddressSpace + ?Sized),
         ranges: &RangeSet,
     ) -> Result<(), VulkanError> {
+        let space_id = space.image_space_id();
         let images = self
             .texture_cache
-            .images_in_gpu_ranges(space.image_space_id(), ranges.iter());
+            .images_in_gpu_ranges(space_id, ranges.iter());
         let mut discard = smallvec::SmallVec::<[ImageId; 16]>::new();
         for id in images {
             let entry = self.texture_cache.get(id);
-            if entry.sparse.is_none()
-                || entry.gpu_modified
+            if entry.sparse.is_none() {
+                if space_id != crate::native::NVN_IMAGE_SPACE_ID
+                    || !self.patch_nvn_image_mapping(id, ranges)?
+                {
+                    discard.push(id);
+                }
+                continue;
+            }
+            if entry.gpu_modified
                 || !entry.aliases_current
                 || entry.dma.pending()
                 || entry.dma.mixed_authority
@@ -755,20 +763,15 @@ impl Residency<'_> {
                 discard.push(id);
                 continue;
             }
-            let info = entry.cached.as_ref().unwrap().info.clone();
-            let (mapping, maps, first_cpu) =
-                self.capture_image_mapping(info.address, info.size, space)?;
-            // The ordered GSV edit admits only additions. Check the actual
-            // captured footprint as well: never reuse a GPU snapshot when
-            // physical provenance of an existing tile changed.
+            let info = &entry.cached.as_ref().unwrap().info;
+            let (address, size) = (info.address, info.size);
+            let (mapping, maps, first_cpu) = self.capture_image_mapping(address, size, space)?;
+            // Both GSV additions and NVN pool edits must preserve every
+            // previously mapped byte before the existing bindings can be used.
             let old = entry.contents.geometry[0].mapping();
             if !mapping_preserves(old, &mapping) {
                 discard.push(id);
                 continue;
-            }
-            let mut added = RangeSet::default();
-            for (start, bytes) in ranges.intersections(info.address, info.size) {
-                added.insert(start - info.address, bytes);
             }
             let geometry = entry
                 .contents
@@ -787,8 +790,8 @@ impl Residency<'_> {
             entry.command_free = None;
             entry.sparse_written = None;
             let sparse = entry.sparse.as_mut().unwrap();
-            for (start, bytes) in added.iter() {
-                sparse.added.insert(start, bytes);
+            for (start, bytes) in ranges.intersections(address, size) {
+                sparse.added.insert(start - address, bytes);
             }
             entry.synchronized = false;
             entry.storage_written_levels = 0;

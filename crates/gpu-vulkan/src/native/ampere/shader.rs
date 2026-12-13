@@ -186,9 +186,6 @@ impl NativeExecution<'_> {
         let programs: Vec<_> = programs.collect();
         let mut ids = Vec::with_capacity(count);
         let mut snapshots = Vec::with_capacity(count);
-        // Match the reference's coherent descriptor-pool boundary. Large pools
-        // and oversized constant bindings retain owner-thread observation.
-        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp#L3639-L3682
         let table = &self
             .residency
             .texture_cache
@@ -197,7 +194,7 @@ impl NativeExecution<'_> {
             .image_descriptors[0];
         let coherent = table.table.filter(|_| count >= 2).and_then(|base| {
             let size = (u64::from(table.maximum) + 1) * 32;
-            if size > 4 << 20 {
+            if size > pipeline_resources::MAX_TEXTURE_POOL_BYTES {
                 return None;
             }
             // Pin existing mappings first. Missing pages in an unused bank or
@@ -223,9 +220,11 @@ impl NativeExecution<'_> {
             }
             Some((pool, table.maximum, banks))
         });
-        if let Some((pool, maximum, banks)) = coherent {
-            self.residency
-                .prepare_shader_inputs(std::iter::once(&pool).chain(banks.values()))?;
+        if let Some((pool, maximum, banks)) = coherent
+            && self
+                .residency
+                .prepare_shader_inputs(std::iter::once(&pool).chain(banks.values()))?
+        {
             let work = programs
                 .into_iter()
                 .map(|(program, _, constants)| {

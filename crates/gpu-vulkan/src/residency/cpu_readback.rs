@@ -385,17 +385,35 @@ impl Residency<'_> {
     }
 
     /// The caller retains the virtual mapping owner until all stage jobs join.
-    /// Resolve authority once here; workers only read the pinned physical input.
+    /// Only the owner can flush producers. Return false to observe operands on
+    /// that thread when speculative reconciliation would exceed the budget.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/shader_stage_translation.h#L54-L62
     pub(crate) fn prepare_shader_inputs<'a>(
         &mut self,
         inputs: impl IntoIterator<Item = &'a nixe_gpu::shader_compilation::CoherentInput>,
-    ) -> Result<(), VulkanError> {
+    ) -> Result<bool, VulkanError> {
         self.runtime.device.realize_deferred_clear()?;
         for input in inputs {
             let capture = input.capture();
-            self.flush_captured_read(capture.physical_extents(0, capture.bytes())?)?;
+            if capture.bytes() <= 4 << 20 {
+                self.flush_captured_read(capture.physical_extents(0, capture.bytes())?)?;
+                continue;
+            }
+            // Larger tables need no reverse mapping or writeback if no GPU
+            // producer has ever touched their physical pages, through any alias.
+            if self.buffer_cache.download_cpu_read_ranges
+                || (0..capture.len())
+                    .flat_map(|i| capture[i].physical_extents())
+                    .any(|extent| {
+                        self.runtime
+                            .device_memory
+                            .physical_may_be_gpu_written(extent)
+                    })
+            {
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
     /// Read directly into owner-provided storage after resolving GPU authority.
     /// The capture retains every physical span for the complete access.

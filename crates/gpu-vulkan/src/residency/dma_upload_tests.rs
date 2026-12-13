@@ -1784,7 +1784,7 @@ fn native_color_masks_add_tiles_without_replacing_pending_native_reads() -> Resu
     let uploaded = r.statistics().cpu_uploaded_bytes;
     let old_tiles = r.texture_cache.get(id).sparse.as_ref().unwrap().tiles.len();
     let _second = map(page, 0x72)?;
-    r.add_sparse_image_mappings(&SPACE, &RangeSet::from_range(base + page, page))?;
+    r.refresh_image_mappings(&SPACE, &RangeSet::from_range(base + page, page))?;
     assert_eq!(r.find_image(&image, &SPACE)?, Some((id, [0, 0])));
     assert_eq!(r.texture_cache.get(id).native.handle, native);
     assert!(!r.texture_cache.get(id).synchronized);
@@ -1901,7 +1901,7 @@ fn remapped_native_compressed_snapshots_retire_with_pending_reads() -> Result<()
     let _second = map(page)?;
     {
         let mut r = cache.access();
-        r.add_sparse_image_mappings(&SPACE, &RangeSet::from_range(base + page, page))?;
+        r.refresh_image_mappings(&SPACE, &RangeSet::from_range(base + page, page))?;
         assert_eq!(r.find_image(&image, &SPACE)?, Some((old, [0, 0])));
         r.prepare_image(old, false, false)?;
         assert_eq!(r.texture_cache.get(old).native.handle, retained.handle);

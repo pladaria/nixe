@@ -615,9 +615,10 @@ impl<T: WordEncoding> Writer<T> {
     pub fn admitted(&mut self, position: u64) -> bool {
         self.ring.consumed(position)
     }
-    pub fn ready_or_notify(&mut self, position: u64) -> Result<bool> {
+    pub fn drain(&mut self) -> Result<()> {
+        self.flush_state()?;
         self.ring
-            .ready_or_notify(position)
+            .drain()
             .map_err(|_| "preparation owner stopped".into())
     }
     pub fn wait_until(&mut self, position: u64) -> Result<()> {

@@ -771,7 +771,7 @@ impl DeviceMemory {
     /// Use the same producer history in the CPU's physical coordinates,
     /// without a reverse SMMU lookup or a rendezvous with either cache owner.
     #[inline]
-    pub(crate) fn physical_may_be_gpu_written(&self, extent: crate::Extent) -> bool {
+    pub fn physical_may_be_gpu_written(&self, extent: crate::Extent) -> bool {
         if extent.bytes == 0 {
             return false;
         }

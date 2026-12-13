@@ -6,6 +6,10 @@ use crate::cache::ShaderArtifact;
 use nixe_gpu::{ShaderStage, nvidia::TextureDimension};
 use nixe_shader_recompiler::{artifact::ResourceSource as S, types::TextureType as T};
 
+// A texture handle addresses 20 bits of 32-byte image descriptors. Never
+// pin more than the addressable table on a speculative compiler read.
+pub(super) const MAX_TEXTURE_POOL_BYTES: u64 = (1 << 20) * 32;
+
 pub(crate) struct UniformSlot {
     pub(crate) slot: usize,
     pub(crate) size: u32,

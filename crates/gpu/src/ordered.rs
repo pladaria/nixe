@@ -48,6 +48,7 @@ impl SpinLimit {
         self.0 = (self.0 / 2).max(128);
     }
 }
+#[derive(Debug)]
 #[repr(align(128))]
 struct Cursor(AtomicU64);
 // These flags are written by opposite threads during sleep handshakes. Keep
@@ -61,6 +62,7 @@ struct Flag(AtomicBool);
 /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/nx2.h#L487-L545
 #[derive(Debug)]
 pub struct ProducerWake {
+    read: Cursor,
     notified: Flag,
     sleeping: Flag,
     thread: OnceLock<Thread>,
@@ -68,6 +70,7 @@ pub struct ProducerWake {
 impl Default for ProducerWake {
     fn default() -> Self {
         Self {
+            read: Cursor(AtomicU64::new(0)),
             notified: Flag(AtomicBool::new(false)),
             sleeping: Flag(AtomicBool::new(false)),
             thread: OnceLock::new(),
@@ -75,6 +78,11 @@ impl Default for ProducerWake {
     }
 }
 impl ProducerWake {
+    /// Position through which the consumer released all ordered effects.
+    /// Sample before taking a copy that may race later command RAM writes.
+    pub fn consumed(&self) -> u64 {
+        self.read.0.load(Ordering::Acquire)
+    }
     fn bind(&self) {
         self.thread.get_or_init(thread::current);
     }
@@ -110,7 +118,6 @@ impl ProducerWake {
 struct Shared<T: WordEncoding> {
     words: Box<[UnsafeCell<MaybeUninit<u64>>]>,
     written: Cursor,
-    read: Cursor,
     idle_at: Cursor,
     // The producer's last runnable position, independent of the consumer's
     // empty-queue observation. The owner can settle as soon as it reaches it.
@@ -138,20 +145,21 @@ impl<T: WordEncoding> Shared<T> {
         unsafe { UnsafeCell::raw_get(self.words.as_ptr().add(index)).cast() }
     }
     fn consumed(&self, position: u64) {
-        self.read.0.store(position, Ordering::SeqCst);
-        let target = self.wait_target.0.load(Ordering::SeqCst);
-        if position >= target {
-            let _ = self.wait_target.0.compare_exchange(
-                target,
-                u64::MAX,
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            );
-            self.producer.notify();
+        self.producer.read.0.store(position, Ordering::SeqCst);
+        self.wake_at(position);
+    }
+    // A synchronous ring wait must leave any channel or ingress notification
+    // intact. The waiter checks the actual cursor and idle state after waking.
+    fn wake_at(&self, position: u64) {
+        if position >= self.wait_target.0.load(Ordering::SeqCst)
+            && let Some(thread) = self.producer.thread.get()
+        {
+            thread.unpark();
         }
     }
     fn disconnect_consumer(&self) {
         self.consumer_alive.store(false, Ordering::SeqCst);
+        self.wake_at(u64::MAX);
         self.producer.notify();
     }
 }
@@ -268,7 +276,6 @@ pub fn channel<T: WordEncoding + Send>(capacity: usize) -> (Sender<T>, Receiver<
             .map(|_| UnsafeCell::new(MaybeUninit::uninit()))
             .collect(),
         written: Cursor(AtomicU64::new(0)),
-        read: Cursor(AtomicU64::new(0)),
         idle_at: Cursor(AtomicU64::new(u64::MAX)),
         producer_idle_at: Cursor(AtomicU64::new(u64::MAX)),
         wait_target: Cursor(AtomicU64::new(u64::MAX)),
@@ -319,7 +326,7 @@ impl<T: WordEncoding> Sender<T> {
         self.shared.written.0.store(self.position, Ordering::SeqCst);
         #[cfg(feature = "performance-counters")]
         {
-            let depth = self.position - self.shared.read.0.load(Ordering::Relaxed);
+            let depth = self.position - self.shared.producer.read.0.load(Ordering::Relaxed);
             self.peak = self.peak.max(depth);
             self.occupancy += depth;
             self.publications += 1;
@@ -349,7 +356,7 @@ impl<T: WordEncoding> Sender<T> {
     }
     pub fn consumed(&mut self, position: u64) -> bool {
         if self.read < position {
-            self.read = self.shared.read.0.load(Ordering::Acquire);
+            self.read = self.shared.producer.consumed();
         }
         self.read >= position
     }
@@ -375,55 +382,68 @@ impl<T: WordEncoding> Sender<T> {
                 .store(u64::MAX, Ordering::Release);
         }
     }
-    /// Register the earliest outstanding admission target, for both suspended
-    /// channels and synchronous producer waits. The consumer publishes the
-    /// actual executed prefix at that target or at its published boundary.
-    /// Recheck after arming to close the publication/park race.
-    pub fn ready_or_notify(&mut self, position: u64) -> Result<bool, Disconnected> {
-        if self.consumed(position) {
-            return Ok(true);
-        }
-        let s = &self.shared;
-        s.producer.bind();
-        let _ = s
-            .wait_target
-            .0
-            .fetch_update(Ordering::SeqCst, Ordering::Relaxed, |old| {
-                (old <= self.read || position < old).then_some(position)
-            });
-        self.read = s.read.0.load(Ordering::SeqCst);
-        if self.read >= position {
-            return Ok(true);
-        }
-        if !s.consumer_alive.load(Ordering::SeqCst) {
-            return Err(Disconnected);
-        }
-        Ok(false)
-    }
     pub fn wait_until(&mut self, position: u64) -> Result<(), Disconnected> {
-        if self.ready_or_notify(position)? {
+        self.wait_for(position, false)
+    }
+    /// Consuming the last record can leave work in the renderer's idle hook.
+    /// Only a full drain needs that work. A writer dependency ends at its cursor.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/gpu_split.cpp#L552-L594
+    pub fn drain(&mut self) -> Result<(), Disconnected> {
+        self.settle_idle();
+        self.wait_for(self.position, true)
+    }
+    fn wait_for(&mut self, position: u64, quiet: bool) -> Result<(), Disconnected> {
+        if self.consumed(position)
+            && (!quiet || self.shared.consumer_quiet.0.load(Ordering::Acquire))
+        {
             return Ok(());
         }
         self.flush();
-        for spins in 0..self.spins.0 {
-            if self.consumed(position) {
-                self.spins.completed(spins);
-                if self.read == self.position {
-                    self.publish_every = EARLY_PUBLISH_WORDS;
-                }
-                return Ok(());
-            }
-            std::hint::spin_loop();
+        let s = &self.shared;
+        // A writer may be in the middle of a batch. Ask for its exact
+        // position. The consumer always publishes the end of a batch.
+        if position < self.position {
+            s.wait_target.0.store(position, Ordering::SeqCst);
         }
-        self.spins.expired();
-        // An earlier asynchronous target may have been reached first.
-        // Re-arm the actual synchronous target after each wakeup.
+        let limit = if quiet { 16384 } else { self.spins.0 };
+        let mut spins = 0;
         loop {
-            self.shared.producer.arm();
-            if self.ready_or_notify(position)? {
+            let sleeping = spins == limit;
+            if sleeping {
+                s.producer.bind();
+                s.wait_target.0.store(position, Ordering::SeqCst);
+            }
+            // Pair registration with progress, the idle hook and disconnect.
+            // A signal between the checks and park retains the thread token.
+            let order = if sleeping {
+                Ordering::SeqCst
+            } else {
+                Ordering::Acquire
+            };
+            let stopped = sleeping && !s.consumer_alive.load(order);
+            self.read = s.producer.read.0.load(order);
+            if self.read >= position && (!quiet || s.consumer_quiet.0.load(order)) {
                 break;
             }
-            self.shared.producer.sleep(None);
+            if stopped {
+                return Err(Disconnected);
+            }
+            if sleeping {
+                thread::park();
+            } else {
+                spins += 1;
+                std::hint::spin_loop();
+            }
+        }
+        if position < self.position || spins == limit {
+            s.wait_target.0.store(u64::MAX, Ordering::Relaxed);
+        }
+        if !quiet {
+            if spins < limit {
+                self.spins.completed(spins);
+            } else {
+                self.spins.expired();
+            }
         }
         if self.read == self.position {
             self.publish_every = EARLY_PUBLISH_WORDS;
@@ -664,7 +684,8 @@ impl<T: WordEncoding> Receiver<T> {
                 .store(self.position, Ordering::Relaxed);
             if !self.shared.consumer_quiet.0.load(Ordering::Relaxed) || requested() {
                 timeout = idle()?;
-                self.shared.consumer_quiet.0.store(true, Ordering::Release);
+                self.shared.consumer_quiet.0.store(true, Ordering::SeqCst);
+                self.shared.wake_at(self.position);
             }
             self.shared.consumer_waiting.0.store(true, Ordering::SeqCst);
             self.published = self.shared.written.0.load(Ordering::SeqCst);
@@ -768,58 +789,79 @@ mod tests {
     }
 
     #[test]
-    fn controls_publish_only_after_execution_and_words_at_their_target() {
-        let (mut producer, mut consumer) = channel::<u32>(128);
-        producer.send(7).unwrap();
-        let control = producer.position();
-        unsafe { producer.write(&[10, 11], &[]) }.unwrap();
-        let first = producer.position();
-        unsafe { producer.write(&[12, 13], &[]) }.unwrap();
-        let last = producer.position();
+    fn writer_can_resume_inside_a_batch_without_releasing_the_tail() {
+        let (mut producer, mut consumer) = channel::<u64>(128);
+        // SAFETY: every word is an individual native record.
+        unsafe { producer.write(&[10, 11, 12], &[]) }.unwrap();
         producer.flush();
-        assert!(!producer.ready_or_notify(control).unwrap());
-        assert!(matches!(consumer.try_recv(), Some(Read::Control(7))));
-        assert!(!producer.consumed(control));
-        consumer.complete();
-        assert!(producer.consumed(control));
-        assert!(!producer.ready_or_notify(first).unwrap());
-        let Some(Read::Words(mut words)) = consumer.try_recv() else {
-            panic!("missing methods");
-        };
-        // SAFETY: every admitted method in this test has one word.
-        let mut expected = 10;
-        while let Some(header) = words.header() {
-            assert_eq!(header, expected);
-            if header == 12 {
-                assert!(producer.consumed(first));
-                assert!(!producer.consumed(last));
-                assert!(!producer.ready_or_notify(last).unwrap());
-            }
-            expected += 1;
-            unsafe { words.advance(1) };
-        }
-        assert_eq!(expected, 14);
-        consumer.complete();
-        assert!(producer.consumed(last));
+        let (release, proceed) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                while consumer.shared.wait_target.0.load(Ordering::Acquire) != 2 {
+                    thread::yield_now();
+                }
+                let Some(Read::Words(mut words)) = consumer.try_recv() else {
+                    panic!("missing records")
+                };
+                for i in 10..=12 {
+                    assert_eq!(words.header(), Some(i));
+                    if i == 12 {
+                        proceed.recv().unwrap();
+                    }
+                    unsafe { words.advance(1) };
+                }
+            });
+            producer.wait_until(2).unwrap();
+            assert!(!producer.consumed(3));
+            release.send(()).unwrap();
+        });
     }
 
     #[test]
-    fn synchronous_wait_rearms_after_an_earlier_channel_target() {
+    fn writer_position_precedes_idle_and_drain_preserves_external_notifications() {
         let (mut producer, mut consumer) = channel::<u64>(128);
-        producer.send(1).unwrap();
-        let first = producer.position();
-        producer.send(2).unwrap();
-        let last = producer.position();
-        assert!(!producer.ready_or_notify(first).unwrap());
+        let wake = producer.producer_wake();
+        let (done, idle) = std::sync::mpsc::channel();
+        let (allow, wait) = std::sync::mpsc::channel();
+        producer.send(7).unwrap();
+        let position = producer.position();
         thread::scope(|scope| {
             scope.spawn(move || {
-                assert!(matches!(consumer.try_recv(), Some(Read::Control(1))));
+                assert!(matches!(consumer.try_recv(), Some(Read::Control(7))));
                 consumer.complete();
-                assert!(matches!(consumer.try_recv(), Some(Read::Control(2))));
-                consumer.complete();
+                assert!(
+                    !consumer
+                        .wait(
+                            || false,
+                            || false,
+                            || {
+                                wait.recv().unwrap();
+                                done.send(()).unwrap();
+                                Ok::<_, ()>(None)
+                            }
+                        )
+                        .unwrap()
+                );
             });
-            producer.wait_until(last).unwrap();
+            producer.wait_until(position).unwrap();
+            assert!(idle.try_recv().is_err());
+            wake.notify();
+            allow.send(()).unwrap();
+            producer.drain().unwrap();
+            idle.try_recv().unwrap();
+            assert!(wake.flag().load(Ordering::Acquire));
+            drop(producer);
         });
+    }
+
+    #[test]
+    fn drain_fails_if_consumer_exits_before_its_idle_hook() {
+        let (mut producer, mut consumer) = channel::<u64>(128);
+        producer.send(7).unwrap();
+        assert!(matches!(consumer.try_recv(), Some(Read::Control(7))));
+        consumer.complete();
+        drop(consumer);
+        assert!(producer.drain().is_err());
     }
 
     #[test]
@@ -829,7 +871,6 @@ mod tests {
         let failed = producer.position();
         producer.send(7).unwrap();
         let last = producer.position();
-        assert!(!producer.ready_or_notify(failed).unwrap());
         let Some(Read::Words(mut words)) = consumer.try_recv() else {
             panic!("missing methods");
         };

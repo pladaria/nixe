@@ -3,7 +3,7 @@ use nixe_gpu::{
     ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind, ImageMemoryLayout,
     ImageStorage, SampleCount, Swizzle,
 };
-pub(super) struct PoolSpace;
+pub(crate) struct PoolSpace;
 impl ImageAddressSpace for PoolSpace {
     fn image_space_id(&self) -> u64 {
         NVN_IMAGE_SPACE_ID

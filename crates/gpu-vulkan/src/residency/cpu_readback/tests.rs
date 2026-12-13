@@ -653,3 +653,40 @@ fn direct_owner_stores_preserve_aliased_gpu_producer_order() -> Result<(), Vulka
     drop(cache);
     validation.check()
 }
+
+#[test]
+fn large_shader_input_checks_gpu_history_through_physical_aliases() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let page = nixe_memory::PAGE_SIZE;
+    let size = (4 << 20) + page;
+    let allocation = machine.account(size)?.allocate(size)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let backing = AllocationRange::new(allocation.pin(), 0, size)?;
+    let last = backing.slice(size - page, page)?;
+    let alias = 0x800000;
+    let _primary = memory.map(0x10000, Arc::from([backing.clone()]), true)?;
+    let _alias = memory.map(alias, Arc::from([last.clone()]), true)?;
+    let mut cache = VulkanResidency::new(memory, device, 64 << 20, BufferDownloadPolicy::OnRead)?;
+    let mut r = cache.access();
+    let pool = r.shader_input(backing.into());
+    assert!(r.prepare_shader_inputs([&pool])?);
+    let buffer = r.device_buffer(
+        alias,
+        page,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+        false,
+    )?;
+    r.fill_buffer(buffer.buffer, buffer.offset, 4, 17)?;
+    assert!(!r.prepare_shader_inputs([&pool])?);
+    let bank = r.shader_input(last.into());
+    assert!(r.prepare_shader_inputs([&bank])?);
+    assert_eq!(bank.read::<4>(0).unwrap(), 17u32.to_le_bytes());
+    drop(r);
+    drop(cache);
+    validation.check()
+}

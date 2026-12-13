@@ -92,6 +92,8 @@ pub(super) struct Dependencies {
     pub synced: u64,
     synced_commands: u64,
     pub pending_draw: bool,
+    pub submitted_bytes: u64,
+    pub command_bytes: u64,
     pub command_waits: [u64; 4],
 }
 impl Default for Dependencies {
@@ -110,6 +112,8 @@ impl Default for Dependencies {
             synced: 0,
             synced_commands: 0,
             pending_draw: false,
+            submitted_bytes: 0,
+            command_bytes: 0,
             command_waits: [0; 4],
         }
     }
@@ -168,9 +172,6 @@ impl Dependencies {
         if bytes == 0 {
             return 0;
         }
-        if bytes > FINE_LIMIT {
-            return self.placed;
-        }
         let mut target = self.untracked_placed;
         for (table, shift) in [(&self.fine, FINE_SHIFT), (&self.coarse, COARSE_SHIFT)] {
             let Some(range) = granules(address, bytes, shift) else {
@@ -196,7 +197,12 @@ impl Dependencies {
         if mapped { target } else { self.placed }
     }
     pub fn ram_physical_target(&self, physical: u64, bytes: u64) -> u64 {
-        self.physical_target(physical, bytes).max(self.unplaced)
+        let target = if bytes > FINE_LIMIT {
+            self.placed
+        } else {
+            self.physical_target(physical, bytes)
+        };
+        target.max(self.unplaced)
     }
     /// Coherent reads must include cache writers: only their execution
     /// establishes the GPU-owned ranges.
@@ -223,23 +229,36 @@ impl Dependencies {
             self.qmd_unplaced
         }
     }
-    /// GPFIFO fetches from RAM wait for placed writes and the synchronized
-    /// command-producing prefix. GPU-authored lists also need the current
-    /// command writer, before looking up their exact recorded download. This is the
-    /// command-list synchronization contract, not a coherent MME DMA read.
+    /// Return the ordered prefix to admit and whether a placed store may
+    /// have overwritten the snapshot. Sync alone orders the GPU history
+    /// check. It cannot prove a store to these particular physical bytes.
     pub fn command_target(
         &self,
-        space: &GpuAddressSpace,
-        address: u64,
         bytes: u64,
-        gpu_written: bool,
-    ) -> u64 {
-        self.placed_target(space, address, bytes)
-            .max(if gpu_written {
-                self.command_writer()
-            } else {
-                self.synced_commands
-            })
+        ranges: impl Iterator<Item = Option<nixe_memory::Extent>>,
+        captured: Option<u64>,
+    ) -> (u64, bool) {
+        let captured = captured.unwrap_or(u64::MAX);
+        let bounds = |placed: u64| (placed.max(self.synced_commands), placed > captured);
+        // Keep the large live-read bound, but do not invalidate a large
+        // snapshot solely because a later store landed somewhere else.
+        if self.placed <= captured && (bytes > FINE_LIMIT || self.synced_commands >= self.placed) {
+            return bounds(self.placed);
+        }
+        let mut placed = 0;
+        let mut covered = 0;
+        for range in ranges {
+            let Some(range) = range else {
+                return bounds(self.placed);
+            };
+            placed = placed.max(self.physical_target(range.start.get(), range.bytes));
+            covered += range.bytes;
+        }
+        bounds(if covered == bytes {
+            placed
+        } else {
+            self.placed
+        })
     }
     pub fn command_writer(&self) -> u64 {
         self.unplaced.max(self.command_cache)
@@ -283,46 +302,54 @@ mod tests {
         assert_eq!(dependencies.cache, 30);
     }
     #[test]
-    fn physical_aliases_wait_for_the_same_placed_writer_not_a_cached_draw() {
-        use nixe_memory::{
-            AddressSpaceId, DeviceHeapMemory, PAGE_SIZE, device_memory::DeviceMemory,
-        };
-        let machine = Machine::new(4 << 20).unwrap();
-        let account = machine.account(1 << 20).unwrap();
-        let allocation = account.allocate(2 * PAGE_SIZE).unwrap();
-        let backing = Arc::new(crate::gsv::image::Backing {
-            cpu: nixe_memory::GuestVirtualAddress::new(0x1000),
-            ranges: nixe_memory::CapturedMemory::new(vec![
-                nixe_memory::AllocationRange::new(allocation.pin(), 0, 2 * PAGE_SIZE).unwrap(),
-            ])
-            .unwrap(),
-            gpu: None,
-        });
-        let device = DeviceMemory::new(machine, 32);
-        let mut space = GpuAddressSpace::new(DeviceHeapMemory::new(device), AddressSpaceId::new(1));
-        let a = space
-            .map_native_image(backing.clone(), 0, PAGE_SIZE)
-            .unwrap();
-        let alias = space
-            .map_native_image(backing.clone(), 0, PAGE_SIZE)
-            .unwrap();
-        let other = space
-            .map_native_image(backing, PAGE_SIZE, PAGE_SIZE)
-            .unwrap();
+    fn command_admission_uses_every_resolved_extent_and_the_synchronized_prefix() {
         let mut d = Dependencies::default();
-        d.note(&space, a + 32, 4, 10);
-        d.cache(50);
-        assert_eq!(d.command_target(&space, alias + 32, 4, false), 10);
-        assert_eq!(d.command_target(&space, other + 32, 4, false), 0);
-        assert_eq!(d.target(&space, alias + 32, 4), 50);
+        d.note_physical(0x1080, 4, 20);
+        d.note_physical(0x4000, 4, 50);
+        d.note_physical(0x8000, 4, 80);
+        let page = |address| {
+            Some(nixe_memory::Extent {
+                start: nixe_memory::ArenaOffset::new(address),
+                bytes: 4,
+            })
+        };
+        let lists = [page(0x1080), page(0x4000)];
+        d.cache(100);
         d.unplaced(60);
-        assert_eq!(d.command_target(&space, alias + 32, 4, true), 60);
-        assert_eq!(d.command_target(&space, alias + 32, 4, false), 10);
+        assert_eq!(d.command_target(8, lists.into_iter(), Some(20)), (50, true));
+        assert_eq!(
+            d.command_target(4, [page(0x1080)].into_iter(), Some(20)),
+            (20, false)
+        );
+        assert_eq!(
+            d.command_target(12, lists.into_iter(), Some(50)),
+            (80, true)
+        );
+        assert_eq!(
+            d.command_target(8, [page(0x1080), None].into_iter(), None),
+            (80, false)
+        );
         d.sync(65);
-        assert_eq!(d.command_target(&space, alias + 32, 4, false), 60);
-        d.command_cache(70);
-        assert_eq!(d.command_target(&space, alias + 32, 4, true), 70);
-        assert_eq!(d.command_target(&space, alias + 32, 4, false), 60);
+        d.command_cache(90);
+        assert_eq!(
+            d.command_target(8, lists.into_iter(), Some(50)),
+            (60, false)
+        );
+        assert_eq!(d.command_target(8, lists.into_iter(), Some(49)), (60, true));
+        let list = Some(nixe_memory::Extent {
+            start: nixe_memory::ArenaOffset::new(0x10000),
+            bytes: 2 * FINE_LIMIT,
+        });
+        assert_eq!(
+            d.command_target(2 * FINE_LIMIT, [list].into_iter(), Some(0)),
+            (60, false)
+        );
+        d.note_physical(0x17ffc, 4, 100);
+        assert_eq!(
+            d.command_target(2 * FINE_LIMIT, [list].into_iter(), Some(0)),
+            (100, true)
+        );
+        assert_eq!(d.command_writer(), 90);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use super::{frontend::Readiness, *};
 use nixe_gpu::physical::Footprint;
 use nixe_memory::ArenaOffset;
+use std::time::{Duration, Instant};
 
 pub(super) struct Wait {
     pub acquire: ampere::SemaphoreAcquire,
@@ -11,38 +12,102 @@ pub(super) struct Wait {
     latched: AtomicBool,
     host: Option<nixe_memory::HostAddress>,
 }
-/// A GPU acquire suspends only its channel, first for ordered admission of
-/// the relevant prefix and then, if necessary, for a coherent memory read.
+/// Register only an unsatisfied acquire, before publishing delayed releases.
+/// A transient matching report remains latched even if its word is overwritten.
 pub(super) struct PendingWait {
     pub wait: Arc<Wait>,
-    target: u64,
+    release: Option<Instant>,
     seen: Option<u32>,
     read: Option<PendingAccess>,
 }
 impl PendingWait {
-    pub fn new(wait: Arc<Wait>, target: u64) -> Self {
-        Self {
+    pub fn new(acquire: ampere::SemaphoreAcquire, memory: &Memory<'_>) -> Result<Self> {
+        let capture = Arc::new(
+            GpuMemory::new(memory.space)
+                .capture(acquire.address, 4)
+                .map_err(|e| acquire.source.error(e))?,
+        );
+        let physical = capture.ranges[0]
+            .physical_extents()
+            .next()
+            .filter(|extent| extent.bytes == 4)
+            .ok_or("semaphore word is not physically contiguous")?
+            .start
+            .get();
+        let wait = Arc::new(Wait {
+            acquire,
+            capture,
+            physical,
+            latched: AtomicBool::new(false),
+            host: physical
+                .is_multiple_of(4)
+                .then(|| {
+                    memory
+                        .machine
+                        .arena()
+                        .host_address(ArenaOffset::new(physical), 4)
+                })
+                .flatten(),
+        });
+        Ok(Self {
             wait,
-            target,
+            release: None,
             seen: None,
             read: None,
-        }
+        })
     }
+
     pub fn ready(
         &mut self,
         memory: &Memory<'_>,
         writer: &mut ampere::ordered::Writer<Control>,
-        wake: &Arc<nixe_gpu::ordered::ProducerWake>,
+        waiters: &Waiters,
     ) -> Result<Readiness> {
-        if self.wait.latched.load(Ordering::Acquire) {
-            return Ok(Readiness::Ready);
+        // The idle hook submits deferred work before the coherent read. A
+        // drain is internal to dispatch and cannot admit another guest list.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/puller.cpp#L523-L554
+        let mut released = false;
+        loop {
+            writer.drain()?;
+            if self.wait.latched.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(value) = self.read_word(memory, &waiters.wake)? else {
+                return Ok(Readiness::Notified);
+            };
+            if self.wait.acquire.matches(value) || self.wait.latched.load(Ordering::Acquire) {
+                break;
+            }
+            // A release can be waiting in the caches of another channel.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/puller.cpp#L306-L322
+            if released
+                || self
+                    .release
+                    .is_some_and(|last| last.elapsed() < Duration::from_millis(1))
+            {
+                self.seen = self.wait.host.map(|host| unsafe { host.read_u32(0) });
+                return Ok(Readiness::Poll);
+            }
+            if self.release.is_none() {
+                waiters.register(&self.wait);
+            }
+            writer.append_control(Control::ReleaseFences)?;
+            self.release = Some(Instant::now());
+            released = true;
         }
-        if !writer.ready_or_notify(self.target)? {
-            return Ok(Readiness::Notified);
+        if self.release.is_some() {
+            waiters.remove(self.wait.acquire.source.channel);
         }
+        Ok(Readiness::Ready)
+    }
+    fn read_word(
+        &mut self,
+        memory: &Memory<'_>,
+        wake: &Arc<nixe_gpu::ordered::ProducerWake>,
+    ) -> Result<Option<u32>> {
         let bytes = if let Some(read) = &mut self.read {
             let Some(result) = read.poll() else {
-                return Ok(Readiness::Notified);
+                return Ok(None);
             };
             self.read = None;
             match result.map_err(|e| e.to_string().into_boxed_str())? {
@@ -64,24 +129,11 @@ impl PendingWait {
                     let wake = wake.clone();
                     pending.set_waker(Arc::new(move || wake.notify()));
                     self.read = Some(pending);
-                    return Ok(Readiness::Notified);
+                    return Ok(None);
                 }
             }
         };
-        // Only an unmatched word in admitted memory can require polling:
-        // prefix admission and a pending coherent read have actual wakers.
-        Ok(
-            if self.wait.acquire.matches(u32::from_le_bytes(bytes))
-                || self.wait.latched.load(Ordering::Acquire)
-            {
-                Readiness::Ready
-            } else {
-                // A raw memory change is only a reason to repeat this coherent
-                // check, not evidence that the semaphore is satisfied.
-                self.seen = self.wait.host.map(|host| unsafe { host.read_u32(0) });
-                Readiness::Poll
-            },
-        )
+        Ok(Some(u32::from_le_bytes(bytes)))
     }
     pub(super) fn watch(&self) -> Option<WatchedWord> {
         Some(WatchedWord {
@@ -215,47 +267,13 @@ impl Waiters {
     pub fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
-    pub fn register(
-        &self,
-        acquire: ampere::SemaphoreAcquire,
-        memory: &Memory<'_>,
-    ) -> Result<Arc<Wait>> {
-        let capture = Arc::new(
-            GpuMemory::new(memory.space)
-                .capture(acquire.address, 4)
-                .map_err(|e| acquire.source.error(e))?,
-        );
-        let physical = capture.ranges[0]
-            .physical_extents()
-            .next()
-            .filter(|extent| extent.bytes == 4)
-            .ok_or("semaphore word is not physically contiguous")?
-            .start
-            .get();
-        let wait = Arc::new(Wait {
-            acquire,
-            capture,
-            physical,
-            latched: AtomicBool::new(false),
-            host: physical
-                .is_multiple_of(4)
-                .then(|| {
-                    memory
-                        .machine
-                        .arena()
-                        .host_address(ArenaOffset::new(physical), 4)
-                })
-                .flatten(),
-        });
-        // Publish the conservative membership before making this wait visible.
-        // A concurrent registration still performs its initial coherent read.
-        self.pages.mark(physical, 4);
+    fn register(&self, wait: &Arc<Wait>) {
+        self.pages.mark(wait.physical, 4);
         self.slots
             .lock()
             .unwrap()
-            .insert(acquire.source.channel, wait.clone());
+            .insert(wait.acquire.source.channel, wait.clone());
         self.active.store(true, Ordering::Release);
-        Ok(wait)
     }
     pub fn remove(&self, channel: u64) {
         let mut slots = self.slots.lock().unwrap();
@@ -402,6 +420,84 @@ mod tests {
     use super::*;
     use nixe_memory::{AddressSpaceId, DeviceHeapMemory, PAGE_SIZE, device_memory::DeviceMemory};
 
+    #[test]
+    fn acquire_registers_only_on_mismatch_and_latches_during_drain() {
+        use nixe_gpu::ordered::Read;
+        let machine = Machine::new(4 << 20).unwrap();
+        let device = DeviceMemory::new(machine.clone(), 32);
+        let mut space = GpuAddressSpace::new(
+            DeviceHeapMemory::new(device.clone()),
+            AddressSpaceId::new(1),
+        );
+        let address = crate::gsv::gpu::VA_START;
+        space
+            .create_region(address, PAGE_SIZE, machine.account(1 << 20).unwrap())
+            .unwrap();
+        space.commit_native_pages(address, PAGE_SIZE).unwrap();
+        let device_address = space.image_device_address(address).unwrap().unwrap();
+        let store = |word: u32| {
+            device
+                .write_contiguous(
+                    device_address,
+                    nixe_memory::WriteSource::Bytes(&word.to_le_bytes()),
+                )
+                .unwrap();
+        };
+        let memory = Memory {
+            machine: &machine,
+            space: &Arc::new(RwLock::new(space)),
+            stop: &AtomicBool::new(false),
+        };
+        let (send, mut recv) = nixe_gpu::ordered::channel(1024);
+        let wake = send.producer_wake();
+        let mut writer = ampere::ordered::Writer::new(send);
+        let waits = Waiters::new(22, wake.clone());
+        let acquire = ampere::SemaphoreAcquire {
+            source: Source::default(),
+            address,
+            value: 23,
+            operation: 1,
+        };
+        let start = || PendingWait::new(acquire, &memory).unwrap();
+        store(23);
+        assert!(start().ready(&memory, &mut writer, &waits).unwrap() == Readiness::Ready);
+        assert!(!waits.active());
+        assert!(!recv.ready());
+
+        store(0);
+        let mut pending = start();
+        let destination = pending.wait.capture.ranges.capture(0, 4).unwrap();
+        thread::scope(|scope| {
+            let waits = &waits;
+            scope.spawn(move || {
+                let wait = |recv: &mut nixe_gpu::ordered::Receiver<Control>| {
+                    recv.wait(|| false, || false, || Ok::<_, ()>(None)).unwrap()
+                };
+                for i in 0..3 {
+                    assert!(wait(&mut recv));
+                    assert!(matches!(
+                        recv.try_recv(),
+                        Some(Read::Control(Control::ReleaseFences))
+                    ));
+                    assert!(waits.active());
+                    if i != 1 {
+                        waits.published_report(&destination, &23u32.to_le_bytes());
+                    }
+                    recv.complete();
+                }
+                assert!(!wait(&mut recv));
+            });
+            assert!(pending.ready(&memory, &mut writer, waits).unwrap() == Readiness::Ready);
+            assert!(!waits.active());
+            let mut blocked = start();
+            assert!(blocked.ready(&memory, &mut writer, waits).unwrap() == Readiness::Poll);
+            assert!(waits.active());
+            blocked.release = Some(Instant::now() - Duration::from_millis(2));
+            assert!(blocked.ready(&memory, &mut writer, waits).unwrap() == Readiness::Ready);
+            assert!(!waits.active());
+            drop(writer);
+        });
+    }
     #[test]
     fn constant_writes_filter_physical_pages_and_keep_unknown_mappings() {
         let machine = Machine::new(4 << 20).unwrap();

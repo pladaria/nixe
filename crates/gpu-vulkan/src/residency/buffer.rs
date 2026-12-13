@@ -383,7 +383,7 @@ impl Residency<'_> {
         for (address, bytes) in changed.iter() {
             drop(self.buffer_cache.write_memory(address, bytes));
         }
-        self.refresh_nvn_image_mappings(&changed)?;
+        self.refresh_image_mappings(&crate::native::PoolSpace, &changed)?;
         for (address, bytes) in changed.iter() {
             for page in address / CACHE_PAGE_SIZE..(address + bytes).div_ceil(CACHE_PAGE_SIZE) {
                 if let Some(slot) = self.buffer_cache.buffer_index.at(page * CACHE_PAGE_SIZE)

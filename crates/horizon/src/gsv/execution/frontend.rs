@@ -15,15 +15,16 @@ pub(super) enum Readiness {
 }
 struct Work {
     job: Arc<Submission>,
+    snapshot: snapshot::Snapshot,
     entry: usize,
     offset: usize,
     wait: Option<semaphore::PendingWait>,
     fetch: commands::Fetch,
     started: Option<std::time::Instant>,
 }
-// One FIFO per channel: only the oldest request in each lane is eligible.
-// Memory operations are independently ordered with those heads, so a blocked
-// channel cannot prevent the mapping operation that enables its producer.
+// A push dispatches its channel immediately. Resume pending channels before
+// admitting one more message. A running channel keeps its FIFO until blocked.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/control/scheduler.cpp#L38-L92
 #[allow(clippy::large_enum_variant)]
 enum Request {
     Submit(Work),
@@ -32,60 +33,29 @@ enum Request {
 #[derive(Default)]
 struct Lane {
     channel: Option<ampere::Channel>,
-    requests: VecDeque<(u64, Request)>,
-}
-enum Head {
-    Channel(u64),
-    Memory(MemoryJob, Reply),
+    requests: VecDeque<Request>,
 }
 #[derive(Default)]
 struct Schedule {
     channels: BTreeMap<u64, Lane>,
-    heads: BTreeMap<u64, Head>,
-    next: u64,
+    pending: VecDeque<u64>,
     count: usize,
 }
 impl Schedule {
-    fn enqueue(&mut self, message: Ingress) -> bool {
-        let index = self.next;
-        match message {
-            Ingress::Submit(job) => self.enqueue_channel(
-                job.channel,
-                Request::Submit(Work {
-                    job,
-                    entry: 0,
-                    offset: 0,
-                    wait: None,
-                    fetch: Default::default(),
-                    started: None,
-                }),
-            ),
-            Ingress::Retire(channel, reply) => {
-                self.enqueue_channel(channel, Request::Retire(reply))
-            }
-            Ingress::Memory(job, reply) => {
-                self.heads.insert(index, Head::Memory(job, reply));
-            }
-            Ingress::Stop => return false,
-        }
-        self.next += 1;
-        self.count += 1;
-        true
-    }
-    fn enqueue_channel(&mut self, id: u64, request: Request) {
+    fn push(&mut self, id: u64, request: Request) {
         let lane = self.channels.entry(id).or_default();
         if lane.requests.is_empty() {
-            self.heads.insert(self.next, Head::Channel(id));
+            self.pending.push_front(id);
         }
-        lane.requests.push_back((self.next, request));
+        lane.requests.push_back(request);
+        self.count += 1;
     }
-    fn complete(&mut self, index: u64, id: u64) -> Request {
-        let lane = self.channels.get_mut(&id).unwrap();
-        let (old, request) = lane.requests.pop_front().unwrap();
-        debug_assert_eq!(index, old);
-        self.heads.remove(&index);
-        if let Some((next, _)) = lane.requests.front() {
-            self.heads.insert(*next, Head::Channel(id));
+
+    fn complete(&mut self) -> Request {
+        let lane = self.channels.get_mut(&self.pending[0]).unwrap();
+        let request = lane.requests.pop_front().unwrap();
+        if lane.requests.is_empty() {
+            self.pending.pop_front();
         }
         self.count -= 1;
         request
@@ -127,6 +97,9 @@ pub(super) fn run(
 ) -> Result<()> {
     let mut writer = ampere::ordered::Writer::new(output);
     let mut schedule = Schedule::default();
+    let mut copier = None;
+    let mut refreshes = 0u64;
+    let mut copied_lists = 0u64;
     let mut dependencies = dependencies::Dependencies::default();
     let mut mirrors = BTreeMap::<u64, qmd::Mirror>::new();
     let mut immediate_acquires = 0u64;
@@ -138,34 +111,17 @@ pub(super) fn run(
     let result: Result<()> = (|| {
         while !stop.load(Ordering::Acquire) {
             wake.arm();
-            // Ingress, admission and coherent completions all wake this
-            // worker through the same notification. An empty schedule needs no
-            // separate blocking receive or second wakeup handshake.
-            // Keep ingress bounded even if a channel cannot make progress.
-            while schedule.count < 128 {
-                match input.try_recv() {
-                    Ok(message) => {
-                        last_progress = Instant::now();
-                        if !schedule.enqueue(message) {
-                            return Ok(());
-                        }
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
-                }
-            }
+            // A release from one channel can unblock another. Try a full
+            // pass before accepting more work, including mapping changes.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/gpu_thread.cpp#L100-L174
             let mut selected = None;
             let mut poll_needed = false;
             let mut words = smallvec::SmallVec::<[semaphore::WatchedWord; 4]>::new();
-            for (&index, head) in &schedule.heads {
-                let Head::Channel(id) = head else {
-                    selected = Some(index);
-                    break;
-                };
-                let lane = schedule.channels.get_mut(id).unwrap();
-                let (_, request) = lane.requests.front_mut().unwrap();
-                let Request::Submit(work) = request else {
-                    selected = Some(index);
+            for _ in 0..schedule.pending.len() {
+                let id = schedule.pending[0];
+                let lane = schedule.channels.get_mut(&id).unwrap();
+                let Some(Request::Submit(work)) = lane.requests.front_mut() else {
+                    selected = Some(id);
                     break;
                 };
                 let memory = Memory {
@@ -173,73 +129,132 @@ pub(super) fn run(
                     space: &work.job.space,
                     stop,
                 };
+                let mut resume = None;
                 if let Some(wait) = &mut work.wait {
                     let readiness = wait
-                        .ready(&memory, &mut writer, wake)
+                        .ready(&memory, &mut writer, waiters)
                         .map_err(|e| wait.wait.acquire.source.error(e))?;
                     if readiness != Readiness::Ready {
                         if readiness == Readiness::Poll {
+                            if work.job.suspensions.load(Ordering::Relaxed) & 1 == 0 {
+                                work.job.suspensions.fetch_add(1, Ordering::Release);
+                            }
                             poll_needed = true;
                             if let Some(word) = wait.watch() {
                                 words.push(word);
                             }
                         }
+                        schedule.pending.rotate_left(1);
                         continue;
                     }
-                    waiters.remove(work.job.channel);
                     work.wait = None;
+                    if work.job.suspensions.load(Ordering::Relaxed) & 1 != 0 {
+                        resume = Some(work.job.suspensions.fetch_add(1, Ordering::Release) + 1);
+                    }
                 }
-                let readiness = work.fetch.ready(&*commands, &mut writer, wake)?;
+                let readiness = work.fetch.ready(&*commands, wake)?;
                 if readiness != Readiness::Ready {
                     poll_needed |= readiness == Readiness::Poll;
+                    schedule.pending.rotate_left(1);
                     continue;
                 }
-                selected = Some(index);
+                if let Some(epoch) = resume {
+                    // The interrupted entry resumes from live memory. Copy
+                    // untouched entries now, before the queued lists.
+                    let first = work.entry + usize::from(work.offset != 0);
+                    work.snapshot.prepare(&work.job, first, wake)?;
+                    refreshes += 1;
+                    for request in lane.requests.iter_mut().skip(1) {
+                        let Request::Submit(next) = request else {
+                            break;
+                        };
+                        if copier.is_none() {
+                            copier = Some(snapshot::Copier::new(wake.clone())?);
+                        }
+                        copier
+                            .as_ref()
+                            .unwrap()
+                            .queue(&next.job, &mut next.snapshot, epoch)?;
+                        copied_lists += 1;
+                    }
+                }
+                selected = Some(id);
                 break;
             }
-            let Some(index) = selected else {
-                // Like GpuSplit::SettleIdleBack, run the deferred submit
-                // once when the producer cannot feed the consumed prefix.
-                writer.settle_idle()?;
-                // CPU stores have no device notification; poll only while an
-                // acquire is outstanding. GPU writes and new jobs wake early.
-                if poll_needed {
-                    pending_sleep(wake, last_progress, &words);
+            let Some(id) = selected else {
+                let message = if schedule.count < MAX_INGRESS {
+                    input.try_recv()
                 } else {
-                    wake.sleep(None);
+                    Err(mpsc::TryRecvError::Empty)
+                };
+                match message {
+                    Ok(Ingress::Submit(job, mut snapshot)) => {
+                        // A release can precede this list reaching the channel.
+                        snapshot.prepare(&job, 0, wake)?;
+                        schedule.push(
+                            job.channel,
+                            Request::Submit(Work {
+                                job,
+                                snapshot,
+                                entry: 0,
+                                offset: 0,
+                                wait: None,
+                                fetch: Default::default(),
+                                started: None,
+                            }),
+                        );
+                    }
+                    Ok(Ingress::Retire(channel, reply)) => {
+                        schedule.push(channel, Request::Retire(reply))
+                    }
+                    Ok(Ingress::Memory(job, reply)) => {
+                        // The consumed prefix precedes this mapping change.
+                        // Finish outstanding reads before changing their view.
+                        if copier.is_some() {
+                            for id in &schedule.pending {
+                                for request in &mut schedule.channels.get_mut(id).unwrap().requests
+                                {
+                                    if let Request::Submit(work) = request {
+                                        work.snapshot.join()?;
+                                    }
+                                }
+                            }
+                        }
+                        let (send, receive) = mpsc::sync_channel(1);
+                        writer.send(Control::Memory(job, send))?;
+                        writer.wait_until(writer.position())?;
+                        for (space, address, bytes) in receive
+                            .recv()
+                            .map_err(|_| "memory invalidation stopped")??
+                        {
+                            if let Some(mirror) = mirrors.get_mut(&space) {
+                                mirror.memory_changed(address, bytes);
+                            }
+                        }
+                        reply.finish();
+                        if dependencies.pending_draw {
+                            dependencies.cache(writer.position());
+                            dependencies.pending_draw = false;
+                        }
+                    }
+                    Ok(Ingress::Stop) | Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        writer.settle_idle()?;
+                        if poll_needed {
+                            pending_sleep(wake, last_progress, &words);
+                        } else {
+                            wake.sleep(None);
+                        }
+                        continue;
+                    }
                 }
+                last_progress = Instant::now();
                 continue;
             };
             last_progress = Instant::now();
-            let id = match schedule.heads.get(&index).unwrap() {
-                Head::Channel(id) => *id,
-                Head::Memory(..) => {
-                    let Some(Head::Memory(job, reply)) = schedule.heads.remove(&index) else {
-                        unreachable!()
-                    };
-                    schedule.count -= 1;
-                    let (send, receive) = mpsc::sync_channel(1);
-                    writer.send(Control::Memory(job, send))?;
-                    writer.wait_until(writer.position())?;
-                    for (space, address, bytes) in receive
-                        .recv()
-                        .map_err(|_| "memory invalidation stopped")??
-                    {
-                        if let Some(mirror) = mirrors.get_mut(&space) {
-                            mirror.memory_changed(address, bytes);
-                        }
-                    }
-                    reply.finish();
-                    if dependencies.pending_draw {
-                        dependencies.cache(writer.position());
-                        dependencies.pending_draw = false;
-                    }
-                    continue;
-                }
-            };
             let lane = schedule.channels.get_mut(&id).unwrap();
-            if matches!(lane.requests.front(), Some((_, Request::Retire(_)))) {
-                let Request::Retire(reply) = schedule.complete(index, id) else {
+            if matches!(lane.requests.front(), Some(Request::Retire(_))) {
+                let Request::Retire(reply) = schedule.complete() else {
                     unreachable!()
                 };
                 let lane = schedule.channels.get_mut(&id).unwrap();
@@ -247,15 +262,15 @@ pub(super) fn run(
                 if lane.requests.is_empty() {
                     schedule.channels.remove(&id);
                 }
-                waiters.remove(id);
                 writer.send(Control::Retire(id, reply))?;
                 writer.flush()?;
                 continue;
             }
-            let (_, Request::Submit(work)) = lane.requests.front_mut().unwrap() else {
+            let Some(Request::Submit(work)) = lane.requests.front_mut() else {
                 unreachable!()
             };
             let job = &work.job;
+            work.snapshot.join()?;
             if lane.channel.is_none() {
                 let (channel, back) = ampere::Channel::new(mme_jit);
                 writer.send(Control::InstallChannel(id, back))?;
@@ -314,47 +329,34 @@ pub(super) fn run(
                         continue;
                     }
                 }
-                let Some(data) = host
+                let mut input = work.snapshot.entry(work.entry, work.offset);
+                if !host
                     .read_commands(
                         &mut work.fetch,
                         entry.address + work.offset as u64 * 4,
-                        (entry.words as usize - work.offset) * 4,
+                        &mut input,
                     )
                     .map_err(|error| source.error(error))?
-                else {
+                {
                     break;
-                };
+                }
                 activate(&mut host, job, started, &mut active_submission)?;
-                let progress = channel.execute(source, &data, &mut host);
-                work.fetch.recycle(data);
-                let progress = progress?;
+                host.dependencies.command_bytes += input.bytes.len() as u64;
+                let progress = channel.execute(source, input.bytes, &mut host)?;
                 work.offset += progress.words;
                 if let Some(acquire) = progress.acquire {
-                    let wait = waiters.register(acquire, &host.memory)?;
-                    // Arm before draining: matching releases in that
-                    // prefix must remain latched even if overwritten.
-                    // Only the actual physical writer prefix must be
-                    // admitted before sampling this semaphore. A
-                    // suspended channel never blocks unrelated work.
                     host.finish_draws(true)?;
-                    let target = host.dependencies.target(
-                        &host.memory.space.read().unwrap(),
-                        acquire.address,
-                        4,
-                    );
-                    host.writer.flush()?;
-                    // The next command reads still wait for their own
-                    // physical writers, not a predicted release.
                     host.dependencies.sync(host.writer.position());
-                    let mut pending_wait = semaphore::PendingWait::new(wait, target);
-                    if pending_wait
-                        .ready(&host.memory, host.writer, wake)
-                        .map_err(|e| acquire.source.error(e))?
-                        == Readiness::Ready
-                    {
+                    let mut pending_wait = semaphore::PendingWait::new(acquire, &host.memory)?;
+                    let readiness = pending_wait
+                        .ready(&host.memory, host.writer, waiters)
+                        .map_err(|e| acquire.source.error(e))?;
+                    if readiness == Readiness::Ready {
                         immediate_acquires += 1;
-                        waiters.remove(job.channel);
                         continue;
+                    }
+                    if readiness == Readiness::Poll {
+                        job.suspensions.fetch_add(1, Ordering::Release);
                     }
                     suspended_acquires += 1;
                     work.wait = Some(pending_wait);
@@ -364,8 +366,7 @@ pub(super) fn run(
             host.finish_writes();
             if work.wait.is_some() || work.fetch.started() {
                 host.writer.flush()?;
-                // The work stays at the head of its own FIFO; no
-                // movement or retranslation of suspended submissions.
+                schedule.pending.rotate_left(1);
             } else {
                 activate(&mut host, job, started, &mut active_submission)?;
                 host.writer
@@ -413,7 +414,7 @@ pub(super) fn run(
                         }
                     }
                 }
-                schedule.complete(index, id);
+                schedule.complete();
             }
         }
         Ok(())
@@ -431,8 +432,13 @@ pub(super) fn run(
         resumed_active
     );
     log::info!(
-        "Ampere command suspensions (writer,host_sync,coherent_prefix,device_tick)={:?}",
+        "Ampere command waits (writer,host_sync,coherent_prefix,device_tick)={:?}",
         dependencies.command_waits
+    );
+    log::info!(
+        "Ampere command snapshots: reused_bytes={} fetched_bytes={} resumes={refreshes} worker_lists={copied_lists}",
+        dependencies.submitted_bytes,
+        dependencies.command_bytes
     );
     writer.finish()
 }
@@ -473,25 +479,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_oldest_request_per_channel_is_eligible() {
+    fn new_channels_dispatch_once_and_blocked_channels_retain_fifo_order() {
         let mut schedule = Schedule::default();
-        for id in [1, 1, 2, 1, 2] {
-            let (reply, _) = Completion::new();
-            assert!(schedule.enqueue(Ingress::Retire(id, reply)));
-        }
-        assert_eq!(schedule.count, 5);
-        let heads = |schedule: &Schedule| schedule.heads.keys().copied().collect::<Vec<_>>();
-        assert_eq!(heads(&schedule), [0, 2]);
-        // Channel 2 is runnable even while channel 1's head is suspended.
-        drop(schedule.complete(2, 2));
-        assert_eq!(heads(&schedule), [0, 4]);
-        drop(schedule.complete(0, 1));
-        assert_eq!(heads(&schedule), [1, 4]);
-        drop(schedule.complete(1, 1));
-        assert_eq!(heads(&schedule), [3, 4]);
-        drop(schedule.complete(3, 1));
-        drop(schedule.complete(4, 2));
+        let retire = || Request::Retire(Completion::new().0);
+        schedule.push(1, retire());
+        schedule.push(1, retire());
+        schedule.push(2, retire());
+        assert_eq!(schedule.pending, [2, 1]);
+        // Both channels suspend. Submitting behind a blocked head cannot
+        // duplicate that channel or give it the next dispatch.
+        schedule.pending.rotate_left(1);
+        schedule.push(2, retire());
+        assert_eq!(schedule.pending, [1, 2]);
+        drop(schedule.complete());
+        assert_eq!(schedule.pending, [1, 2]);
+        drop(schedule.complete());
+        assert_eq!(schedule.pending, [2]);
+        drop(schedule.complete());
+        drop(schedule.complete());
+        assert!(schedule.pending.is_empty());
         assert_eq!(schedule.count, 0);
-        assert!(schedule.heads.is_empty());
     }
 }

@@ -152,6 +152,8 @@ pub trait GpuExecution: OwnerMemory + 'static {
     /// GPU-only work and native object retirement retain their physical ticks;
     /// they do not delay a fence with no outstanding CPU publication.
     fn signal_fence(&mut self, action: Option<FenceAction>) -> Result<(), BackendRuntimeError>;
+    /// Commit outstanding guest-visible effects and wait for their publication.
+    fn release_fences(&mut self) -> Result<(), BackendRuntimeError>;
     /// External operations own their exact inputs and their sole completion.
     fn queue_device_access(
         &mut self,

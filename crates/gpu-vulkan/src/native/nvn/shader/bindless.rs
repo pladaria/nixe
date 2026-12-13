@@ -546,7 +546,7 @@ mod tests {
     }
 }
 
-/// Small, coherently pinned pool/buffer inputs for the parallel compiler phase.
+/// Coherently pinned pool/buffer inputs for the parallel compiler phase.
 /// The same draw observation owner is shared by the independent stage jobs.
 pub(super) struct CapturedOperands {
     inputs: Vec<nixe_gpu::shader_compilation::CoherentInput>,
@@ -564,7 +564,7 @@ impl CapturedOperands {
             return Ok(None);
         };
         let texture = pools.texture_range();
-        if texture.size > 4 << 20 {
+        if texture.size > pipeline_resources::MAX_TEXTURE_POOL_BYTES {
             return Ok(None);
         }
         // Compiler metadata needs TICs, never sampler-pool contents.
@@ -597,7 +597,9 @@ impl CapturedOperands {
             };
             inputs.push(residency.shader_input(capture));
         }
-        residency.prepare_shader_inputs(&inputs)?;
+        if !residency.prepare_shader_inputs(&inputs)? {
+            return Ok(None);
+        }
         Ok(Some(Self {
             inputs,
             buffers,

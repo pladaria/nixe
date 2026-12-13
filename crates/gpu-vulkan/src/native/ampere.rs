@@ -328,7 +328,7 @@ impl model::Rasterizer for NativeGpuExecution {
         self.state.ampere.delta.invalidate();
         self.residency
             .access()
-            .add_sparse_image_mappings(space, ranges)
+            .refresh_image_mappings(space, ranges)
             .map_err(|error| error.to_string().into())
     }
     fn composite(

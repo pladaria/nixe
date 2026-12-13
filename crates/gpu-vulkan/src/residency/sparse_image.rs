@@ -157,21 +157,40 @@ fn touched_tiles(
     touched
 }
 
-fn upload_rectangles(tiles: &[Tile]) -> Vec<Tile> {
-    let mut rects: Vec<Tile> = Vec::new();
-    for &tile in tiles {
-        if let Some(last) = rects.last_mut()
-            && last.plane == tile.plane
-            && last.rect.offset.y == tile.rect.offset.y
-            && last.rect.extent.height == tile.rect.extent.height
-            && last.rect.offset.x + last.rect.extent.width as i32 == tile.rect.offset.x
-        {
-            last.rect.extent.width += tile.rect.extent.width;
-        } else {
-            rects.push(tile);
+// Keep per-tile ownership for remaps and readback. Emit a single rectangle
+// for contiguous rows of the same plane, including clipped edge tiles.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_texture_cache.cpp#L4354-L4375
+fn tile_rows(tiles: &[Tile]) -> impl Iterator<Item = Tile> + '_ {
+    tiles
+        .chunk_by(|a, b| {
+            a.plane == b.plane
+                && a.rect.offset.y == b.rect.offset.y
+                && a.rect.extent.height == b.rect.extent.height
+                && a.rect.offset.x + a.rect.extent.width as i32 == b.rect.offset.x
+        })
+        .map(|row| {
+            let mut first = row[0];
+            let last = row[row.len() - 1].rect;
+            first.rect.extent.width =
+                (last.offset.x - first.rect.offset.x) as u32 + last.extent.width;
+            first
+        })
+}
+
+fn tile_rectangles(tiles: &[Tile]) -> impl Iterator<Item = Tile> + '_ {
+    let mut rows = tile_rows(tiles).peekable();
+    std::iter::from_fn(move || {
+        let mut area = rows.next()?;
+        while let Some(next) = rows.next_if(|row| {
+            row.plane == area.plane
+                && row.rect.offset.x == area.rect.offset.x
+                && row.rect.extent.width == area.rect.extent.width
+                && row.rect.offset.y == area.rect.offset.y + area.rect.extent.height as i32
+        }) {
+            area.rect.extent.height += next.rect.extent.height;
         }
-    }
-    rects
+        Some(area)
+    })
 }
 
 impl Residency<'_> {
@@ -316,7 +335,7 @@ impl Residency<'_> {
                 .collect::<RangeSet>();
             &mapped
         };
-        let mut tiles = Vec::new();
+        let mut fresh = Vec::new();
         let mut uploads = Vec::new();
         let mut tail_layers = vec![false; description.array_layers as usize];
         for (index, (source, footprint)) in source_planes.iter().zip(geometry).enumerate() {
@@ -392,31 +411,14 @@ impl Residency<'_> {
                 };
                 let upload = Tile { plane: index, rect };
                 uploads.push(upload);
-                if previous
-                    .is_some_and(|old| old.binary_search_by_key(&upload.key(), Tile::key).is_ok())
+                if let Some(old) = previous
+                    && old.binary_search_by_key(&upload.key(), Tile::key).is_err()
                 {
-                    continue;
+                    fresh.push(upload);
                 }
-                let subresource = vk::ImageSubresource::default()
-                    .aspect_mask(source.aspect)
-                    .mip_level(source.mip_level)
-                    .array_layer(source.array_layer);
-                tiles.push(
-                    vk::SparseImageMemoryBind::default()
-                        .subresource(subresource)
-                        .offset(vk::Offset3D {
-                            x: rect.offset.x,
-                            y: rect.offset.y,
-                            z: 0,
-                        })
-                        .extent(vk::Extent3D {
-                            width: rect.extent.width,
-                            height: rect.extent.height,
-                            depth: 1,
-                        }),
-                );
             }
         }
+        let tiled_count = uploads.len();
 
         let layer_shared = color
             .format_properties
@@ -499,7 +501,12 @@ impl Residency<'_> {
             }
         }
         let tile_size = requirements.alignment;
-        let bytes = tiles.len() as u64 * tile_size;
+        let unbound = if previous.is_none() {
+            &uploads[..tiled_count]
+        } else {
+            &fresh
+        };
+        let bytes = unbound.len() as u64 * tile_size;
         let total = bytes
             + opaque
                 .iter()
@@ -513,11 +520,36 @@ impl Residency<'_> {
                 "sparse resident image",
                 |allocation| self.charge(allocation),
             )?;
-            for (index, bind) in tiles.iter_mut().enumerate() {
-                bind.memory = memory;
-                bind.memory_offset = offset + index as u64 * tile_size;
-            }
-            let mut at = offset + bytes;
+            let mut at = offset;
+            let tiles: Vec<_> = tile_rectangles(unbound)
+                .map(|area| {
+                    let source = source_planes[area.plane];
+                    let rect = area.rect;
+                    let bind = vk::SparseImageMemoryBind::default()
+                        .subresource(vk::ImageSubresource {
+                            aspect_mask: source.aspect,
+                            mip_level: source.mip_level,
+                            array_layer: source.array_layer,
+                        })
+                        .offset(vk::Offset3D {
+                            x: rect.offset.x,
+                            y: rect.offset.y,
+                            z: 0,
+                        })
+                        .extent(vk::Extent3D {
+                            width: rect.extent.width,
+                            height: rect.extent.height,
+                            depth: 1,
+                        })
+                        .memory(memory)
+                        .memory_offset(at);
+                    at += u64::from(rect.extent.width.div_ceil(tile.width))
+                        * u64::from(rect.extent.height.div_ceil(tile.height))
+                        * tile_size;
+                    bind
+                })
+                .collect();
+            debug_assert_eq!(at, offset + bytes);
             for bind in &mut opaque {
                 bind.memory = memory;
                 bind.memory_offset = at;
@@ -682,15 +714,21 @@ impl Residency<'_> {
             }
             self.texture_cache.images[id].sparse.as_mut().unwrap().tiles = resident;
         }
-        // Only the upload rectangles are joined; per-tile residency and
-        // writeback coverage retain their original granularity.
-        let rects = upload_rectangles(&tiles);
         self.runtime.statistics.sparse_uploaded_tiles += tiles.len() as u64;
-        self.runtime.statistics.sparse_upload_rects += rects.len() as u64;
         if self.uses_astc_transcode(id) {
-            self.refresh_transcoded_astc(id, Some(&rects))?;
+            let rects: Vec<_> = tile_rectangles(&tiles).collect();
+            self.runtime.statistics.sparse_upload_rects += rects.len() as u64;
+            // A trimmed array can be fully resident even when most of its
+            // guest address space is empty. Dispatch its layers together.
+            let planes = &self.texture_cache.get(id).planes;
+            let full = rects.len() == planes.len()
+                && rects
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| r.plane == i && r.rect == super::transfers::full_rect(planes[i]));
+            self.refresh_transcoded_astc(id, (!full).then_some(&rects))?;
         } else {
-            self.upload_sparse_tiles(id, &rects)?;
+            self.upload_sparse_tiles(id, &tiles)?;
         }
         let sparse = self.texture_cache.images[id].sparse.as_mut().unwrap();
         sparse.added.clear();
@@ -712,7 +750,9 @@ impl Residency<'_> {
         let mut strided = Vec::new();
         let mut pending_bytes = 0;
         let result = (|| {
-            for tile in tiles.iter() {
+            // Bound the strided CPU scratch allocation to one tile row.
+            for tile in tile_rows(tiles) {
+                self.runtime.statistics.sparse_upload_rects += 1;
                 let target = planes[tile.plane];
                 let source_plane = decoded
                     .as_ref()
@@ -781,6 +821,32 @@ impl Residency<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectangular_binds_cover_exactly_the_new_tiles() {
+        let tile = |plane, x, y, width, height| Tile {
+            plane,
+            rect: vk::Rect2D {
+                offset: vk::Offset2D { x, y },
+                extent: vk::Extent2D { width, height },
+            },
+        };
+        // Edge tiles may be shorter. Never bridge a hole (possibly a
+        // previously bound tile), a different row width or a layer boundary.
+        let tiles = [
+            tile(0, 0, 0, 128, 128),
+            tile(0, 128, 0, 32, 128),
+            tile(0, 0, 128, 128, 16),
+            tile(0, 128, 128, 32, 16),
+            tile(1, 0, 0, 128, 128),
+            tile(1, 256, 0, 128, 128),
+            tile(1, 256, 128, 64, 128),
+            tile(2, 256, 256, 64, 128),
+        ];
+        let areas = tile_rectangles(&tiles).collect::<Vec<_>>();
+        assert_eq!(areas[0], tile(0, 0, 0, 160, 144));
+        assert_eq!(areas[1..], tiles[4..]);
+    }
 
     #[test]
     fn resident_tiles_skip_unmapped_columns_between_block_rows() {

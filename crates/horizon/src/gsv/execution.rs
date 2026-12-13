@@ -22,6 +22,7 @@ mod frontend;
 mod qmd;
 mod renderer;
 mod semaphore;
+mod snapshot;
 
 /// One physical cache and native owner are selected for the application. The
 /// startup closure erases its type once; command preparation stays monomorphic.
@@ -90,15 +91,17 @@ impl AmpereGraphics {
     }
 }
 
+const MAX_INGRESS: usize = 128;
 const MAX_INPUT: usize = 64 * 1024 * 1024;
 
-pub(crate) struct Submission {
+struct Submission {
     pub id: u64,
     pub channel: u64,
     pub space_id: u64,
     qmd: Arc<Mutex<ampere::compute::Scheduler>>,
     pub space: Arc<RwLock<GpuAddressSpace>>,
-    pub entries: Vec<ampere::GpfifoEntry>,
+    entries: Vec<ampere::GpfifoEntry>,
+    suspensions: Arc<std::sync::atomic::AtomicU64>,
     pub timeline: Arc<Mutex<crate::gsv::syncpt::Counter>>,
     pub completion: Option<nixe_gpu::ReservedTimelinePoint>,
     pub(crate) publication: Option<Publication>,
@@ -170,7 +173,7 @@ impl Drop for Reply {
     }
 }
 enum Ingress {
-    Submit(Arc<Submission>),
+    Submit(Arc<Submission>, snapshot::Snapshot),
     Memory(MemoryJob, Reply),
     Retire(u64, Reply),
     Stop,
@@ -192,6 +195,7 @@ enum Control {
     // A guest publication is global and can precede activation of the next
     // submission (e.g. a sync-wait GPFIFO entry before its command fetch).
     GuestSync,
+    ReleaseFences,
     Memory(MemoryJob, mpsc::SyncSender<Result<qmd::Invalidations>>),
     Retire(u64, Reply),
 }
@@ -235,7 +239,7 @@ impl Executor {
         + Send
         + 'static,
     ) -> Result<Arc<Self>> {
-        let (input, receive) = mpsc::sync_channel(128);
+        let (input, receive) = mpsc::sync_channel(MAX_INGRESS);
         let (send, mut recv) = nixe_gpu::ordered::channel(1 << 17);
         let frontend_wake = send.producer_wake();
         let stop = Arc::new(AtomicBool::new(false));
@@ -347,14 +351,18 @@ impl Executor {
             device_uuid,
         }))
     }
-    pub fn submission(
+    pub fn submit(
         &self,
         space: Arc<RwLock<GpuAddressSpace>>,
         entries: Vec<ampere::GpfifoEntry>,
+        suspensions: Arc<std::sync::atomic::AtomicU64>,
         timeline: Arc<Mutex<crate::gsv::syncpt::Counter>>,
         completion: Option<nixe_gpu::ReservedTimelinePoint>,
         publication: Option<Publication>,
-    ) -> Result<Submission> {
+    ) -> Result<()> {
+        if self.stopped() {
+            return Err("native GPU owner is stopping".into());
+        }
         let channel = timeline.lock().unwrap().timeline.instance().get();
         let (space_id, qmd) = {
             let space = space.read().unwrap();
@@ -373,18 +381,25 @@ impl Executor {
             bytes,
             budget: self.budget.clone(),
         };
-        Ok(Submission {
+        let job = Arc::new(Submission {
             id: self.next.fetch_add(1, Ordering::Relaxed),
             channel,
             space_id,
             qmd,
             space,
             entries,
+            suspensions,
             timeline,
             completion,
             publication,
             _permit: permit,
-        })
+        });
+        let snapshot = snapshot::Snapshot::submitted(&job, bytes, &self.frontend_wake)?;
+        self.input
+            .try_send(Ingress::Submit(job, snapshot))
+            .map_err(|e| format!("native GPU ingress: {e}").into_boxed_str())?;
+        self.frontend_wake.notify();
+        Ok(())
     }
     pub fn present(&self, frame: crate::gsv::display::Frame) -> Result<Completion> {
         if self.stopped() {
@@ -394,16 +409,6 @@ impl Executor {
     }
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
-    }
-    pub fn submit(&self, submission: Submission) -> Result<()> {
-        if self.stopped() {
-            return Err("native GPU owner is stopping".into());
-        }
-        self.input
-            .try_send(Ingress::Submit(Arc::new(submission)))
-            .map_err(|e| format!("native GPU ingress: {e}").into_boxed_str())?;
-        self.frontend_wake.notify();
-        Ok(())
     }
     pub fn memory(&self, job: MemoryJob) -> Result<Completion> {
         let (reply, completion) = Completion::new();
@@ -679,7 +684,7 @@ impl FrontendHost for Front<'_> {
     fn barrier(&mut self) -> Result<()> {
         self.finish_draws(true)?;
         self.writer
-            .wait_until(self.writer.position())
+            .drain()
             .map_err(|_| "native preparation stopped before coherent dependency")?;
         self.dependencies.sync(self.writer.position());
         Ok(())
@@ -1037,6 +1042,12 @@ fn preparation<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
                 // The common ordered boundary above has already settled any
                 // active channel and published this global synchronization.
                 nixe_gpu::ordered::Read::Control(Control::GuestSync) => {}
+                nixe_gpu::ordered::Read::Control(Control::ReleaseFences) => {
+                    renderer
+                        .gpu
+                        .release_fences()
+                        .map_err(|e| e.to_string().into_boxed_str())?;
+                }
                 nixe_gpu::ordered::Read::Control(Control::InstallChannel(id, state)) => {
                     renderer.gpu.create_channel(id);
                     let channel = Box::new(ampere::Preparation::new(state));

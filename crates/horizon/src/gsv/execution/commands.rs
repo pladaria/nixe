@@ -1,32 +1,69 @@
 //! Command fetches follow host synchronization, independently of MME data reads.
 //! Producer snapshots and asynchronous completion are shared with other engines.
-//! https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/video_core/dma_pusher.cpp
+//! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/dma_pusher.cpp#L1293-L1364
 use super::{frontend::Readiness, *};
 use ampere::RenderMemory;
 use nixe_gpu::command_memory::{CommandMemory, CommandRead};
 
-struct Span {
+#[derive(Clone, Copy)]
+pub(super) struct Span {
     offset: usize,
     bytes: usize,
     device: u64,
     host: nixe_memory::HostAddress,
 }
-#[derive(Clone, Copy)]
-enum AfterAdmission {
-    Check { writer: u64, sync: u64 },
-    Copy { sync: Option<u64> },
-    Coherent,
-}
+impl Span {
+    /// # Safety
+    /// Keep the mapping guard that resolved this span alive through the copy.
+    pub(super) unsafe fn read(self, bytes: &mut [u8]) {
+        unsafe {
+            self.host
+                .read_into(&mut bytes[self.offset..self.offset + self.bytes])
+        }
+    }
 
+    pub(super) fn mapped(
+        view: &GpuMemory<'_>,
+        address: u64,
+        size: usize,
+        mut push: impl FnMut(Self),
+    ) -> Result<bool> {
+        let mut offset = 0;
+        while offset < size {
+            let at = address + offset as u64;
+            let mut bytes = size - offset;
+            let mut span = view.mapped_read_span(at, bytes as u64)?;
+            if span.is_none() {
+                let page = (4096 - (at & 4095)) as usize;
+                if bytes <= page {
+                    return Ok(false);
+                }
+                bytes = page;
+                span = view.mapped_read_span(at, bytes as u64)?;
+            }
+            let Some((device, host)) = span.and_then(|s| s.at(at, bytes as u64)) else {
+                return Ok(false);
+            };
+            push(Self {
+                offset,
+                bytes,
+                device,
+                host,
+            });
+            offset += bytes;
+        }
+        Ok(true)
+    }
+}
 #[derive(Clone, Copy, Default)]
 enum Phase {
     #[default]
     Start,
-    Admit {
-        target: u64,
-        next: AfterAdmission,
+    Copy {
+        sync: Option<u64>,
+        writer: u64,
     },
-    Ready(AfterAdmission),
+    Coherent,
 }
 #[derive(Default)]
 pub(super) struct Fetch {
@@ -34,55 +71,33 @@ pub(super) struct Fetch {
     tick: Option<u64>,
     pending: Option<PendingAccess>,
     completed: Option<Vec<u8>>,
-    bytes: Vec<u8>,
     copied: usize,
+    live: bool,
     mapping: Option<[u64; 4]>,
     spans: smallvec::SmallVec<[Span; 4]>,
 }
 impl Fetch {
     fn resolve(&mut self, view: &mut GpuMemory<'_>, address: u64, size: usize) -> Result<bool> {
-        let identity = [
-            address,
-            size as u64,
-            view.mapping_generation(),
-            view.memory.generation(),
-        ];
-        if self.mapping == Some(identity) {
-            return Ok(true);
+        if let Some([start, bytes, map, memory]) = self.mapping {
+            if start == address
+                && bytes == size as u64
+                && map == view.mapping_generation()
+                && memory == view.memory.generation()
+            {
+                return Ok(true);
+            }
+            // A remap also invalidates the writer bound of the old pages.
+            self.mapping = None;
+            self.phase = Phase::Start;
         }
-        self.mapping = None;
         self.copied = 0;
         self.spans.clear();
-        view.commit(address, size as u64)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        if let Some((device, host)) = view
-            .mapped_read_span(address, size as u64)?
-            .and_then(|span| span.at(address, size as u64))
-        {
-            self.spans.push(Span {
-                offset: 0,
-                bytes: size,
-                device,
-                host,
-            });
-        } else {
-            let mut offset = 0;
-            while offset < size {
-                let at = address + offset as u64;
-                let bytes = (size - offset).min((4096 - (at & 4095)) as usize);
-                let Some((device, host)) = view
-                    .mapped_read_span(at, bytes as u64)?
-                    .and_then(|span| span.at(at, bytes as u64))
-                else {
-                    return Ok(false);
-                };
-                self.spans.push(Span {
-                    offset,
-                    bytes,
-                    device,
-                    host,
-                });
-                offset += bytes;
+        if !Span::mapped(view, address, size, |span| self.spans.push(span))? {
+            view.commit(address, size as u64)
+                .map_err(|e| e.to_string().into_boxed_str())?;
+            self.spans.clear();
+            if !Span::mapped(view, address, size, |span| self.spans.push(span))? {
+                return Ok(false);
             }
         }
         self.mapping = Some([
@@ -93,40 +108,22 @@ impl Fetch {
         ]);
         Ok(true)
     }
-    fn finish(&mut self) -> Vec<u8> {
+    fn finish(&mut self) {
         self.phase = Phase::Start;
         self.tick = None;
+        self.live = false;
         self.copied = 0;
         self.mapping = None;
         self.spans.clear();
-        std::mem::take(&mut self.bytes)
-    }
-    /// Recycle initialized storage after interpretation; command bytes are always
-    /// refreshed, including the unfetched tail after a semaphore acquire.
-    pub fn recycle(&mut self, bytes: Vec<u8>) {
-        self.bytes = bytes;
     }
     pub fn started(&self) -> bool {
         !matches!(self.phase, Phase::Start)
     }
-    fn admit(&mut self, writer: &mut ampere::ordered::Writer<Control>) -> Result<bool> {
-        if let Phase::Admit { target, next } = self.phase {
-            if !writer.ready_or_notify(target)? {
-                return Ok(false);
-            }
-            self.phase = Phase::Ready(next);
-        }
-        Ok(true)
-    }
     pub fn ready(
         &mut self,
         commands: &dyn CommandMemory,
-        writer: &mut ampere::ordered::Writer<Control>,
         wake: &Arc<nixe_gpu::ordered::ProducerWake>,
     ) -> Result<Readiness> {
-        if !self.admit(writer)? {
-            return Ok(Readiness::Notified);
-        }
         if let Some(tick) = self.tick {
             return commands
                 .command_tick_ready_or_notify(tick, wake)
@@ -156,119 +153,122 @@ impl Fetch {
     }
 }
 impl Front<'_> {
-    fn commands_written(&self, fetch: &mut Fetch, address: u64, size: usize) -> Result<bool> {
-        let mut view = GpuMemory::new(self.memory.space);
-        if !fetch.resolve(&mut view, address, size)? {
-            return Ok(true);
-        }
-        Ok(fetch.spans.iter().any(|span| {
-            view.memory
-                .may_be_gpu_written(span.device, span.bytes as u64)
-        }))
-    }
-
     pub fn read_commands(
         &mut self,
         fetch: &mut Fetch,
         address: u64,
-        size: usize,
-    ) -> Result<Option<Vec<u8>>> {
+        input: &mut snapshot::Entry<'_>,
+    ) -> Result<bool> {
+        let size = input.bytes.len();
         if let Some(bytes) = fetch.completed.take() {
-            fetch.bytes = bytes;
-            return Ok(Some(fetch.finish()));
+            input.bytes.copy_from_slice(&bytes);
+            fetch.finish();
+            return Ok(true);
         }
         fetch.tick = None;
         loop {
-            let sync = match fetch.phase {
-                Phase::Start => {
-                    self.finish_writes();
-                    let written = self.commands_written(fetch, address, size)?;
-                    let target = self.dependencies.command_target(
-                        &self.memory.space.read().unwrap(),
-                        address,
-                        size as u64,
-                        written,
-                    );
-                    let writer = self.dependencies.command_writer();
-                    let sync = self.dependencies.synced;
-                    let next = if !written && target < writer {
-                        AfterAdmission::Check { writer, sync }
-                    } else {
-                        AfterAdmission::Copy { sync: Some(sync) }
-                    };
-                    // Only publish an outstanding actual dependency.
-                    if !self.writer.admitted(target) {
-                        self.writer.flush()?;
+            if matches!(fetch.phase, Phase::Coherent) {
+                let capture = Arc::new(
+                    GpuMemory::new(self.memory.space)
+                        .capture(address, size as u64)
+                        .map_err(|e| e.to_string().into_boxed_str())?,
+                );
+                match self
+                    .memory
+                    .machine
+                    .read_captured_into(&capture.ranges, 0, input.bytes)
+                    .map_err(|e| e.to_string().into_boxed_str())?
+                {
+                    Access::Ready(()) => {
+                        fetch.finish();
+                        return Ok(true);
                     }
-                    fetch.phase = Phase::Admit { target, next };
-                    continue;
-                }
-                Phase::Admit { next, .. } => {
-                    if !fetch.admit(self.writer)? {
-                        self.dependencies.command_waits[match next {
-                            AfterAdmission::Check { .. }
-                            | AfterAdmission::Copy { sync: Some(_) } => 0,
-                            AfterAdmission::Copy { sync: None } => 1,
-                            AfterAdmission::Coherent => 2,
-                        }] += 1;
-                        return Ok(None);
-                    }
-                    continue;
-                }
-                Phase::Ready(AfterAdmission::Check { writer, sync }) => {
-                    fetch.phase = if self.commands_written(fetch, address, size)? {
-                        if !self.writer.admitted(writer) {
-                            self.writer.flush()?;
-                        }
-                        Phase::Admit {
-                            target: writer,
-                            next: AfterAdmission::Copy { sync: Some(sync) },
-                        }
-                    } else {
-                        Phase::Ready(AfterAdmission::Copy { sync: Some(sync) })
-                    };
-                    continue;
-                }
-                Phase::Ready(AfterAdmission::Copy { sync }) => sync,
-                Phase::Ready(AfterAdmission::Coherent) => {
-                    let capture = Arc::new(
-                        GpuMemory::new(self.memory.space)
-                            .capture(address, size as u64)
-                            .map_err(|e| e.to_string().into_boxed_str())?,
-                    );
-                    match self
-                        .memory
-                        .machine
-                        .read_captured_owned(&capture.ranges, 0, std::mem::take(&mut fetch.bytes))
-                        .map_err(|e| e.to_string().into_boxed_str())?
-                    {
-                        Access::Ready(bytes) => {
-                            fetch.bytes = bytes;
-                            return Ok(Some(fetch.finish()));
-                        }
-                        Access::Pending(mut pending) => {
-                            pending.retain_owner(capture);
-                            let wake = self.wake.clone();
-                            pending.set_waker(Arc::new(move || wake.notify()));
-                            fetch.pending = Some(pending);
-                            return Ok(None);
-                        }
+                    Access::Pending(mut pending) => {
+                        pending.retain_owner(capture);
+                        let wake = self.wake.clone();
+                        pending.set_waker(Arc::new(move || wake.notify()));
+                        fetch.pending = Some(pending);
+                        return Ok(false);
                     }
                 }
+            }
+            if matches!(fetch.phase, Phase::Start) {
+                self.finish_writes();
+            }
+            // Keep one live mapping for admission and copy. A suspended channel
+            // keeps only the resolved spans, checked against both generations.
+            let mut view = GpuMemory::new(self.memory.space);
+            let saved = input.spans(&view);
+            let complete = if saved.is_empty() {
+                fetch.resolve(&mut view, address, size)?
+            } else {
+                fetch.mapping = Some([
+                    address,
+                    size as u64,
+                    view.mapping_generation(),
+                    view.memory.generation(),
+                ]);
+                true
             };
-            fetch.bytes.resize(size, 0);
+            let spans = if saved.is_empty() {
+                &fetch.spans[..]
+            } else {
+                saved
+            };
+            let (sync, writer, mut target) = match fetch.phase {
+                Phase::Start => {
+                    let sync = Some(self.dependencies.synced);
+                    let writer = self.dependencies.command_writer();
+                    let ranges = spans
+                        .iter()
+                        .map(|span| view.memory.host_extent(span.host, span.bytes as u64));
+                    let captured = (!saved.is_empty()).then_some(input.consumed);
+                    let (target, overwritten) =
+                        self.dependencies
+                            .command_target(size as u64, ranges, captured);
+                    fetch.live = overwritten;
+                    (sync, writer, target)
+                }
+                Phase::Copy { sync, writer } => (sync, writer, 0),
+                Phase::Coherent => unreachable!(),
+            };
+            // Include an already known GPU producer in the first wait. If
+            // only placed writes are pending, recheck history after admission.
+            let mut pending = !self.writer.admitted(target);
+            let check_writer = writer > target && !self.writer.admitted(writer);
+            let gpu_written = ((!saved.is_empty() && !fetch.live) || check_writer)
+                && (!complete
+                    || spans.iter().any(|span| {
+                        view.memory
+                            .host_may_be_gpu_written(span.host, span.bytes as u64)
+                    }));
+            if check_writer && gpu_written {
+                target = writer;
+                pending = true;
+            }
+            if pending {
+                drop(view);
+                // Host writer positions are internal waits. Only a pending
+                // device copy or coherent read lets another channel run.
+                self.dependencies.command_waits[0] += 1;
+                self.writer.wait_until(target)?;
+                fetch.phase = Phase::Copy { sync, writer };
+                continue;
+            }
+            if !saved.is_empty() && !fetch.live && !gpu_written {
+                self.dependencies.submitted_bytes += size as u64;
+                fetch.finish();
+                return Ok(true);
+            }
+            fetch.phase = Phase::Copy { sync, writer: 0 };
             let result = {
-                let mut view = GpuMemory::new(self.memory.space);
-                let complete = fetch.resolve(&mut view, address, size)?;
                 let mut result = if complete {
                     CommandRead::Copied
                 } else {
                     CommandRead::Unknown
                 };
-                // The guard above protects all cached pointers. A generation
-                // change resets both admission and copied progress before use.
                 let mut offset = fetch.copied;
-                let mut spans = fetch.spans.iter();
+                let mut spans = spans.iter();
                 let mut span = spans.find(|span| span.offset + span.bytes > offset);
                 while offset < size {
                     let Some(current) = span else {
@@ -280,7 +280,7 @@ impl Front<'_> {
                     let host = nixe_memory::HostAddress::from_pointer(unsafe {
                         current.host.as_ptr().add(within)
                     });
-                    let part = &mut fetch.bytes[offset..offset + count];
+                    let part = &mut input.bytes[offset..offset + count];
                     let state = if view.memory.register_command_pages(device, count as u64) {
                         self.commands
                             .read_command(device, part, sync.is_none())
@@ -311,35 +311,121 @@ impl Front<'_> {
                 }
                 result
             };
+            drop(view);
             match result {
                 CommandRead::Copied => {
-                    return Ok(Some(fetch.finish()));
+                    fetch.finish();
+                    return Ok(true);
                 }
                 CommandRead::Pending(tick) => {
                     self.dependencies.command_waits[3] += 1;
                     fetch.tick = Some(tick);
-                    return Ok(None);
+                    return Ok(false);
                 }
                 CommandRead::NeedsSync => {
                     let target = sync.expect("command read requested host sync twice");
-                    self.writer.flush()?;
-                    fetch.phase = Phase::Admit {
-                        target,
-                        next: AfterAdmission::Copy { sync: None },
+                    if !self.writer.admitted(target) {
+                        self.dependencies.command_waits[1] += 1;
+                        self.writer.wait_until(target)?;
+                    }
+                    fetch.phase = Phase::Copy {
+                        sync: None,
+                        writer: 0,
                     };
                 }
                 CommandRead::Unknown => {
-                    // Publish the actual producer prefix once and suspend
-                    // this channel, rather than parking the entire frontend.
                     self.finish_draws(false)?;
-                    self.writer.flush()?;
-                    fetch.phase = Phase::Admit {
-                        target: self.writer.position(),
-                        next: AfterAdmission::Coherent,
-                    };
+                    self.dependencies.command_waits[2] += 1;
+                    self.writer.drain()?;
+                    fetch.phase = Phase::Coherent;
                 }
                 CommandRead::Synced => unreachable!("RAM words are copied by the command reader"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nixe_memory::{AddressSpaceId, DeviceHeapMemory, PAGE_SIZE, device_memory::DeviceMemory};
+
+    #[test]
+    fn command_spans_follow_physical_aliases_and_restart_on_remap() {
+        let machine = Machine::new(4 << 20).unwrap();
+        let allocation = machine
+            .account(1 << 20)
+            .unwrap()
+            .allocate(2 * PAGE_SIZE)
+            .unwrap();
+        let backing = Arc::new(crate::gsv::image::Backing {
+            cpu: nixe_memory::GuestVirtualAddress::new(0x1000),
+            ranges: nixe_memory::CapturedMemory::new(vec![
+                nixe_memory::AllocationRange::new(allocation.pin(), 0, 2 * PAGE_SIZE).unwrap(),
+            ])
+            .unwrap(),
+            gpu: None,
+        });
+        let mut space = GpuAddressSpace::new(
+            DeviceHeapMemory::new(DeviceMemory::new(machine, 32)),
+            AddressSpaceId::new(1),
+        );
+        let base = space
+            .map_native_image(backing.clone(), 0, PAGE_SIZE)
+            .unwrap();
+        let alias = space
+            .map_native_image(backing.clone(), 0, PAGE_SIZE)
+            .unwrap();
+        let mut deps = dependencies::Dependencies::default();
+        deps.note(&space, base + 32, 4, 10);
+        deps.cache(50);
+        let lock = RwLock::new(space);
+        let mut view = GpuMemory::new(&lock);
+        let mut fetch = Fetch::default();
+        assert!(fetch.resolve(&mut view, base + 32, 4).unwrap());
+        view.memory.mark_gpu_written(fetch.spans[0].device, 4);
+        assert!(fetch.resolve(&mut view, alias + 32, 4).unwrap());
+        let host = fetch.spans[0].host;
+        assert!(view.memory.host_may_be_gpu_written(host, 4));
+        assert_eq!(
+            deps.command_target(
+                4,
+                std::iter::once(view.memory.host_extent(host, 4)),
+                Some(0)
+            ),
+            (10, true)
+        );
+        fetch.phase = Phase::Copy {
+            writer: 0,
+            sync: None,
+        };
+        fetch.copied = 4;
+        assert!(fetch.resolve(&mut view, alias + 32, 4).unwrap());
+        assert_eq!(fetch.copied, 4);
+        drop(view);
+        {
+            let mut space = lock.write().unwrap();
+            space.unmap(alias, PAGE_SIZE).unwrap();
+            assert_eq!(
+                space
+                    .map_native_image(backing, PAGE_SIZE, PAGE_SIZE)
+                    .unwrap(),
+                alias
+            );
+        }
+        let mut view = GpuMemory::new(&lock);
+        assert!(fetch.resolve(&mut view, alias + 32, 4).unwrap());
+        assert!(!fetch.started());
+        assert_eq!(fetch.copied, 0);
+        let host = fetch.spans[0].host;
+        assert!(!view.memory.host_may_be_gpu_written(host, 4));
+        assert_eq!(
+            deps.command_target(
+                4,
+                std::iter::once(view.memory.host_extent(host, 4)),
+                Some(0)
+            ),
+            (0, false)
+        );
     }
 }

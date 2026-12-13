@@ -2,6 +2,7 @@
 mod event;
 mod raster;
 mod resources;
+pub(crate) use resources::PoolSpace;
 mod scheduler;
 mod selections;
 mod shader;

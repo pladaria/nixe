@@ -26,7 +26,7 @@ mod targets;
 mod texels;
 mod vertex_format;
 use crate::residency::color_blit_pipeline;
-pub(crate) use nvn::NVN_IMAGE_SPACE_ID;
+pub(crate) use nvn::{NVN_IMAGE_SPACE_ID, PoolSpace};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeExecutionStatistics {
@@ -963,6 +963,18 @@ impl GpuExecution for NativeGpuExecution {
     ) -> Result<(), BackendRuntimeError> {
         self.fence_caches(action).map_err(runtime)
     }
+    // A deferred submission can own the very work the fence worker needs.
+    // Submit it before waiting, with no cache locks held.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/fence_manager.h#L182-L205
+    fn release_fences(&mut self) -> Result<(), BackendRuntimeError> {
+        self.fence_caches(None).map_err(runtime)?;
+        self.execution().flush_deferred()?;
+        self.residency
+            .runtime
+            .fences
+            .wait_pending()
+            .map_err(runtime)
+    }
 
     fn queue_device_access(
         &mut self,
@@ -1003,14 +1015,7 @@ impl GpuExecution for NativeGpuExecution {
         // Pending NVN suffixes have no executable native prefix. Drop them
         // before waiting on committed work so their guest receipts see cancellation.
         self.state.nvn.work = Default::default();
-        // WaitPendingFences(true) commits a final cache prefix before waiting.
-        self.fence_caches(None).map_err(runtime)?;
-        self.execution().flush_deferred()?;
-        self.residency
-            .runtime
-            .fences
-            .wait_pending()
-            .map_err(runtime)?;
+        self.release_fences()?;
         self.state
             .ampere
             .pipelines

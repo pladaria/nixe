@@ -498,10 +498,16 @@ impl Residency<'_> {
                 // already skips unsynchronized images. Reclaim those sooner,
                 // but never bypass a scheduled readback or assume partial
                 // alias overlap has superseded all of a GPU-written image.
-                let obsolete = !entry.synchronized;
+                // A sparse array can have just a few dirty tiles. Its other
+                // layers still cost a bind and upload to reconstruct, even
+                // when the device samples the compressed format directly.
+                let sparse_array = entry.sparse.is_some() && entry.description.array_layers > 1;
+                let obsolete =
+                    !entry.synchronized && entry.sparse.as_ref().is_none_or(|s| s.upload_all);
+                let costly = entry.decoded.is_some() || sparse_array;
                 (critical || obsolete || idle >= 150)
                     && (!entry.gpu_modified || obsolete)
-                    && (entry.decoded.is_none() || (level >= Pressure::Expected && idle >= 1800) || obsolete)
+                    && (!costly || (level >= Pressure::Expected && idle >= 1800) || obsolete)
                     && !self.texture_cache.pending_downloads.iter().any(|pending| matches!(pending, texture_download::PendingDownload::Image(image) if *image == id))
             }
             Resource::Buffer(id) => {
