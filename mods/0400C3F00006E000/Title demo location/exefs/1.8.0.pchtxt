@@ -48,3 +48,38 @@
 009719F4 080140B9A1120054DEFEFF17
 00971C48 27000014
 00971CE4 690A40B93F05007142FFFF17
+
+# L+R benchmark for MKW 1.8.0. Validated with PeachCastle_01.
+# To keep only the location selector, comment out the nine writes below.
+# Restart the game for each run. Traffic and the timing of cuts can still vary.
+#
+# At a scored junction, take the first candidate in the game's filtered list.
+# Keep the game's choice when IsTitleRun is clear (main+0xBABD50, bit 23).
+# The hook replaces MOV W21,WZR after the empty/invalid result check.
+# It restores W21 and resumes at main+0x45A7F8 with the index in W10.
+0045A7F4 440E0014
+0045E104 B59A01B0B52E44F9B52241B95500B836EA031F2AF5031F2AB7F1FF17
+
+# Keep the default noon value in S8 when choosing the initial time of day.
+# This happens before IsTitleRun is set. Comment out this line to allow
+# the normal random start time. The clock still advances during the demo.
+008B6C14 1F2003D5
+
+# Keep the game's camera selection work, including its random draws.
+# Override its result only during IsTitleRun, then resume the original epilogue.
+# The current camera ID lives at X19+0x407C8 (written at main+0x978C78).
+# Its bits 15 and 16 index the four next IDs below. The starting view at
+# PeachCastle_01 selects FrontToLeft, then Right, FrontDown and BackAway.
+# Table order by index is FrontDown, FrontToLeft, BackAway, Right.
+00977BAC 0E8B0114
+009DA7E4 C86E01B0082D44F9082141B96800B837FF134091EE74FE170AEF0214
+00A96424 6802419108C947B908410F53A9380010205968B8EF10FD17
+00A96B44 4930A7BB9CC0AB06E1910081E2383ABE
+
+# In the title camera update, keep the game's own shot duration instead
+# of honoring an early cut. The opening camera is still location-specific.
+# On PeachCastle_01 the opening lasts 450 simulation ticks. The four shots
+# then repeat for 500, 400, 150 and 450 ticks, subject to simulation steps.
+# Outside IsTitleRun the original early-cut target is main+0x3C68A8.
+00399644 C8A001D0082D44F9082141B94800B83795B4001499B30014
+003C64B8 688CE935
