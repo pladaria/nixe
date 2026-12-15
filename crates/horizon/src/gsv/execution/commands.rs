@@ -14,7 +14,9 @@ pub(super) struct Span {
 }
 impl Span {
     /// # Safety
-    /// Keep the mapping guard that resolved this span alive through the copy.
+    /// Hold a read guard for the address space through the copy. If the
+    /// original guard was released, verify the space identity and both
+    /// mapping generations under the new guard before reading.
     pub(super) unsafe fn read(self, bytes: &mut [u8]) {
         unsafe {
             self.host

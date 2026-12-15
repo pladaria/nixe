@@ -167,6 +167,13 @@ pub(super) struct Waiters {
     inline_checks: std::sync::atomic::AtomicU64,
     inline_hits: std::sync::atomic::AtomicU64,
 }
+impl std::fmt::Debug for Waiters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Waiters")
+            .field("active", &self.active)
+            .finish_non_exhaustive()
+    }
+}
 impl Drop for Waiters {
     fn drop(&mut self) {
         log::info!(
@@ -431,7 +438,12 @@ mod tests {
         );
         let address = crate::gsv::gpu::VA_START;
         space
-            .create_region(address, PAGE_SIZE, machine.account(1 << 20).unwrap())
+            .create_region(
+                address,
+                PAGE_SIZE,
+                machine.account(1 << 20).unwrap(),
+                crate::gsv::gpu::RegionKind::GpuOnly,
+            )
             .unwrap();
         space.commit_native_pages(address, PAGE_SIZE).unwrap();
         let device_address = space.image_device_address(address).unwrap().unwrap();
@@ -508,7 +520,14 @@ mod tests {
             AddressSpaceId::new(1),
         );
         let base = crate::gsv::gpu::VA_START;
-        space.create_region(base, 4 * PAGE_SIZE, account).unwrap();
+        space
+            .create_region(
+                base,
+                4 * PAGE_SIZE,
+                account,
+                crate::gsv::gpu::RegionKind::GpuOnly,
+            )
+            .unwrap();
         space.commit_native_pages(base, 2 * PAGE_SIZE).unwrap();
         let address = space
             .image_device_address(base + PAGE_SIZE)
@@ -537,7 +556,14 @@ mod tests {
             AddressSpaceId::new(1),
         );
         let base = crate::gsv::gpu::VA_START;
-        space.create_region(base, PAGE_SIZE, account).unwrap();
+        space
+            .create_region(
+                base,
+                PAGE_SIZE,
+                account,
+                crate::gsv::gpu::RegionKind::GpuOnly,
+            )
+            .unwrap();
         space.commit_native_pages(base, PAGE_SIZE).unwrap();
         let space = RwLock::new(space);
         let memory = GpuMemory::new(&space);

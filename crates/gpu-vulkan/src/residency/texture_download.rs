@@ -577,15 +577,20 @@ impl Residency<'_> {
     // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/fence_manager.h
     pub(crate) fn commit_fence_downloads(
         &mut self,
-    ) -> Result<(completion::FenceFlushes, Option<WorkTicket>), VulkanError> {
+    ) -> Result<(Option<completion::FenceFlushes>, Option<WorkTicket>), VulkanError> {
         self.commit_texture_downloads()?;
         let texture_work = self.texture_visibility_work();
         let textures = std::mem::take(&mut self.texture_cache.unassigned_downloads);
         let buffer_work = self.commit_buffer_downloads()?;
-        let flushes = completion::FenceFlushes {
-            textures,
-            buffers: buffer_work.is_some(),
-        };
+        // An empty download prefix can still publish earlier CPU reads or
+        // NVN reports. Check them while the cache owners are locked.
+        use std::sync::atomic::Ordering;
+        let buffers = buffer_work.is_some();
+        let flushes = (textures != 0
+            || buffers
+            || self.buffer_cache.pending_read_count.load(Ordering::Acquire) != 0
+            || self.caches.nvn_report_work.load(Ordering::Acquire))
+        .then_some(completion::FenceFlushes { textures, buffers });
         let work = texture_work
             .into_iter()
             .chain(buffer_work)

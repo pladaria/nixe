@@ -83,6 +83,15 @@ pub(crate) enum Emission {
     Dma,
 }
 
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct Admission {
+    pub shadow: *mut u32,
+    pub owned: *const u32,
+    pub pending: *mut crate::ordered::StateBlock,
+}
+
 pub(crate) trait Host {
     const TRACK_OWNERSHIP: bool = false;
     fn state(&mut self, method: u32) -> Result<u32>;
@@ -122,15 +131,11 @@ pub(crate) trait Host {
         static NONE: [u32; 0xe00 / 32] = [0; 0xe00 / 32];
         NONE.as_ptr()
     }
-    /// Optional frontend-only pure register admission. Native execution
-    /// may update the single-owner live/shadow banks until its next callback.
+    /// The JIT may mutate these banks and the current graphics block only
+    /// until the next callback. A null block requires a primitive or engine boundary.
     #[cfg(target_arch = "x86_64")]
-    fn native_admission(&mut self) -> (*mut u32, *const u32) {
-        (std::ptr::null_mut(), std::ptr::null())
-    }
-    #[cfg(target_arch = "x86_64")]
-    fn emit_admitted(&mut self, _words: &[u64]) -> Result<()> {
-        Err("unexpected native register admission".into())
+    fn native_admission(&mut self) -> Admission {
+        Admission::default()
     }
     fn stopped(&self) -> bool;
     /// Stable shared cell storage for the entire invocation. Methods may update

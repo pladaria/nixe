@@ -61,17 +61,15 @@ impl model::Rasterizer for NativeGpuExecution {
             .map_err(|e| e.to_string().into_boxed_str())?;
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                native
-                    .indirect
-                    .transfer(&mut native.residency, operation, backing)
+                native.residency.flush_inline_writes();
+                native.residency.transfer_indirect(operation, backing)
             })
             .map_err(|e| e.to_string().into())
     }
     fn read_indirect(&mut self, snapshot: &model::IndirectSnapshot) -> model::Result<[u32; 3]> {
-        let mut native = self.execution();
-        native
-            .indirect
-            .read(&mut native.residency, snapshot)
+        self.residency
+            .access()
+            .read_indirect(snapshot)
             .map_err(|e| e.to_string().into())
     }
     fn invalidate_draw_reuse(&mut self, guest_sync: bool) {
@@ -96,9 +94,8 @@ impl model::Rasterizer for NativeGpuExecution {
         self.write_ampere_constants(source, target, offset, bytes, memory)
             .map_err(|e| e.to_string().into())
     }
-    fn flush_constants(&mut self) -> model::Result<()> {
-        self.flush_ampere_constants()
-            .map_err(|e| e.to_string().into())
+    fn flush_writes(&mut self) -> model::Result<()> {
+        self.flush_ampere_writes().map_err(|e| e.to_string().into())
     }
     fn read_memory_into(
         &mut self,
@@ -109,17 +106,60 @@ impl model::Rasterizer for NativeGpuExecution {
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
             .map_err(|e| e.to_string().into_boxed_str())?;
         let mut residency = self.residency.access();
+        residency.flush_inline_writes();
         residency
             .invalidate_device_mappings()
             .map_err(|e| e.to_string().into_boxed_str())?;
         shader::read_into(&mut residency, memory, address, destination)
             .map_err(|e| e.to_string().into_boxed_str())
     }
+    fn read_qmd(
+        &mut self,
+        memory: &mut impl RenderMemory,
+        address: u64,
+    ) -> model::Result<model::compute::Descriptor> {
+        let (device, host) = memory
+            .read_span(address, 256)?
+            .and_then(|span| span.at(address, 256))
+            .ok_or("QMD descriptor is not fully mapped")?;
+        let grid_address = device + model::compute::GRID_OFFSET;
+        let grid = if self
+            .residency
+            .device_memory()
+            .may_be_gpu_written(grid_address, 12)
+        {
+            nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
+                .map_err(|e| e.to_string().into_boxed_str())?;
+            let mut r = self.residency.access();
+            r.flush_inline_writes();
+            r.invalidate_device_mappings()
+                .and_then(|()| r.read_qmd_grid(grid_address))
+                .map_err(|e| e.to_string().into_boxed_str())?
+        } else {
+            None
+        };
+        // @SIMPLIFICATION PCAS reads published command RAM outside the grid.
+        // GPU-written descriptor fields require guest synchronization.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/kepler_compute.cpp#L373-L375
+        // SAFETY: the RenderMemory guard leases the entire mapped descriptor.
+        let bytes: [u8; 256] = unsafe { host.read_array() };
+        let mut descriptor = model::compute::Descriptor::from_ram(address, &bytes)?;
+        if let Some(snapshot) = grid {
+            descriptor.grid = std::array::from_fn(|i| {
+                Some(model::IndirectWord {
+                    snapshot: snapshot.clone(),
+                    index: i as u8,
+                })
+            });
+        }
+        Ok(descriptor)
+    }
     fn write_memory(
         &mut self,
         memory: &mut impl RenderMemory,
         address: u64,
         bytes: &[u8],
+        grid: Option<&Arc<model::IndirectSnapshot>>,
     ) -> model::Result<Option<u64>> {
         self.state.ampere.delta.invalidate();
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
@@ -129,6 +169,9 @@ impl model::Rasterizer for NativeGpuExecution {
             .read_span(address, bytes.len() as u64)
             .map_err(|e| e.to_string().into_boxed_str())?;
         if let Some((device, _)) = span.and_then(|span| span.at(address, bytes.len() as u64)) {
+            if grid.is_some() && (bytes.len() != 256 || device % 256 != 0) {
+                return Err("invalid indirect QMD upload".into());
+            }
             let physical = residency
                 .device_memory()
                 .physical_address(device)
@@ -136,8 +179,16 @@ impl model::Rasterizer for NativeGpuExecution {
             residency
                 .write_direct_memory(device, bytes)
                 .map_err(|e| e.to_string().into_boxed_str())?;
+            if let Some(snapshot) = grid {
+                residency
+                    .retain_grid(device + model::compute::GRID_OFFSET, snapshot)
+                    .map_err(|e| e.to_string().into_boxed_str())?;
+            }
             Ok(physical)
         } else {
+            if grid.is_some() {
+                return Err("indirect QMD descriptor is not fully mapped".into());
+            }
             let capture = memory.capture_memory(address, bytes.len() as u64)?;
             residency
                 .write_captured_memory(&capture, bytes)
@@ -228,8 +279,12 @@ impl model::Rasterizer for NativeGpuExecution {
         memory: &mut impl RenderMemory,
     ) -> model::Result<()> {
         self.state.ampere.delta.invalidate();
+        if !self.state.ampere.constant_writes.is_empty() {
+            self.flush_writes()?;
+        }
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
+                native.residency.flush_inline_writes();
                 if !launch.grid.contains(&0) || launch.indirect_grid.is_some() {
                     native.dispatch_ampere(launch, registers, memory)?;
                 }

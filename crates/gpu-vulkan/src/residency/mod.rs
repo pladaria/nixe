@@ -47,7 +47,7 @@ mod recording;
 mod retirement;
 mod sample_readback;
 mod semaphore;
-pub(crate) use indirect_pool::IndirectPool;
+use indirect_pool::IndirectPool;
 pub(crate) use semaphore::semaphore_pipeline;
 mod scaling;
 mod sparse_image;
@@ -113,6 +113,7 @@ struct Contents {
     touched: u64,
 }
 struct BufferEntry {
+    has_indirect_grid: bool,
     invalid: RangeSet,
     growth: u32,
     sparse_compatible: bool,
@@ -258,6 +259,8 @@ pub struct ResidencyStatistics {
     pub indirect_snapshots: u64,
     pub indirect_dispatches: u64,
     pub indirect_word_copies: u64,
+    pub indirect_grids_retained: u64,
+    pub indirect_grids_materialized: u64,
     pub indirect_readbacks: u64,
     pub host_semaphore_reductions: u64,
     pub native_semaphore_reductions: u64,
@@ -397,6 +400,8 @@ pub(crate) struct ResidencyRuntime {
     pub(crate) fences: completion::FenceManager,
     pub(crate) uniform_streams: uniform_stream::UniformStreams,
     pub(crate) descriptor_observation_epoch: u64,
+    indirect: IndirectPool,
+    inline_writes: smallvec::SmallVec<[(u64, u64); 8]>,
     quad_indices: quad_indices::QuadIndices,
     astc: astc_gpu::AstcTranscode,
     pub(crate) buffer_bindings: bindings::BufferBindings,
@@ -468,6 +473,7 @@ impl VulkanResidency {
                 fences,
                 uniform_streams,
                 descriptor_observation_epoch: 0,
+                indirect: Default::default(),
                 quad_indices: Default::default(),
                 astc: Default::default(),
                 buffer_bindings: Default::default(),
@@ -475,6 +481,7 @@ impl VulkanResidency {
                 descriptors,
                 device_reader: device_memory.reader(),
                 device_mapping_generation: 0,
+                inline_writes: Default::default(),
                 device_memory,
                 epoch: 0,
                 pressure: budget::MemoryPressure::new(bytes),

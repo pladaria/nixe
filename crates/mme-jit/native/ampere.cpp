@@ -111,13 +111,13 @@ struct Compiler {
     a.mov(r8, pointer(offsetof(State, ordinary_bank)));
     a.bt(dword_ptr(r8), ecx);
     a.jnc(effect);
-    // A pure native prefix owns the frontend's live/shadow cells. Never
-    // move such an assignment across an unconsumed raw effect. Back-owned
-    // banks, shadow replay and implicit effects use the original callback.
+    // Only the producer can append to the current graphics state block.
+    // Raw effects awaiting admission must stay ahead of later writes.
     if (native_admission) {
-      auto raw = a.new_label(), pure = a.new_label(), changed = a.new_label();
-      auto skip_shadow = a.new_label(), omitted = a.new_label(), enqueue = a.new_label();
-      auto raw_ready = a.new_label();
+      auto raw = a.new_label(), changed = a.new_label();
+      auto skip_shadow = a.new_label(), omitted = a.new_label();
+      a.cmp(word(offsetof(State, queued_count)), 0);
+      a.jne(raw);
       a.mov(r8, pointer(offsetof(State, native_shadow)));
       a.test(r8, r8);
       a.jz(raw);
@@ -131,46 +131,50 @@ struct Compiler {
       a.mov(r10d, dword_ptr(r9, 0x124));
       a.cmp(r10d, 2);
       a.ja(raw);
-      a.cmp(word(offsetof(State, queued_count)), 0);
-      a.je(pure);
-      a.cmp(word(offsetof(State, native_queue)), 0);
-      a.je(raw);
-      a.bind(pure);
       a.cmp(dword_ptr(r9, rcx, 2), eax);
       a.jne(changed);
       a.cmp(r10d, 2);
       a.je(omitted);
       a.cmp(dword_ptr(r8, rcx, 2), eax);
       a.je(omitted);
-      a.mov(dword_ptr(r8, rcx, 2), eax);
-      a.or_(edx, 0x8000); // same live value, changed shadow: reconcile
-      a.jmp(enqueue);
+      a.jmp(effect); // shadow-only change needs ordered reconciliation
+      a.bind(omitted);
+      a.inc(word(offsetof(State, native_skipped)));
+      a.jmp(done);
       a.bind(changed);
+      // A pending primitive, engine change or full block requires the
+      // writer's normal boundary handling before either bank is changed.
+      a.mov(r11, pointer(offsetof(State, pending)));
+      a.test(r11, r11);
+      a.jz(effect);
+      a.cmp(qword_ptr(r11, offsetof(AmpereStateBlock, count)), 128);
+      a.jae(effect);
       a.mov(dword_ptr(r9, rcx, 2), eax);
       a.cmp(r10d, 2);
       a.je(skip_shadow);
       a.mov(dword_ptr(r8, rcx, 2), eax);
       a.bind(skip_shadow);
-      a.bind(enqueue);
-      a.mov(word(offsetof(State, native_queue)), 1);
-      a.jmp(raw_ready);
-      a.bind(omitted);
-      a.inc(word(offsetof(State, native_skipped)));
+      a.mov(rcx, qword_ptr(r11, offsetof(AmpereStateBlock, count)));
+      a.mov(dword_ptr(r11, rcx, 3, offsetof(AmpereStateBlock, words)), edx);
+      a.mov(dword_ptr(r11, rcx, 3, offsetof(AmpereStateBlock, words)+4), eax);
+      a.inc(rcx);
+      a.mov(qword_ptr(r11, offsetof(AmpereStateBlock, count)), rcx);
+      // Method is a byte offset. Each 16-byte Method holds the dirty
+      // domains in its low 96 bits and admission tags in the high word.
+      a.mov(r8, pointer(offsetof(State, methods)));
+      a.mov(r9, qword_ptr(r8, rdx, 2));
+      a.mov(r10d, dword_ptr(r8, rdx, 2, 8));
+      a.or_(qword_ptr(r11, offsetof(AmpereStateBlock, dirty)), r9);
+      a.or_(dword_ptr(r11, offsetof(AmpereStateBlock, dirty)+8), r10d);
+      a.inc(pointer(offsetof(State, native_words)));
       a.jmp(done);
       a.bind(raw);
-      a.cmp(word(offsetof(State, native_queue)), 0);
-      a.je(raw_ready);
-      a.mov(word(offsetof(State, saved_output)), eax);
-      flush_outputs(true);
-      a.mov(eax, word(offsetof(State, saved_output)));
-      a.mov(edx, word(offsetof(State, method)));
-      a.bind(raw_ready);
     }
-    a.mov(ecx, word(offsetof(State, queued_count)));
-    // Node-specific provenance is supplied by the shared caller.
+    // Raw effects carry a PC for diagnostics during host admission.
     a.mov(r8d, word(offsetof(State, error_pc)));
     a.shl(r8d, 16);
     a.or_(edx, r8d);
+    a.mov(ecx, word(offsetof(State, queued_count)));
     a.mov(dword_ptr(rbx, rcx, 3, offsetof(State, queued)), edx);
     a.mov(dword_ptr(rbx, rcx, 3, offsetof(State, queued)+4), eax);
     a.inc(ecx);
@@ -795,20 +799,6 @@ struct Compiler {
       a.mov(r9d, word(offsetof(State, queued_count)));
       a.test(r9d, r9d);
       a.jz(empty);
-      if (native_admission) {
-        auto raw = a.new_label();
-        a.cmp(word(offsetof(State, native_queue)), 0);
-        a.je(raw);
-        a.cmp(eax, 0xe00);
-        a.jae(slow);
-        if (track_ownership) {
-          a.mov(rcx, pointer(offsetof(State, owned)));
-          a.cmp(qword_ptr(rcx, rax, 3), 0);
-          a.jne(slow);
-        }
-        a.jmp(empty);
-        a.bind(raw);
-      }
       a.cmp(eax, 0xe00);
       a.jae(slow);
       a.mov(rcx, pointer(offsetof(State, valid_bank)));

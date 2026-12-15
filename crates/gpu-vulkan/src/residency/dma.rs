@@ -205,12 +205,8 @@ impl Residency<'_> {
         destination: u64,
         bytes: u64,
     ) -> Result<bool, VulkanError> {
-        const PAGE: u64 = 1 << 16;
-        let registered = |address: u64| {
-            (address / PAGE..(address + bytes).div_ceil(PAGE))
-                .any(|page| self.buffer_cache.buffer_index.at(page * PAGE).is_some())
-        };
-        if !registered(source) && !registered(destination) {
+        let index = &self.buffer_cache.buffer_index;
+        if !index.registered(source, bytes) && !index.registered(destination, bytes) {
             return Ok(false);
         }
         // Finish an earlier CPU read before replacing its destination. This

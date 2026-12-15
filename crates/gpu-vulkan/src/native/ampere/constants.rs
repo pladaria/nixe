@@ -64,7 +64,7 @@ impl NativeGpuExecution {
                     self.state.statistics.ampere_direct_constant_writes += 1;
                 }
                 ConstantWrite::Coherent => {
-                    self.flush_ampere_constants()?;
+                    self.flush_ampere_writes()?;
                     self.residency
                         .access()
                         .write_direct_memory(address, bytes)?;
@@ -89,7 +89,7 @@ impl NativeGpuExecution {
             }
             return Ok(Some(physical));
         } else {
-            self.flush_ampere_constants()?;
+            self.flush_ampere_writes()?;
             let mut residency = self.residency.access();
             // Fragmented destinations retain exact coherent writes.
             let address = target
@@ -103,10 +103,7 @@ impl NativeGpuExecution {
         }
         Ok(None)
     }
-    pub(super) fn flush_ampere_constants(&mut self) -> Result<(), VulkanError> {
-        if self.state.ampere.constant_writes.is_empty() {
-            return Ok(());
-        }
+    pub(super) fn flush_ampere_writes(&mut self) -> Result<(), VulkanError> {
         self.residency
             .write_constant_regions(&self.state.ampere.constant_writes)?;
         self.state.ampere.constant_writes.clear();

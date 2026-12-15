@@ -160,10 +160,15 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
         &mut self,
         endpoint: &Arc<control::Endpoint>,
     ) -> Result<Option<std::time::Duration>> {
-        endpoint.take_request();
+        // A drain owes the producer a deferred submit. Only host notifications
+        // and timed NVN waits require polling the rest of the renderer.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L603-L616
         self.gpu
             .flush_deferred()
             .map_err(|e| e.to_string().into_boxed_str())?;
+        if !endpoint.take_request() && self.gpu.nvn_poll_interval().is_none() {
+            return Ok(None);
+        }
         endpoint.progress(&mut self.gpu)?;
         Ok(self.gpu.nvn_poll_interval())
     }
@@ -194,7 +199,7 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
                 // An observable release may require a coherent owner access.
                 // End the lease before it; the next store reacquires the map.
                 drop(memory.take());
-                self.gpu.flush_constants()?;
+                self.gpu.flush_writes()?;
                 let capture = GpuMemory::new(space)
                     .capture(address, bytes.len() as u64)
                     .map_err(|e| e.to_string().into_boxed_str())?;
@@ -205,20 +210,37 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
             Ok(())
         }
     }
-    pub fn write(&mut self, space: &Space, address: u64, bytes: &[u8]) -> Result<()> {
+    pub fn write(
+        &mut self,
+        space: &Space,
+        address: u64,
+        bytes: &[u8],
+        grid: Option<&Arc<ampere::IndirectSnapshot>>,
+    ) -> Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
         let mut memory = GpuMemory::new(space);
-        let physical = self.gpu.write_memory(&mut memory, address, bytes)?;
+        let physical = self.gpu.write_memory(&mut memory, address, bytes, grid)?;
         if self
             .waiters
             .inline_overlap(&memory, address, bytes.len() as u64, physical)
         {
+            self.gpu.flush_writes()?;
             let capture = memory
                 .capture(address, bytes.len() as u64)
                 .map_err(|e| e.to_string().into_boxed_str())?;
             drop(memory);
+            if grid.is_some() {
+                let ranges = capture
+                    .ranges
+                    .capture(0, bytes.len() as u64)
+                    .map_err(|e| e.to_string().into_boxed_str())?;
+                return self.notify_gpu_write(
+                    nixe_memory::PhysicalMapping::new(&ranges)
+                        .map_err(|e| e.to_string().into_boxed_str())?,
+                );
+            }
             self.waiters.written(&capture.ranges, 0, bytes, |source| {
                 read_owner(&mut self.gpu, &source.ranges, 4)
             })?;
@@ -287,23 +309,27 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
             .map_err(|e| e.to_string().into_boxed_str())?;
         self.gpu.transfer_indirect(source, &operation, &backing)?;
         if operation.writes() && self.waiters.may_intersect(&backing) {
-            let footprint = nixe_gpu::physical::Footprint::new(
-                backing,
-                nixe_gpu::physical::WriteDomain::Buffer { start: 0, bytes: 4 },
-            )
-            .map_err(|e| e.to_string().into_boxed_str())?;
-            self.waiters.written_gpu(&footprint, |capture| {
-                read_owner(&mut self.gpu, &capture.ranges, 4)
-            })?;
+            self.notify_gpu_write(backing)?;
         }
         Ok(())
     }
+    fn notify_gpu_write(&mut self, backing: Arc<nixe_memory::PhysicalMapping>) -> Result<()> {
+        let bytes = backing.bytes();
+        let footprint = nixe_gpu::physical::Footprint::new(
+            backing,
+            nixe_gpu::physical::WriteDomain::Buffer { start: 0, bytes },
+        )
+        .map_err(|e| e.to_string().into_boxed_str())?;
+        self.waiters.written_gpu(&footprint, |capture| {
+            read_owner(&mut self.gpu, &capture.ranges, 4)
+        })
+    }
     pub fn finish(mut self) -> Result<()> {
-        let constants = self.gpu.flush_constants();
+        let writes = self.gpu.flush_writes();
         let finish = self
             .gpu
             .teardown()
             .map_err(|e| e.to_string().into_boxed_str());
-        constants.and(finish)
+        writes.and(finish)
     }
 }

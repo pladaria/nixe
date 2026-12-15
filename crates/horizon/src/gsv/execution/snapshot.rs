@@ -16,6 +16,7 @@ pub(super) struct Snapshot {
     bytes: Vec<u8>,
     starts: Vec<Start>,
     spans: Vec<Span>,
+    mapped_from: usize,
     identity: [u64; 3],
     epoch: u64,
     consumed: u64,
@@ -47,6 +48,7 @@ impl Snapshot {
             bytes: vec![0; bytes],
             starts: vec![Start::default(); job.entries.len() + 1],
             spans: Vec::with_capacity(job.entries.len()),
+            mapped_from: job.entries.len(),
             epoch,
             ..Self::default()
         };
@@ -64,7 +66,7 @@ impl Snapshot {
         // Never replay the old tail of an entry interrupted by an acquire.
         Entry {
             bytes: &mut self.bytes[start.byte as usize + offset * 4..end.byte as usize],
-            spans: if offset == 0 {
+            spans: if offset == 0 && index >= self.mapped_from {
                 &self.spans[start.span as usize..end.span as usize]
             } else {
                 &[]
@@ -84,8 +86,24 @@ impl Snapshot {
         self.epoch = epoch;
         self.consumed = wake.consumed();
         let view = GpuMemory::new(&job.space);
-        self.identity = view.identity();
-        self.spans.truncate(self.starts[first].span as usize);
+        let identity = view.identity();
+        // A release can change every command word without changing a single
+        // translation. Re-read the suffix under the new guard. Empty span
+        // ranges still take the in-order fetch path in commands.rs.
+        if first >= self.mapped_from && self.identity == identity {
+            for [start, end] in self.starts[first..].array_windows() {
+                let bytes = &mut self.bytes[start.byte as usize..end.byte as usize];
+                for span in &self.spans[start.span as usize..end.span as usize] {
+                    // SAFETY: same address space and both generations, pinned by view.
+                    unsafe { span.read(bytes) };
+                }
+            }
+            return Ok(());
+        }
+        self.identity = identity;
+        self.mapped_from = first;
+        self.spans.clear();
+        self.starts[first].span = 0;
         for index in first..job.entries.len() {
             let entry = job.entries[index];
             let begin = self.starts[index].byte as usize;
@@ -275,6 +293,21 @@ mod tests {
             1
         );
         job.space.write().unwrap().unmap(base, PAGE_SIZE).unwrap();
+        assert!(
+            later
+                .entry(1, 0)
+                .spans(&GpuMemory::new(&job.space))
+                .is_empty()
+        );
+        job.suspensions.store(4, Ordering::Release);
+        later.prepare(&job, 1, &wake).unwrap();
+        assert!(later.spans.is_empty());
+        assert!(
+            later
+                .entry(0, 0)
+                .spans(&GpuMemory::new(&job.space))
+                .is_empty()
+        );
         assert!(
             later
                 .entry(1, 0)

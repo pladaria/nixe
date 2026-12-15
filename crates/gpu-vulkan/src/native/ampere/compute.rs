@@ -367,7 +367,7 @@ impl NativeExecution<'_> {
                 let indirect = launch
                     .indirect_grid
                     .as_ref()
-                    .map(|snapshot| self.indirect.grid(&self.residency, snapshot))
+                    .map(|snapshot| self.residency.indirect_grid(snapshot))
                     .transpose()?;
                 let work = self.residency.dispatch_guest(
                     &pipeline.native,
@@ -378,7 +378,7 @@ impl NativeExecution<'_> {
                     push.as_bytes(),
                 )?;
                 if let Some(snapshot) = &launch.indirect_grid {
-                    self.indirect.mark_grid_recorded(snapshot, work);
+                    self.residency.mark_grid_recorded(snapshot, work);
                 }
                 drop(textures);
                 cache.compute.publish(selection_key, selection);

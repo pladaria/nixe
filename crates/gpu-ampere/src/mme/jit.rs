@@ -50,9 +50,8 @@ struct Invocation {
     batch_calls: u64,
     pure_bank: *const u32,
     deferred_state_reads: u64,
-    native_shadow: *mut u32,
-    native_owned: *const u32,
-    native_queue: u32,
+    admission: Admission,
+    methods: *const u128,
     native_skipped: u32,
     native_words: u64,
 }
@@ -64,8 +63,12 @@ const _: () = {
     assert!(std::mem::offset_of!(Invocation, flush_batch) == 256);
     assert!(std::mem::offset_of!(Invocation, queued) == 272);
     assert!(std::mem::offset_of!(Invocation, pure_bank) == 552);
-    assert!(std::mem::offset_of!(Invocation, native_shadow) == 568);
-    assert!(size_of::<Invocation>() == 600);
+    assert!(std::mem::offset_of!(Invocation, admission) == 568);
+    assert!(std::mem::offset_of!(Admission, owned) == 8);
+    assert!(std::mem::offset_of!(Admission, pending) == 16);
+    assert!(std::mem::offset_of!(Invocation, methods) == 592);
+    assert!(std::mem::offset_of!(Invocation, native_words) == 608);
+    assert!(size_of::<Invocation>() == 616);
 };
 #[repr(C)]
 struct CompileError {
@@ -133,7 +136,7 @@ impl Cache {
                     uploaded.as_ptr(),
                     count,
                     H::TRACK_OWNERSHIP,
-                    !host.native_admission().0.is_null(),
+                    !host.native_admission().shadow.is_null(),
                     &mut function,
                     &mut code_bytes,
                     &mut error,
@@ -251,8 +254,8 @@ unsafe extern "C" fn emit<H: super::Host>(state: *mut Invocation, method: u32, v
 }
 
 fn refresh_admission<H: super::Host>(state: &mut Invocation, host: &mut Host<'_, '_, H>) {
-    if !state.native_shadow.is_null() {
-        (state.native_shadow, state.native_owned) = host.engine.native_admission();
+    if !state.admission.shadow.is_null() {
+        state.admission = host.engine.native_admission();
     }
 }
 
@@ -268,7 +271,6 @@ unsafe extern "C" fn flush_batch<H: super::Host>(state: *mut Invocation) -> u32 
         return 1;
     }
     let words = unsafe { std::slice::from_raw_parts(state.queued.as_ptr().cast::<u64>(), count) };
-    let native = std::mem::take(&mut state.native_queue) != 0;
     state.queued_count = 0;
     state.queued_total += count as u64;
     state.batch_calls += 1;
@@ -277,12 +279,7 @@ unsafe extern "C" fn flush_batch<H: super::Host>(state: *mut Invocation) -> u32 
         if host.engine.stopped() {
             return Err("MME execution cancelled".into());
         }
-        if native {
-            state.native_words += count as u64;
-            host.engine.emit_admitted(words)
-        } else {
-            host.engine.emit_batch(words)
-        }
+        host.engine.emit_batch(words)
     });
     refresh_admission(state, host);
     result
@@ -323,7 +320,7 @@ impl Program {
         let (bank, valid_bank, owned) = engine.bank();
         let ordinary_bank = engine.ordinary_bank();
         let pure_bank = engine.pure_bank();
-        let (native_shadow, native_owned) = engine.native_admission();
+        let admission = engine.native_admission();
         let mut host = Host {
             engine,
             fifo,
@@ -375,9 +372,8 @@ impl Program {
             batch_calls: 0,
             pure_bank,
             deferred_state_reads: 0,
-            native_shadow,
-            native_owned,
-            native_queue: 0,
+            admission,
+            methods: crate::Registers::graphics_methods(),
             native_skipped: 0,
             native_words: 0,
         };
@@ -453,7 +449,7 @@ mod arena_tests {
         seen: Vec<(u32, u32)>,
         batches: Vec<usize>,
         forward: bool,
-        native: bool,
+        pending: Option<crate::ordered::StateBlock>,
         shadow: Box<[u32; 0xe00]>,
     }
     impl TestHost {
@@ -465,7 +461,7 @@ mod arena_tests {
                 seen: Vec::new(),
                 batches: Vec::new(),
                 forward: false,
-                native: false,
+                pending: None,
                 shadow: Box::new([0; 0xe00]),
             };
             for index in 0x600 / 4..0x700 / 4 {
@@ -515,21 +511,16 @@ mod arena_tests {
         fn ordinary_bank(&self) -> *const u32 {
             self.ordinary.as_ptr()
         }
-        fn native_admission(&mut self) -> (*mut u32, *const u32) {
+        fn native_admission(&mut self) -> Admission {
             static OWNED: [u32; 0xe00 / 32] = [0; 0xe00 / 32];
-            if self.native {
-                (self.shadow.as_mut_ptr(), OWNED.as_ptr())
-            } else {
-                (std::ptr::null_mut(), std::ptr::null())
+            match &mut self.pending {
+                Some(block) => Admission {
+                    shadow: self.shadow.as_mut_ptr(),
+                    owned: OWNED.as_ptr(),
+                    pending: block,
+                },
+                None => Admission::default(),
             }
-        }
-        fn emit_admitted(&mut self, words: &[u64]) -> Result<()> {
-            self.batches.push(words.len());
-            for &word in words {
-                let method = word as u32 & 0x3fff;
-                self.seen.push((method, (word >> 32) as u32));
-            }
-            Ok(())
         }
     }
     fn ordinary(method: Option<u16>, value: u16) -> Instruction {
@@ -584,7 +575,10 @@ mod arena_tests {
     }
 
     #[test]
-    fn native_pure_admission_omits_only_identical_live_and_shadow_values() -> Result<()> {
+    fn native_writes_share_the_pending_block_across_invocations() -> Result<()> {
+        let mut host = TestHost::new();
+        host.forward = true;
+        host.pending = Some(crate::ordered::StateBlock::new());
         let first = ordinary(Some(0x600 / 4), 0x1234);
         let mut read = Instruction {
             end: true,
@@ -598,21 +592,82 @@ mod arena_tests {
             y: 24,
             imm: 0x600 / 4,
         };
-        read.alu[1].imm = 0x100 / 4;
+        read.alu[1].imm = 0x604 / 4;
+        for _ in 0..2 {
+            execute(&[first, read, Instruction::default()], &mut host)?;
+        }
+        let block = host.pending.as_ref().unwrap();
+        assert_eq!(block.count, 2);
+        assert_eq!(block.words[..2], [0x1234_00000600, 0x1234_00000604]);
+        assert_eq!(host.shadow[0x604 / 4], 0x1234);
+        assert!(host.batches.is_empty() && host.seen.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn native_writes_merge_low_and_high_dirty_domains_without_method_tags() -> Result<()> {
+        let regs = crate::Registers::new(crate::Class::ThreeD);
         let mut host = TestHost::new();
         host.forward = true;
-        host.native = true;
-        execute(&[first, first, read, Instruction::default()], &mut host)?;
-        assert_eq!(host.seen, [(0x600, 0x1234), (0x100, 0x1234)]);
-        assert_eq!(host.bank[0x600 / 4].get(), 0x1234);
-        assert_eq!(host.shadow[0x600 / 4], 0x1234);
-        host.seen.clear();
-        host.shadow[0x600 / 4] = 0;
-        execute(&[first, first, read, Instruction::default()], &mut host)?;
-        assert_eq!(host.seen, [(0x600, 0x1234), (0x100, 0x1234)]);
-        host.seen.clear();
-        execute(&[first, first, read, Instruction::default()], &mut host)?;
-        assert_eq!(host.seen, [(0x100, 0x1234)]);
+        host.pending = Some(crate::ordered::StateBlock::new());
+        let mut expected = 0;
+        let mut code = Vec::new();
+        for m in [0x600, 0x1538, 0x1160] {
+            let info = regs.method(m).unwrap();
+            assert!(info.ordinary());
+            expected |= info.dirty().0;
+            let i = (m / 4) as usize;
+            host.ordinary[i / 32] |= 1 << (i % 32);
+            code.push(ordinary(Some(i as u16), 1));
+        }
+        code.last_mut().unwrap().end = true;
+        code.push(Instruction::default());
+        execute(&code, &mut host)?;
+        let block = host.pending.unwrap();
+        assert_eq!(block.count, 3);
+        assert_ne!(expected >> 64, 0);
+        assert_eq!(block.dirty, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn native_shadow_only_change_reaches_the_host_before_mutation() -> Result<()> {
+        let mut host = TestHost::new();
+        host.forward = true;
+        host.pending = Some(crate::ordered::StateBlock::new());
+        host.bank[0x600 / 4].set(7);
+        let mut write = ordinary(Some(0x600 / 4), 7);
+        write.end = true;
+        execute(&[write, Instruction::default()], &mut host)?;
+        assert_eq!(host.seen, [(0x600, 7)]);
+        assert!(host.batches.is_empty());
+        assert_eq!(host.shadow[0x600 / 4], 0);
+        assert_eq!(host.pending.unwrap().count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn native_block_boundary_leaves_the_next_write_to_the_host() -> Result<()> {
+        let mut host = TestHost::new();
+        host.forward = true;
+        host.pending = Some(crate::ordered::StateBlock::new());
+        let mut code = (1..=129)
+            .map(|value| ordinary(Some(0x600 / 4), value))
+            .collect::<Vec<_>>();
+        code.last_mut().unwrap().end = true;
+        code.push(Instruction::default());
+        execute(&code, &mut host)?;
+        let block = host.pending.as_ref().unwrap();
+        assert_eq!(block.count, block.words.len());
+        assert!(
+            block
+                .words
+                .iter()
+                .copied()
+                .eq((1..=128u64).map(|v| (v << 32) | 0x600))
+        );
+        assert_eq!(host.seen, [(0x600, 129)]);
+        assert_eq!(host.shadow[0x600 / 4], 128);
         Ok(())
     }
 

@@ -297,13 +297,23 @@ impl FenceManager {
         {
             self.last_ordered_tick = self.last_ordered_tick.max(ticket.tick());
         }
+        // A forced release still flushes deferred commands and waits for
+        // every older fence in wait_pending. With no publication of its own
+        // it needs no extra round trip through the worker.
+        if work.is_none() && flushes.is_none() && self.uncommitted_operations.is_empty() {
+            return Ok(());
+        }
         let operations = std::mem::take(&mut self.uncommitted_operations);
+        let wake = !state.active && state.pending.is_empty();
         state.pending.push_back(Fence {
             work,
             flushes,
             operations,
         });
-        self.shared.changed.notify_one();
+        drop(state);
+        if wake {
+            self.shared.changed.notify_one();
+        }
         Ok(())
     }
     pub fn check(&self) -> Result<(), VulkanError> {

@@ -307,6 +307,13 @@ impl DeviceMapping {
     pub fn ranges(&self) -> &[AllocationRange] {
         &self.ranges
     }
+    pub(crate) fn slice(&self, offset: u64, bytes: u64) -> Result<Self, MemoryError> {
+        let ranges = crate::capture_subrange(&self.ranges, offset, bytes)?;
+        // A fixed mapping owns its continuity records even when the
+        // enclosing address space holds the reservation on its behalf.
+        self.memory
+            .map(self.address + offset, ranges.into(), self.tracked)
+    }
 }
 impl Drop for DeviceMapping {
     fn drop(&mut self) {

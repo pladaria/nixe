@@ -2,7 +2,9 @@
 //! space, so another channel can satisfy a scheduled descriptor's dependencies.
 //! https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/compute/clc6c0qmd.h
 use crate::{PreparationHost, Registers, Result};
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
+
+pub const GRID_OFFSET: u64 = 12 * 4;
 
 #[derive(Clone, Debug)]
 pub struct Launch {
@@ -90,18 +92,21 @@ impl Descriptor {
         }
         Ok(())
     }
-    pub(crate) fn launch(&self, host: &mut impl PreparationHost) -> Result<Launch> {
-        self.validate()?;
-        let indirect = self.grid[0]
-            .as_ref()
-            .filter(|first| {
-                self.grid.iter().enumerate().all(|(i, word)| {
-                    word.as_ref().is_some_and(|word| {
-                        word.snapshot.id == first.snapshot.id && word.index as usize == i
-                    })
+    fn indirect_grid(&self) -> Option<&Arc<crate::IndirectSnapshot>> {
+        let first = &self.grid[0].as_ref()?.snapshot;
+        self.grid
+            .iter()
+            .enumerate()
+            .all(|(i, word)| {
+                word.as_ref().is_some_and(|word| {
+                    Arc::ptr_eq(&word.snapshot, first) && word.index as usize == i
                 })
             })
-            .map(|word| word.snapshot.clone());
+            .then_some(first)
+    }
+    pub(crate) fn launch(&self, host: &mut impl PreparationHost) -> Result<Launch> {
+        self.validate()?;
+        let indirect = self.indirect_grid().cloned();
         let mut grid = [1; 3];
         if indirect.is_none() {
             grid.copy_from_slice(&self.words[12..15]);
@@ -117,6 +122,9 @@ impl Descriptor {
     }
     pub fn write(&self, host: &mut impl PreparationHost) -> Result<()> {
         let bytes = self.words.map(u32::to_le_bytes);
+        if let Some(snapshot) = self.indirect_grid() {
+            return host.write(self.address, bytes.as_flattened(), Some(snapshot));
+        }
         let tagged: smallvec::SmallVec<[(usize, crate::IndirectWord); 3]> = self
             .grid
             .iter()
@@ -124,7 +132,7 @@ impl Descriptor {
             .filter_map(|(i, word)| word.as_ref().map(|word| ((12 + i) * 4, word.clone())))
             .collect();
         if tagged.is_empty() {
-            host.write(self.address, bytes.as_flattened())
+            host.write(self.address, bytes.as_flattened(), None)
         } else {
             host.write_deferred(self.address, bytes.as_flattened(), &tagged)
         }

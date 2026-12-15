@@ -52,7 +52,7 @@ pub(crate) struct Packet {
 pub(crate) enum Header {
     Data,
     End,
-    Immediate { run: Run, argument: u32 },
+    Immediate(u32),
 }
 /// One available payload span. Packet state advances only by executed words,
 /// so an acquire can stop in the middle and retain the unfetched continuation.
@@ -117,6 +117,11 @@ impl Packet {
         }
         self.remaining -= count as u32;
     }
+    #[inline]
+    pub fn pending(&self) -> bool {
+        self.remaining != 0
+    }
+    #[inline]
     pub fn header(&mut self, word: u32) -> Result<Header> {
         debug_assert_eq!(self.remaining, 0);
         if word == 0 {
@@ -137,16 +142,9 @@ impl Packet {
         self.subchannel = ((word >> 13) & 7) as u8;
         let count = (word >> 16) & 0x1fff;
         if self.mode == 4 {
-            Ok(Header::Immediate {
-                run: Run {
-                    first: self.method,
-                    subchannel: self.subchannel,
-                    count: 1,
-                    last: true,
-                    mode: 3,
-                },
-                argument: count,
-            })
+            // The header itself is the one consumed payload word.
+            self.remaining = 1;
+            Ok(Header::Immediate(count))
         } else {
             self.remaining = count;
             Ok(Header::Data)

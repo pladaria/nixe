@@ -198,6 +198,9 @@ impl BufferCache {
         let page = nixe_memory::PAGE_SIZE;
         let begin = address / page * page;
         let end = (address + bytes).div_ceil(page) * page;
+        if end - begin == page && self.gpu_modified_ranges.intersects(begin, page) {
+            return;
+        }
         let mut clean = RangeSet::from_range(begin, end - begin);
         for (at, size) in self.gpu_modified_ranges.intersections(begin, end - begin) {
             let start = at / page * page;
@@ -298,6 +301,13 @@ impl BufferCache {
         self.note_uniform_write(address, bytes);
         self.memory_tracker.gpu_write(address, bytes);
         self.note_command_write(id, address, bytes, copies);
+        self.publish_gpu_bytes(address, bytes)
+    }
+    pub(super) fn publish_gpu_bytes(
+        &mut self,
+        address: u64,
+        bytes: u64,
+    ) -> Result<(), VulkanError> {
         self.outdate_downloads(address, bytes);
         self.gpu_modified_ranges.insert(address, bytes);
         self.queue_fence_download(address, bytes)?;
@@ -710,9 +720,34 @@ impl Residency<'_> {
     /// source buffer. Completion is consumed separately, directly from staging.
     fn record_buffer_downloads(
         &mut self,
-        ranges: impl IntoIterator<Item = (u64, u64)>,
+        ranges: impl Iterator<Item = (u64, u64)> + Clone,
         kind: DownloadKind,
     ) -> Result<Option<Download>, VulkanError> {
+        // A CPU read may be the first consumer requiring buffer storage for
+        // a slot. Resolve missing pages before collecting any buffer IDs,
+        // since a new allocation can merge adjacent buffers.
+        if !self.buffer_cache.pending_grids.is_empty() {
+            let page = nixe_memory::PAGE_SIZE;
+            for (at, bytes) in ranges.clone() {
+                let mut begin = at / page * page;
+                let end = (at + bytes).div_ceil(page) * page;
+                while begin < end
+                    && let Some((&grid, _)) =
+                        self.buffer_cache.pending_grids.range(begin..end).next()
+                {
+                    if self.buffer_cache.buffer_index.at(grid).is_none() {
+                        self.device_buffer(
+                            grid,
+                            12,
+                            vk::BufferUsageFlags::TRANSFER_SRC,
+                            false,
+                            false,
+                        )?;
+                    }
+                    begin = (grid / buffer::CACHE_PAGE_SIZE + 1) * buffer::CACHE_PAGE_SIZE;
+                }
+            }
+        }
         let mut publications = Vec::new();
         let mut groups: Vec<(BufferId, Vec<vk::BufferCopy>)> = Vec::new();
         let mut total = 0u64;

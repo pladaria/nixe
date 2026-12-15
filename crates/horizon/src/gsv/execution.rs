@@ -23,6 +23,7 @@ mod qmd;
 mod renderer;
 mod semaphore;
 mod snapshot;
+pub(super) use control::Presentation;
 
 /// One physical cache and native owner are selected for the application. The
 /// startup closure erases its type once; command preparation stays monomorphic.
@@ -118,11 +119,13 @@ impl Drop for Permit {
 }
 #[derive(Debug)]
 pub(crate) struct Stopped;
+#[derive(Debug)]
 struct ReplyState {
     result: Option<std::result::Result<(), Stopped>>,
     wake: Option<Waker>,
     finished: bool,
 }
+#[derive(Debug)]
 pub(crate) struct Completion(Arc<Mutex<ReplyState>>);
 impl Completion {
     fn new() -> (Reply, Self) {
@@ -210,7 +213,7 @@ pub(crate) struct Executor {
     input: mpsc::SyncSender<Ingress>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
-    frontend_wake: Arc<nixe_gpu::ordered::ProducerWake>,
+    waiters: Arc<semaphore::Waiters>,
     budget: Arc<AtomicUsize>,
     next: std::sync::atomic::AtomicU64,
     endpoint: Arc<control::Endpoint>,
@@ -252,9 +255,10 @@ impl Executor {
         let back_endpoint = endpoint.clone();
         let waiters = Arc::new(semaphore::Waiters::new(
             machine.arena().capacity().next_power_of_two().ilog2(),
-            frontend_wake.clone(),
+            frontend_wake,
         ));
         let front_waiters = waiters.clone();
+        let back_waiters = waiters.clone();
         let front_stop = stop.clone();
         let front_machine = machine.clone();
         let front_process = weak.clone();
@@ -293,11 +297,8 @@ impl Executor {
             .name("nixe-ampere-gpu".into())
             .spawn(move || {
                 let result = (|| {
-                    let (mut renderer, ready) = renderer::Renderer::new(
-                        initialize,
-                        back_endpoint.clone(),
-                        waiters.clone(),
-                    )?;
+                    let (mut renderer, ready) =
+                        renderer::Renderer::new(initialize, back_endpoint.clone(), back_waiters)?;
                     command_send
                         .send((ready.commands, ready.indirect_grid))
                         .map_err(|_| "GPU command owner stopped")?;
@@ -343,7 +344,7 @@ impl Executor {
         Ok(Arc::new(Self {
             input,
             stop,
-            frontend_wake,
+            waiters,
             threads: vec![back, front],
             budget: Arc::new(AtomicUsize::new(0)),
             next: std::sync::atomic::AtomicU64::new(1),
@@ -394,18 +395,36 @@ impl Executor {
             publication,
             _permit: permit,
         });
-        let snapshot = snapshot::Snapshot::submitted(&job, bytes, &self.frontend_wake)?;
+        let snapshot = snapshot::Snapshot::submitted(&job, bytes, &self.waiters.wake)?;
         self.input
             .try_send(Ingress::Submit(job, snapshot))
             .map_err(|e| format!("native GPU ingress: {e}").into_boxed_str())?;
-        self.frontend_wake.notify();
+        self.waiters.wake.notify();
         Ok(())
     }
-    pub fn present(&self, frame: crate::gsv::display::Frame) -> Result<Completion> {
+    pub fn suspended_channels(&self) -> bool {
+        self.waiters.active()
+    }
+    pub fn present(
+        &self,
+        frame: crate::gsv::display::Frame,
+        producer: Option<super::syncpt::CounterWait>,
+    ) -> Result<Completion> {
         if self.stopped() {
             return Err("native GPU owner is stopping".into());
         }
-        Ok(self.endpoint.present(frame))
+        let (reply, completion) = Completion::new();
+        let present = Box::new(Presentation {
+            endpoint: Arc::downgrade(&self.endpoint),
+            frame,
+            reply,
+        });
+        if let Some(wait) = producer {
+            wait.enqueue(present);
+        } else {
+            present.enqueue();
+        }
+        Ok(completion)
     }
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
@@ -415,7 +434,7 @@ impl Executor {
         self.input
             .try_send(Ingress::Memory(job, reply))
             .map_err(|e| format!("native GPU memory admission: {e}").into_boxed_str())?;
-        self.frontend_wake.notify();
+        self.waiters.wake.notify();
         Ok(completion)
     }
     pub fn retire(&self, channel: u64) -> Result<Completion> {
@@ -423,7 +442,7 @@ impl Executor {
         self.input
             .try_send(Ingress::Retire(channel, reply))
             .map_err(|e| format!("native GPU retirement admission: {e}").into_boxed_str())?;
-        self.frontend_wake.notify();
+        self.waiters.wake.notify();
         Ok(completion)
     }
 }
@@ -432,7 +451,7 @@ impl Drop for Executor {
         self.stop.store(true, Ordering::Release);
         self.endpoint.stop();
         let _ = self.input.try_send(Ingress::Stop);
-        self.frontend_wake.notify();
+        self.waiters.wake.notify();
         for t in &self.threads {
             t.thread().unpark();
         }
@@ -633,13 +652,9 @@ impl FrontendHost for Front<'_> {
     ) -> Result<()> {
         self.writer.state(class, method, value, dirty)
     }
-    fn state_words(
-        &mut self,
-        class: ampere::Class,
-        dirty: ampere::DirtyFlags,
-        words: &[u64],
-    ) -> Result<()> {
-        self.writer.state_words(class, dirty, words)
+    #[cfg(target_arch = "x86_64")]
+    fn graphics_state(&mut self) -> Option<&mut ampere::ordered::StateBlock> {
+        self.writer.graphics_state()
     }
     fn constant_words(
         &mut self,
@@ -768,8 +783,8 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
         self.renderer
             .constant_writer(target, self.memory.space, &mut self.source)
     }
-    fn flush_constants(&mut self) -> Result<()> {
-        self.renderer.gpu.flush_constants()
+    fn flush_writes(&mut self) -> Result<()> {
+        self.renderer.gpu.flush_writes()
     }
 
     fn copy(&mut self, operation: &nixe_gpu::native::MemoryCopy) -> Result<()> {
@@ -830,25 +845,18 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
             destination,
         )
     }
-    fn read_qmd(&mut self, address: u64, destination: &mut [u8; 256]) -> Result<()> {
-        let mut view = GpuMemory::new(self.memory.space);
-        view.commit(address, 256)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        let (_, host) = view
-            .mapped_read_span(address, 256)?
-            .and_then(|span| span.at(address, 256))
-            .ok_or("QMD descriptor is not fully mapped")?;
-        // @SIMPLIFICATION PCAS reads published command RAM, rather than
-        // implicitly downloading shader-cache contents. As in the reference,
-        // GPU-written command descriptors require guest synchronization.
-        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/kepler_compute.cpp#L373-L375
-        unsafe {
-            host.read_into(destination);
-        }
-        Ok(())
+    fn read_qmd(&mut self, address: u64) -> Result<ampere::compute::Descriptor> {
+        self.renderer
+            .gpu
+            .read_qmd(&mut GpuMemory::new(self.memory.space), address)
     }
-    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<()> {
-        self.renderer.write(self.memory.space, address, bytes)
+    fn write(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        grid: Option<&Arc<ampere::IndirectSnapshot>>,
+    ) -> Result<()> {
+        self.renderer.write(self.memory.space, address, bytes, grid)
     }
     fn read_indirect(&mut self, snapshot: &ampere::IndirectSnapshot) -> Result<[u32; 3]> {
         self.renderer.gpu.read_indirect(snapshot)
@@ -864,7 +872,7 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
             if *at < offset || *at + 4 > bytes.len() {
                 return Err("invalid deferred write ranges".into());
             }
-            self.write(address + offset as u64, &bytes[offset..*at])?;
+            self.write(address + offset as u64, &bytes[offset..*at], None)?;
             let capture = GpuMemory::new(self.memory.space)
                 .capture(address + *at as u64, 4)
                 .map_err(|e| e.to_string().into_boxed_str())?;
@@ -875,7 +883,7 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
             )?;
             offset = *at + 4;
         }
-        self.write(address + offset as u64, &bytes[offset..])
+        self.write(address + offset as u64, &bytes[offset..], None)
     }
     fn report(&mut self, address: u64, bytes: Vec<u8>) -> Result<()> {
         self.renderer.report(
@@ -1216,7 +1224,7 @@ pub(crate) enum MemoryJob {
         space: Arc<RwLock<GpuAddressSpace>>,
         address: u64,
         bytes: u64,
-        account: Option<nixe_memory::MemoryAccount>,
+        create: Option<(nixe_memory::MemoryAccount, super::gpu::RegionKind)>,
     },
     Unmap {
         space: Arc<RwLock<GpuAddressSpace>>,
@@ -1262,8 +1270,13 @@ impl MemoryJob {
                 let mut space = space.write().unwrap();
                 let mut additions = nixe_memory::RangeSet::default();
                 for tile in tiles {
-                    let (address, size) = (tile.address, tile.bytes);
-                    let end = address.checked_add(size).ok_or("GPU tile range overflow")?;
+                    let Some(range) = space
+                        .client_tile_range(&tile)
+                        .map_err(|e| e.to_string().into_boxed_str())?
+                    else {
+                        continue;
+                    };
+                    let (address, end, size) = (range.start, range.end, tile.bytes);
                     let mapped = space
                         .mappings
                         .range(..end)
@@ -1296,7 +1309,7 @@ impl MemoryJob {
                 space,
                 address,
                 bytes,
-                account,
+                create,
             } => {
                 let mut space = space.write().unwrap();
                 invalidate(
@@ -1307,8 +1320,8 @@ impl MemoryJob {
                         compute: true,
                     },
                 )?;
-                if let Some(account) = account {
-                    space.create_region(address, bytes, account)
+                if let Some((account, kind)) = create {
+                    space.create_region(address, bytes, account, kind)
                 } else {
                     space.destroy_region(address, bytes)
                 }

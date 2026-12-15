@@ -182,8 +182,20 @@ pub(crate) struct Counter {
     pub value: u64,
     pub consumed_value: u64,
     slots: std::collections::BTreeMap<usize, Weak<std::sync::Mutex<Slot>>>,
-    waiters: std::collections::BTreeMap<u64, (u32, Waker)>,
+    waiters: std::collections::BTreeMap<u64, (u32, Listener)>,
     next_waiter: u64,
+}
+enum Listener {
+    Task(Waker),
+    Present(Box<super::execution::Presentation>),
+}
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Task(_) => "Task",
+            Self::Present(_) => "Present",
+        })
+    }
 }
 #[derive(Debug)]
 pub(crate) struct Slot {
@@ -251,13 +263,14 @@ impl Counter {
     }
     pub fn notify(&mut self) {
         let current = self.value as u32;
-        self.waiters.retain(|_, (threshold, wake)| {
-            let reached = current.wrapping_sub(*threshold) as i32 >= 0;
-            if reached {
-                wake.wake_by_ref();
+        for (_, (_, listener)) in self.waiters.extract_if(.., |_, (threshold, _)| {
+            current.wrapping_sub(*threshold) as i32 >= 0
+        }) {
+            match listener {
+                Listener::Task(wake) => wake.wake(),
+                Listener::Present(present) => present.enqueue(),
             }
-            !reached
-        });
+        }
         let instance = self.timeline.instance().get();
         let value = self.value;
         self.slots.retain(|_, slot| {
@@ -300,6 +313,19 @@ impl CounterWait {
             registration: None,
         }
     }
+
+    /// Hand off a pending IPC wait to the image itself. The counter can cross
+    /// the threshold between the last poll and this lock acquisition.
+    pub(super) fn enqueue(mut self, present: Box<super::execution::Presentation>) {
+        let id = self.registration.take().expect("pending presentation wait");
+        let mut counter = self.counter.lock().unwrap();
+        if let Some((_, listener)) = counter.waiters.get_mut(&id) {
+            *listener = Listener::Present(present);
+        } else {
+            drop(counter);
+            present.enqueue();
+        }
+    }
 }
 impl Future for CounterWait {
     type Output = ();
@@ -321,12 +347,13 @@ impl Future for CounterWait {
         });
         match counter.waiters.entry(id) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert((this.threshold, context.waker().clone()));
+                entry.insert((this.threshold, Listener::Task(context.waker().clone())));
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
-                if !entry.get().1.will_wake(context.waker()) {
-                    entry.get_mut().1.clone_from(context.waker());
-                }
+                let Listener::Task(wake) = &mut entry.get_mut().1 else {
+                    unreachable!("transferred waiter no longer has a task")
+                };
+                wake.clone_from(context.waker());
             }
         }
         Poll::Pending

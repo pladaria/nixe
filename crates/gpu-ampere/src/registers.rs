@@ -26,7 +26,6 @@ impl Bank {
 }
 
 pub use metadata::DirtyFlags;
-pub(crate) use metadata::Method;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -106,6 +105,10 @@ impl Registers {
         registers
     }
     #[cfg(target_arch = "x86_64")]
+    pub(crate) fn graphics_methods() -> *const u128 {
+        metadata::table(Class::ThreeD).methods.as_ptr().cast()
+    }
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn mme_bank(&self) -> (*const u32, *const u32) {
         (self.words.0.as_ptr().cast(), self.metadata.valid.as_ptr())
     }
@@ -128,18 +131,7 @@ impl Registers {
     pub fn get(&self, method: u32) -> u32 {
         self.words.get((method / 4) as usize)
     }
-    /// The frontend's admitted native graphics words have neither packed
-    /// DMA aliases nor an asynchronous renderer delta bank.
     #[inline]
-    pub(crate) fn set_frontend_word(&mut self, method: u32, value: u32) -> bool {
-        debug_assert!(self.class == Class::ThreeD);
-        let index = (method / 4) as usize;
-        if self.words.get(index) == value {
-            return false;
-        }
-        self.words.set(index, value);
-        true
-    }
     pub(crate) fn set(&mut self, method: u32, value: u32) -> bool {
         // Packed and full-width DMA origins name the same coordinates.
         // https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/class/clc7b5.h

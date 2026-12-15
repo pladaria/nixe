@@ -33,6 +33,9 @@ const EARLY_PUBLISH_WORDS: u64 = 8;
 // runnable channel. Otherwise allow brief gaps to close without parking.
 // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/gpu_split.cpp#L1689-L1755
 const CONSUMER_SPINS: u32 = 8192;
+// A synchronous drain usually resumes the same command list immediately.
+// Spend only a short part of the existing spin budget on that handoff.
+const HANDOFF_SPINS: u32 = 256;
 /// Learn short queue gaps without reading a clock on the command path. Long
 /// dependencies reduce the active wait; successful spins estimate the next gap.
 /// The sleep handshake remains independent of this bounded performance policy.
@@ -119,8 +122,8 @@ struct Shared<T: WordEncoding> {
     words: Box<[UnsafeCell<MaybeUninit<u64>>]>,
     written: Cursor,
     idle_at: Cursor,
-    // The producer's last runnable position, independent of the consumer's
-    // empty-queue observation. The owner can settle as soon as it reaches it.
+    // At this exact tail the producer has stopped or needs a full drain.
+    // A writer wait only requests progress and never asks for an idle hook.
     producer_idle_at: Cursor,
     wait_target: Cursor,
     producer_alive: AtomicBool,
@@ -321,6 +324,13 @@ impl<T: WordEncoding> Sender<T> {
         if self.position == self.published {
             return;
         }
+        if self.idle {
+            self.idle = false;
+            self.shared
+                .producer_idle_at
+                .0
+                .store(u64::MAX, Ordering::Release);
+        }
         self.published = self.position;
         self.publish_every = (self.publish_every * 2).min(PUBLISH_WORDS);
         self.shared.written.0.store(self.position, Ordering::SeqCst);
@@ -373,15 +383,6 @@ impl<T: WordEncoding> Sender<T> {
                 .store(self.position, Ordering::Release);
         }
     }
-    fn resume(&mut self) {
-        if self.idle {
-            self.idle = false;
-            self.shared
-                .producer_idle_at
-                .0
-                .store(u64::MAX, Ordering::Release);
-        }
-    }
     pub fn wait_until(&mut self, position: u64) -> Result<(), Disconnected> {
         self.wait_for(position, false)
     }
@@ -389,7 +390,6 @@ impl<T: WordEncoding> Sender<T> {
     /// Only a full drain needs that work. A writer dependency ends at its cursor.
     /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/gpu_split.cpp#L552-L594
     pub fn drain(&mut self) -> Result<(), Disconnected> {
-        self.settle_idle();
         self.wait_for(self.position, true)
     }
     fn wait_for(&mut self, position: u64, quiet: bool) -> Result<(), Disconnected> {
@@ -398,11 +398,18 @@ impl<T: WordEncoding> Sender<T> {
         {
             return Ok(());
         }
-        self.flush();
+        // The tail is known before waiting. Don't wait for the consumer to
+        // report it back just to ask it to finish deferred work there.
+        if quiet {
+            self.settle_idle();
+        } else {
+            self.flush();
+        }
         let s = &self.shared;
         // A writer may be in the middle of a batch. Ask for its exact
         // position. The consumer always publishes the end of a batch.
-        if position < self.position {
+        let registered = position < self.position;
+        if registered {
             s.wait_target.0.store(position, Ordering::SeqCst);
         }
         let limit = if quiet { 16384 } else { self.spins.0 };
@@ -435,7 +442,7 @@ impl<T: WordEncoding> Sender<T> {
                 std::hint::spin_loop();
             }
         }
-        if position < self.position || spins == limit {
+        if registered || spins == limit {
             s.wait_target.0.store(u64::MAX, Ordering::Relaxed);
         }
         if !quiet {
@@ -475,7 +482,6 @@ impl<T: WordEncoding> Sender<T> {
         if !self.shared.consumer_alive.load(Ordering::Acquire) {
             return Err(value);
         }
-        self.resume();
         let words = 1 + size_of::<T>().div_ceil(8) as u64;
         if self.reserve(words).is_err() {
             return Err(value);
@@ -508,7 +514,6 @@ impl<T: WordEncoding> Sender<T> {
         if !self.shared.consumer_alive.load(Ordering::Acquire) {
             return Err(Disconnected);
         }
-        self.resume();
         self.reserve(count)?;
         unsafe {
             let destination = self.shared.pointer(self.position);
@@ -645,48 +650,40 @@ impl<T: WordEncoding> Receiver<T> {
     ) -> Result<bool, E> {
         self.shared.consumer.get_or_init(thread::current);
         self.release(true);
-        self.shared
-            .idle_at
-            .0
-            .store(self.position, Ordering::Relaxed);
-        // Poll the producer cursor, not the parser, and stop immediately
-        // when the frontend says its runnable prefix is exhausted.
-        let mut position = self.position;
-        for _ in 0..CONSUMER_SPINS {
-            // Keep the executed position local while the ring is empty.
-            // Only update the publication snapshot when new work arrives.
-            let published = self.shared.written.0.load(Ordering::Acquire);
-            if position != published {
-                self.published = published;
-                if self.ready() {
-                    return Ok(true);
-                }
-                // ready can consume the physical tail (a WRAP), even if
-                // the following prefix has not been published yet.
-                position = self.position;
-            }
-            if requested() || self.shared.producer_idle_at.0.load(Ordering::Acquire) == position {
-                break;
-            }
-            std::hint::spin_loop();
-        }
-        if stopped() {
-            return Ok(false);
-        }
         let mut timeout = None;
+        let mut spins = CONSUMER_SPINS;
         loop {
+            let position = self.position;
+            self.shared.idle_at.0.store(position, Ordering::Relaxed);
+            let busy = !self.shared.consumer_quiet.0.load(Ordering::Relaxed);
+            let mut handoff = false;
+            while spins != 0 {
+                if self.shared.written.0.load(Ordering::Acquire) != position || requested() {
+                    break;
+                }
+                if busy && self.shared.producer_idle_at.0.load(Ordering::Acquire) == position {
+                    handoff = true;
+                    break;
+                }
+                spins -= 1;
+                std::hint::spin_loop();
+            }
+            if stopped() {
+                return Ok(false);
+            }
             if self.ready() {
                 return Ok(true);
             }
-            self.shared
-                .idle_at
-                .0
-                .store(self.position, Ordering::Relaxed);
-            if !self.shared.consumer_quiet.0.load(Ordering::Relaxed) || requested() {
+            if busy || requested() {
                 timeout = idle()?;
                 self.shared.consumer_quiet.0.store(true, Ordering::SeqCst);
                 self.shared.wake_at(self.position);
+                if handoff {
+                    spins = spins.min(HANDOFF_SPINS);
+                    continue;
+                }
             }
+            spins = 0;
             self.shared.consumer_waiting.0.store(true, Ordering::SeqCst);
             self.published = self.shared.written.0.load(Ordering::SeqCst);
             // A wait target may have been installed since the last release.
@@ -850,6 +847,43 @@ mod tests {
             producer.drain().unwrap();
             idle.try_recv().unwrap();
             assert!(wake.flag().load(Ordering::Acquire));
+            drop(producer);
+        });
+    }
+
+    #[test]
+    fn consecutive_drains_publish_each_idle_hook_before_resuming() {
+        let (mut producer, mut consumer) = channel::<u32>(64);
+        let published = AtomicU64::new(0);
+        thread::scope(|scope| {
+            let visible = &published;
+            scope.spawn(move || {
+                let mut last = 0;
+                loop {
+                    if let Some(Read::Control(value)) = consumer.try_recv() {
+                        last = value;
+                        consumer.complete();
+                    }
+                    if !consumer
+                        .wait(
+                            || false,
+                            || false,
+                            || {
+                                visible.store(u64::from(last), Ordering::Relaxed);
+                                Ok::<_, ()>(None)
+                            },
+                        )
+                        .unwrap()
+                    {
+                        break;
+                    }
+                }
+            });
+            for value in 1..=512 {
+                producer.append_control(value).unwrap();
+                producer.drain().unwrap();
+                assert_eq!(published.load(Ordering::Relaxed), u64::from(value));
+            }
             drop(producer);
         });
     }

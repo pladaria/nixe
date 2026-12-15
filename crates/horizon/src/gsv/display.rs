@@ -24,6 +24,7 @@ pub(crate) struct DisplayLayer {
     pub attached: bool,
     pub available: Arc<std::sync::atomic::AtomicU32>,
     pub next_present_ns: u64,
+    pub previous: Option<super::execution::Completion>,
 }
 #[derive(Debug)]
 pub(crate) struct DisplayEvent {
@@ -85,6 +86,24 @@ pub(crate) struct Frame {
     pub available: Arc<std::sync::atomic::AtomicU32>,
     pub slot: u32,
     pub interval: u32,
+    pub recorder: Option<Recorder>,
+}
+pub(crate) struct Recorder {
+    pub timestamp_ns: Arc<std::sync::atomic::AtomicU64>,
+    pub clock: nixe_scheduler::VirtualClock,
+    pub deadline: u64,
+}
+impl Frame {
+    pub(super) fn submitted(self) {
+        if let Some(recorder) = &self.recorder {
+            // @SIMPLIFICATION: the hardware checkpoints share the later of
+            // composition and pacing. Readers hide the tick until it is due.
+            let time = recorder.clock.scheduler_time_ns().max(recorder.deadline);
+            recorder
+                .timestamp_ns
+                .store(time.max(1), std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 impl Drop for Frame {
     fn drop(&mut self) {

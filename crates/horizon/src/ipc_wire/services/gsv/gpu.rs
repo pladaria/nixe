@@ -2,7 +2,7 @@
 use super::*;
 use crate::gsv::{
     GsvInterface,
-    gpu::{GpuAddressSpace, VA_END, VA_START},
+    gpu::{GpuAddressSpace, RegionKind, VA_END, VA_START},
 };
 use std::sync::Arc;
 
@@ -20,9 +20,12 @@ pub(super) async fn dispatch(
     }
     let (completion, signal, output, handles) = {
         let mut state = session.state.lock().unwrap();
-        let remote_memory = state.process.as_ref().map(|p| p.remote_memory().clone());
-        let gpu = state
-            .gpu
+        let crate::gsv::GsvState {
+            process: owner,
+            gpu,
+            ..
+        } = &mut *state;
+        let gpu = gpu
             .as_mut()
             .ok_or(IpcWireError::Malformed("GPU session missing"))?;
         let data = request.data;
@@ -168,14 +171,12 @@ pub(super) async fn dispatch(
             (GsvInterface::Worker, command @ (214 | 215), size)
                 if size == if command == 214 { 40 } else { 28 } =>
             {
-                // SDK 21.4.0, ae5fd966b21c, CreateSparseRegion (+0x4612e0)
-                // stores page shift as one byte in a padded word at TLS+0x1c.
-                // This path uses 4 KiB regions. Padding can still contain
-                // bytes from a previous service call.
-                // https://switchbrew.org/wiki/Switch_2%3A_GSV_services#KUserWorkerSession
-                // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/core/hle/service/nx2_gsv.h
+                // Command 214 packs the page shift and region flags in word 7.
+                // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/nx2_gsv.h#L684-L724
                 let create = command == 214;
-                if (create && (data[20] != 12 || data[24] != 1 || data[28] != 1 || data[32] != 1))
+                let options = request_u32(data, 20).unwrap();
+                if (create
+                    && (options & 0xff != 12 || data[24] != 1 || data[28] != 1 || data[32] != 1))
                     || (!create && data[20] != 1)
                 {
                     return Err(IpcWireError::GraphicsService(
@@ -206,14 +207,21 @@ pub(super) async fn dispatch(
                         .ok_or(IpcWireError::Malformed("unknown GPU address space"))?,
                     address,
                     bytes,
-                    account: if create {
-                        Some(
-                            remote_memory
-                                .clone()
-                                .ok_or(IpcWireError::Malformed("GSV process missing"))?,
-                        )
-                    } else {
+                    // The server owns GPU-only pages. Charging them as the
+                    // client's remote memory exhausts the IPC quota on blits.
+                    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/nx2_gsv.h#L939-L977
+                    create: if !create {
                         None
+                    } else if options & 0x200 != 0 {
+                        let owner = owner
+                            .as_ref()
+                            .ok_or(IpcWireError::Malformed("GSV process missing"))?;
+                        Some((owner.remote_memory().clone(), RegionKind::Sparse))
+                    } else {
+                        Some((
+                            process.memory().system_account().clone(),
+                            RegionKind::GpuOnly,
+                        ))
                     },
                 });
                 log::debug!(

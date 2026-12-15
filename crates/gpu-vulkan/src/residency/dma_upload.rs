@@ -595,17 +595,11 @@ impl Residency<'_> {
             || domain.native_row_pitch
                 != u64::from(domain.columns) * u64::from(domain.native_element_bytes)
             || domain.native_row_pitch * u64::from(domain.rows) != bytes
-            || geometry.mapping().spans().len() != 1
             || !entry
                 .cached
                 .as_ref()
                 .is_some_and(|c| c.packing() == nixe_gpu::native::ImagePacking::Native)
         {
-            return Ok(false);
-        }
-        let bounds = geometry.bounds();
-        let span = &geometry.mapping().spans()[0];
-        if span.logical > bounds.start || span.logical + span.bytes < bounds.end {
             return Ok(false);
         }
         if !self.physical_read_is_clean(address, bytes) {
@@ -614,6 +608,13 @@ impl Residency<'_> {
         let layout = if let Some(layout) = &entry.dma.layout {
             Arc::clone(layout)
         } else {
+            // UploadLayout pins every span. Separate physical runs can
+            // represent one complete image, but holes or repeated physical
+            // bytes cannot mirror the full source snapshot.
+            let mapping = geometry.mapping();
+            if !mapping.is_injective() || mapping.missing(geometry.bounds()).next().is_some() {
+                return Ok(false);
+            }
             let layout = Arc::new(UploadLayout::new(Arc::clone(geometry))?);
             self.texture_cache.images[id].dma.layout = Some(Arc::clone(&layout));
             layout

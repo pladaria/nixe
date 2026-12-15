@@ -56,9 +56,6 @@ pub struct NativeGpuExecution {
     state: NativeState,
     compiler: Arc<PipelineCompiler>,
     residency: VulkanResidency,
-    // Residency drains the native queue before these device-local snapshots
-    // are destroyed, including failure paths which bypass explicit teardown.
-    indirect: crate::residency::IndirectPool,
 }
 
 // One operation borrows the canonical channel/pipeline state and resource
@@ -67,7 +64,6 @@ struct NativeExecution<'a> {
     state: &'a mut NativeState,
     compiler: &'a Arc<PipelineCompiler>,
     residency: crate::residency::Residency<'a>,
-    indirect: &'a mut crate::residency::IndirectPool,
 }
 struct NativeState {
     shader_wait_budget: Duration,
@@ -99,7 +95,6 @@ impl NativeGpuExecution {
             state: &mut self.state,
             compiler: &self.compiler,
             residency: self.residency.access(),
-            indirect: &mut self.indirect,
         }
     }
     pub fn attach_presentation(
@@ -175,7 +170,6 @@ impl NativeGpuExecution {
             },
             compiler: pipelines,
             residency,
-            indirect: Default::default(),
         })
     }
     pub(crate) fn shader_cache(&self) -> nixe_gpu::shader_memory::ShaderCache {
@@ -470,10 +464,7 @@ impl NativeGpuExecution {
         if work.is_some_and(|work| work.tick() > residency.device().scheduled_tick()) {
             residency.flush()?;
         }
-        residency
-            .runtime
-            .fences
-            .queue(work, Some(flushes), action)?;
+        residency.runtime.fences.queue(work, flushes, action)?;
         drop(residency);
         // SignalFence queues its committed prefix before InvalidateGPUCache.
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self).map_err(VulkanError::Memory)?;
@@ -1116,8 +1107,7 @@ impl nixe_gpu::GpuPresentation for NativeGpuExecution {
         }
         let mut n = self.execution();
         let (flushes, visibility) = if flush_for_cpu {
-            let (flushes, work) = n.residency.commit_fence_downloads().map_err(runtime)?;
-            (Some(flushes), work)
+            n.residency.commit_fence_downloads().map_err(runtime)?
         } else {
             (None, None)
         };

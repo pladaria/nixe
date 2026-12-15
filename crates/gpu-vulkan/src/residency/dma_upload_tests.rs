@@ -1197,6 +1197,67 @@ fn nvn_buffer_upload_uses_independent_row_and_layer_strides() -> Result<(), Vulk
 }
 
 #[test]
+fn dma_upload_preserves_a_tiled_image_across_independent_pages() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let machine = Machine::new(16 << 20)?;
+    let account = machine.account(16384)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let (src, dst) = (0x10000, 0x20000);
+    let map = |address, bytes| {
+        let allocation = account.allocate(bytes)?;
+        memory.map(
+            address,
+            Arc::from([AllocationRange::new(allocation.pin(), 0, bytes)?]),
+            true,
+        )
+    };
+    let _source = map(src, 8192)?;
+    let _high = map(dst + 4096, 4096)?;
+    let _low = map(dst, 4096)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let storage = ImageStorage::BlockLinearAmpere {
+        row_alignment_log2: 0,
+        block_height_log2: 0,
+        block_depth_log2: 0,
+    };
+    let layout = ImageMemoryLayout {
+        storage,
+        layer_stride: 8192,
+    };
+    let mut image = info(dst, ImageFormat::R8Unorm, 128, 64, layout);
+    image.size = 8192;
+    image.layer_stride = 8192;
+    image.maybe_unaligned_layer_stride = 8192;
+    let id = r.insert_guest_image(&image, &SPACE)?;
+    let plane = r.texture_cache.get(id).planes[0];
+    let input: Vec<_> = (0..8192).map(|i| (i * 13 + i / 4096) as u8).collect();
+    memory.write_block_unsafe(src, WriteSource::Bytes(&input))?;
+    assert!(r.upload_clean_dma(id, plane, src, 8192)?);
+    let mut output = [0; 8192];
+    memory.reader().read_block_unsafe(dst, &mut output)?;
+    let nixe_gpu::physical::WriteDomain::Image(domain) =
+        r.texture_cache.get(id).contents.geometry[0].domain()
+    else {
+        unreachable!()
+    };
+    for (i, &byte) in input.iter().enumerate() {
+        assert_eq!(
+            output[domain.offset((i % 128) as u64, (i / 128) as u64) as usize],
+            byte
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn dma_preserves_partial_color_alias_and_fence_order() -> Result<(), VulkanError> {
     check_alias(ImageFormat::R32Uint, ImagePacking::Native, true)
 }
@@ -2092,21 +2153,20 @@ fn ordered_indirect_transfers_preserve_snapshot_and_native_destination()
             )?])?;
             packets.push((operation, mapping));
         }
-        let mut pool = super::indirect_pool::IndirectPool::default();
         {
             let mut r = cache.access();
             for (operation, mapping) in packets {
-                pool.transfer(&mut r, &operation, &mapping)?;
+                r.transfer_indirect(&operation, &mapping)?;
             }
             // The second operation overwrites Y in the source. The third
             // still consumes the original Y from the captured GPU slot.
-            assert_eq!(pool.read(&mut r, &snapshot)?, source);
+            assert_eq!(r.read_indirect(&snapshot)?, source);
             let buffer = r.device_buffer(address, 32, usage, true, false)?;
             let bytes = r.read_buffer_native(buffer.buffer, buffer.offset, 20)?;
             let values = bytemuck::cast_slice::<u8, u32>(&bytes);
             assert_eq!(&values[..3], &[source[0], source[0], source[2]]);
             assert_eq!(values[4], source[1]);
-            let (grid, offset) = pool.grid(&r, &snapshot)?;
+            let (grid, offset) = r.indirect_grid(&snapshot)?;
             let (slice, ticket) = r
                 .runtime
                 .device
@@ -2136,9 +2196,149 @@ fn ordered_indirect_transfers_preserve_snapshot_and_native_destination()
         let mut canonical = [0; 20];
         memory.reader().read_block_unsafe(address, &mut canonical)?;
         assert_eq!(canonical, [0; 20]);
-        drop(pool);
         drop(cache);
         validation.check()?;
     }
+    Ok(())
+}
+
+#[test]
+fn indirect_qmd_grid_survives_relaunch_and_materializes_only_for_buffer_readers()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nixe_gpu_ampere::{IndirectSnapshot, IndirectTransfer, compute::GRID_OFFSET};
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let base = 0x10000;
+    let _mapping = memory.map(
+        base,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+        true,
+    )?;
+    let alias = 0x30000;
+    let _alias = memory.map(
+        alias,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let source = [7u32, 0xcafe_0002, 0xffff_0003];
+    let backing = PhysicalMapping::new(&[AllocationRange::new(allocation.pin(), 0, 12)?])?;
+    let snapshot = Arc::new(IndirectSnapshot { id: 1 });
+    let grid = base + 256 + GRID_OFFSET;
+    let other = grid + 256;
+    {
+        let mut r = cache.access();
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let src = r.device_buffer(base, 12, usage, true, false)?;
+        r.write_buffer(src.buffer, src.offset, bytemuck::cast_slice(&source))?;
+        r.transfer_indirect(&IndirectTransfer::Capture(snapshot.clone()), &backing)?;
+        for address in [grid, other] {
+            r.write_direct_memory(address - GRID_OFFSET, &[0; 256])?;
+            r.retain_grid(address, &snapshot)?;
+        }
+        let coords = r.indirect_grid(&snapshot)?;
+        drop(snapshot);
+        let loaded = r.read_qmd_grid(grid)?.unwrap();
+        assert_eq!(r.indirect_grid(&loaded)?, coords);
+        let tick = r.device().scheduled_tick();
+        r.flush_read_span(grid - 16, 16, None)?;
+        r.flush_read_span(alias + grid - base + 12, 4, None)?;
+        assert_eq!(r.device().scheduled_tick(), tick);
+        r.device_buffer(grid - 4, 4, usage, true, false)?;
+        r.write_direct_memory(other - GRID_OFFSET, &[1; 256])?;
+        assert!(r.read_qmd_grid(other)?.is_none());
+        assert_eq!(r.runtime.statistics.indirect_grids_materialized, 0);
+        // An intervening RAM write replaces Y without clobbering raw X or Z.
+        r.write_direct_memory(grid + 4, &9u32.to_le_bytes())?;
+        let buf = r.device_buffer(grid, 12, usage, true, false)?;
+        assert_eq!(
+            r.read_buffer_native(buf.buffer, buf.offset, 12)?,
+            bytemuck::cast_slice::<u32, u8>(&[7, 9, source[2]])
+        );
+        assert_eq!(r.runtime.statistics.indirect_grids_materialized, 1);
+        assert!(r.buffer_cache.pending_grids.is_empty());
+
+        // A reactive CPU read must see the original 32-bit words even though
+        // the Vulkan indirect command masks Y and Z to 16 bits.
+        r.retain_grid(other, &loaded)?;
+        r.read_buffer_memory(other, 12)?;
+        let mut raw = [0; 12];
+        memory.reader().read_block_unsafe(other, &mut raw)?;
+        assert_eq!(raw.as_slice(), bytemuck::cast_slice::<u32, u8>(&source));
+        assert_eq!(r.runtime.statistics.indirect_grids_materialized, 2);
+
+        r.retain_grid(grid, &loaded)?;
+        assert!(r.read_qmd_grid(alias + grid - base)?.is_none());
+        memory.reader().read_block_unsafe(grid, &mut raw)?;
+        assert_eq!(raw.as_slice(), bytemuck::cast_slice::<u32, u8>(&source));
+        assert_eq!(r.runtime.statistics.indirect_grids_materialized, 3);
+    }
+    drop(cache);
+    validation.check()?;
+    Ok(())
+}
+
+#[test]
+fn indirect_qmd_slot_needs_no_destination_buffer_until_a_raw_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nixe_gpu_ampere::{IndirectSnapshot, IndirectTransfer, compute::GRID_OFFSET};
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(8192)?.allocate(8192)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let source = AllocationRange::new(allocation.pin(), 0, 4096)?;
+    let _src = memory.map(0x10000, Arc::from([source.clone()]), true)?;
+    let base = 0x800000;
+    let _dest = memory.map(
+        base,
+        Arc::from([AllocationRange::new(allocation.pin(), 4096, 4096)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let snapshot = Arc::new(IndirectSnapshot { id: 8 });
+    let raw = [3u32, 4, 5];
+    let backing = PhysicalMapping::new(&[AllocationRange::new(allocation.pin(), 0, 12)?])?;
+    memory.write_contiguous(0x10000, WriteSource::Bytes(bytemuck::cast_slice(&raw)))?;
+    r.transfer_indirect(&IndirectTransfer::Capture(snapshot.clone()), &backing)?;
+    r.write_direct_memory(base, &[0; 256])?;
+    r.retain_grid(base + GRID_OFFSET, &snapshot)?;
+    let before = r.statistics().cpu_uploaded_bytes;
+    r.write_direct_memory(base + 256, &[0x77; 256])?;
+    r.flush_inline_writes();
+    assert!(r.buffer_cache.buffer_index.at(base).is_none());
+    assert_eq!(r.statistics().cpu_uploaded_bytes, before);
+    assert!(Arc::ptr_eq(
+        &r.read_qmd_grid(base + GRID_OFFSET)?.unwrap(),
+        &snapshot
+    ));
+    r.read_buffer_memory(base + GRID_OFFSET, 12)?;
+    let mut data = [0; 12];
+    memory
+        .reader()
+        .read_block_unsafe(base + GRID_OFFSET, &mut data)?;
+    assert_eq!(data.as_slice(), bytemuck::cast_slice::<u32, u8>(&raw));
+    assert!(r.buffer_cache.pending_grids.is_empty());
+    drop(r);
+    drop(cache);
+    validation.check()?;
     Ok(())
 }

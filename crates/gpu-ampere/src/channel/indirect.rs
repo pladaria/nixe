@@ -255,7 +255,7 @@ impl Channel {
         // which may have been overwritten since the command was fetched.
         self.indirect.escapes += 1;
         self.materialize_indirect(source, host)?;
-        self.macro_parameters(source, 0x3800 + slot as u32 * 8, true, bytes, host)
+        self.invoke_macro(source, Class::Compute, slot, bytes, host)
     }
     pub(super) fn materialize_indirect(
         &mut self,

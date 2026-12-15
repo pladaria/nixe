@@ -198,13 +198,37 @@ fn primitive_begin(source: Source) -> bool {
         && source.argument & !0x0c00ffff == 0
         && (source.argument >> 26) & 3 != 3
 }
+/// Single producer-owned block for both decoded packets and native MME writes.
+/// The JIT appends only while it has exclusive access, between host callbacks.
+/// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/gpu_split.h#L805-L820
+#[repr(C)]
+pub struct StateBlock {
+    pub(crate) dirty: u128,
+    pub(crate) count: usize,
+    pub(crate) words: [u64; MAX_STATE_WRITES],
+}
+impl StateBlock {
+    pub(crate) fn new() -> Self {
+        Self {
+            dirty: 0,
+            count: 0,
+            words: [0; MAX_STATE_WRITES],
+        }
+    }
+}
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    assert!(std::mem::offset_of!(StateBlock, count) == 16);
+    assert!(std::mem::offset_of!(StateBlock, words) == 24);
+    assert!(MAX_STATE_WRITES == 128);
+};
+
 pub struct Writer<T: WordEncoding> {
     ring: ordered::Sender<T>,
     previous: Option<Source>,
     publish_held: bool,
     state_class: Class,
-    state: [u64; MAX_STATE_WRITES + 2],
-    state_count: usize,
+    state: StateBlock,
     primitive_begin: Option<Source>,
     primitive_count: Option<Source>,
     primitive_run: Option<PrimitiveRun>,
@@ -231,8 +255,7 @@ impl<T: WordEncoding> Writer<T> {
             previous: None,
             publish_held: false,
             state_class: Class::ThreeD,
-            state: [0; MAX_STATE_WRITES + 2],
-            state_count: 0,
+            state: StateBlock::new(),
             primitive_begin: None,
             primitive_count: None,
             primitive_run: None,
@@ -244,6 +267,19 @@ impl<T: WordEncoding> Writer<T> {
             statistics: Statistics::default(),
         }
     }
+    fn can_append(&self, class: Class) -> bool {
+        self.primitive_begin.is_none()
+            && self.primitive_run.is_none()
+            && (self.state.count == 0 || self.state_class == class)
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn graphics_state(&mut self) -> Option<&mut StateBlock> {
+        if !self.can_append(Class::ThreeD) {
+            return None;
+        }
+        self.state_class = Class::ThreeD;
+        Some(&mut self.state)
+    }
     pub fn state(
         &mut self,
         class: Class,
@@ -251,30 +287,13 @@ impl<T: WordEncoding> Writer<T> {
         value: u32,
         dirty: DirtyFlags,
     ) -> Result<()> {
-        self.state_words(
-            class,
-            dirty,
-            &[u64::from(method) | (u64::from(value) << 32)],
-        )
-    }
-    pub fn state_words(&mut self, class: Class, dirty: DirtyFlags, words: &[u64]) -> Result<()> {
-        assert!(!words.is_empty() && words.len() <= MAX_STATE_WRITES);
-        if self.primitive_begin.is_some() || self.primitive_run.is_some() {
-            self.flush_primitives()?;
-        }
-        // Ordinary state was validated and resolved by the frontend. It has
-        // no observable source position; only a change of engine, an effect,
-        // or the capacity of the block ends this run (as GpuSplit::StateWrite).
-        if self.state_count + words.len() > MAX_STATE_WRITES
-            || (self.state_count != 0 && class != self.state_class)
-        {
+        if !self.can_append(class) || self.state.count == MAX_STATE_WRITES {
             self.flush_state()?;
         }
         self.state_class = class;
-        self.state[self.state_count + 2..self.state_count + 2 + words.len()].copy_from_slice(words);
-        self.state[0] |= (dirty.0 as u64) << STATE_DIRTY_SHIFT;
-        self.state[1] |= (dirty.0 >> STATE_DIRTY_LOW) as u64;
-        self.state_count += words.len();
+        self.state.words[self.state.count] = u64::from(method) | (u64::from(value) << 32);
+        self.state.dirty |= dirty.0;
+        self.state.count += 1;
         Ok(())
     }
     pub fn flush_state(&mut self) -> Result<()> {
@@ -282,29 +301,32 @@ impl<T: WordEncoding> Writer<T> {
         self.flush_ordinary_state()
     }
     fn flush_ordinary_state(&mut self) -> Result<()> {
-        if self.state_count == 0 {
+        if self.state.count == 0 {
             return Ok(());
         }
-        self.state[0] |= STATE | ((self.state_count as u64) << 3);
-        self.state[1] |= (self.state_class.index() as u64) << 32;
-        // SAFETY: one state header, its dirty word, and exactly state_count pairs.
+        let header = [
+            STATE
+                | ((self.state.count as u64) << 3)
+                | ((self.state.dirty as u64) << STATE_DIRTY_SHIFT),
+            ((self.state_class.index() as u64) << 32)
+                | (self.state.dirty >> STATE_DIRTY_LOW) as u64,
+        ];
+        // SAFETY: two header words followed by the declared number of pairs.
         unsafe {
-            self.ring.append_words(
-                &self.state[..2],
-                word_bytes(&self.state[2..self.state_count + 2]),
-            )
+            self.ring
+                .append_words(&header, word_bytes(&self.state.words[..self.state.count]))
         }
         .map_err(|_| "preparation owner stopped")?;
         self.publish_if_due();
         #[cfg(feature = "performance-counters")]
         {
-            self.statistics.state_writes += self.state_count as u64;
+            self.statistics.state_writes += self.state.count as u64;
             self.statistics.state_blocks += 1;
-            self.statistics.state_words += self.state_count as u64 + 2;
-            self.statistics.block_sizes[self.state_count.ilog2() as usize] += 1;
+            self.statistics.state_words += self.state.count as u64 + 2;
+            self.statistics.block_sizes[self.state.count.ilog2() as usize] += 1;
         }
-        self.state_count = 0;
-        self.state[..2].fill(0);
+        self.state.count = 0;
+        self.state.dirty = 0;
         Ok(())
     }
     /// Reserve one ordered record for its source delta and effect payload.
@@ -504,13 +526,13 @@ impl<T: WordEncoding> Writer<T> {
         // dirty domains. Retain its exact value and shadow semantics in the
         // constant effect, instead of emitting a separate state entry.
         let offset = if self.state_class == Class::ThreeD
-            && self.state_count != 0
-            && self.state[self.state_count + 1] as u32 == 0x238c
+            && self.state.count != 0
+            && self.state.words[self.state.count - 1] as u32 == 0x238c
         {
-            let value = self.state[self.state_count + 1] >> 32;
-            self.state_count -= 1;
-            if self.state_count == 0 {
-                self.state[..2].fill(0);
+            let value = self.state.words[self.state.count - 1] >> 32;
+            self.state.count -= 1;
+            if self.state.count == 0 {
+                self.state.dirty = 0;
             }
             Some(value)
         } else {
@@ -670,7 +692,7 @@ impl<T: WordEncoding> Writer<T> {
     }
     pub fn reset(&mut self) {
         debug_assert!(!self.publish_held);
-        debug_assert_eq!(self.state_count, 0, "control boundary must flush state");
+        debug_assert_eq!(self.state.count, 0, "control boundary must flush state");
         debug_assert!(
             self.primitive_begin.is_none()
                 && self.primitive_count.is_none()

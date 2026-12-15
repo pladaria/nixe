@@ -19,6 +19,10 @@ impl BufferIndex {
             .filter(|&slot| slot != 0)
             .map(|slot| SlotId::from_index(slot - 1))
     }
+    pub(super) fn registered(&self, address: u64, bytes: u64) -> bool {
+        (address / CACHE_PAGE_SIZE..(address + bytes).div_ceil(CACHE_PAGE_SIZE))
+            .any(|page| self.pages.get(page as usize).is_some_and(|&slot| slot != 0))
+    }
     pub(super) fn insert(&mut self, slot: SlotId, address: u64, bytes: u64) {
         let value = slot.value() + 1;
         for page in address / CACHE_PAGE_SIZE..(address + bytes).div_ceil(CACHE_PAGE_SIZE) {
@@ -237,6 +241,11 @@ impl BufferCache {
         let id = self.register_native_buffer(footprint, native, usage, sparse);
         let entry = &mut self.buffers[id];
         entry.device_address = Some(begin);
+        entry.has_indirect_grid = self
+            .pending_grids
+            .range(begin..begin + bytes)
+            .next()
+            .is_some();
         entry.growth = growth;
         entry.used.mark(0, bytes);
         entry.contents.last_use = Some(work);
@@ -279,6 +288,7 @@ impl BufferCache {
         let bytes = native.size();
         let geometry = vec![footprint];
         let id = self.buffers.insert(BufferEntry {
+            has_indirect_grid: false,
             growth: 0,
             sparse_compatible,
             write_tick: 0,
@@ -512,7 +522,7 @@ impl Residency<'_> {
         // sparse aliases before joining their allocations into the new entry.
         for &old in &plan.overlaps {
             let bytes = self.buffer_cache.get(old).native.size();
-            self.resolve_sample_report_access(old, 0, bytes)?;
+            self.resolve_buffer_producers(old, 0, bytes)?;
             self.drop_multi_range_owner(old)?;
         }
         let alignment = if sparse_compatible {
@@ -761,7 +771,7 @@ impl Residency<'_> {
         size: u64,
     ) -> Result<(), VulkanError> {
         self.check_buffer_range(id, offset, size)?;
-        self.resolve_sample_report_access(id, offset, size)?;
+        self.resolve_buffer_producers(id, offset, size)?;
         let entry = self.buffer_cache.get(id);
         if !entry.binding_valid {
             return Err(VulkanError::InvalidResource(
@@ -791,7 +801,7 @@ impl Residency<'_> {
         offset: u64,
         size: u64,
     ) -> Result<(), VulkanError> {
-        self.resolve_sample_report_access(id, offset, size)?;
+        self.resolve_buffer_producers(id, offset, size)?;
         if !self.buffer_cache.binding_current(id) {
             return Err(VulkanError::InvalidResource(
                 "buffer binding has retired physical coverage",
@@ -957,9 +967,7 @@ impl Residency<'_> {
         {
             return Ok(false);
         }
-        let registered = (address >> 16..(address + bytes).div_ceil(1 << 16))
-            .any(|page| self.buffer_cache.buffer_index.at(page << 16).is_some());
-        if !registered {
+        if !self.buffer_cache.buffer_index.registered(address, bytes) {
             return Ok(false);
         }
         let range = self.device_buffer(

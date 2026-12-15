@@ -106,18 +106,24 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
         bytes: &[u8],
         memory: &mut impl RenderMemory,
     ) -> Result<Option<u64>>;
-    fn flush_constants(&mut self) -> Result<()>;
+    fn flush_writes(&mut self) -> Result<()>;
     fn read_memory_into(
         &mut self,
         memory: &mut impl RenderMemory,
         address: u64,
         destination: &mut [u8],
     ) -> Result<()>;
+    fn read_qmd(
+        &mut self,
+        memory: &mut impl RenderMemory,
+        address: u64,
+    ) -> Result<compute::Descriptor>;
     fn write_memory(
         &mut self,
         memory: &mut impl RenderMemory,
         address: u64,
         bytes: &[u8],
+        grid: Option<&Arc<IndirectSnapshot>>,
     ) -> Result<Option<u64>>;
     /// Complete the copy on the cache owner, including coherent RAM transfers.
     fn copy_memory(

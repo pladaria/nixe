@@ -186,14 +186,8 @@ impl DeviceHeapMapping {
     /// Pin a surviving slice before retiring the old mapping. The address
     /// reservation remains owned until every slice and GPU capture retires.
     pub fn slice(&self, offset: u64, bytes: u64) -> Result<Arc<Self>, MemoryError> {
-        let ranges = crate::capture_subrange(self.pin.ranges(), offset, bytes)?;
-        let pin = self.memory.device().map(
-            self.address() + offset,
-            ranges.into(),
-            self._reservation.is_some(),
-        )?;
         Ok(Arc::new(Self {
-            pin,
+            pin: self.pin.slice(offset, bytes)?,
             memory: self.memory.clone(),
             reservation_bytes: bytes,
             _reservation: self._reservation.clone(),

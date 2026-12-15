@@ -90,9 +90,7 @@ impl Ownership {
         host: &mut impl FrontendHost,
     ) -> Result<bool> {
         let i = method as usize / 4;
-        if self.owned[i / 32].get() & (1 << (i % 32)) == 0 {
-            return Ok(false);
-        }
+        debug_assert!(self.owns(method));
         if mode == 3 && self.shadows[i] != 0 {
             self.wait(self.shadows[i], host)?;
             shadow[i] = self.shadow.get(i);

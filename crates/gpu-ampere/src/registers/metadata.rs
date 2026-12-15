@@ -11,6 +11,7 @@ use nixe_gpu::native::GraphicsDirty as D;
 pub struct DirtyFlags(pub(crate) u128);
 
 #[derive(Clone, Copy)]
+#[repr(transparent)]
 pub(crate) struct Method(u128);
 impl Method {
     pub fn ordinary(self) -> bool {
@@ -22,7 +23,7 @@ impl Method {
 }
 
 pub(super) struct Table {
-    methods: [Method; WORDS],
+    pub(super) methods: [Method; WORDS],
     #[cfg(target_arch = "x86_64")]
     pub valid: [u32; WORDS / 32],
     #[cfg(target_arch = "x86_64")]

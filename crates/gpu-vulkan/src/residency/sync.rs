@@ -273,7 +273,7 @@ impl Residency<'_> {
         size: u64,
     ) -> Result<vk::Buffer, VulkanError> {
         self.check_buffer_range(id, offset, size)?;
-        self.resolve_sample_report_access(id, offset, size)?;
+        self.resolve_buffer_producers(id, offset, size)?;
         Ok(self.mark_buffer_usage(id, offset, size))
     }
 
@@ -290,13 +290,14 @@ impl Residency<'_> {
         handle
     }
 
-    pub(super) fn resolve_sample_report_access(
+    pub(super) fn resolve_buffer_producers(
         &mut self,
         id: BufferId,
         offset: u64,
         size: u64,
     ) -> Result<(), VulkanError> {
         let entry = &self.buffer_cache.buffers[id];
+        let grid = entry.has_indirect_grid;
         if self
             .runtime
             .device
@@ -313,6 +314,9 @@ impl Residency<'_> {
             && let Some(address) = entry.device_address
         {
             self.resolve_nvn_sample_access(address + offset, size)?;
+        }
+        if grid {
+            self.materialize_grids(id, offset, size)?;
         }
         Ok(())
     }

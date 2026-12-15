@@ -423,16 +423,14 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
             if cache.nvn_sample_producer(address, bytes).is_some() {
                 return true;
             }
-            let registered = (address >> 16..(address + bytes).div_ceil(1 << 16))
-                .any(|page| cache.buffer_index.at(page << 16).is_some());
-            if registered {
-                if cache.memory_tracker.gpu_modified(address, bytes) {
-                    cache.note_uniform_write(address, bytes);
-                    // Invalidate now and again when the deferred write is applied;
-                    // a producer can create a new command copy in between.
-                    self.device_memory.write_command_pages(address, bytes);
-                    return true;
-                }
+            // A retained QMD slot can own bytes before a Vulkan buffer
+            // covers the page. Order CPU replacement with either producer.
+            if cache.memory_tracker.gpu_modified(address, bytes) {
+                cache.note_uniform_write(address, bytes);
+                self.device_memory.write_command_pages(address, bytes);
+                return true;
+            }
+            if cache.buffer_index.registered(address, bytes) {
                 cache.write_memory(address, bytes)
             } else {
                 cache.note_uniform_write(address, bytes);
@@ -487,6 +485,10 @@ pub(crate) struct BufferCache {
     pub(super) buffer_index: buffer::BufferIndex,
     pub(super) dma_buffer: Vec<u8>,
     pub(super) memory_tracker: nixe_gpu::memory_tracker::MemoryTracker,
+    pub(super) pending_grids:
+        std::collections::BTreeMap<u64, Arc<nixe_gpu_ampere::IndirectSnapshot>>,
+    // Logical byte ownership includes unmaterialized slots. CPU reads,
+    // aliases and partial overwrites share one exact interval index.
     pub(super) gpu_modified_ranges: RangeSet,
     pub(super) download_policy: BufferDownloadPolicy,
     // Independent cache references keep dirty GPU bytes readable only through
@@ -521,6 +523,9 @@ impl BufferCache {
         // being deferred. Versions follow physical pages, including all aliases.
         // https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/buffer_cache/buffer_cache.h#L225
         self.device_memory.write_command_pages(address, bytes);
+        self.discard_gpu_writes(address, bytes);
+    }
+    pub(super) fn discard_gpu_writes(&mut self, address: u64, bytes: u64) {
         let gpu_written = self.gpu_modified_ranges.intersects(address, bytes);
         if !self.read_downloads.is_empty()
             || !self.buffer_downloads.is_empty()
@@ -530,6 +535,14 @@ impl BufferCache {
             self.clear_download(address, bytes);
         }
         if gpu_written {
+            if !self.pending_grids.is_empty() && bytes >= 12 {
+                // A complete RAM replacement drops the snapshot without a GPU copy.
+                // Partial stores keep only the bytes left in gpu_modified_ranges.
+                let full = address..=address + bytes - 12;
+                while let Some((&at, _)) = self.pending_grids.range(full.clone()).next() {
+                    self.pending_grids.remove(&at);
+                }
+            }
             self.gpu_modified_ranges.subtract(address, bytes);
             self.release_clean_read_traps(address, bytes);
         }
@@ -564,6 +577,7 @@ impl BufferCache {
             buffer_index: buffer::BufferIndex::new(device.address_bits()),
             dma_buffer: Vec::new(),
             memory_tracker: nixe_gpu::memory_tracker::MemoryTracker::new(device),
+            pending_grids: Default::default(),
             gpu_modified_ranges: RangeSet::default(),
             download_policy,
             read_trap_pages: RangeSet::default(),

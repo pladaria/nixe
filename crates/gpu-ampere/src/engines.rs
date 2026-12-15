@@ -45,8 +45,13 @@ pub trait PreparationHost {
     fn invalidate_draw_reuse(&mut self);
     fn copy(&mut self, operation: &nixe_gpu::native::MemoryCopy) -> Result<()>;
     fn read_into(&mut self, address: u64, destination: &mut [u8]) -> Result<()>;
-    fn read_qmd(&mut self, address: u64, destination: &mut [u8; 256]) -> Result<()>;
-    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<()>;
+    fn read_qmd(&mut self, address: u64) -> Result<compute::Descriptor>;
+    fn write(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        grid: Option<&std::sync::Arc<crate::IndirectSnapshot>>,
+    ) -> Result<()>;
     fn write_deferred(
         &mut self,
         address: u64,
@@ -60,7 +65,7 @@ pub trait PreparationHost {
         &mut self,
         target: ConstantTarget,
     ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + '_;
-    fn flush_constants(&mut self) -> Result<()>;
+    fn flush_writes(&mut self) -> Result<()>;
     fn report(&mut self, address: u64, bytes: Vec<u8>) -> Result<()>;
     fn reduce_report(
         &mut self,
@@ -94,9 +99,7 @@ struct QmdExecution<'a, H> {
 }
 impl<H: PreparationHost> compute::ScheduleHost for QmdExecution<'_, H> {
     fn descriptor(&mut self, address: u64) -> Result<compute::Descriptor> {
-        let mut bytes = [0; 256];
-        self.host.read_qmd(address, &mut bytes)?;
-        compute::Descriptor::from_ram(address, &bytes)
+        self.host.read_qmd(address)
     }
     fn upload(&mut self, descriptor: &compute::Descriptor) -> Result<()> {
         descriptor.write(self.host)
@@ -201,7 +204,7 @@ impl Engine {
     }
     fn flush(&mut self, host: &mut impl PreparationHost) -> Result<()> {
         if let Some(draw) = self.pending.take() {
-            host.flush_constants()
+            host.flush_writes()
                 .map_err(|error| draw.source.error(error))?;
             if self.condition.draw(draw.instances) {
                 host.draw(draw, &self.regs, self.graphics.as_mut().unwrap())
@@ -386,7 +389,7 @@ impl Preparation {
     /// BEGIN/END state and the instance counter survive a split command stream.
     pub fn flush(&mut self, host: &mut impl PreparationHost) -> Result<()> {
         self.engines[Class::ThreeD.index()].flush(host)?;
-        host.flush_constants()
+        host.flush_writes()
     }
     pub fn transfer(
         &mut self,
@@ -441,7 +444,9 @@ impl Preparation {
         scheduler: &mut compute::Scheduler,
         host: &mut impl PreparationHost,
     ) -> Result<()> {
-        self.flush(host)?;
+        // The descriptor and preceding inline uploads form one ordered
+        // batch. Dispatch consumes their invalidations, including empty grids.
+        self.engines[Class::ThreeD.index()].flush(host)?;
         scheduler.execute(
             command,
             &mut QmdExecution {
@@ -602,7 +607,11 @@ impl Preparation {
             return self.primitive_method(source, host);
         }
         if class != Class::ThreeD {
-            self.flush(host)?;
+            if matches!(m, 0x1b0 | 0x1b4) {
+                self.engines[Class::ThreeD.index()].flush(host)?;
+            } else {
+                self.flush(host)?;
+            }
         }
         if class == Class::ThreeD {
             self.track(m, value);
@@ -623,10 +632,10 @@ impl Preparation {
         if class == Class::ThreeD
             && !matches!(
                 m,
-                0x100 | 0x1a2c | 0x2410 | 0x2430 | 0x2450 | 0x2470 | 0x2490
+                0x100 | 0x1a2c | 0x1b0 | 0x1b4 | 0x2410 | 0x2430 | 0x2450 | 0x2470 | 0x2490
             )
         {
-            host.flush_constants()?;
+            host.flush_writes()?;
         }
         if class == Class::ThreeD {
             engine.flush(host)?;
@@ -910,7 +919,7 @@ impl Preparation {
                         // Transfer ownership of contiguous data directly to
                         // coherent publication, without copying it row by row.
                         if upload.deferred.is_empty() {
-                            host.write(upload.address, &upload.bytes)?;
+                            host.write(upload.address, &upload.bytes, None)?;
                         } else {
                             host.write_deferred(upload.address, &upload.bytes, &upload.deferred)?;
                         }
@@ -931,6 +940,7 @@ impl Preparation {
                                     .checked_add(u64::from(row) * u64::from(upload.pitch))
                                     .ok_or("inline DMA address overflow")?,
                                 &upload.bytes[at..at + upload.row_bytes as usize],
+                                None,
                             )?;
                         }
                     }
@@ -1030,11 +1040,16 @@ mod primitive_tests {
         fn read_into(&mut self, _: u64, _: &mut [u8]) -> Result<()> {
             unreachable!()
         }
-        fn read_qmd(&mut self, _: u64, _: &mut [u8; 256]) -> Result<()> {
+        fn read_qmd(&mut self, _: u64) -> Result<compute::Descriptor> {
             unreachable!()
         }
 
-        fn write(&mut self, _: u64, _: &[u8]) -> Result<()> {
+        fn write(
+            &mut self,
+            _: u64,
+            _: &[u8],
+            _: Option<&std::sync::Arc<crate::IndirectSnapshot>>,
+        ) -> Result<()> {
             unreachable!()
         }
         fn write_deferred(
@@ -1059,7 +1074,7 @@ mod primitive_tests {
                 Ok(())
             }
         }
-        fn flush_constants(&mut self) -> Result<()> {
+        fn flush_writes(&mut self) -> Result<()> {
             Ok(())
         }
         fn report(&mut self, _: u64, _: Vec<u8>) -> Result<()> {

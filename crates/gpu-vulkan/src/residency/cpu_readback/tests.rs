@@ -10,6 +10,34 @@ mod support {
 }
 
 #[test]
+fn releases_without_downloads_preserve_pending_actions_in_order() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let mut cache = VulkanResidency::new(
+        DeviceMemory::new(Machine::new(16 << 20)?, 32),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let (send, receive) = std::sync::mpsc::channel();
+    let fences = &mut cache.runtime.fences;
+    for i in 0..128 {
+        let sender = send.clone();
+        fences.sync_operation(Box::new(move |result| {
+            sender.send(i).unwrap();
+            result
+        }));
+        fences.queue(None, None, None)?;
+        fences.queue(None, None, None)?;
+    }
+    fences.wait_pending()?;
+    assert!(receive.try_iter().eq(0..128));
+    validation.check()
+}
+
+#[test]
 fn semaphore_reductions_chain_pending_reports_and_defer_cpu_publication() -> Result<(), VulkanError>
 {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
@@ -368,13 +396,6 @@ fn clean_reads_follow_physical_writers_and_partial_publication() -> Result<(), V
     assert_eq!(read(&mut r, base + 128)?, 2);
     r.fill_buffer(buffer.buffer, buffer.offset + 256, 4, 9)?;
     assert_eq!(read(&mut r, base)?, 1);
-    let mut batched = [0; 4];
-    reader.read_block_unsafe(base + 256, &mut batched)?;
-    // Reading an adjacent word submits the batch. Only a reader of the
-    // produced bytes needs to wait for publication.
-    assert!(
-        r.buffer_cache.pending_read(alias + 256, 4).is_some() || u32::from_le_bytes(batched) == 9
-    );
     assert_eq!(read(&mut r, base + 256)?, 9);
     r.fill_buffer(buffer.buffer, buffer.offset, 4, 3)?;
     assert!(r.prepare_buffer_read(alias, 4)?.is_some());

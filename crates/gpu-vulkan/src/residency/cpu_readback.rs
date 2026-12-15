@@ -20,7 +20,7 @@ impl VulkanResidency {
         &mut self,
         writes: &[nixe_memory::Extent],
     ) -> Result<(), VulkanError> {
-        if writes.is_empty() {
+        if writes.is_empty() && self.runtime.inline_writes.is_empty() {
             return Ok(());
         }
         let mut ranges = RangeSet::default();
@@ -40,60 +40,88 @@ impl VulkanResidency {
             }
         }
         if ranges.is_empty() {
-            self.runtime.statistics.ampere_constant_stream_publications += 1;
-            return Ok(());
+            if !writes.is_empty() {
+                self.runtime.statistics.ampere_constant_stream_publications += 1;
+            }
+            if self.runtime.inline_writes.is_empty() {
+                return Ok(());
+            }
+        } else {
+            self.runtime.statistics.ampere_constant_cache_publications += 1;
         }
-        self.runtime.statistics.ampere_constant_cache_publications += 1;
-        self.access()
-            .invalidate_cpu_ranges(ranges.iter(), RamWrite::BoundConstant)
+        let mut r = self.access();
+        r.flush_inline_writes();
+        r.invalidate_cpu_ranges(ranges.iter(), RamWrite::BoundConstant)
     }
 }
 
 impl Residency<'_> {
-    fn write_constant_span(&mut self, address: u64, bytes: &[u8]) -> Result<(), VulkanError> {
-        let memory = self.runtime.device_memory.clone();
-        if memory.may_be_gpu_written(address, bytes.len() as u64) {
-            let mut ranges = RangeSet::from_range(address, bytes.len() as u64);
-            memory.apply_device_aliases(address, bytes.len() as u64, |a, b| ranges.insert(a, b));
-            for (a, b) in ranges.iter() {
-                self.resolve_nvn_sample_access(a, b)?;
-                self.finish_buffer_reads(a, b)?;
+    /// The RAM store retires older producers immediately. Cache consumers only
+    /// need the union of adjacent stores, even when several QMDs share a page.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L5950-L5972
+    pub(crate) fn flush_inline_writes(&mut self) {
+        for (address, bytes) in self.runtime.inline_writes.drain(..) {
+            self.buffer_cache.note_uniform_write(address, bytes);
+            self.texture_cache.write_memory(address, bytes);
+            self.shader_cache.invalidate_region(address, bytes);
+        }
+    }
+
+    fn claim_engine_store(
+        &mut self,
+        ranges: &[(u64, u64)],
+        physical: impl FnOnce() -> Result<RangeSet, VulkanError>,
+    ) -> Result<(), VulkanError> {
+        self.runtime.device.realize_deferred_clear()?;
+        for &(at, size) in ranges {
+            self.resolve_nvn_sample_access(at, size)?;
+            self.finish_buffer_reads(at, size)?;
+        }
+        if ranges
+            .iter()
+            .any(|&(a, b)| self.caches.texture_pages.any(a, b))
+        {
+            // Complete invalidations of earlier stores before preserving a
+            // partially replaced image. Plain command pages need no tree.
+            self.flush_inline_writes();
+            self.preserve_texture_writes(&ranges.iter().copied().collect(), physical)?;
+        }
+        for &(at, size) in ranges {
+            if self.caches.query_pages.any(at, size) {
+                self.caches
+                    .query_cache
+                    .lock()
+                    .unwrap()
+                    .invalidate_region(at, size);
             }
-            self.preserve_texture_writes(&ranges, || {
-                Ok(memory
-                    .read_mapping(address, bytes.len() as u64)?
-                    .spans()
-                    .iter()
-                    .map(|span| (span.start.get(), span.bytes))
-                    .collect())
-            })?;
+            // Only the store itself advances the physical command version.
+            self.buffer_cache.discard_gpu_writes(at, size);
+            // synchronize_device_buffer excludes exact GPU-owned bytes from
+            // page uploads. A neighbouring GPU write needs no staging copy.
+            if self.buffer_cache.memory_tracker.ever_synchronized(at, size) {
+                self.buffer_cache.memory_tracker.engine_write(at, size);
+            }
+            let pending = &mut self.runtime.inline_writes;
+            if let Some((start, len)) = pending.last_mut()
+                && at <= *start + *len
+                && *start <= at + size
             {
-                // Fence callbacks publish query values independently of the owner.
-                // Cancel older reports before exposing the replacement RAM bytes.
-                let mut queries = self.caches.query_cache.lock().unwrap();
-                for (a, b) in ranges.iter() {
-                    queries.invalidate_region(a, b);
-                }
-            }
-            // Retire old pending publications before the RAM store can be seen.
-            // Invalidating the native bindings remains deferred to consumption.
-            for (a, b) in ranges.iter() {
-                self.buffer_cache.claim_cpu_write(a, b);
+                let end = (*start + *len).max(at + size);
+                *start = (*start).min(at);
+                *len = end - *start;
+            } else {
+                pending.push((at, size));
             }
         }
-        memory.write_contiguous(address, nixe_memory::WriteSource::Bytes(bytes))?;
         Ok(())
     }
 
     fn has_read_producer(&self, address: u64, bytes: u64) -> bool {
-        // Reactive buffer downloads collect every dirty interval on the input
-        // pages. A clean word beside a dirty buffer must still trigger that batch.
-        let page = nixe_memory::PAGE_SIZE;
-        let start = address & !(page - 1);
-        let end = (address + bytes).div_ceil(page) * page;
+        // A live pointer beside a GPU-written QMD grid is still readable.
+        // Page batching belongs to the download after a real dependency.
         self.buffer_cache
             .gpu_modified_ranges
-            .intersects(start, end - start)
+            .intersects(address, bytes)
             || self
                 .buffer_cache
                 .nvn_sample_producer(address, bytes)
@@ -303,15 +331,21 @@ impl Residency<'_> {
         address: u64,
         bytes: &[u8],
     ) -> Result<(), VulkanError> {
-        self.runtime.device.realize_deferred_clear()?;
-        self.write_constant_span(address, bytes)?;
-        let mut ranges = RangeSet::from_range(address, bytes.len() as u64);
-        self.runtime
-            .device_memory
-            .apply_device_aliases(address, bytes.len() as u64, |at, size| {
-                ranges.insert(at, size);
-            });
-        self.invalidate_cpu_ranges(ranges.iter(), RamWrite::Engine)
+        let memory = self.runtime.device_memory.clone();
+        let size = bytes.len() as u64;
+        let mut ranges = smallvec::SmallVec::<[(u64, u64); 2]>::new();
+        ranges.push((address, size));
+        memory.apply_device_aliases(address, size, |a, b| ranges.push((a, b)));
+        self.claim_engine_store(&ranges, || {
+            Ok(memory
+                .read_mapping(address, size)?
+                .spans()
+                .iter()
+                .map(|span| (span.start.get(), span.bytes))
+                .collect())
+        })?;
+        memory.write_contiguous(address, nixe_memory::WriteSource::Bytes(bytes))?;
+        Ok(())
     }
 
     /// Synchronous owner writes borrow the upload and its physical leases.
@@ -325,29 +359,22 @@ impl Residency<'_> {
                 "owner write size differs from capture",
             ));
         }
-        self.runtime.device.realize_deferred_clear()?;
-        let mut ranges = RangeSet::default();
+        let mut ranges = smallvec::SmallVec::<[(u64, u64); 4]>::new();
         for i in 0..capture.len() {
             for extent in capture[i].physical_extents() {
-                for (address, bytes) in self.runtime.device_memory.device_ranges(extent) {
-                    ranges.insert(address, bytes);
-                }
+                ranges.extend(self.runtime.device_memory.device_ranges(extent));
             }
         }
-        for (address, bytes) in ranges.iter() {
-            self.resolve_nvn_sample_access(address, bytes)?;
-        }
-        self.preserve_texture_writes(&ranges, || {
+        self.claim_engine_store(&ranges, || {
             Ok((0..capture.len())
                 .flat_map(|i| capture[i].physical_extents())
                 .map(|extent| (extent.start.get(), extent.bytes))
                 .collect())
         })?;
-        {
-            let mut queries = self.caches.query_cache.lock().unwrap();
-            for (address, bytes) in ranges.iter() {
-                queries.invalidate_region(address, bytes);
-            }
+        for (address, size) in ranges {
+            self.runtime
+                .device_memory
+                .write_command_pages(address, size);
         }
         let mut offset = 0;
         for i in 0..capture.len() {
@@ -357,7 +384,7 @@ impl Residency<'_> {
                 .write_resolved(std::slice::from_ref(&capture[i]), &bytes[offset..end])?;
             offset = end;
         }
-        self.invalidate_cpu_ranges(ranges.iter(), RamWrite::Engine)
+        Ok(())
     }
     pub(super) fn flush_captured_read(
         &mut self,

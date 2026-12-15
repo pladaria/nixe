@@ -12,6 +12,13 @@ struct AmpereInstruction {
   AmpereAlu alu[2];
   uint8_t output[2][2], loads[2];
 };
+struct alignas(16) AmpereStateBlock {
+  uint64_t dirty[2];
+  size_t count;
+  uint64_t words[128];
+};
+static_assert(offsetof(AmpereStateBlock, count) == 16);
+static_assert(offsetof(AmpereStateBlock, words) == 24);
 struct AmpereInvocation {
   uint32_t regs[24];
   uint32_t carry, method, increment;
@@ -39,7 +46,9 @@ struct AmpereInvocation {
   uint64_t deferred_state_reads;
   uint32_t *native_shadow;
   const uint32_t *native_owned;
-  uint32_t native_queue, native_skipped;
+  AmpereStateBlock *pending;
+  const void *methods;
+  uint32_t native_skipped;
   uint64_t native_words;
 };
 static_assert(sizeof(AmpereAlu) == 6);
@@ -51,7 +60,10 @@ static_assert(offsetof(AmpereInvocation, flush_batch) == 256);
 static_assert(offsetof(AmpereInvocation, queued) == 272);
 static_assert(offsetof(AmpereInvocation, pure_bank) == 552);
 static_assert(offsetof(AmpereInvocation, native_shadow) == 568);
-static_assert(sizeof(AmpereInvocation) == 600);
+static_assert(offsetof(AmpereInvocation, pending) == 584);
+static_assert(offsetof(AmpereInvocation, methods) == 592);
+static_assert(offsetof(AmpereInvocation, native_words) == 608);
+static_assert(sizeof(AmpereInvocation) == 616);
 using AmpereProgram = uint32_t (*)(AmpereInvocation *);
 extern "C" bool nixe_ampere_mme_compile(void *, const AmpereInstruction *,
                                         const uint8_t *, size_t, bool, bool,
