@@ -184,6 +184,25 @@ impl ResourceReader<'_> {
         &self.retained
     }
 
+    /// True only when the entire admitted input is a hole in the RAM memfd.
+    /// Reading such pages through MAP_SHARED would allocate them. Recheck on
+    /// every capture so a later write through any alias is immediately visible.
+    pub fn is_unbacked(&self) -> bool {
+        let fd = self.machine.arena().descriptor();
+        self.retained.iter().all(|region| {
+            let start = region.start.get();
+            // SAFETY: the live arena owns this fd. All other uses are mappings
+            // with explicit offsets. No caller relies on its file position.
+            // https://man7.org/linux/man-pages/man2/lseek.2.html
+            let next = unsafe { libc::lseek(fd, start as libc::off_t, libc::SEEK_DATA) };
+            if next < 0 {
+                std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO)
+            } else {
+                next as u64 >= start + region.bytes
+            }
+        })
+    }
+
     /// Capture disjoint native output regions while the caller retains both
     /// readers' physical inputs. Each reader accumulates its own copy count.
     pub fn capture_parallel(
@@ -1265,4 +1284,27 @@ impl crate::Allocation {
             .request_device_access(vec![range], crate::AccessOperation::Write(source.into()))
             .map(crate::Access::Pending)
     }
+}
+
+#[test]
+fn empty_capture_does_not_allocate_pages_or_hide_future_writes() -> Result<(), MemoryError> {
+    let machine = Machine::new(4 * PAGE_SIZE)?;
+    let allocation = machine.account(4 * PAGE_SIZE)?.allocate(4 * PAGE_SIZE)?;
+    let range = |offset| AllocationRange::new(allocation.pin(), offset, PAGE_SIZE);
+    let inputs = [range(0)?, range(3 * PAGE_SIZE)?];
+    let unbacked = |ranges: &[AllocationRange]| {
+        machine.read_resources(ranges, |reader| Ok(reader.is_unbacked()))
+    };
+    let before = machine.arena().committed_bytes()?;
+    assert!(unbacked(&inputs)?);
+    assert_eq!(before, machine.arena().committed_bytes()?);
+    let alias = range(3 * PAGE_SIZE)?;
+    let extent = alias.physical_extents().next().unwrap();
+    machine.write_resources(&[alias], |writer| {
+        writer.region(extent)?.write_at(0, &[1]);
+        Ok(())
+    })?;
+    assert!(!unbacked(&inputs)?);
+    assert!(unbacked(&inputs[..1])?);
+    Ok(())
 }

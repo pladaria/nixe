@@ -224,6 +224,21 @@ impl ImagePlane {
             .checked_add(self.row_pitch.checked_mul(u64::from(self.rows() - 1))?)
             .and_then(|v| v.checked_add(self.row_bytes()))
     }
+    fn copy_rect(self, rect: vk::Rect2D, offset: u64) -> vk::BufferImageCopy {
+        vk::BufferImageCopy::default()
+            .buffer_offset(offset)
+            .image_subresource(self.layers())
+            .image_offset(vk::Offset3D {
+                x: rect.offset.x,
+                y: rect.offset.y,
+                z: self.depth_slice as i32,
+            })
+            .image_extent(vk::Extent3D {
+                width: rect.extent.width,
+                height: rect.extent.height,
+                depth: 1,
+            })
+    }
     fn layers(self) -> vk::ImageSubresourceLayers {
         vk::ImageSubresourceLayers::default()
             .aspect_mask(self.aspect)

@@ -568,36 +568,13 @@ impl Residency<'_> {
             bytes,
             plane.end().expect("validated image plane") - plane.offset
         );
-        let height = plane.extent.height;
-        let (image, layout) = self.transfer_image(id, commands::plane_range(plane))?;
-        let region = vk::BufferImageCopy::default()
-            .buffer_offset(slice.offset + source.start)
-            .image_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(plane.aspect)
-                    .mip_level(plane.mip_level)
-                    .base_array_layer(plane.array_layer)
-                    .layer_count(1),
-            )
-            .image_offset(vk::Offset3D {
-                x: 0,
-                y: 0,
-                z: plane.depth_slice as i32,
-            })
-            .image_extent(vk::Extent3D {
-                width: plane.extent.width,
-                height,
-                depth: 1,
-            });
-        self.runtime.barriers.emit(&mut self.runtime.device)?;
-        unsafe {
-            self.runtime.device.dispatch.copy_buffer_to_image(
-                self.runtime.device.submission.staging_buffer(slice).handle,
-                image,
-                layout,
-                &[region],
-            );
-        }
+        self.copy_image_rect_from_buffer(
+            id,
+            plane,
+            super::transfers::full_rect(plane),
+            slice.buffer,
+            slice.offset + source.start,
+        )?;
         self.runtime.statistics.cpu_uploaded_bytes += bytes;
         Ok(())
     }

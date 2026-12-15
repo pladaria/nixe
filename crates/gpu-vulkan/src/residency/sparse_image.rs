@@ -1,8 +1,8 @@
 //! Bind and upload only the mapped tiles of a guest compressed image.
 //! https://docs.vulkan.org/spec/latest/chapters/sparsemem.html#sparsememory-resource-binding
 use super::*;
+use crate::queue::staging::REGION_BYTES;
 use nixe_gpu::physical::{ByteRect, ImageFootprint, ImageStorage, WriteDomain};
-use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tile {
@@ -12,6 +12,30 @@ pub(super) struct Tile {
 impl Tile {
     fn key(&self) -> (usize, i32, i32) {
         (self.plane, self.rect.offset.y, self.rect.offset.x)
+    }
+
+    /// Split only between whole compression blocks, including the guest
+    /// blocks when a CPU decoder expands them into an uncompressed target.
+    fn upload_bands(
+        self,
+        target: ImagePlane,
+        decoded_block_height: Option<u32>,
+    ) -> impl Iterator<Item = (Tile, u64)> {
+        let row =
+            u64::from(block_rect(target, self.rect).width) * u64::from(target.bytes_per_block);
+        let block = target.block_extent.height;
+        let unit = decoded_block_height.unwrap_or(block);
+        let rows = (REGION_BYTES / row) as u32 * block;
+        let step = (rows / unit).max(1) * unit;
+        (0..self.rect.extent.height)
+            .step_by(step as usize)
+            .map(move |y| {
+                let mut band = self;
+                band.rect.offset.y += y as i32;
+                band.rect.extent.height = step.min(self.rect.extent.height - y);
+                let bytes = row * u64::from(band.rect.extent.height.div_ceil(block));
+                (band, bytes)
+            })
     }
 }
 struct SparseLayout {
@@ -715,9 +739,9 @@ impl Residency<'_> {
             self.texture_cache.images[id].sparse.as_mut().unwrap().tiles = resident;
         }
         self.runtime.statistics.sparse_uploaded_tiles += tiles.len() as u64;
+        let rects: Vec<_> = tile_rectangles(&tiles).collect();
+        self.runtime.statistics.sparse_upload_rects += rects.len() as u64;
         if self.uses_astc_transcode(id) {
-            let rects: Vec<_> = tile_rectangles(&tiles).collect();
-            self.runtime.statistics.sparse_upload_rects += rects.len() as u64;
             // A trimmed array can be fully resident even when most of its
             // guest address space is empty. Dispatch its layers together.
             let planes = &self.texture_cache.get(id).planes;
@@ -728,7 +752,9 @@ impl Residency<'_> {
                     .all(|(i, r)| r.plane == i && r.rect == super::transfers::full_rect(planes[i]));
             self.refresh_transcoded_astc(id, (!full).then_some(&rects))?;
         } else {
-            self.upload_sparse_tiles(id, &tiles)?;
+            let geometry = self.texture_cache.get(id).contents.geometry.clone();
+            self.upload_image_rects(id, &geometry, &rects)?;
+            self.texture_cache.images[id].synchronized = true;
         }
         let sparse = self.texture_cache.images[id].sparse.as_mut().unwrap();
         sparse.added.clear();
@@ -737,90 +763,177 @@ impl Residency<'_> {
         Ok(())
     }
 
-    fn upload_sparse_tiles(&mut self, id: ImageId, tiles: &[Tile]) -> Result<(), VulkanError> {
+    /// Fill the existing streaming regions and retire them by submission
+    /// tick. A large array must not require a staging buffer its own size.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L4017-L4068
+    pub(super) fn upload_image_rects(
+        &mut self,
+        id: ImageId,
+        geometry: &[Arc<Footprint>],
+        rects: &[Tile],
+    ) -> Result<(), VulkanError> {
         let entry = self.texture_cache.get(id);
-        let geometry = entry.contents.geometry.clone();
-        let planes = entry.planes.clone();
-        let decoded = entry.decoded.clone();
-        let codec = decoded
+        let planes = Arc::clone(&entry.planes);
+        let codec = entry
+            .decoded
             .as_ref()
             .map(|image| super::decoded_texture::codec(image.format).unwrap());
-        let mut decoder = std::mem::take(&mut self.texture_cache.decoder);
+        let block_height = codec.map(|format| format.block_extent()[1]);
+        let mut bands = rects
+            .iter()
+            .flat_map(|tile| tile.upload_bands(planes[tile.plane], block_height))
+            .peekable();
+        let mut batch = smallvec::SmallVec::<[(Tile, u64); 8]>::new();
+        let mut copies = smallvec::SmallVec::<[vk::BufferImageCopy; 8]>::new();
+        let mut pins = Vec::new();
         let mut blocks = Vec::new();
-        let mut strided = Vec::new();
-        let mut pending_bytes = 0;
-        let result = (|| {
-            // Bound the strided CPU scratch allocation to one tile row.
-            for tile in tile_rows(tiles) {
-                self.runtime.statistics.sparse_upload_rects += 1;
-                let target = planes[tile.plane];
-                let source_plane = decoded
-                    .as_ref()
-                    .map_or(target, |image| image.planes[tile.plane]);
-                let source = block_rect(source_plane, tile.rect);
-                let footprint = &geometry[tile.plane];
-                let WriteDomain::Image(mut image) = footprint.domain() else {
-                    unreachable!()
-                };
-                image.rect = source;
-                let start = image.native_base
-                    + u64::from(source.y) * image.native_row_pitch
-                    + u64::from(source.x) * u64::from(image.native_element_bytes);
-                let footprint =
-                    Footprint::new(footprint.mapping().clone(), WriteDomain::Image(image))?;
-                let bounds = footprint.bounds();
-                let pins = footprint
-                    .mapping()
-                    .pin(bounds.start, bounds.end - bounds.start)?;
-                let row_bytes = source.width as usize * image.native_element_bytes as usize;
-                let pitch = image.native_row_pitch as usize;
-                let rows = source.height as usize;
-                strided.resize((rows - 1) * pitch + row_bytes, 0);
-                self.runtime.memory.read_resources(&pins, |reader| {
-                    footprint.capture_resource(reader, start, &mut strided)
-                })?;
-
-                blocks.resize(rows * row_bytes, 0);
-                for (destination, source) in blocks
-                    .chunks_exact_mut(row_bytes)
-                    .zip(strided.chunks(pitch))
-                {
-                    destination.copy_from_slice(&source[..row_bytes]);
+        while bands.peek().is_some() {
+            batch.clear();
+            copies.clear();
+            let mut packed = 0;
+            let mut alignment = 4;
+            let mut uploaded = 0;
+            while let Some(&(tile, bytes)) = bands.peek() {
+                let align = u64::from(planes[tile.plane].bytes_per_block.max(4));
+                let offset = u64::next_multiple_of(packed, align);
+                if offset + bytes > REGION_BYTES && !batch.is_empty() {
+                    break;
                 }
-                let pixels = if let Some(codec) = codec {
-                    decoder
-                        .decode(
-                            codec,
-                            tile.rect.extent.width,
-                            tile.rect.extent.height,
-                            &blocks,
-                        )
-                        .map_err(|err| VulkanError::TextureDecode(err.to_string().into()))?
-                } else {
-                    &blocks
-                };
-                self.upload_image_rect(id, target, tile.rect, pixels)?;
-                self.runtime.statistics.decoded_upload_commands += u64::from(codec.is_some());
-                pending_bytes += pixels.len();
-                if pending_bytes >= 16 << 20 {
-                    // Bound staging ownership during streaming. A large array
-                    // can otherwise retain its entire decoded upload at once.
-                    let work = self.flush()?;
-                    self.runtime.device.wait_for_work(work, Duration::MAX)?;
-                    pending_bytes = 0;
-                }
+                alignment = alignment.max(align);
+                batch.push((tile, offset));
+                packed = offset + bytes;
+                uploaded += bytes;
+                bands.next();
             }
-            self.texture_cache.images[id].synchronized = true;
-            Ok(())
-        })();
-        self.texture_cache.decoder = decoder;
-        result
+            let slice = self.runtime.device.submission.reserve_slice(
+                packed,
+                crate::queue::staging::Usage::Upload,
+                alignment,
+            )?;
+            let cache = &mut *self.texture_cache;
+            let decoded = cache.images[id].decoded.as_ref();
+            // The slice is exclusive until the staging write finishes. The GPU
+            // reads only the populated regions, never their alignment gaps.
+            let fill = |mapped: &mut [u8]| -> Result<(), VulkanError> {
+                for &(tile, offset) in &batch {
+                    let target = planes[tile.plane];
+                    copies.push(target.copy_rect(tile.rect, slice.offset + offset));
+                    let source = decoded.map_or(target, |image| image.planes[tile.plane]);
+                    let footprint = &geometry[tile.plane];
+                    let WriteDomain::Image(mut image) = footprint.domain() else {
+                        unreachable!()
+                    };
+                    image.rect = block_rect(source, tile.rect);
+                    // Only the native rows are packed. Guest pitch and GOB
+                    // addressing still refer to the full source plane.
+                    let element = u64::from(image.native_element_bytes);
+                    image.native_row_pitch = u64::from(image.rect.width) * element;
+                    let start = image.native_base
+                        + u64::from(image.rect.y) * image.native_row_pitch
+                        + u64::from(image.rect.x) * element;
+                    let size = (image.native_row_pitch * u64::from(image.rect.height)) as usize;
+                    let footprint =
+                        Footprint::new(Arc::clone(footprint.mapping()), WriteDomain::Image(image))?;
+                    let bounds = footprint.bounds();
+                    pins.clear();
+                    footprint.mapping().pin_into(
+                        bounds.start,
+                        bounds.end - bounds.start,
+                        &mut pins,
+                    )?;
+                    let offset = offset as usize;
+                    let dst = if codec.is_some() {
+                        blocks.resize(size, 0);
+                        blocks.as_mut_slice()
+                    } else {
+                        &mut mapped[offset..offset + size]
+                    };
+                    self.runtime.memory.read_resources(&pins, |reader| {
+                        if reader.is_unbacked() {
+                            dst.fill(0);
+                            return Ok(());
+                        }
+                        footprint.capture_resource(reader, start, dst)
+                    })?;
+                    if let Some(codec) = codec {
+                        let pixels = cache
+                            .decoder
+                            .decode(
+                                codec,
+                                tile.rect.extent.width,
+                                tile.rect.extent.height,
+                                &blocks,
+                            )
+                            .map_err(|err| VulkanError::TextureDecode(err.to_string().into()))?;
+                        mapped[offset..offset + pixels.len()].copy_from_slice(pixels);
+                    }
+                }
+                Ok(())
+            };
+            // SAFETY: fill writes only the fresh reservation, before recording.
+            unsafe {
+                self.runtime
+                    .device
+                    .submission
+                    .staging
+                    .write_with(&slice, fill)?;
+            }
+            let (image, range) =
+                self.image_planes_transfer(id, batch.iter().map(|(tile, _)| planes[tile.plane]))?;
+            self.runtime.barriers.emit(&mut self.runtime.device)?;
+            unsafe {
+                self.runtime.device.dispatch.copy_buffer_to_image(
+                    slice.buffer,
+                    image,
+                    range,
+                    &copies,
+                );
+            }
+            self.runtime.statistics.cpu_uploaded_bytes += uploaded;
+            if codec.is_some() {
+                self.runtime.statistics.decoded_upload_commands += 1;
+            }
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_bands_fit_streaming_regions_and_preserve_the_clipped_edge() {
+        let plane = ImagePlane {
+            depth_slice: 0,
+            offset: 0,
+            row_pitch: 32768,
+            mip_level: 0,
+            array_layer: 1,
+            aspect: vk::ImageAspectFlags::COLOR,
+            extent: vk::Extent3D {
+                width: 8192,
+                height: 8191,
+                depth: 1,
+            },
+            block_extent: vk::Extent2D {
+                width: 4,
+                height: 4,
+            },
+            bytes_per_block: 16,
+        };
+        let tile = Tile {
+            plane: 1,
+            rect: super::super::transfers::full_rect(plane),
+        };
+        let bands: Vec<_> = tile.upload_bands(plane, None).collect();
+        assert_eq!(bands.len(), 4);
+        for (i, (band, bytes)) in bands.into_iter().enumerate() {
+            assert_eq!(band.rect.offset.y, i as i32 * 2048);
+            assert_eq!(band.rect.extent.height, if i == 3 { 2047 } else { 2048 });
+            assert_eq!(bytes, REGION_BYTES);
+        }
+    }
 
     #[test]
     fn rectangular_binds_cover_exactly_the_new_tiles() {

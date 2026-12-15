@@ -658,7 +658,7 @@ impl Residency<'_> {
         self.texture_cache.decoder = decoder;
         result
     }
-    pub(super) fn upload_image_rect(
+    fn upload_image_rect(
         &mut self,
         id: ImageId,
         p: ImagePlane,
@@ -685,19 +685,7 @@ impl Residency<'_> {
         offset: u64,
     ) -> Result<(), VulkanError> {
         let (image, layout) = self.transfer_image(id, commands::plane_range(p))?;
-        let region = vk::BufferImageCopy::default()
-            .buffer_offset(offset)
-            .image_subresource(p.layers())
-            .image_offset(vk::Offset3D {
-                x: rect.offset.x,
-                y: rect.offset.y,
-                z: p.depth_slice as i32,
-            })
-            .image_extent(vk::Extent3D {
-                width: rect.extent.width,
-                height: rect.extent.height,
-                depth: 1,
-            });
+        let region = p.copy_rect(rect, offset);
         self.runtime.barriers.emit(&mut self.runtime.device)?;
         unsafe {
             self.runtime

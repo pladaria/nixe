@@ -1,4 +1,5 @@
 //! Refresh remapped GOB bands without losing a dense image's other texels.
+use super::super::sparse_image::Tile;
 use super::*;
 use nixe_gpu::physical::{ByteRect, ImageStorage, WriteDomain};
 use smallvec::SmallVec;
@@ -33,10 +34,6 @@ fn remapped_rects(
     // Consecutive GOBs in a block-height group cover the same rectangle
     // regardless of the byte order within the GOB.
     let band_height = 8 << block_height_log2;
-    let max_height = MAX_PATCH_BYTES / image.native_row_pitch;
-    if u64::from(band_height.min(image.rows)) > max_height {
-        return None;
-    }
     let group_bytes = 512u64 << block_height_log2;
     let group_width = 64 / image.packed_bytes;
     let bands_wide = u64::from(image.columns.div_ceil(group_width));
@@ -66,7 +63,6 @@ fn remapped_rects(
                 && last.x == rect.x
                 && last.width == rect.width
                 && last.y + last.height == rect.y
-                && u64::from(last.height + rect.height) <= max_height
             {
                 last.height += rect.height;
             } else {
@@ -115,7 +111,7 @@ impl Residency<'_> {
             return Ok(false);
         }
 
-        let mut patches = SmallVec::<[(usize, ByteRect); 16]>::new();
+        let mut patches = SmallVec::<[Tile; 16]>::new();
         let mut uploaded = 0u64;
         for (index, (geometry, plane)) in entry
             .contents
@@ -134,7 +130,19 @@ impl Residency<'_> {
                 if uploaded > MAX_PATCH_BYTES || uploaded > size / 2 {
                     return Ok(false);
                 }
-                patches.push((index, rect));
+                patches.push(Tile {
+                    plane: index,
+                    rect: vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: rect.x as i32,
+                            y: rect.y as i32,
+                        },
+                        extent: vk::Extent2D {
+                            width: rect.width,
+                            height: rect.height,
+                        },
+                    },
+                });
             }
         }
         let old = &entry.contents.geometry;
@@ -144,12 +152,11 @@ impl Residency<'_> {
             .iter()
             .map(|plane| Footprint::new(Arc::clone(&mapping), plane.domain()))
             .collect::<Result<Vec<_>, _>>()?;
-        let planes = Arc::clone(&entry.planes);
 
         // All previous copies and draws retain the same native image. The
         // transfer barriers order these partial writes behind their reads.
         self.runtime.constructing.push(Resource::Image(id));
-        let result = self.upload_remapped_rects(id, &geometry, &planes, &patches);
+        let result = self.upload_image_rects(id, &geometry, &patches);
         self.unpin(Resource::Image(id));
         result?;
 
@@ -166,59 +173,5 @@ impl Residency<'_> {
         self.register_image_aliases(id)?;
         nixe_gpu::trace::event("nvn_image_remap", uploaded, patches.len() as u64, size);
         Ok(true)
-    }
-
-    fn upload_remapped_rects(
-        &mut self,
-        id: ImageId,
-        geometry: &[Arc<Footprint>],
-        planes: &[ImagePlane],
-        patches: &[(usize, ByteRect)],
-    ) -> Result<(), VulkanError> {
-        let mut strided = Vec::new();
-        let mut packed = Vec::new();
-        for &(index, rect) in patches {
-            let footprint = &geometry[index];
-            let WriteDomain::Image(mut source) = footprint.domain() else {
-                unreachable!("remapped image footprint");
-            };
-            source.rect = rect;
-            let plane =
-                Footprint::new(Arc::clone(footprint.mapping()), WriteDomain::Image(source))?;
-            let bounds = plane.bounds();
-            let pins = plane
-                .mapping()
-                .pin(bounds.start, bounds.end - bounds.start)?;
-            let start = source.native_base
-                + u64::from(rect.y) * source.native_row_pitch
-                + u64::from(rect.x) * u64::from(source.native_element_bytes);
-            let pitch = source.native_row_pitch as usize;
-            let row = rect.width as usize * source.native_element_bytes as usize;
-            strided.resize((rect.height as usize - 1) * pitch + row, 0);
-            self.runtime.memory.read_resources(&pins, |reader| {
-                plane.capture_resource(reader, start, &mut strided)
-            })?;
-            packed.clear();
-            packed.reserve(row * rect.height as usize);
-            for bytes in strided.chunks(pitch) {
-                packed.extend_from_slice(&bytes[..row]);
-            }
-            self.upload_image_rect(
-                id,
-                planes[index],
-                vk::Rect2D {
-                    offset: vk::Offset2D {
-                        x: rect.x as i32,
-                        y: rect.y as i32,
-                    },
-                    extent: vk::Extent2D {
-                        width: rect.width,
-                        height: rect.height,
-                    },
-                },
-                &packed,
-            )?;
-        }
-        Ok(())
     }
 }
