@@ -68,6 +68,8 @@ bool host_call_return_supported() {
 }
 #endif
 
+using BlockCache = std::shared_ptr<Dynarmic::A64::BlockCache>;
+
 struct Core final : Dynarmic::A64::UserCallbacks {
   NixeCallbacks callbacks;
   void *context = nullptr; // Borrowed only for the duration of Run.
@@ -79,12 +81,13 @@ struct Core final : Dynarmic::A64::UserCallbacks {
 #endif
   std::unique_ptr<Dynarmic::A64::Jit> jit;
 
-  Core(NixeCallbacks cb, std::uintptr_t arena, std::uintptr_t page_table, size_t address_bits,
+  Core(NixeCallbacks cb, const BlockCache& blocks, std::uintptr_t arena, std::uintptr_t page_table, size_t address_bits,
        std::uint8_t page_table_read_marked_bit, std::uint32_t frequency, std::uint32_t ctr, std::uint32_t dczid,
        bool extended_isa, const std::uint64_t *counter_base, std::uint64_t counter_multiplier)
       : callbacks(cb) {
     Dynarmic::A64::UserConfig conf{};
     conf.callbacks = this;
+    conf.block_cache = blocks;
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__sun__) && \
     !defined(__NetBSD__) && !defined(__DragonFly__) && !defined(__OpenBSD__)
     // Reserve enough per-core code space to retain the translated working set.
@@ -263,6 +266,15 @@ struct Core final : Dynarmic::A64::UserCallbacks {
 } // namespace
 extern "C" {
 #if defined(__x86_64__) || defined(_M_X64)
+BlockCache *nixe_dynarmic_cache_create() noexcept {
+  try {
+    return new BlockCache(Dynarmic::A64::CreateBlockCache());
+  } catch (const std::exception &e) {
+    last_error = e.what();
+    return nullptr;
+  }
+}
+void nixe_dynarmic_cache_destroy(BlockCache *cache) noexcept { delete cache; }
 bool nixe_dynarmic_resolve_fault(Core* core, std::uint64_t pc, std::uint64_t* call,
                                 std::uint64_t* ret, bool (*recover_alias)(void*),
                                 void* context) noexcept {
@@ -270,13 +282,21 @@ bool nixe_dynarmic_resolve_fault(Core* core, std::uint64_t pc, std::uint64_t* ca
 }
 #endif
 const char *nixe_dynarmic_error() noexcept { return last_error.c_str(); }
-void *nixe_dynarmic_create(NixeCallbacks cb, std::uintptr_t arena, std::uintptr_t page_table,
+void *nixe_dynarmic_create(NixeCallbacks cb,
+#if defined(__x86_64__) || defined(_M_X64)
+                           const BlockCache *cache,
+#endif
+                           std::uintptr_t arena, std::uintptr_t page_table,
                            size_t bits, std::uint8_t page_table_read_marked_bit,
                            std::uint32_t frequency, std::uint32_t ctr,
                            std::uint32_t dczid, bool extended_isa, const std::uint64_t *counter_base,
                            std::uint64_t counter_multiplier) noexcept {
   try {
-    return new Core(cb, arena, page_table, bits, page_table_read_marked_bit, frequency, ctr, dczid, extended_isa,
+#if !defined(__x86_64__) && !defined(_M_X64)
+    const BlockCache disabled;
+    const auto *cache = &disabled;
+#endif
+    return new Core(cb, *cache, arena, page_table, bits, page_table_read_marked_bit, frequency, ctr, dczid, extended_isa,
                     counter_base, counter_multiplier);
   } catch (const std::exception &e) {
     last_error = e.what();

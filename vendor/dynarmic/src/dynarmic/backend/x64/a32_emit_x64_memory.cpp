@@ -241,6 +241,20 @@ void A32EmitX64::EmitA32ExclusiveWriteMemory64(A32EmitContext& ctx, IR::Inst* in
     }
 }
 
+void A32EmitX64::DeferFastmem(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* abort, Xbyak::Label* end,
+                              CodePtr site, FastmemOperand operand) {
+    const auto& table = operand.store ? write_fallbacks : read_fallbacks;
+    const auto callback = table[operand.ordered][operand.width][operand.address][operand.value];
+    const DoNotFastmemMarker marker{ctx.Location(), inst->GetName()};
+    ColdEmits(code, ctx).emplace_back([=, this, &ctx] {
+        code.L(*abort);
+        code.call(callback);
+        AddFastmemPatch(site, code.getCurr(), callback, marker, conf.recompile_on_fastmem_failure);
+        EmitCheckMemoryAbort(ctx, inst, end);
+        code.jmp(*end, code.T_NEAR);
+    });
+}
+
 void A32EmitX64::EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end) {
     if (!conf.check_halt_on_memory_access) {
         return;

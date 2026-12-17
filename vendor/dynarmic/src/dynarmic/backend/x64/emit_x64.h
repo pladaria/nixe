@@ -135,6 +135,14 @@ protected:
         u32 recompile : 1;
         IR::LocationDescriptor location;
     };
+    struct FastmemOperand {
+        s32 displacement;
+        u8 address;
+        u8 value;
+        u8 width;
+        bool ordered;
+        bool store;
+    };
     void AddFastmemPatch(CodePtr site, CodePtr resume, void (*callback)(), const DoNotFastmemMarker& marker, bool recompile);
     const FastmemPatchInfo* FindFastmemPatch(u64 offset) const;
     // Index by emitted code, bounding reallocations and fault searches to 64 KiB of code.

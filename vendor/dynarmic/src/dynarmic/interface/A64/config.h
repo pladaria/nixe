@@ -138,7 +138,12 @@ struct UserCallbacks {
     virtual std::uint64_t GetCNTPCT() = 0;
 };
 
+// Use one cache per guest process with identical A64 configuration on every core.
+class BlockCache;
+std::shared_ptr<BlockCache> CreateBlockCache();
+
 struct UserConfig {
+    std::shared_ptr<BlockCache> block_cache;
     UserCallbacks* callbacks;
 
     size_t processor_id = 0;

@@ -427,6 +427,57 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
     }
 }
 
+void A64EmitX64::DeferFastmem(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* abort, Xbyak::Label*,
+                              CodePtr site, FastmemOperand operand) {
+    const auto* base = hot_begin;
+    FastmemSite access{inst->GetArg(0).GetU64(), static_cast<u32>(static_cast<const u8*>(site) - base),
+                       static_cast<u32>(code.getCurr() - base), inst->GetName(), operand};
+    if (!abort) {
+        // Unchecked fastmem has no branch from hot code to a cold label.
+        // Store offsets, never pointers into an IR arena or another JIT.
+        fastmem_sites.push_back(access);
+    } else {
+        ColdEmits(code, ctx).emplace_back([=, this, &ctx] {
+            code.L(*abort);
+            EmitFastmemSite(ctx.Location(), access);
+        });
+    }
+}
+
+void A64EmitX64::EmitFastmemSite(IR::LocationDescriptor block, const FastmemSite& site) {
+    const auto& op = site.operand;
+    const auto& table = op.store ? write_fallbacks : read_fallbacks;
+    const auto callback = table[op.ordered][op.width][op.address][op.value];
+    const auto base = Xbyak::Reg64{op.address};
+    if (op.displacement)
+        code.lea(base, code.ptr[base + FoldedDisp(op.displacement)]);
+    code.call(callback);
+    const auto resume = code.getCurr();
+    if (op.displacement)
+        code.lea(base, code.ptr[base + FoldedDisp(-op.displacement)]);
+    const auto end = hot_begin + site.after;
+    if (conf.check_halt_on_memory_access || conf.check_memory_callback_abort) {
+        code.test(dword[r15 + offsetof(A64JitState, halt_reason)], static_cast<u32>(HaltReason::MemoryAbort));
+        code.jz(end);
+        EmitMemoryAbort(site.location);
+    } else {
+        code.jmp(end, code.T_NEAR);
+    }
+    auto recovery = callback;
+    if (op.displacement) {
+        recovery = code.getCurr<void (*)()>();
+        code.lea(base, code.ptr[base + FoldedDisp(op.displacement)]);
+        code.jmp(reinterpret_cast<const void*>(callback), code.T_NEAR);
+    }
+    AddFastmemPatch(hot_begin + site.offset, resume, recovery, {block, site.name}, conf.recompile_on_fastmem_failure);
+}
+
+void A64EmitX64::EmitMemoryAbort(u64 location) {
+    code.mov(rax, A64::LocationDescriptor{IR::LocationDescriptor{location}}.PC());
+    code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);
+    code.ForceReturnFromRunCode();
+}
+
 void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::Label* end) {
     if (!conf.check_halt_on_memory_access && !conf.check_memory_callback_abort) {
         return;
@@ -434,17 +485,13 @@ void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::La
 
     Xbyak::Label skip;
 
-    const A64::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
-
     code.test(dword[r15 + offsetof(A64JitState, halt_reason)], static_cast<u32>(HaltReason::MemoryAbort));
     if (end) {
         code.jz(*end, code.T_NEAR);
     } else {
         code.jz(skip, code.T_NEAR);
     }
-    code.mov(rax, current_location.PC());
-    code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);
-    code.ForceReturnFromRunCode();
+    EmitMemoryAbort(inst->GetArg(0).GetU64());
     code.L(skip);
 }
 

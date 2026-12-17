@@ -583,6 +583,7 @@ void BlockOfCode::LoadRequiredFlagsForCondFromRax(IR::Cond cond) {
 }
 
 Xbyak::Address BlockOfCode::Const(const Xbyak::AddressFrame& frame, u64 lower, u64 upper) {
+    used_constant_pool = true;
     return constant_pool.GetConstant(frame, lower, upper);
 }
 

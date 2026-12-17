@@ -15,7 +15,36 @@ pub struct Exit {
     pub detail: u32,
     pub pc: u64,
 }
+#[cfg(target_arch = "x86_64")]
+pub struct BlockCache(pub(crate) std::ptr::NonNull<c_void>);
+
+// The handle owns a single shared_ptr. Construction of a vCPU only copies
+// that pointer. Native cache entries are immutable after publication.
+#[cfg(target_arch = "x86_64")]
+unsafe impl Send for BlockCache {}
+#[cfg(target_arch = "x86_64")]
+unsafe impl Sync for BlockCache {}
+
+#[cfg(target_arch = "x86_64")]
+impl BlockCache {
+    pub fn new() -> Result<Self, crate::JitError> {
+        std::ptr::NonNull::new(unsafe { nixe_dynarmic_cache_create() })
+            .map(Self)
+            .ok_or_else(|| crate::JitError::Failure(error()))
+    }
+}
+#[cfg(target_arch = "x86_64")]
+impl Drop for BlockCache {
+    fn drop(&mut self) {
+        unsafe { nixe_dynarmic_cache_destroy(self.0.as_ptr()) }
+    }
+}
+
 unsafe extern "C" {
+    #[cfg(target_arch = "x86_64")]
+    fn nixe_dynarmic_cache_create() -> *mut c_void;
+    #[cfg(target_arch = "x86_64")]
+    fn nixe_dynarmic_cache_destroy(cache: *mut c_void);
     #[cfg(target_arch = "x86_64")]
     pub fn nixe_dynarmic_resolve_fault(
         core: *mut c_void,
@@ -28,6 +57,7 @@ unsafe extern "C" {
     fn nixe_dynarmic_error() -> *const c_char;
     pub fn nixe_dynarmic_create(
         cb: Callbacks,
+        #[cfg(target_arch = "x86_64")] cache: std::ptr::NonNull<c_void>,
         arena: usize,
         page_table: usize,
         bits: usize,

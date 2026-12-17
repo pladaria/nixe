@@ -57,7 +57,11 @@ struct Invocation {
     ok: bool,
 }
 impl Core {
-    pub fn new(space: Arc<AddressSpace>, configuration: Configuration) -> Result<Self, JitError> {
+    pub fn new(
+        space: Arc<AddressSpace>,
+        #[cfg(target_arch = "x86_64")] block_cache: &ffi::BlockCache,
+        configuration: Configuration,
+    ) -> Result<Self, JitError> {
         let register = |key| match nixe_cpu::semantics::a64::runtime_register_read(
             configuration.cpu.platform(),
             key,
@@ -79,6 +83,8 @@ impl Core {
                     counter,
                     instruction_cache,
                 },
+                #[cfg(target_arch = "x86_64")]
+                block_cache.0,
                 space.native_data_base().as_ptr() as usize,
                 space.native_page_table_base() as usize,
                 space.width().bits() as usize,

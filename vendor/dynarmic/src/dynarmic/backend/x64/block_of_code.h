@@ -150,6 +150,8 @@ public:
         }
     }
 
+    // RIP-relative references into a local constant pool cannot be copied.
+    bool used_constant_pool = false;
     Xbyak::Address Const(const Xbyak::AddressFrame& frame, u64 lower, u64 upper = 0);
 
     template<size_t esize>

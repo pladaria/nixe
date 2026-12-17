@@ -110,6 +110,8 @@ protected:
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+    void DeferFastmem(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* abort, Xbyak::Label* end,
+                      CodePtr site, FastmemOperand operand);
     template<std::size_t bitsize, auto callback>
     void EmitMemoryRead(A32EmitContext& ctx, IR::Inst* inst, const std::optional<DoNotFastmemMarker>& fastmem_marker);
     template<std::size_t bitsize, auto callback>
