@@ -430,12 +430,7 @@ impl Residency<'_> {
         preserved: &[ImageId],
         source: &[u8],
     ) -> Result<(), VulkanError> {
-        {
-            let mut queries = self.caches.query_cache.lock().unwrap();
-            for (address, bytes) in writes.iter() {
-                queries.invalidate_region(address, bytes);
-            }
-        }
+        self.caches.invalidate_queries(writes.iter());
         self.texture_cache.supersede_image_downloads(&upload.ranges);
         self.runtime
             .memory

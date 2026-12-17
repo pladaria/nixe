@@ -174,31 +174,49 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
     }
     pub fn constant_writer<'a>(
         &'a mut self,
-        target: ampere::ConstantTarget,
+        target: &'a mut ampere::ConstantBinding,
         space: &'a Space,
         current: &'a mut Source,
     ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + 'a {
-        // A published run of constant operations has no mapping control or
-        // draw between stores. Reuse the mapping lease, not the write result.
-        // The bound destination is still validated on each actual store.
-        let mut memory = None;
+        // A contiguous destination stays pinned for this entire lease. A
+        // sparse write or an observable release can drop the translation guard.
+        let mut lease = None;
         move |source, offset, bytes| {
             *current = source;
-            let view = memory.get_or_insert_with(|| GpuMemory::new(space));
-            let physical = self
-                .gpu
-                .write_constants(source, target, offset, bytes, view)?;
+            let (view, location) = lease.get_or_insert_with(|| {
+                let view = GpuMemory::new(space);
+                let location = target.resolve(&view.memory, &view);
+                (view, location)
+            });
+            let offset = u64::from(offset);
             let address = target
-                .address
-                .checked_add(u64::from(offset))
+                .address()
+                .checked_add(offset)
                 .ok_or("constant-buffer address overflow")?;
+            let physical = if let Some((device, physical)) = *location {
+                // SAFETY: the packet consumer checked the selected extent.
+                // This lease holds the mapping and its device pins, and the
+                // renderer is the sole ordered native GPU writer.
+                unsafe {
+                    self.gpu.write_bound_constants(
+                        source,
+                        device + offset,
+                        physical + offset,
+                        bytes,
+                    )?
+                };
+                Some(physical + offset)
+            } else {
+                self.gpu.flush_writes()?;
+                self.gpu.write_memory(view, address, bytes, None)?
+            };
             if self
                 .waiters
                 .constant_overlap(view, address, bytes.len() as u64, physical)
             {
                 // An observable release may require a coherent owner access.
                 // End the lease before it; the next store reacquires the map.
-                drop(memory.take());
+                drop(lease.take());
                 self.gpu.flush_writes()?;
                 let capture = GpuMemory::new(space)
                     .capture(address, bytes.len() as u64)
@@ -206,6 +224,9 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
                 self.waiters.written(&capture.ranges, 0, bytes, |value| {
                     read_owner(&mut self.gpu, &value.ranges, 4)
                 })?;
+            } else if location.is_none() {
+                // The exact write may have committed backing.
+                drop(lease.take());
             }
             Ok(())
         }

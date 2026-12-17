@@ -192,6 +192,7 @@ pub struct Sender<T: WordEncoding> {
     shared: Arc<Shared<T>>,
     position: u64,
     read: u64,
+    writable_until: u64,
     published: u64,
     publish_every: u64,
     idle: bool,
@@ -296,6 +297,7 @@ pub fn channel<T: WordEncoding + Send>(capacity: usize) -> (Sender<T>, Receiver<
             shared: Arc::clone(&shared),
             position: 0,
             read: 0,
+            writable_until: 0,
             published: 0,
             publish_every: PUBLISH_WORDS,
             idle: false,
@@ -457,19 +459,33 @@ impl<T: WordEncoding> Sender<T> {
         }
         Ok(())
     }
+    // The single producer owns the entire free prefix. Recompute its end
+    // only on exhaustion. Publication never revokes unused space, and the
+    // consumer can only move the read cursor forward.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/gpu_split.h#L1227-L1236
+    #[inline]
     fn reserve(&mut self, words: u64) -> Result<(), Disconnected> {
-        assert!(words < self.shared.words.len() as u64);
-        let index = self.position as usize & (self.shared.words.len() - 1);
-        let rest = (self.shared.words.len() - index) as u64;
+        if self.position + words <= self.writable_until {
+            return Ok(());
+        }
+        self.reserve_slow(words)
+    }
+    #[cold]
+    fn reserve_slow(&mut self, words: u64) -> Result<(), Disconnected> {
+        let capacity = self.shared.words.len() as u64;
+        assert!(words < capacity);
+        let mut rest = capacity - (self.position & (capacity - 1));
         if rest < words {
             self.space(rest)?;
-            unsafe {
-                self.shared.pointer(self.position).write(WRAP);
-            }
+            // SAFETY: space has granted the producer the physical suffix.
+            unsafe { self.shared.pointer(self.position).write(WRAP) };
             self.position += rest;
             self.flush();
+            rest = capacity;
         }
-        self.space(words)
+        self.space(words)?;
+        self.writable_until = (self.position + rest).min(self.read + capacity);
+        Ok(())
     }
     pub fn send(&mut self, value: T) -> Result<(), T> {
         self.append_control(value)?;

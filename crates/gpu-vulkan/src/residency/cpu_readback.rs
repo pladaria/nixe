@@ -87,13 +87,7 @@ impl Residency<'_> {
             self.preserve_texture_writes(&ranges.iter().copied().collect(), physical)?;
         }
         for &(at, size) in ranges {
-            if self.caches.query_pages.any(at, size) {
-                self.caches
-                    .query_cache
-                    .lock()
-                    .unwrap()
-                    .invalidate_region(at, size);
-            }
+            self.caches.invalidate_queries([(at, size)]);
             // Only the store itself advances the physical command version.
             self.buffer_cache.discard_gpu_writes(at, size);
             // synchronize_device_buffer excludes exact GPU-owned bytes from

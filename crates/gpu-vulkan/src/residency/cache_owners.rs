@@ -350,10 +350,7 @@ impl CacheOwners {
             untrack
         };
         drop(untrack);
-        self.query_cache
-            .lock()
-            .unwrap()
-            .invalidate_region(address, bytes);
+        self.invalidate_queries([(address, bytes)]);
         self.shader_cache.on_cache_invalidation(address, bytes);
     }
 }
@@ -425,16 +422,15 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
             }
             // A retained QMD slot can own bytes before a Vulkan buffer
             // covers the page. Order CPU replacement with either producer.
-            if cache.memory_tracker.gpu_modified(address, bytes) {
-                cache.note_uniform_write(address, bytes);
-                self.device_memory.write_command_pages(address, bytes);
-                return true;
-            }
-            if cache.buffer_index.registered(address, bytes) {
+            let gpu_owned = cache.memory_tracker.gpu_modified(address, bytes);
+            if !gpu_owned && cache.buffer_index.registered(address, bytes) {
                 cache.write_memory(address, bytes)
             } else {
                 cache.note_uniform_write(address, bytes);
                 self.device_memory.write_command_pages(address, bytes);
+                if gpu_owned {
+                    return true;
+                }
                 None
             }
         };
@@ -450,19 +446,13 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
                 .lock()
                 .invalidate_cpu_images::<true>(address, bytes, &[]);
         }
-        self.query_cache
-            .lock()
-            .unwrap()
-            .invalidate_region(address, bytes);
+        self.invalidate_queries([(address, bytes)]);
         self.shader_cache.invalidate_region(address, bytes);
         false
     }
 
     fn invalidate_region(&self, address: u64, bytes: u64) {
-        self.query_cache
-            .lock()
-            .unwrap()
-            .invalidate_region(address, bytes);
+        self.invalidate_queries([(address, bytes)]);
         self.shader_cache.invalidate_region(address, bytes);
         self.texture_cache.lock().write_memory(address, bytes);
         let untrack = self.buffer_cache.lock().write_memory(address, bytes);

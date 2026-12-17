@@ -516,10 +516,11 @@ impl<H: FrontendHost> MacroHost<'_, H> {
         sequential: bool,
     ) -> Result<()> {
         let mode = self.regs.get(0x124);
+        let offset = self.regs.get(0x238c);
         let address = self
             .regs
             .address(0x2384, 0x2388)
-            .wrapping_add(u64::from(self.regs.get(0x238c)));
+            .wrapping_add(u64::from(offset));
         let mut admitted = [0u64; 32];
         let mut count = 0;
         for (method, value, pc) in words {
@@ -539,16 +540,14 @@ impl<H: FrontendHost> MacroHost<'_, H> {
                     }
                 })?
                 .0;
-            let offset = self.regs.get(0x238c);
-            self.regs.set(
-                0x238c,
-                offset
-                    .checked_add(4)
-                    .ok_or("constant-buffer offset overflow")?,
-            );
             admitted[count] = u64::from(method) | (u64::from(value) << 32);
             count += 1;
         }
+        // A data span cannot change the destination or observe intermediate offsets.
+        let end = offset
+            .checked_add(4 * count as u32)
+            .ok_or("constant-buffer offset overflow")?;
+        self.regs.words.set(0x238c / 4, end);
         self.host
             .constant_words(self.source, &admitted[..count], address, sequential)
     }

@@ -10,7 +10,6 @@ pub(in crate::native::ampere) enum Reuse {
     Ready,
 }
 struct Signature {
-    current: Rc<Current>,
     scope: [u64; 6],
     submission: u64,
     linked: bool,
@@ -29,56 +28,49 @@ impl PreviousDraw {
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin(
-        &self,
-        current: Option<&Rc<Current>>,
+        &mut self,
+        selection: &Selection,
         enabled: bool,
-        targets: &Arc<PreparedTargets>,
         scope: [u64; 6],
         submission: u64,
         linked: bool,
         sync: u64,
         state: &model::GraphicsState,
-        identity: [u64; 2],
         topology: u32,
         residency: &mut Residency<'_>,
     ) -> (Reuse, Option<u64>) {
         residency.collect_uniform_writes();
-        let retained = enabled
-            .then(|| self.last.as_ref().zip(current))
-            .flatten()
-            .map_or(Reuse::Full, |(last, current)| {
-                // @SIMPLIFICATION As in FastDraw, CPU changes to handle/descriptor
-                // words must be published through guest submission/synchronization
-                // boundaries or real write notifications. Unnotified concurrent
-                // CPU stores do not define a new binding. Mutable uniform, vertex,
-                // index and storage data still follows its normal buffer path.
-                if !Rc::ptr_eq(&last.current, current)
-                    || last.scope != scope
-                    || last.submission != submission
-                    || last.linked != linked
-                    || last.sync != sync
-                    || last.topology != topology
-                    || last.tick != residency.device().current_work().tick()
-                    || !residency.rendering_matches(targets)
-                    || !current.shaders_valid()
-                {
-                    return Reuse::Full;
-                }
-                let Some(writes) = residency.runtime.uniform_streams.draw_writes(last.journal)
-                else {
-                    return Reuse::Full;
-                };
-                current.pipeline.textures.borrow_mut().retain_delta(
-                    &residency.runtime.device_memory,
-                    &residency.texture_cache,
-                    identity,
-                    current.groups,
-                    state.delta_binds,
-                    &writes,
-                )
-            });
-        // Start the next actual draw's observation window before resource
-        // resolution. Uniform streaming cannot erase the intervening writes.
+        // @SIMPLIFICATION As in FastDraw, CPU changes to handle/descriptor
+        // words must be published through guest submission/synchronization
+        // boundaries or real write notifications. Unnotified concurrent
+        // CPU stores do not define a new binding. Mutable uniform, vertex,
+        // index and storage data still follows its normal buffer path.
+        let retained = if let Some(last) = self.last.take()
+            && enabled
+            && let Some(current) = selection.current()
+            && last.scope == scope
+            && last.submission == submission
+            && last.linked == linked
+            && last.sync == sync
+            && last.topology == topology
+            && last.tick == residency.device().current_work().tick()
+            && residency.rendering_matches(&selection.framebuffer)
+            && current.shaders_valid()
+            && let Some(writes) = residency.runtime.uniform_streams.draw_writes(last.journal)
+        {
+            current.pipeline.textures.borrow_mut().retain_delta(
+                &residency.runtime.device_memory,
+                &residency.texture_cache,
+                [scope[1], scope[2]],
+                current.groups,
+                state.delta_binds,
+                &writes,
+            )
+        } else {
+            Reuse::Full
+        };
+        // Open the next observation window before binding any shader resources.
+        // Uniform streaming cannot erase the intervening writes.
         let journal = if enabled {
             Some(residency.runtime.uniform_streams.begin_draw())
         } else {
@@ -96,7 +88,6 @@ impl PreviousDraw {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish(
         &mut self,
-        current: &Rc<Current>,
         scope: [u64; 6],
         submission: u64,
         linked: bool,
@@ -106,7 +97,6 @@ impl PreviousDraw {
         journal: u64,
     ) {
         self.last = Some(Signature {
-            current: Rc::clone(current),
             scope,
             submission,
             linked,

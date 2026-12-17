@@ -3,6 +3,7 @@
 //! Unavailable descriptors defer valuation; the actual queued command still runs.
 //! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/front_qmd.h
 use super::*;
+use ampere::RenderMemory;
 use ampere::compute::{Command, Descriptor, ScheduleHost, Scheduler};
 use smallvec::SmallVec;
 use std::collections::{HashSet, VecDeque};

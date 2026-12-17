@@ -116,20 +116,6 @@ impl QueryCache {
         }
         self.pending_sync.push(query);
     }
-    pub(super) fn invalidate_region(&mut self, address: u64, bytes: u64) {
-        let end = address.saturating_add(bytes);
-        let start = address.saturating_sub(15);
-        let keys: Vec<_> = self
-            .cached
-            .range(start..end)
-            .filter_map(|(&at, query)| (at + query.bytes.len() as u64 > address).then_some(at))
-            .collect();
-        for key in keys {
-            if let Some(query) = self.cached.remove(&key) {
-                query.invalidated.store(true, Ordering::Relaxed);
-            }
-        }
-    }
     fn unregister(&mut self, query: &Arc<Query>) {
         if self
             .cached
@@ -235,6 +221,25 @@ impl cache_owners::CacheOwners {
                 .find_address(&mapping, 0..mapping.bytes())?;
         }
         Ok(target.device_address)
+    }
+
+    pub(super) fn invalidate_queries(&self, ranges: impl IntoIterator<Item = (u64, u64)>) {
+        // mark_query publishes all pages before activation. Only take the lock
+        // for the first possible hit and retain it across the rest of the batch.
+        let mut queries = None;
+        for (address, bytes) in ranges {
+            if !self.query_pages.any(address, bytes) {
+                continue;
+            }
+            let cache = queries.get_or_insert_with(|| self.query_cache.lock().unwrap());
+            let start = address.saturating_sub(15);
+            let end = address.saturating_add(bytes);
+            for (_, query) in cache.cached.extract_if(start..end, |&at, query| {
+                at + query.bytes.len() as u64 > address
+            }) {
+                query.invalidated.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     fn mark_query(&self, query: &Query) {

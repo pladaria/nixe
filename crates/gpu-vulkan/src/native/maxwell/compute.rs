@@ -160,11 +160,10 @@ impl crate::native::pipeline_cache::ComputePipeline {
             let push = memo
                 .bindings
                 .resource_constants(&self.resources, &execution.residency);
-            let images = &memo.bindings.images;
             execution.residency.dispatch_guest(
                 pipeline,
                 &self.resources,
-                images,
+                &mut memo.bindings,
                 groups,
                 None,
                 push.as_bytes(),

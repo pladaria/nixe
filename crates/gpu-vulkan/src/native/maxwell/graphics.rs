@@ -364,7 +364,6 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
             if execution.residency.texture_cache.has_deleted_images {
                 continue;
             }
-            let images = &memo.bindings.images;
             let descriptors = if arguments.is_empty() {
                 crate::residency::execution::DescriptorQueue {
                     record: None,
@@ -383,7 +382,7 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                 )?;
                 execution
                     .residency
-                    .configure_guest_images(pipeline, images)?;
+                    .configure_guest_images(pipeline, &mut memo.bindings)?;
                 execution.residency.guest_descriptor_update()
             };
             execution.update_render_targets(registers, space, false)?;
@@ -447,7 +446,7 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
     ) -> Result<(), VulkanError> {
         let pipeline = &self.pipeline;
         let push = state::ShaderConstants::graphics(&self.resources, registers, constants)?;
-        let buffer_work = execution.residency.record_draw_inner(
+        let (buffer_work, _) = execution.residency.record_draw_inner(
             pipeline,
             targets,
             images

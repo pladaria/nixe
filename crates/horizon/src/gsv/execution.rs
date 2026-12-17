@@ -2,7 +2,9 @@
 //! admits retained inputs; neither worker retains an accepted kernel request.
 use super::gpu::{GpuAddressSpace, GpuCapture, GpuMemory};
 use nixe_gpu::native::ImageAddressSpace;
-use nixe_gpu_ampere::{self as ampere, FrontendHost, PreparationHost, Result, Source};
+use nixe_gpu_ampere::{
+    self as ampere, FrontendHost, PreparationHost, RenderMemory as _, Result, Source,
+};
 use nixe_memory::{Access, AccessResult, Machine, PendingAccess};
 use nixe_runtime::RunnableProcess;
 use std::{
@@ -776,10 +778,10 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
     fn invalidate_draw_reuse(&mut self) {
         self.renderer.gpu.invalidate_draw_reuse(false);
     }
-    fn constant_writer(
-        &mut self,
-        target: ampere::ConstantTarget,
-    ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + '_ {
+    fn constant_writer<'b>(
+        &'b mut self,
+        target: &'b mut ampere::ConstantBinding,
+    ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + 'b {
         self.renderer
             .constant_writer(target, self.memory.space, &mut self.source)
     }

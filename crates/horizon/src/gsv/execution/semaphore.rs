@@ -162,10 +162,8 @@ pub(super) struct Waiters {
     active: AtomicBool,
     slots: Mutex<BTreeMap<u64, Arc<Wait>>>,
     pages: nixe_gpu::page_filter::PageFilter,
-    constant_checks: std::sync::atomic::AtomicU64,
-    constant_hits: std::sync::atomic::AtomicU64,
-    inline_checks: std::sync::atomic::AtomicU64,
-    inline_hits: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "performance-counters")]
+    stats: [[std::sync::atomic::AtomicU64; 2]; 2],
 }
 impl std::fmt::Debug for Waiters {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -174,18 +172,16 @@ impl std::fmt::Debug for Waiters {
             .finish_non_exhaustive()
     }
 }
+#[cfg(feature = "performance-counters")]
 impl Drop for Waiters {
     fn drop(&mut self) {
-        log::info!(
-            "Ampere constant waiter checks: checks={} possible_hits={}",
-            self.constant_checks.load(Ordering::Relaxed),
-            self.constant_hits.load(Ordering::Relaxed)
-        );
-        log::info!(
-            "Ampere inline waiter checks: checks={} possible_hits={}",
-            self.inline_checks.load(Ordering::Relaxed),
-            self.inline_hits.load(Ordering::Relaxed)
-        );
+        for (kind, [checks, hits]) in ["constant", "inline"].into_iter().zip(&self.stats) {
+            log::info!(
+                "Ampere {kind} waiter checks: checks={} possible_hits={}",
+                checks.load(Ordering::Relaxed),
+                hits.load(Ordering::Relaxed)
+            );
+        }
     }
 }
 impl Waiters {
@@ -195,10 +191,8 @@ impl Waiters {
             active: Default::default(),
             slots: Default::default(),
             pages: nixe_gpu::page_filter::PageFilter::new(physical_bits),
-            constant_checks: Default::default(),
-            constant_hits: Default::default(),
-            inline_checks: Default::default(),
-            inline_hits: Default::default(),
+            #[cfg(feature = "performance-counters")]
+            stats: Default::default(),
         }
     }
     /// A store elsewhere in physical RAM cannot satisfy a channel acquire.
@@ -210,14 +204,7 @@ impl Waiters {
         bytes: u64,
         physical: Option<u64>,
     ) -> bool {
-        self.write_overlap(
-            memory,
-            address,
-            bytes,
-            physical,
-            &self.constant_checks,
-            &self.constant_hits,
-        )
+        self.write_overlap::<false>(memory, address, bytes, physical)
     }
     pub fn inline_overlap(
         &self,
@@ -226,28 +213,19 @@ impl Waiters {
         bytes: u64,
         physical: Option<u64>,
     ) -> bool {
-        self.write_overlap(
-            memory,
-            address,
-            bytes,
-            physical,
-            &self.inline_checks,
-            &self.inline_hits,
-        )
+        self.write_overlap::<true>(memory, address, bytes, physical)
     }
-    fn write_overlap(
+    fn write_overlap<const INLINE: bool>(
         &self,
         memory: &GpuMemory<'_>,
         address: u64,
         bytes: u64,
         physical: Option<u64>,
-        checks: &std::sync::atomic::AtomicU64,
-        hits: &std::sync::atomic::AtomicU64,
     ) -> bool {
         if !self.active() {
             return false;
         }
-        checks.fetch_add(1, Ordering::Relaxed);
+
         let hit = if let Some(physical) = physical {
             // Reuse the contiguous physical destination already proved by the
             // bound constant store, instead of walking its virtual map again.
@@ -259,8 +237,13 @@ impl Waiters {
             });
             hit || !mapped
         };
-        if hit {
-            hits.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "performance-counters")]
+        {
+            let [checks, hits] = &self.stats[INLINE as usize];
+            checks.fetch_add(1, Ordering::Relaxed);
+            if hit {
+                hits.fetch_add(1, Ordering::Relaxed);
+            }
         }
         hit
     }

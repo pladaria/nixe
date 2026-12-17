@@ -274,13 +274,7 @@ impl Residency<'_> {
             self.buffer_cache.claim_cpu_write(alias, bytes);
             self.texture_cache.write_memory(alias, bytes);
             self.shader_cache.invalidate_region(alias, bytes);
-            if self.caches.query_pages.any(alias, bytes) {
-                self.caches
-                    .query_cache
-                    .lock()
-                    .unwrap()
-                    .invalidate_region(alias, bytes);
-            }
+            self.caches.invalidate_queries([(alias, bytes)]);
         }
         for extent in target.iter().flat_map(AllocationRange::physical_extents) {
             self.caches

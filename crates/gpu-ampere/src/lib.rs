@@ -5,7 +5,7 @@ pub mod blit;
 mod channel;
 pub mod compute;
 mod constant_target;
-pub use constant_target::{ConstantBinding, ConstantTarget};
+pub use constant_target::ConstantBinding;
 mod dma;
 mod engines;
 mod mme;
@@ -98,14 +98,16 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
     fn read_indirect(&mut self, snapshot: &IndirectSnapshot) -> Result<[u32; 3]>;
     fn service_host_requests(&mut self) -> Result<()>;
     fn invalidate_draw_reuse(&mut self, guest_sync: bool);
-    fn write_constants(
+    /// # Safety
+    /// Keep a contiguous mapping of the entire store from device to physical
+    /// memory pinned through the call. Only the ordered owner may produce it.
+    unsafe fn write_bound_constants(
         &mut self,
         source: Source,
-        target: ConstantTarget,
-        offset: u32,
+        device: u64,
+        physical: u64,
         bytes: &[u8],
-        memory: &mut impl RenderMemory,
-    ) -> Result<Option<u64>>;
+    ) -> Result<()>;
     fn flush_writes(&mut self) -> Result<()>;
     fn read_memory_into(
         &mut self,
@@ -205,6 +207,12 @@ pub unsafe trait RenderMemory: nixe_gpu::native::ImageAddressSpace + Sync {
     /// A numeric address, not a Rust borrow. Valid while the address-space owner
     /// retains its mappings. Retained selections must check mapping generations
     /// before reuse and resolve device coherence before dereferencing it.
+    fn mapped_read_span(
+        &self,
+        address: u64,
+        bytes: u64,
+    ) -> Result<Option<nixe_gpu::native::ReadSpan>>;
+    /// As mapped_read_span, committing any missing sparse backing first.
     fn read_span(&mut self, address: u64, bytes: u64)
     -> Result<Option<nixe_gpu::native::ReadSpan>>;
     fn identity(&self) -> [u64; 3];

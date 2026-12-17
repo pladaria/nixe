@@ -42,7 +42,7 @@ impl<T: Default> ChannelBanks<T> {
             *self.channel = T::default();
         }
     }
-    pub(super) fn banks_mut(&mut self) -> impl Iterator<Item = &mut T> {
+    pub(crate) fn banks_mut(&mut self) -> impl Iterator<Item = &mut T> {
         std::iter::once(self.channel.as_mut())
             .chain(self.channels.values_mut().flatten().map(Box::as_mut))
     }

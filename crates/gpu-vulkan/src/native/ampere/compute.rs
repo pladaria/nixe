@@ -107,17 +107,16 @@ impl Cache {
 impl NativeExecution<'_> {
     pub(super) fn dispatch_ampere(
         &mut self,
+        cache: &mut graphics::PipelineCache,
         launch: &model::compute::Launch,
         registers: &Registers,
         memory: &mut impl RenderMemory,
     ) -> Result<(), VulkanError> {
         self.flush_ampere_work()?;
         self.residency.device_mut().realize_deferred_clear()?;
-        let mut cache = std::mem::take(&mut self.state.ampere.pipelines);
         let retained = self.residency.runtime.constructing.len();
-        let result = self.execute_ampere_dispatch(&mut cache, launch, registers, memory);
+        let result = self.execute_ampere_dispatch(cache, launch, registers, memory);
         self.residency.runtime.constructing.truncate(retained);
-        self.state.ampere.pipelines = cache;
         result
     }
 
@@ -372,7 +371,7 @@ impl NativeExecution<'_> {
                 let work = self.residency.dispatch_guest(
                     &pipeline.native,
                     &pipeline.resources,
-                    images,
+                    &mut textures.bindings,
                     launch.grid,
                     indirect,
                     push.as_bytes(),

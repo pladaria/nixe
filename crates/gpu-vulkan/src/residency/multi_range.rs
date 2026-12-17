@@ -146,10 +146,6 @@ impl Residency<'_> {
                         "multi-range storage size overflow",
                     ))?;
             }
-            for source in &sources {
-                let range = source.range;
-                self.ensure_buffer_range(range.buffer, range.offset, range.size)?;
-            }
             if total
                 > u64::from(
                     self.runtime
@@ -355,10 +351,13 @@ impl Residency<'_> {
         sources: &[Source],
         target: &AllocatedBuffer,
     ) -> Result<(), VulkanError> {
-        self.runtime.device.end_rendering()?;
+        // The gather reads the sources here. Sparse bindings read them at bind time.
         for source in sources {
-            self.use_buffer(source.range.buffer, source.range.offset, source.range.size)?;
+            let range = source.range;
+            self.ensure_buffer_range(range.buffer, range.offset, range.size)?;
+            self.mark_buffer_usage(range.buffer, range.offset, range.size);
         }
+        self.runtime.device.end_rendering()?;
         self.runtime.barriers.emit(&mut self.runtime.device)?;
         let stages = vk::PipelineStageFlags2::ALL_GRAPHICS
             | vk::PipelineStageFlags2::COMPUTE_SHADER

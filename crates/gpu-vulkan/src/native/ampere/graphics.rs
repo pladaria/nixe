@@ -19,10 +19,9 @@ use std::{
 pub(in crate::native) struct Cache {
     pub(in crate::native) pipelines: PipelineCache,
     pub(super) semaphore: Option<NativePipeline>,
-    channels: HashMap<u64, Selection>,
+    pub(super) channels: crate::residency::ChannelBanks<Option<Selection>>,
     pub(super) constant_writes: Vec<nixe_memory::Extent>,
     pub(super) constant_observation: Option<[u64; 3]>,
-    pub(super) constants: HashMap<u64, super::constants::Binding>,
     shading_rate: shading_rate::Cache,
     pub(super) delta: delta::PreviousDraw,
 }
@@ -46,13 +45,15 @@ enum Selected {
         super::bindings::ValidatedInputs,
     ),
 }
-struct Selection {
+pub(super) struct Selection {
     fixed: crate::cache::GraphicsState,
     shader: state::ShaderState,
     formats: state::TargetFormats,
     key: Option<SelectionKey>,
     current_matches: bool,
     framebuffer: Arc<PreparedTargets>,
+    target_serial: u64,
+    samples_target: bool,
     scale: [u32; 3],
     current: Option<Rc<Current>>,
     geometry: Option<(u32, u32)>,
@@ -102,6 +103,11 @@ struct SelectionKey {
     state: crate::cache::StaticGraphicsState,
 }
 impl Selection {
+    fn rate_matches(&self, mode: shading_rate::Mode) -> bool {
+        self.fixed.shading_rate_image == (mode != shading_rate::Mode::Disabled)
+            && self.fixed.viewport_count == mode.viewport_count()
+    }
+
     fn may_skip(&self, owner: &NativeExecution<'_>) -> bool {
         owner.may_skip_graphics(
             self.fixed.depth_test,
@@ -231,9 +237,11 @@ impl Current {
         state: &model::GraphicsState,
         observation: Observation,
     ) -> Result<Option<super::bindings::ValidatedInputs>, VulkanError> {
-        if self.mapping != memory.identity()
-            || (!self.mesh && self.key.primitive != r.get(0x1618) & 0xffff)
-            || !self.shaders_valid()
+        // Partial repairs already proved these against the preceding draw.
+        if !matches!(observation, Observation::Retained)
+            && (self.mapping != memory.identity()
+                || (!self.mesh && self.key.primitive != r.get(0x1618) & 0xffff)
+                || !self.shaders_valid())
         {
             return Ok(None);
         }
@@ -256,6 +264,7 @@ pub(super) struct Pipeline {
     pipeline: NativePipeline,
     resources: PipelineResources,
     pub(super) vertex_attributes: u32,
+    writes_images: bool,
     used: Cell<bool>,
     usage: [u8; 32],
     textures: RefCell<super::bindings::ResourceBindings>,
@@ -263,8 +272,7 @@ pub(super) struct Pipeline {
 impl Cache {
     pub(in crate::native) fn close(&mut self, channel: u64) {
         self.delta.invalidate();
-        self.channels.remove(&channel);
-        self.constants.remove(&channel);
+        self.channels.close_channel(channel);
         self.pipelines
             .selections
             .retain(|key, _| key.channel != channel);
@@ -272,7 +280,9 @@ impl Cache {
 
     pub(in crate::native) fn change_resolution(&mut self) {
         self.delta.invalidate();
-        self.channels.clear();
+        for slot in self.channels.banks_mut() {
+            *slot = None;
+        }
         self.pipelines.selections.clear();
         self.pipelines.compute.clear_selections();
     }
@@ -326,17 +336,16 @@ impl PipelineCache {
 impl NativeExecution<'_> {
     pub(super) fn draw_ampere(
         &mut self,
+        cache: &mut Cache,
         primitive: model::Draw,
         registers: &Registers,
         state: &mut model::GraphicsState,
         memory: &mut impl RenderMemory,
     ) -> Result<(), VulkanError> {
         self.flush_ampere_work()?;
-        let mut cache = std::mem::take(&mut self.state.ampere);
         let retained = self.residency.runtime.constructing.len();
-        let result = self.execute_ampere_draw(&mut cache, primitive, registers, state, memory);
+        let result = self.execute_ampere_draw(cache, primitive, registers, state, memory);
         self.residency.runtime.constructing.truncate(retained);
-        self.state.ampere = cache;
         result
     }
     fn native_draw(
@@ -403,45 +412,56 @@ impl NativeExecution<'_> {
     #[allow(clippy::too_many_arguments)]
     fn select_draw_raster<'s>(
         &mut self,
-        channels: &'s mut HashMap<u64, Selection>,
-        delta: &mut delta::PreviousDraw,
-        channel: u64,
+        slot: &'s mut Option<Selection>,
         r: &Registers,
-        state: &mut model::GraphicsState,
-        targets: &Arc<PreparedTargets>,
-        scale: [u32; 3],
+        state: &model::GraphicsState,
+        changes: u128,
         rate_mode: shading_rate::Mode,
         space: u64,
     ) -> Result<&'s mut Selection, VulkanError> {
-        let selection = channels.entry(channel).or_insert_with(|| Selection {
-            fixed: crate::cache::GraphicsState::color(vk::Format::UNDEFINED),
-            shader: state::ShaderState::default(),
-            formats: state::TargetFormats::resident(&self.residency),
-            framebuffer: Arc::clone(targets),
-            scale,
-            key: None,
-            current_matches: false,
-            current: None,
-            geometry: None,
-            vertex_input: self.state.vertex_inputs.empty.clone(),
-        });
-        let first = selection.key.is_none();
-        let target_changed = !Arc::ptr_eq(&selection.framebuffer, targets);
-        let scale_changed = selection.scale != scale;
-        let rate_changed = selection.fixed.shading_rate_image
-            != (rate_mode != shading_rate::Mode::Disabled)
-            || selection.fixed.viewport_count != rate_mode.viewport_count();
+        let bank = &self.residency.texture_cache.bindings.channel;
+        let serial = bank.render_targets_serial;
+        let resolution = self.residency.resolution();
+        let scale = [
+            resolution.up_scale,
+            resolution.down_shift,
+            bank.rescaled as u32,
+        ];
+        let first = slot.is_none();
+        let target_changed = slot.as_ref().is_none_or(|s| s.target_serial != serial);
         let mut formats_changed = first;
         if target_changed {
+            let framebuffer = self.residency.current_framebuffer()?;
             let formats = state::TargetFormats::resident(&self.residency);
-            formats_changed = selection.formats != formats;
-            selection.formats = formats;
-            selection.framebuffer = Arc::clone(targets);
+            if let Some(selected) = slot {
+                formats_changed = selected.formats != formats;
+                selected.formats = formats;
+                selected.framebuffer = framebuffer;
+                selected.target_serial = serial;
+            } else {
+                *slot = Some(Selection {
+                    fixed: crate::cache::GraphicsState::color(vk::Format::UNDEFINED),
+                    shader: state::ShaderState::default(),
+                    formats,
+                    framebuffer,
+                    target_serial: serial,
+                    samples_target: true,
+                    scale,
+                    key: None,
+                    current_matches: false,
+                    current: None,
+                    geometry: None,
+                    vertex_input: self.state.vertex_inputs.empty.clone(),
+                });
+            }
         }
-        let pipeline_dirty = state.dirty.take(D::PIPELINE_STATE) != 0;
-        let shader_dirty = state.dirty.take(D::SHADERS) != 0;
-        let vertex_dirty = state.dirty.take(D::VERTEX_PIPELINE) != 0;
-        let stride_dirty = state.dirty.take(D::VERTEX_STRIDES) != 0;
+        let selection = slot.as_mut().expect("selected raster");
+        let scale_changed = selection.scale != scale;
+        let rate_changed = !selection.rate_matches(rate_mode);
+        let pipeline_dirty = changes & D::PIPELINE_STATE != 0;
+        let shader_dirty = changes & D::SHADERS != 0;
+        let vertex_dirty = changes & D::VERTEX_PIPELINE != 0;
+        let stride_dirty = changes & D::VERTEX_STRIDES != 0;
         let profile = self.residency.device().profile();
         // Stream enable/stride must still be validated and recorded. Neither
         // changes shader types or attribute-to-buffer geometry masks. A fully
@@ -495,19 +515,6 @@ impl NativeExecution<'_> {
             if !profile.dynamic_state.vertex_input && refresh {
                 selection.vertex_input.set_static(&mut selection.fixed);
             }
-        } else if stride_dirty {
-            // BindVertexBuffers2 consumes the live stride. Only the enabled
-            // streams referenced by the retained layout require validation.
-            for binding in &selection.vertex_input.bindings {
-                let slot = binding.binding;
-                if state.dirty.is_dirty(1 << (D::VERTEX_SHIFT + slot)) {
-                    crate::native::vertex_input::validate_ampere_stream(
-                        slot,
-                        r.get(0x1c00 + slot * 16),
-                        profile,
-                    )?;
-                }
-            }
         }
         if refresh {
             let scalars = first || rate_changed || pipeline_dirty || mesh_changed;
@@ -532,7 +539,6 @@ impl NativeExecution<'_> {
             state.dirty.mark(D::NATIVE_STATE);
         }
         if shader_dirty {
-            delta.invalidate();
             self.state.statistics.ampere_shader_only_refreshes += u64::from(!refresh);
         }
         if refresh
@@ -545,7 +551,14 @@ impl NativeExecution<'_> {
             } else {
                 selection.key.take().expect("retained selection").state
             };
-            let key = SelectionKey::new(channel, r, space, scale, selection.shader, packed);
+            let key = SelectionKey::new(
+                self.state.current_context.expect("selected channel"),
+                r,
+                space,
+                scale,
+                selection.shader,
+                packed,
+            );
             selection.current_matches = selection
                 .current
                 .as_ref()
@@ -563,7 +576,6 @@ impl NativeExecution<'_> {
         shading_rate: &mut shading_rate::Cache,
         r: &Registers,
         draw: Draw,
-        targets: &Arc<PreparedTargets>,
         pipeline: &Pipeline,
         images: &[crate::residency::execution::ShaderImage],
         descriptors: crate::residency::execution::DescriptorQueue,
@@ -571,10 +583,10 @@ impl NativeExecution<'_> {
         buffers: &crate::residency::draw_bindings::DrawBuffers,
         rate_view: Option<ImageViewId>,
         rate_enabled: bool,
-    ) -> Result<crate::WorkTicket, VulkanError> {
+    ) -> Result<(crate::WorkTicket, bool), VulkanError> {
         self.residency.record_draw_inner(
             &pipeline.pipeline,
-            targets,
+            &selection.framebuffer,
             images
                 .iter()
                 .filter_map(|image| image.view.map(|view| (view, image.descriptor))),
@@ -908,55 +920,92 @@ impl NativeExecution<'_> {
             .buffer_bindings
             .channel
             .invalidate_graphics_uniforms(state.delta_binds);
+        const STATIC: u128 = D::PIPELINE_STATE | D::SHADERS | D::VERTEX_PIPELINE;
+        let dynamic_stride = self.residency.device().profile().dynamic_state.base;
+        let raster_mask = if dynamic_stride {
+            STATIC
+        } else {
+            STATIC | D::VERTEX_STRIDES
+        };
+        let slot = &mut *cache.channels.channel;
         'draw: loop {
-            // Select the framebuffer's views without importing their contents.
-            // As in the Maxwell owner and UpdateRenderTargets, attachments
-            // are prepared once, after resolving the draw's resources. Any
-            // scale/view replacement restarts this same selection.
-            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp#L1395-L1460
             self.residency.texture_cache.has_deleted_images = false;
-            self.resolve_ampere_targets(r, state, memory)?;
-            if self.residency.texture_cache.has_deleted_images {
-                cache.delta.invalidate();
-                continue 'draw;
-            }
-            let targets = self.residency.current_framebuffer()?;
-            let resolution = self.residency.resolution();
-            let scale = [
-                resolution.up_scale,
-                resolution.down_shift,
-                self.residency.is_rescaling() as u32,
-            ];
-            let selection = self.select_draw_raster(
-                &mut cache.channels,
-                &mut cache.delta,
-                source.channel,
-                r,
-                state,
-                &targets,
-                scale,
-                rate_mode,
-                memory.image_space_id(),
-            )?;
-            let current = selection.current();
             let mapping = memory.identity();
+            let space = mapping[0];
             let scope = self.sampled_scope(mapping, false);
             let sync = self.residency.guest_memory_serial();
+            // The serial covers target replacement, scaling and clears that consumed
+            // the register dirty flags. A compatible draw can use the live channel
+            // directly, before any framebuffer, raster or pipeline lookup.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L1163-L1170
+            let bank = &self.residency.texture_cache.bindings.channel;
+            let dirty = state.dirty.bits(raster_mask | D::TARGETS);
+            let resolve = dirty & D::TARGETS != 0
+                || bank.invalidated_targets != 0
+                || bank.address_space != Some(space);
+            let reselect_targets = resolve
+                || slot.as_ref().is_none_or(|s| {
+                    s.target_serial != bank.render_targets_serial
+                        || !s.rate_matches(rate_mode)
+                        || s.key.as_ref().is_none_or(|key| key.space != space)
+                });
+            let selection = if reselect_targets || dirty != 0 {
+                if reselect_targets {
+                    // A retry can consume all target dirty bits before the next
+                    // iteration. Retire the previous draw before resolving them.
+                    cache.delta.invalidate();
+                }
+                if resolve {
+                    // A device remap may have acquired the buffer cache. Release
+                    // it before committing backing for a new attachment.
+                    self.residency.buffer_cache.release();
+                    self.resolve_ampere_targets(r, state, memory)?;
+                    if self.residency.texture_cache.has_deleted_images {
+                        continue 'draw;
+                    }
+                }
+                self.select_draw_raster(
+                    slot,
+                    r,
+                    state,
+                    state.dirty.take(raster_mask),
+                    rate_mode,
+                    space,
+                )?
+            } else {
+                slot.as_mut().expect("live raster selection")
+            };
+            // Dirty state can normalize to the same host key. Check that key
+            // before walking the write journal, shader inputs and image views.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L663-L694
             let (retained, journal) = cache.delta.begin(
-                current,
+                selection,
                 !mesh_enabled,
-                &targets,
                 scope,
                 source.submission,
                 linked,
                 sync,
                 state,
-                [mapping[0], mapping[1]],
                 topology,
                 &mut self.residency,
             );
+            // BindVertexBuffers2 takes strides from the stream. Validate the
+            // changed streams without looking up a layout or a static key.
+            if dynamic_stride && state.dirty.is_dirty(D::VERTEX_STRIDES) {
+                state.dirty.take(D::VERTEX_STRIDES);
+                for binding in &selection.vertex_input.bindings {
+                    let stream = binding.binding;
+                    if state.dirty.is_dirty(1 << (D::VERTEX_SHIFT + stream)) {
+                        crate::native::vertex_input::validate_ampere_stream(
+                            stream,
+                            r.get(0x1c00 + stream * 16),
+                            self.residency.device().profile(),
+                        )?;
+                    }
+                }
+            }
             let (selected_pipeline, groups, texture_observation) = if retained == Reuse::Ready {
-                let current = current.expect("admitted previous draw");
+                let current = selection.current().expect("admitted previous draw");
                 self.state.statistics.reuse.pipeline_hits += 1;
                 #[cfg(feature = "performance-counters")]
                 {
@@ -964,7 +1013,6 @@ impl NativeExecution<'_> {
                 }
                 (Rc::clone(&current.pipeline), current.groups, None)
             } else {
-                cache.delta.invalidate();
                 let observation = if retained == Reuse::Partial {
                     // A partial observation must not clear notifications
                     // for other CPU writes as though all RAM had been read.
@@ -988,7 +1036,6 @@ impl NativeExecution<'_> {
                         (pipeline, groups, Some(observation))
                     }
                     Selected::Pending => {
-                        cache.delta.invalidate();
                         return Ok(());
                     }
                     Selected::Retry => {
@@ -1005,7 +1052,6 @@ impl NativeExecution<'_> {
             if !pipeline.pipeline.is_built() {
                 let can_skip = selection.may_skip(self);
                 if !self.admit_pipeline(&pipeline.pipeline, can_skip, false)? {
-                    cache.delta.invalidate();
                     return Ok(());
                 }
             }
@@ -1036,7 +1082,6 @@ impl NativeExecution<'_> {
                     // Guest descriptors changed while this pipeline was compiled.
                     selection.current = None;
 
-                    cache.delta.invalidate();
                     continue 'draw;
                 };
                 same
@@ -1049,7 +1094,6 @@ impl NativeExecution<'_> {
                 self.state.statistics.reuse.texture_misses[reason as usize] += 1;
             }
             if self.residency.texture_cache.has_deleted_images {
-                cache.delta.invalidate();
                 continue 'draw;
             }
             let mut draw = draw;
@@ -1173,7 +1217,6 @@ impl NativeExecution<'_> {
                     Ok(())
                 })?;
                 if self.residency.texture_cache.has_deleted_images {
-                    cache.delta.invalidate();
                     continue 'draw;
                 }
                 let (assembled, mut buffers) =
@@ -1197,13 +1240,12 @@ impl NativeExecution<'_> {
                 buffers
             };
             if self.residency.texture_cache.has_deleted_images {
-                cache.delta.invalidate();
                 continue 'draw;
             }
             self.residency.buffer_cache.release();
             let descriptors = self.residency.guest_descriptor_update();
             self.residency
-                .configure_guest_images(&pipeline.pipeline, &textures.bindings.images)?;
+                .configure_guest_images(&pipeline.pipeline, &mut textures.bindings)?;
             let mut push = textures
                 .bindings
                 .resource_constants(&pipeline.resources, &self.residency);
@@ -1215,7 +1257,6 @@ impl NativeExecution<'_> {
                 ));
             }
             if self.residency.texture_cache.has_deleted_images {
-                cache.delta.invalidate();
                 continue 'draw;
             }
             // Attachment writes participate in the same alias and CPU-publication
@@ -1234,7 +1275,6 @@ impl NativeExecution<'_> {
                 self.residency
                     .prepare_image(image, !draw.is_empty(), false)?;
                 if self.residency.texture_cache.has_deleted_images {
-                    cache.delta.invalidate();
                     continue 'draw;
                 }
             }
@@ -1242,22 +1282,24 @@ impl NativeExecution<'_> {
             let rate_view = if rate_enabled {
                 let view = cache.shading_rate.prepare(self, memory)?;
                 if self.residency.texture_cache.has_deleted_images {
-                    cache.delta.invalidate();
                     continue 'draw;
                 }
                 view
             } else {
                 None
             };
-            let buffer_work = self.record_ampere_draw(
+            // Ready proves the same views, framebuffer and static state. A
+            // previously disjoint set needs no attachment overlap scan. Real
+            // feedback still depends on the active render pass and barriers.
+            let check_feedback = retained != Reuse::Ready || selection.samples_target;
+            let (buffer_work, samples_target) = self.record_ampere_draw(
                 selection,
                 &state.dirty,
                 &mut cache.shading_rate,
                 r,
                 draw,
-                &targets,
                 &pipeline,
-                images,
+                if check_feedback { images } else { &[] },
                 descriptors,
                 push.as_bytes(),
                 &buffers,
@@ -1265,6 +1307,7 @@ impl NativeExecution<'_> {
                 rate_enabled,
             )?;
 
+            selection.samples_target = samples_target;
             self.residency.finish_guest_uniforms(buffer_work);
             if !draw.is_empty() {
                 self.residency.finish_guest_writes(
@@ -1279,18 +1322,14 @@ impl NativeExecution<'_> {
             // run for every draw independently of ordinary resource reuse.
             let current = selection.current();
             if !mesh_enabled
-                && !textures
-                    .bindings
-                    .images
-                    .iter()
-                    .any(|image| pipeline.pipeline.resources[image.descriptor].writes())
+                && !pipeline.writes_images
                 && self.sampled_scope(memory.identity(), false) == scope
                 && self.residency.guest_memory_serial() == sync
-                && self.residency.rendering_matches(&targets)
-                && let (Some(current), Some(journal)) = (current, journal)
+                && self.residency.rendering_matches(&selection.framebuffer)
+                && current.is_some()
+                && let Some(journal) = journal
             {
                 cache.delta.finish(
-                    current,
                     scope,
                     source.submission,
                     linked,
@@ -1299,8 +1338,6 @@ impl NativeExecution<'_> {
                     self.residency.device().current_work().tick(),
                     journal,
                 );
-            } else {
-                cache.delta.invalidate();
             }
             state.delta_binds = [0; 5];
 
@@ -1383,8 +1420,14 @@ impl Pipeline {
             None => compiler.request_with_layout(recipe, false),
         }
         .map_err(compilation)?;
+        let writes_images = resources
+            .stages
+            .iter()
+            .flat_map(|stage| &stage.images)
+            .any(|slot| pipeline.resources[slot.descriptor].writes());
         Ok(Self {
             pipeline,
+            writes_images,
             resources,
             vertex_attributes,
             used: Cell::new(false),

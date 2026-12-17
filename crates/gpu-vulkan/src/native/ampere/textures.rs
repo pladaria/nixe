@@ -3,7 +3,6 @@
 use super::*;
 use crate::{
     native::pipeline_resources::ImageHandle,
-    residency::execution::ShaderImage,
     residency::texture_bindings::{
         BoundDescriptor, DescriptorMapping, DescriptorSource, ImageDescriptor,
     },
@@ -95,7 +94,7 @@ impl NativeExecution<'_> {
         compute: bool,
         tic: u32,
         tsc: u32,
-    ) -> Result<Option<ShaderImage>, VulkanError> {
+    ) -> Result<Option<crate::native::sampled::ResolvedImage>, VulkanError> {
         let kind =
             self.admit_shader_texture(compute, slot.dimension, tic, TextureTiling::Ampere)?;
         if let Some(kind) = kind {

@@ -31,7 +31,8 @@ impl Default for Region {
         }
     }
 }
-fn push_range(ranges: &mut Vec<(u64, u64)>, address: u64, bytes: u64) {
+type PageRuns = smallvec::SmallVec<[(u64, u64); 2]>;
+fn push_range(ranges: &mut PageRuns, address: u64, bytes: u64) {
     if let Some((base, size)) = ranges.last_mut()
         && *base + *size == address
     {
@@ -40,36 +41,39 @@ fn push_range(ranges: &mut Vec<(u64, u64)>, address: u64, bytes: u64) {
         ranges.push((address, bytes));
     }
 }
-fn visit_bits(mut bits: u64, mut visit: impl FnMut(u32, u32)) {
+fn visit_runs(base: u64, mut bits: u64, mut visit: impl FnMut(u64, u64)) {
     let mut offset = 0;
     while bits != 0 {
         let skip = bits.trailing_zeros();
         offset += skip;
         bits >>= skip;
         let size = bits.trailing_ones();
-        visit(offset, size);
+        visit(
+            base + (u64::from(offset) << PAGE_BITS),
+            u64::from(size) << PAGE_BITS,
+        );
         bits = bits.checked_shr(size).unwrap_or(0);
         offset += size;
     }
 }
+fn page_mask(word: u64, first: u64, last: u64) -> u64 {
+    let lo = if word == first / 64 { first % 64 } else { 0 };
+    let hi = if word == last / 64 { last % 64 } else { 63 };
+    (u64::MAX << lo) & (u64::MAX >> (63 - hi))
+}
 fn word_masks(address: u64, size: u64, mut visit: impl FnMut(usize, u64)) {
-    if size == 0 {
-        return;
-    }
-    let first = address >> PAGE_BITS;
-    let last = (address + size - 1) >> PAGE_BITS;
-    for word in first / 64..=last / 64 {
-        let begin = if word == first / 64 { first % 64 } else { 0 };
-        let end = if word == last / 64 { last % 64 + 1 } else { 64 };
-        visit(
-            word as usize,
-            (u64::MAX << begin) & (u64::MAX >> (64 - end)),
-        );
+    if size != 0 {
+        let first = address >> PAGE_BITS;
+        let last = (address + size - 1) >> PAGE_BITS;
+        for word in first / 64..=last / 64 {
+            visit(word as usize, page_mask(word, first, last));
+        }
     }
 }
 pub struct MemoryTracker {
     device: nixe_memory::device_memory::DeviceMemory,
     regions: Box<[Option<Box<Region>>]>,
+    watch_runs: PageRuns,
 }
 
 /// Retires the old CPU watch references after the cache has made the pages
@@ -79,7 +83,7 @@ pub struct MemoryTracker {
 /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/word_manager.h
 pub struct PageUntrack {
     device: nixe_memory::device_memory::DeviceMemory,
-    ranges: Vec<(u64, u64)>,
+    ranges: PageRuns,
 }
 impl Drop for PageUntrack {
     fn drop(&mut self) {
@@ -97,6 +101,7 @@ impl MemoryTracker {
         assert!((REGION_BITS..64).contains(&address_bits));
         Self {
             device,
+            watch_runs: PageRuns::new(),
             regions: (0..1usize << (address_bits - REGION_BITS))
                 .map(|_| None)
                 .collect(),
@@ -106,20 +111,14 @@ impl MemoryTracker {
         regions: &mut [Option<Box<Region>>],
         address: u64,
         size: u64,
-        create: bool,
         mut visit: impl FnMut(u64, &mut Region, usize, u64),
     ) {
         let limit = regions.len() as u64 * REGION_SIZE;
         assert!(address.checked_add(size).is_some_and(|end| end <= limit));
         word_masks(address, size, |word, mask| {
             let index = word / WORDS;
-            let region = &mut regions[index];
-            if create && region.is_none() {
-                *region = Some(Box::default());
-            }
-            if let Some(region) = region {
-                visit((word as u64) << (PAGE_BITS + 6), region, word % WORDS, mask);
-            }
+            let region = regions[index].get_or_insert_with(Box::default);
+            visit((word as u64) << (PAGE_BITS + 6), region, word % WORDS, mask);
         });
     }
     fn modified(&self, kind: Kind, address: u64, size: u64) -> bool {
@@ -127,54 +126,55 @@ impl MemoryTracker {
         word_masks(address, size, |word, mask| {
             if let Some(region) = &self.regions[word / WORDS] {
                 result |= region.words[kind as usize][word % WORDS] & mask != 0;
-            } else {
-                result |= kind == Kind::Cpu;
             }
         });
         result
     }
-    fn cpu_word(&self, index: usize) -> u64 {
-        self.regions[index / WORDS]
-            .as_ref()
-            .map_or(u64::MAX, |region| {
-                region.words[Kind::Cpu as usize][index % WORDS]
-            })
+    // A summary bit represents 64 pages. Only the first and last words
+    // can contain dirty pages outside the requested interval.
+    #[inline(always)]
+    fn next_dirty_word(&self, first: u64, last: u64) -> Option<(usize, u64)> {
+        let start = first as usize / 64;
+        let end = last as usize / 64;
+        if start == end {
+            let bits = self.regions[start / WORDS]
+                .as_ref()
+                .map_or(u64::MAX, |region| {
+                    region.words[Kind::Cpu as usize][start % WORDS]
+                })
+                & page_mask(start as u64, first, last);
+            return (bits != 0).then_some((start, bits));
+        }
+        for index in start / WORDS..=end / WORDS {
+            let base = index * WORDS;
+            let Some(region) = &self.regions[index] else {
+                let word = base.max(start);
+                return Some((word, page_mask(word as u64, first, last)));
+            };
+            if region.cpu_summary == 0 {
+                continue;
+            }
+            let mut words = region.cpu_summary
+                & (u16::MAX << start.saturating_sub(base))
+                & (u16::MAX >> (base + WORDS - 1).saturating_sub(end));
+            while words != 0 {
+                let w = words.trailing_zeros() as usize;
+                let bits =
+                    region.words[Kind::Cpu as usize][w] & page_mask((base + w) as u64, first, last);
+                if bits != 0 {
+                    return Some((base + w, bits));
+                }
+                words &= words - 1;
+            }
+        }
+        None
     }
 
     pub fn cpu_modified(&self, address: u64, size: u64) -> bool {
-        if size == 0 {
-            return false;
-        }
-        let first_page = address >> PAGE_BITS;
-        let last_page = (address + size - 1) >> PAGE_BITS;
-        let first_word = (first_page / 64) as usize;
-        let last_word = (last_page / 64) as usize;
-        let first_mask = u64::MAX << (first_page % 64);
-        let last_mask = u64::MAX >> (63 - last_page % 64);
-        if first_word == last_word {
-            return self.cpu_word(first_word) & first_mask & last_mask != 0;
-        }
-        if self.cpu_word(first_word) & first_mask != 0 || self.cpu_word(last_word) & last_mask != 0
-        {
-            return true;
-        }
-        // Only full words are covered by the summary. Dirty pages outside
-        // either end of the query cannot turn a clean range into a hit.
-        let mut word = first_word + 1;
-        while word < last_word {
-            let region_index = word / WORDS;
-            let region_end = (region_index + 1) * WORDS;
-            let end = last_word.min(region_end);
-            let mask = (u16::MAX << (word % WORDS)) & (u16::MAX >> (region_end - end));
-            if self.regions[region_index]
-                .as_ref()
-                .is_none_or(|region| region.cpu_summary & mask != 0)
-            {
-                return true;
-            }
-            word = end;
-        }
-        false
+        size != 0
+            && self
+                .next_dirty_word(address >> PAGE_BITS, (address + size - 1) >> PAGE_BITS)
+                .is_some()
     }
     pub fn gpu_modified(&self, address: u64, size: u64) -> bool {
         self.modified(Kind::Gpu, address, size)
@@ -200,21 +200,16 @@ impl MemoryTracker {
         size: u64,
         keep_tracking: bool,
     ) -> Option<PageUntrack> {
-        let mut ranges = Vec::new();
+        let mut ranges = PageRuns::new();
         Self::visit(
             &mut self.regions,
             address,
             size,
-            true,
             |base, region, word, mask| {
                 if !keep_tracking {
                     let changed = !region.words[Kind::Untracked as usize][word] & mask;
-                    visit_bits(changed, |page, count| {
-                        push_range(
-                            &mut ranges,
-                            base + (u64::from(page) << PAGE_BITS),
-                            u64::from(count) << PAGE_BITS,
-                        );
+                    visit_runs(base, changed, |start, bytes| {
+                        push_range(&mut ranges, start, bytes)
                     });
                     region.words[Kind::Untracked as usize][word] |= mask;
                 }
@@ -238,75 +233,80 @@ impl MemoryTracker {
         self.change_gpu(false, address, size);
     }
     fn change_gpu(&mut self, enable: bool, address: u64, size: u64) {
-        Self::visit(
-            &mut self.regions,
-            address,
-            size,
-            true,
-            |_, region, word, mask| {
-                if enable {
-                    region.words[Kind::Gpu as usize][word] |= mask;
-                } else {
-                    region.words[Kind::Gpu as usize][word] &= !mask;
-                }
-            },
-        );
-    }
-    /// Inspect the actual dirty pages without consuming protection ownership.
-    /// The buffer command arena first reserves storage for these page spans.
-    pub fn pending_uploads(&self, address: u64, size: u64) -> Vec<(u64, u64)> {
-        let mut ranges = Vec::new();
-        word_masks(address, size, |word, mask| {
-            visit_bits(self.cpu_word(word) & mask, |page, count| {
-                push_range(
-                    &mut ranges,
-                    (word as u64 * 64 + u64::from(page)) << PAGE_BITS,
-                    u64::from(count) << PAGE_BITS,
-                );
-            });
+        Self::visit(&mut self.regions, address, size, |_, region, word, mask| {
+            if enable {
+                region.words[Kind::Gpu as usize][word] |= mask;
+            } else {
+                region.words[Kind::Gpu as usize][word] &= !mask;
+            }
         });
-        ranges
     }
-    pub fn take_uploads(&mut self, address: u64, size: u64) -> Vec<(u64, u64)> {
-        let mut ranges = Vec::new();
-        let mut tracked_ranges = Vec::new();
-        Self::visit(
-            &mut self.regions,
-            address,
-            size,
-            true,
-            |base, region, word, mask| {
-                let dirty = region.words[Kind::Cpu as usize][word] & mask;
-                visit_bits(dirty, |page, count| {
-                    push_range(
-                        &mut ranges,
-                        base + (u64::from(page) << PAGE_BITS),
-                        u64::from(count) << PAGE_BITS,
-                    )
-                });
-                let tracked = region.words[Kind::Untracked as usize][word] & mask;
-                visit_bits(tracked, |page, count| {
-                    push_range(
-                        &mut tracked_ranges,
-                        base + (u64::from(page) << PAGE_BITS),
-                        u64::from(count) << PAGE_BITS,
-                    );
-                });
-                let cpu_word = &mut region.words[Kind::Cpu as usize][word];
-                *cpu_word &= !mask;
-                if dirty != 0 && *cpu_word == 0 {
-                    region.cpu_summary &= !(1 << word);
-                }
-                region.words[Kind::Untracked as usize][word] &= !mask;
-                region.words[Kind::Synchronized as usize][word] |= mask;
-            },
-        );
-        if !tracked_ranges.is_empty() {
-            self.device
-                .update_pages_cached_batch(&tracked_ranges, 1)
-                .expect("buffer upload protection update");
+    /// Emit contiguous CPU-dirty runs into the copy plan. The caller must wait
+    /// for the watches to be installed on return before reading any guest RAM.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/memory_tracker_base.h#L211-L231
+    #[inline(always)]
+    pub fn for_each_upload(&mut self, address: u64, size: u64, emit: impl FnMut(u64, u64)) {
+        if size == 0 {
+            return;
         }
-        ranges
+        let last = address
+            .checked_add(size - 1)
+            .expect("buffer upload range overflow")
+            >> PAGE_BITS;
+        assert!(last < self.regions.len() as u64 * WORDS as u64 * 64);
+        if let Some(first) = self.next_dirty_word(address >> PAGE_BITS, last) {
+            self.consume_uploads(first, last, emit);
+        }
+    }
+
+    fn consume_uploads(&mut self, first: (usize, u64), last: u64, mut emit: impl FnMut(u64, u64)) {
+        let mut pending = None;
+        let (mut word, mut dirty) = first;
+        loop {
+            let region = self.regions[word / WORDS].get_or_insert_with(Box::default);
+            let w = word % WORDS;
+            let cpu = &mut region.words[Kind::Cpu as usize][w];
+            *cpu &= !dirty;
+            if *cpu == 0 {
+                region.cpu_summary &= !(1 << w);
+            }
+            let untracked = &mut region.words[Kind::Untracked as usize][w];
+            let track = *untracked & dirty;
+            *untracked &= !track;
+            region.words[Kind::Synchronized as usize][w] |= dirty;
+            let at = (word as u64) << (PAGE_BITS + 6);
+            visit_runs(at, track, |start, bytes| {
+                push_range(&mut self.watch_runs, start, bytes)
+            });
+            visit_runs(at, dirty, |start, bytes| {
+                let end = start + bytes;
+                if let Some((begin, limit)) = pending {
+                    if limit == start {
+                        pending = Some((begin, end));
+                        return;
+                    }
+                    emit(begin, limit - begin);
+                }
+                pending = Some((start, end));
+            });
+            let page = (word as u64 + 1) * 64;
+            if page > last {
+                break;
+            }
+            let Some(next) = self.next_dirty_word(page, last) else {
+                break;
+            };
+            (word, dirty) = next;
+        }
+        if let Some((begin, end)) = pending {
+            emit(begin, end - begin);
+        }
+        if !self.watch_runs.is_empty() {
+            self.device
+                .update_pages_cached_batch(&self.watch_runs, 1)
+                .expect("buffer upload protection update");
+            self.watch_runs.clear();
+        }
     }
 }
 impl Drop for MemoryTracker {
@@ -315,16 +315,12 @@ impl Drop for MemoryTracker {
             let Some(region) = region else {
                 continue;
             };
-            let mut ranges = Vec::new();
+            let mut ranges = PageRuns::new();
             for word in 0..WORDS {
                 let tracked = !region.words[Kind::Untracked as usize][word];
                 let base = ((index as u64) << REGION_BITS) + ((word as u64) << (PAGE_BITS + 6));
-                visit_bits(tracked, |page, count| {
-                    push_range(
-                        &mut ranges,
-                        base + (u64::from(page) << PAGE_BITS),
-                        u64::from(count) << PAGE_BITS,
-                    );
+                visit_runs(base, tracked, |start, bytes| {
+                    push_range(&mut ranges, start, bytes)
                 });
             }
             if !ranges.is_empty() {
@@ -339,6 +335,34 @@ impl Drop for MemoryTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn uploads(tracker: &mut MemoryTracker, address: u64, bytes: u64) -> PageRuns {
+        let mut runs = PageRuns::new();
+        tracker.for_each_upload(address, bytes, |at, len| runs.push((at, len)));
+        runs
+    }
+
+    #[test]
+    fn upload_runs_follow_new_writes_across_clean_words_and_region_edges() {
+        const PAGE: u64 = 1 << PAGE_BITS;
+        let device = DeviceMemory::new(Machine::new(PAGE).unwrap(), 32);
+        let mut tracker = MemoryTracker::new(device);
+        let edge = REGION_SIZE - PAGE;
+        let far = 2 * REGION_SIZE + PAGE;
+        let all = 3 * REGION_SIZE;
+        assert_eq!(uploads(&mut tracker, 0, all).as_slice(), [(0, all)]);
+        drop(tracker.cpu_write(edge, 8 * PAGE));
+        assert_eq!(uploads(&mut tracker, 0, all).as_slice(), [(edge, 8 * PAGE)]);
+        drop(tracker.cpu_write(edge, 4));
+        tracker.engine_write(edge + PAGE, 4);
+        drop(tracker.cpu_write(far, 4));
+        assert_eq!(
+            uploads(&mut tracker, edge + 1, far - edge - 1).as_slice(),
+            [(edge, 2 * PAGE)]
+        );
+        assert_eq!(uploads(&mut tracker, 0, all).as_slice(), [(far, PAGE)]);
+        assert!(uploads(&mut tracker, 0, all).is_empty());
+    }
 
     #[test]
     fn engine_store_dirties_copy_without_removing_cpu_watch() {
@@ -372,14 +396,20 @@ mod tests {
         };
         let mut tracker = MemoryTracker::new(device.clone());
         assert_eq!(write(), ConstantWrite::Changed);
-        assert_eq!(tracker.take_uploads(address, 4), [(address, PAGE_SIZE)]);
+        assert_eq!(
+            uploads(&mut tracker, address, 4).as_slice(),
+            [(address, PAGE_SIZE)]
+        );
         machine.observe_gpu_memory();
         assert_eq!(write(), ConstantWrite::Unchanged);
         tracker.engine_write(address, 4);
         assert!(tracker.cpu_modified(address, 4));
         // Actual cache protection is maintained, even before a new upload.
         assert_eq!(write(), ConstantWrite::Unchanged);
-        assert_eq!(tracker.take_uploads(address, 4), [(address, PAGE_SIZE)]);
+        assert_eq!(
+            uploads(&mut tracker, address, 4).as_slice(),
+            [(address, PAGE_SIZE)]
+        );
         drop(tracker.cpu_write(address, 4));
         machine.observe_gpu_memory();
         assert_eq!(write(), ConstantWrite::Changed);
@@ -424,7 +454,7 @@ mod tests {
         let first = map(0);
         let mut tracker = MemoryTracker::new(device.clone());
         assert_eq!(write(), ConstantWrite::Changed);
-        tracker.take_uploads(address, 4);
+        tracker.for_each_upload(address, 4, |_, _| {});
         let old_watch = tracker.cpu_write(address, 4).unwrap();
         assert!(tracker.cpu_modified(address, 4));
         // A second trap before the first unprotect does not acquire another
@@ -433,7 +463,7 @@ mod tests {
         drop(first);
         let _new = map(PAGE_SIZE);
         write();
-        tracker.take_uploads(address, 4);
+        tracker.for_each_upload(address, 4, |_, _| {});
         drop(old_watch);
         machine.observe_gpu_memory();
         assert_eq!(write(), ConstantWrite::Unchanged);
@@ -504,14 +534,13 @@ mod tests {
                 drop(tracker.cpu_write(start, size));
                 dirty[pages].fill(true);
             } else {
-                let mut uploads = Vec::new();
+                let mut expected = PageRuns::new();
                 for index in pages.clone() {
                     if dirty[index] {
-                        push_range(&mut uploads, index as u64 * PAGE, PAGE);
+                        push_range(&mut expected, index as u64 * PAGE, PAGE);
                     }
                 }
-                assert_eq!(tracker.pending_uploads(start, size), uploads);
-                assert_eq!(tracker.take_uploads(start, size), uploads);
+                assert_eq!(uploads(&mut tracker, start, size), expected);
                 dirty[pages].fill(false);
             }
             check(&tracker, &dirty);

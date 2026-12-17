@@ -778,20 +778,14 @@ impl Residency<'_> {
                 "buffer binding has retired physical coverage",
             ));
         }
-        let cpu_modified = entry.device_address.is_some_and(|address| {
-            self.buffer_cache
-                .memory_tracker
-                .cpu_modified(address + offset, size)
-        });
-        if !cpu_modified && !entry.invalid.intersects(offset, size) {
+        if let Some(address) = entry.device_address {
+            return self.synchronize_device_buffer(id, address, offset, size, None);
+        }
+        if !entry.invalid.intersects(offset, size) {
             return Ok(());
         }
         self.runtime.constructing.push(Resource::Buffer(id));
-        let result = if let Some(address) = self.buffer_cache.get(id).device_address {
-            self.synchronize_device_buffer(id, address, offset, size, None)
-        } else {
-            self.upload_host_buffer(id, offset, size)
-        };
+        let result = self.upload_host_buffer(id, offset, size);
         self.unpin(Resource::Buffer(id));
         result
     }
@@ -811,26 +805,13 @@ impl Residency<'_> {
             return Ok(());
         };
         let written = address + offset;
-        if !self.buffer_cache.memory_tracker.cpu_modified(written, size) {
-            return Ok(());
-        }
-        // The write marks exactly these bytes GPU-owned. Preserve the CPU
-        // contents of the remaining dirty page intervals before that happens.
-        self.runtime.constructing.push(Resource::Buffer(id));
-        let result = self.synchronize_device_buffer(
-            id,
-            address,
-            offset,
-            size,
-            Some((written, written + size)),
-        );
-        self.unpin(Resource::Buffer(id));
-        result
+        // Preserve the rest of each dirty page around the incoming GPU write.
+        self.synchronize_device_buffer(id, address, offset, size, Some((written, written + size)))
     }
 
-    /// SynchronizeBuffer consumes CPU page ranges, subtracting exact GPU
-    /// modified bytes. Ordinary RAM uploads do not resolve physical producers.
-    /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/buffer_cache/buffer_cache.h#L1740-L1772
+    /// Build the final Vulkan regions directly from dirty runs. Exclude both
+    /// existing GPU-owned bytes and any range the caller is about to replace.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L4111-L4166
     fn synchronize_device_buffer(
         &mut self,
         id: BufferId,
@@ -839,11 +820,8 @@ impl Residency<'_> {
         size: u64,
         overwritten: Option<(u64, u64)>,
     ) -> Result<(), VulkanError> {
-        let uploads = self
-            .buffer_cache
-            .memory_tracker
-            .take_uploads(address + offset, size);
-        let mut copies = smallvec::SmallVec::<[vk::BufferCopy; 8]>::new();
+        let cache = &mut *self.buffer_cache;
+        let copies = &mut self.runtime.upload_copies;
         let mut packed = 0;
         let mut copy_span = |start: u64, end: u64| {
             if start >= end {
@@ -868,43 +846,51 @@ impl Residency<'_> {
                 copy_span(start, end);
             }
         };
-        for (start, size) in uploads {
-            for (address, bytes) in cpu_spans(&self.buffer_cache.gpu_modified_ranges, start, size) {
-                add(address, address + bytes);
-            }
+        cache
+            .memory_tracker
+            .for_each_upload(address + offset, size, |start, bytes| {
+                for (at, len) in cpu_spans(&cache.gpu_modified_ranges, start, bytes) {
+                    add(at, at + len);
+                }
+            });
+        if packed == 0 {
+            return Ok(());
         }
-        if packed != 0 {
-            // The worker can supply the exact dirty copy spans directly
-            // from its retained host-visible page. Preserve the same command
-            // ordering, buffer use tracking and invalidation contract.
-            let slice = self.runtime.device.submission.reserve_slice(
-                packed,
-                crate::queue::staging::Usage::Upload,
-                4,
-            )?;
-            unsafe {
-                self.runtime
-                    .device
-                    .submission
-                    .staging
-                    .write_with(&slice, |output| {
-                        for copy in &copies {
-                            self.runtime
-                                .device_reader
-                                .read_block_unsafe(
-                                    address + copy.dst_offset,
-                                    &mut output[copy.src_offset as usize
-                                        ..(copy.src_offset + copy.size) as usize],
-                                )
-                                .map_err(memory_error)?;
-                        }
-                        Ok(())
-                    })?;
-            }
-            self.record_buffer_upload(id, slice, copies)?;
-            self.runtime.statistics.cpu_uploaded_bytes += packed;
-        }
-        Ok(())
+        let mut copies = std::mem::take(copies);
+        self.runtime.constructing.push(Resource::Buffer(id));
+        let result = self
+            .runtime
+            .device
+            .submission
+            .reserve_slice(packed, crate::queue::staging::Usage::Upload, 4)
+            .and_then(|slice| {
+                unsafe {
+                    self.runtime
+                        .device
+                        .submission
+                        .staging
+                        .write_with(&slice, |output| {
+                            for copy in &copies {
+                                self.runtime
+                                    .device_reader
+                                    .read_block_unsafe(
+                                        address + copy.dst_offset,
+                                        &mut output[copy.src_offset as usize
+                                            ..(copy.src_offset + copy.size) as usize],
+                                    )
+                                    .map_err(memory_error)?;
+                            }
+                            Ok(())
+                        })?;
+                }
+                self.record_buffer_upload(id, slice, &mut copies)?;
+                self.runtime.statistics.cpu_uploaded_bytes += packed;
+                Ok(())
+            });
+        self.unpin(Resource::Buffer(id));
+        copies.clear();
+        self.runtime.upload_copies = copies;
+        result
     }
     /// Host-authored resources have no SMMU address. Their CPU storage is
     /// uploaded directly; guest resources are synchronized through DAddr.
@@ -922,10 +908,6 @@ impl Residency<'_> {
         let ranges: smallvec::SmallVec<[(u64, u64); 8]> =
             entry.invalid.intersections(begin, end - begin).collect();
         for (offset, bytes) in ranges {
-            self.buffer_cache
-                .get_mut(id)
-                .invalid
-                .subtract(offset, bytes);
             let slice = self.runtime.device.submission.reserve_slice(
                 bytes,
                 crate::queue::staging::Usage::Upload,
@@ -943,7 +925,7 @@ impl Residency<'_> {
             self.record_buffer_upload(
                 id,
                 slice,
-                smallvec::smallvec![vk::BufferCopy::default().dst_offset(offset).size(bytes)],
+                &mut [vk::BufferCopy::default().dst_offset(offset).size(bytes)],
             )?;
             self.runtime.statistics.cpu_uploaded_bytes += bytes;
         }
@@ -997,11 +979,9 @@ impl Residency<'_> {
         self.record_buffer_upload(
             range.buffer,
             slice,
-            smallvec::smallvec![
-                vk::BufferCopy::default()
-                    .dst_offset(range.offset)
-                    .size(bytes)
-            ],
+            &mut [vk::BufferCopy::default()
+                .dst_offset(range.offset)
+                .size(bytes)],
         )?;
         self.runtime.statistics.cpu_uploaded_bytes += bytes;
         Ok(true)

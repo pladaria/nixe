@@ -57,7 +57,7 @@ impl super::super::NativeExecution<'_> {
         compute: bool,
         index: u32,
         sampler: Option<u32>,
-    ) -> Result<Option<crate::residency::execution::ShaderImage>, VulkanError> {
+    ) -> Result<Option<crate::native::sampled::ResolvedImage>, VulkanError> {
         // Maxwell treats an out-of-pool TIC as a null texture. Ampere's
         // descriptor admission still rejects out-of-pool indices.
         let kind = if index

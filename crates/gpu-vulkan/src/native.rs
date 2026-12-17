@@ -10,6 +10,7 @@ mod nvn;
 mod pipeline_cache;
 pub(crate) mod pipeline_resources;
 mod sampled;
+pub(crate) use sampled::ImageBindings;
 
 pub(crate) mod maxwell;
 pub(crate) use maxwell::blending::Blending;
@@ -53,6 +54,7 @@ pub struct NativeExecutionStatistics {
     pub reuse: sampled::ReuseStatistics,
 }
 pub struct NativeGpuExecution {
+    ampere: ampere::graphics::Cache,
     state: NativeState,
     compiler: Arc<PipelineCompiler>,
     residency: VulkanResidency,
@@ -70,7 +72,6 @@ struct NativeState {
     frames: crate::presentation::Frames,
     host: Option<crate::presentation::Host>,
     descriptors: DescriptorCache,
-    ampere: ampere::graphics::Cache,
     nvn: nvn::Cache,
     dynamic: maxwell::dynamic_state::DynamicState,
     vertex_inputs: vertex_input::VertexInputs,
@@ -89,13 +90,33 @@ fn runtime(error: VulkanError) -> BackendRuntimeError {
         error => BackendRuntimeError::Backend(error.to_string().into()),
     }
 }
+impl NativeState {
+    fn execution<'a>(
+        &'a mut self,
+        compiler: &'a Arc<PipelineCompiler>,
+        residency: &'a mut VulkanResidency,
+    ) -> NativeExecution<'a> {
+        NativeExecution {
+            state: self,
+            compiler,
+            residency: residency.access(),
+        }
+    }
+    fn service_warmup_ui(
+        &mut self,
+        compiler: &Arc<PipelineCompiler>,
+        residency: &mut VulkanResidency,
+    ) {
+        if self.host.is_some()
+            && let Err(e) = self.execution(compiler, residency).service_host()
+        {
+            log::debug!("presentation during pipeline warmup: {e}");
+        }
+    }
+}
 impl NativeGpuExecution {
     fn execution(&mut self) -> NativeExecution<'_> {
-        NativeExecution {
-            state: &mut self.state,
-            compiler: &self.compiler,
-            residency: self.residency.access(),
-        }
+        self.state.execution(&self.compiler, &mut self.residency)
     }
     pub fn attach_presentation(
         &mut self,
@@ -155,7 +176,7 @@ impl NativeGpuExecution {
                 frames: crate::presentation::Frames::new(residency.device())?,
                 host: None,
                 descriptors,
-                ampere: Default::default(),
+
                 nvn: Default::default(),
                 dynamic: Default::default(),
                 vertex_inputs: Default::default(),
@@ -168,6 +189,7 @@ impl NativeGpuExecution {
                 draw_counter: 0,
                 statistics: Default::default(),
             },
+            ampere: Default::default(),
             compiler: pipelines,
             residency,
         })
@@ -187,14 +209,6 @@ impl NativeGpuExecution {
             .history
             .clone()
     }
-    fn service_warmup_ui(&mut self) {
-        if self.state.host.is_some()
-            && let Err(e) = self.execution().service_host()
-        {
-            log::debug!("presentation during pipeline warmup: {e}");
-        }
-    }
-
     fn service_video_settings(&mut self) -> Result<Option<crate::ResolutionScaling>, VulkanError> {
         let Some(host) = &self.state.host else {
             return Ok(None);
@@ -208,7 +222,7 @@ impl NativeGpuExecution {
             return Ok(None);
         }
         self.residency.access().change_resolution(resolution)?;
-        self.state.ampere.change_resolution();
+        self.ampere.change_resolution();
         self.state.nvn.change_resolution();
         log::info!(
             "render resolution scale changed to {}x",
@@ -514,7 +528,6 @@ impl NativeGpuExecution {
         self.state.current_context = Some(context);
     }
     fn close_channel(&mut self, context: u64) {
-        self.state.ampere.close(context);
         self.residency
             .runtime
             .buffer_bindings
@@ -1007,8 +1020,7 @@ impl GpuExecution for NativeGpuExecution {
         // before waiting on committed work so their guest receipts see cancellation.
         self.state.nvn.work = Default::default();
         self.release_fences()?;
-        self.state
-            .ampere
+        self.ampere
             .pipelines
             .save_pipeline_usage(&self.compiler, true);
         self.execution().teardown()

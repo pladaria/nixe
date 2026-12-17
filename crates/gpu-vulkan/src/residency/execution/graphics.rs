@@ -320,24 +320,11 @@ pub(crate) fn attachment_read_only(aspect: vk::ImageAspectFlags, state: &Graphic
 
 /// Image selections consumed by ConfigureDraw. Buffer selections stay in
 /// BufferCache; this span follows Eden's FillImageViews/CheckFeedbackLoop.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct ShaderImage {
     pub(crate) view_revision: u64,
     pub(crate) view: Option<ImageViewId>,
     pub(crate) descriptor: usize,
-    // The texture cache owns guest samplers; HostProgram owns utility samplers.
-    // Configure captures native handles after those actual owners retain them.
-    pub(crate) native: vk::DescriptorImageInfo,
-}
-impl ShaderImage {
-    pub(crate) fn same_selection(self, other: Self) -> bool {
-        self.view == other.view
-            && self.view_revision == other.view_revision
-            && self.descriptor == other.descriptor
-            && self.native.image_view == other.native.image_view
-            && self.native.sampler == other.native.sampler
-            && self.native.image_layout == other.native.image_layout
-    }
 }
 impl Residency<'_> {
     /// Native async draws need an older rendered image for every color output.
@@ -1013,7 +1000,7 @@ impl Residency<'_> {
                     self.prepare_image(image, true, invalidate)?;
                 }
             }
-            let result = self.record_draw_inner(
+            let (result, _) = self.record_draw_inner(
                 &program.pipeline,
                 targets,
                 images,
@@ -1053,7 +1040,7 @@ impl Residency<'_> {
         sample_reports_on_cpu: bool,
         read_only: impl Fn(vk::ImageAspectFlags) -> Result<bool, VulkanError>,
         record_state: impl FnOnce(&mut Self) -> Result<(), VulkanError>,
-    ) -> Result<WorkTicket, VulkanError> {
+    ) -> Result<(WorkTicket, bool), VulkanError> {
         // Configure consumes the current image IDs, as Eden CheckFeedbackLoop
         // does; there is no second draw-owned set of descriptor/geometry slots.
         // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
@@ -1310,6 +1297,6 @@ impl Residency<'_> {
         if !empty {
             self.note_guest_color_writes(pipeline, targets);
         }
-        Ok(self.runtime.device.current_work())
+        Ok((self.runtime.device.current_work(), samples_target))
     }
 }

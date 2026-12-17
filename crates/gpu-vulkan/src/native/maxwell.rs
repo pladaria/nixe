@@ -87,7 +87,9 @@ impl MaxwellVulkanRasterizer {
     pub fn load_disk_resources(&mut self, stop: &Arc<std::sync::atomic::AtomicBool>) {
         self.pipelines.load_disk_resources(&self.profile, stop, || {
             if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
-                renderer.service_warmup_ui();
+                renderer
+                    .state
+                    .service_warmup_ui(&renderer.compiler, &mut renderer.residency);
             }
         });
     }

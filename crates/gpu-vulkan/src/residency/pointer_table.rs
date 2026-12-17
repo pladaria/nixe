@@ -49,19 +49,20 @@ impl Residency<'_> {
                     .constructing
                     .push(Resource::Buffer(range.buffer));
             }
+            // Building the table needs stable addresses only. The descriptor
+            // binding synchronizes and marks the targets when they are used.
             let mut ranges = Vec::with_capacity(merged.len());
             for span in &merged {
                 let range = self.device_buffer(
                     span.address,
                     span.size,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
-                    true,
+                    false,
                     false,
                 )?;
                 self.runtime
                     .constructing
                     .push(Resource::Buffer(range.buffer));
-                self.mark_buffer_usage(range.buffer, range.offset, range.size);
                 ranges.push(range);
             }
             let mut addresses = HashMap::default();

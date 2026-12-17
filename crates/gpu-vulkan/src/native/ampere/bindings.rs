@@ -116,9 +116,9 @@ impl ResourceBindings {
             descriptor_epoch: 0,
         };
         for (stage, resources) in resources.stages.iter().enumerate() {
-            for storage in &resources.storage {
-                result.binds[stage] |= 1 << storage.cbuf;
-            }
+            // Storage descriptors are read at every bind. Only shader inputs
+            // and texture handles consume values retained from the last draw.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp#L1545-L1568
             for image in &resources.images {
                 let HandleSource::Direct { primary, secondary } = image.handle else {
                     return Err(compilation(
@@ -477,9 +477,6 @@ impl ResourceBindings {
         let mut clean = true;
         if !writes.is_empty() {
             clean &= self.inputs.retain(memory, identity, writes);
-            for input in self.storage[..5].iter_mut().flatten() {
-                clean &= input.retain(memory, identity, writes);
-            }
             for entry in &mut self.entries {
                 clean &= entry.primary.retain(memory, identity, writes);
                 if entry.expression.secondary.is_some() {
@@ -677,6 +674,24 @@ mod tests {
         }]
         .into_boxed_slice();
         stages[4].images = vec![image(3, true)].into_boxed_slice();
+        // Bank 1 overlaps a handle, while bank 2 is storage-only. Both
+        // storage slots are always rebound independently of draw reuse.
+        stages[0].storage = [1, 2]
+            .into_iter()
+            .enumerate()
+            .map(
+                |(slot, cbuf)| crate::native::pipeline_resources::StorageSlot {
+                    slot,
+                    cbuf,
+                    offset: 0,
+                    written: false,
+                    pointer_table: None,
+                    has_declared_size: true,
+                    write_extent: Default::default(),
+                    descriptor: 4 + slot,
+                },
+            )
+            .collect();
         let resources = PipelineResources {
             uses_render_area: false,
             computed_handle_count: 0,

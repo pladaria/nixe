@@ -104,31 +104,34 @@ impl Residency {
         assert!(self.segments.insert(start, segment).is_none());
     }
 
-    fn remove(&mut self, start: u64) -> Segment {
+    fn remove(&mut self, start: u64) {
         let segment = self.segments.remove(&start).expect("fastmem segment");
         if let Some(age) = segment.resident_age {
             self.vma_cost -= self.segment_cost(start, segment.end);
             assert!(self.ages.remove(&(age, start)));
         }
-        segment
     }
 
+    // A cut inside a resident run adds one VMA and no gap. Keep the left
+    // mapping and its age entry in place.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/common/heap_tracker.cpp#L235-L270
     fn split(&mut self, at: u64) {
-        let Some((&start, &segment)) = self.segments.range(..=at).next_back() else {
+        let Some((&start, left)) = self.segments.range_mut(..at).next_back() else {
             return;
         };
-        if start == at || segment.end <= at {
+        if left.end <= at {
             return;
         }
-        self.remove(start);
-        self.insert(start, Segment { end: at, ..segment });
-        self.insert(
-            at,
-            Segment {
-                physical: segment.physical + at - start,
-                ..segment
-            },
-        );
+        let right = Segment {
+            physical: left.physical + (at - start),
+            ..*left
+        };
+        left.end = at;
+        if let Some(age) = right.resident_age {
+            self.vma_cost += 1;
+            assert!(self.ages.insert((age, at)));
+        }
+        assert!(self.segments.insert(at, right).is_none());
     }
 
     fn forget(&mut self, start: u64, end: u64) {
@@ -139,56 +142,44 @@ impl Residency {
         }
     }
 
-    fn split_protection(&mut self, at: u64, permissions: MemoryPermissions) {
-        if self
-            .segments
-            .range(..=at)
-            .next_back()
-            .is_some_and(|(_, segment)| segment.permissions != permissions)
-        {
-            self.split(at);
-        }
-    }
-
     fn coalesce(&mut self, start: u64, end: u64) {
-        let Some((&first, _)) = self
+        let mut base = self
             .segments
             .range(..start)
             .next_back()
-            .or_else(|| self.segments.range(start..).next())
-        else {
-            return;
-        };
-        let mut base = first;
-        loop {
-            let left = self.segments[&base];
-            let Some((&next, &right)) = self.segments.range((base + 1)..).next() else {
+            .map_or(start, |(&at, _)| at);
+        while base < end {
+            let mut pair = self.segments.range_mut(base..);
+            let (Some((&at, left)), Some((&next, right))) = (pair.next(), pair.next()) else {
                 break;
             };
             if next > end {
                 break;
             }
-            // Completed aliases have the same mmap flags and dump policy. The
-            // kernel merges adjacent runs of the same backing and protection.
-            // Keep the newer age when two resident runs become one alias.
-            if left.end == next
-                && left.resident_age.is_some() == right.resident_age.is_some()
-                && left.permissions == right.permissions
-                && left.physical + next - base == right.physical
+            if left.end != next
+                || left.resident_age.is_some() != right.resident_age.is_some()
+                || left.permissions != right.permissions
+                || left.physical + (next - at) != right.physical
             {
-                self.remove(base);
-                self.remove(next);
-                self.insert(
-                    base,
-                    Segment {
-                        end: right.end,
-                        resident_age: left.resident_age.max(right.resident_age),
-                        ..left
-                    },
-                );
-            } else {
                 base = next;
+                continue;
             }
+
+            // The right run disappears without opening a gap. Keep the newer
+            // age so joining a freshly restored alias cannot evict it early.
+            if let Some(age) = right.resident_age {
+                self.vma_cost -= 1;
+                assert!(self.ages.remove(&(age, next)));
+                if let Some(old) = left.resident_age
+                    && age > old
+                {
+                    assert!(self.ages.remove(&(old, at)));
+                    assert!(self.ages.insert((age, at)));
+                    left.resident_age = Some(age);
+                }
+            }
+            left.end = right.end;
+            self.segments.remove(&next);
         }
     }
 
@@ -196,18 +187,11 @@ impl Residency {
         let &(_, start) = self.ages.first().expect("resident age index");
         let segment = self.segments[&start];
         unsafe { arena.unmap(GuestVirtualAddress::new(start), segment.end - start) }?;
-        let before = self.vma_cost;
-        self.remove(start);
-        self.insert(
-            start,
-            Segment {
-                resident_age: None,
-                ..segment
-            },
-        );
-        if before != self.vma_cost {
-            VMA_COST.fetch_sub(before - self.vma_cost, Ordering::Relaxed);
-        }
+        let released = self.segment_cost(start, segment.end);
+        self.segments.get_mut(&start).unwrap().resident_age = None;
+        self.ages.pop_first();
+        self.vma_cost -= released;
+        VMA_COST.fetch_sub(released, Ordering::Relaxed);
         #[cfg(feature = "performance-counters")]
         {
             self.evicted += 1;
@@ -235,6 +219,20 @@ impl Residency {
         }
     }
 
+    // Cutting a resident segment for a permission change or an unmap
+    // needs one extra VMA for each boundary strictly inside the segment.
+    fn split_cost(&self, start: u64, end: u64) -> usize {
+        [start, end]
+            .into_iter()
+            .filter(|&at| {
+                self.segments
+                    .range(..at)
+                    .next_back()
+                    .is_some_and(|(_, s)| at < s.end && s.resident_age.is_some())
+            })
+            .count()
+    }
+
     unsafe fn discard(
         &mut self,
         arena: &VirtualArena,
@@ -242,32 +240,20 @@ impl Residency {
         bytes: u64,
     ) -> Result<(), MemoryError> {
         let end = start.get() + bytes;
-        let first = self.segments.range(..=start.get()).next_back();
-        let base = first.map_or(start.get(), |(&base, _)| base);
-        let has_alias = self
+        let reserved = unsafe { self.reserve(arena, self.split_cost(start.get(), end)) }?;
+        let before = self.vma_cost;
+        if self
             .segments
-            .range(base..end)
-            .any(|(_, segment)| segment.end > start.get() && segment.resident_age.is_some());
-        if has_alias {
-            let left = first.is_some_and(|(&base, segment)| {
-                segment.resident_age.is_some() && base < start.get() && segment.end > start.get()
-            });
-            let right = self
-                .segments
-                .range(..end)
-                .next_back()
-                .is_some_and(|(_, segment)| segment.resident_age.is_some() && segment.end > end);
-            let reserved = unsafe { self.reserve(arena, usize::from(left) + usize::from(right)) }?;
-            let before = self.vma_cost;
-            if before != 0 {
-                unsafe { arena.unmap(start, bytes) }?;
-            }
-            self.forget(start.get(), end);
-            if let Some(reserved) = reserved {
-                reserved.finish(before, self.vma_cost);
-            }
-        } else {
-            self.forget(start.get(), end);
+            .range(..end)
+            .rev()
+            .take_while(|(_, segment)| segment.end > start.get())
+            .any(|(_, segment)| segment.resident_age.is_some())
+        {
+            unsafe { arena.unmap(start, bytes) }?;
+        }
+        self.forget(start.get(), end);
+        if let Some(reserved) = reserved {
+            reserved.finish(before, self.vma_cost);
         }
         Ok(())
     }
@@ -354,10 +340,15 @@ impl FastmemMappings {
             // A peer can restore the alias before we handle the fault.
             return Ok(true);
         }
-        let cost = state.segment_cost(start, segment.end);
+        let mut cost = state.segment_cost(start, segment.end);
         let reserved = match Reservation::try_new(cost) {
             Some(reserved) => Some(reserved),
-            None => unsafe { state.reserve(arena, 2) }?,
+            None => {
+                let reserved = unsafe { state.reserve(arena, 2) }?;
+                // Eviction can change which neighbours are resident.
+                cost = state.segment_cost(start, segment.end);
+                reserved
+            }
         };
         let Some(reserved) = reserved else {
             // Keep using the canonical table if this space has no capacity
@@ -374,14 +365,9 @@ impl FastmemMappings {
             )
         }?;
         let age = state.mark_resident();
-        state.remove(start);
-        state.insert(
-            start,
-            Segment {
-                resident_age: Some(age),
-                ..segment
-            },
-        );
+        state.vma_cost += cost;
+        state.segments.get_mut(&start).unwrap().resident_age = Some(age);
+        assert!(state.ages.insert((age, start)));
         state.coalesce(start, segment.end);
         reserved.finish(before, state.vma_cost);
         #[cfg(feature = "performance-counters")]
@@ -401,28 +387,18 @@ impl Residency {
         permissions: MemoryPermissions,
     ) -> Result<(), MemoryError> {
         let end = start + bytes;
-        let splits = [start, end]
-            .into_iter()
-            .filter(|&at| {
-                self.segments
-                    .range(..at)
-                    .next_back()
-                    .is_some_and(|(_, segment)| {
-                        at < segment.end
-                            && segment.resident_age.is_some()
-                            && segment.permissions != permissions
-                    })
-            })
-            .count();
-        let reserved = unsafe { self.reserve(arena, splits) }?;
+        // Both page-table writers already pass runs of changed permissions.
+        let reserved = unsafe { self.reserve(arena, self.split_cost(start, end)) }?;
         let before = self.vma_cost;
-        self.split_protection(start, permissions);
-        self.split_protection(end, permissions);
-        let result = (|| {
-            for (&base, segment) in self.segments.range_mut(start..end) {
-                if segment.permissions == permissions {
-                    continue;
-                }
+        self.split(start);
+        self.split(end);
+
+        // Evicted aliases only need the new permissions for fault recovery.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/common/heap_tracker.cpp#L106-L162
+        let result = self
+            .segments
+            .range_mut(start..end)
+            .try_for_each(|(&base, segment)| {
                 if segment.resident_age.is_some() {
                     unsafe {
                         arena.protect(
@@ -434,9 +410,8 @@ impl Residency {
                     arena.machine().tracking().record_protection();
                 }
                 segment.permissions = permissions;
-            }
-            Ok(())
-        })();
+                Ok(())
+            });
         self.coalesce(start, end);
         if let Some(reserved) = reserved {
             reserved.finish(before, self.vma_cost);
@@ -507,17 +482,23 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(space.fastmem.lock().vma_cost, 2);
-        assert_eq!(space.fastmem.lock().ages.len(), 1);
+        let newest = (2, at.get());
+        assert_eq!(space.fastmem.lock().ages, BTreeSet::from([newest]));
 
         let middle = at.checked_add(PAGE_SIZE).unwrap();
         space
             .protect(middle, PAGE_SIZE, MemoryPermissions::READ)
             .unwrap();
         assert_eq!(space.fastmem.lock().vma_cost, 4);
+        assert_eq!(
+            space.fastmem.lock().ages,
+            BTreeSet::from([newest, (2, middle.get()), (2, middle.get() + PAGE_SIZE)])
+        );
         space
             .protect(middle, PAGE_SIZE, MemoryPermissions::READ_WRITE)
             .unwrap();
         assert_eq!(space.fastmem.lock().vma_cost, 2);
+        assert_eq!(space.fastmem.lock().ages, BTreeSet::from([newest]));
         space.unmap(middle, PAGE_SIZE).unwrap();
         assert_eq!(space.fastmem.lock().vma_cost, 4);
         assert!(space.physical_page_hint(middle).is_none());

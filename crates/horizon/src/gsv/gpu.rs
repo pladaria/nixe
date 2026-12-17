@@ -722,9 +722,38 @@ impl<'a> GpuMemory<'a> {
     ) -> Result<GpuCapture, MemoryError> {
         self.guard.as_ref().unwrap().capture(address, bytes)
     }
-    /// Resolve under the existing translation guard after commitment. The caller
-    /// keeps that guard for every use of the returned host address.
-    pub(super) fn mapped_read_span(
+}
+impl std::ops::Deref for GpuMemory<'_> {
+    type Target = GpuAddressSpace;
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().unwrap()
+    }
+}
+impl nixe_gpu::native::ImageAddressSpace for GpuMemory<'_> {
+    fn image_space_id(&self) -> u64 {
+        self.id
+    }
+    fn image_device_address(&self, address: u64) -> Result<Option<u64>, MemoryError> {
+        self.guard.as_ref().unwrap().image_device_address(address)
+    }
+    fn image_mapped_ranges(
+        &self,
+        address: u64,
+        bytes: u64,
+    ) -> Result<impl Iterator<Item = MappedGpuRange>, MemoryError> {
+        self.guard
+            .as_ref()
+            .unwrap()
+            .image_mapped_ranges(address, bytes)
+    }
+}
+// SAFETY: the read guard owns the GSV mappings and their SMMU pins. Only a
+// mutable call can release it to commit backing, which advances the generation.
+unsafe impl nixe_gpu_ampere::RenderMemory for GpuMemory<'_> {
+    fn identity(&self) -> [u64; 3] {
+        [self.id, self.generation, self.memory.generation()]
+    }
+    fn mapped_read_span(
         &self,
         address: u64,
         bytes: u64,
@@ -767,37 +796,6 @@ impl<'a> GpuMemory<'a> {
                 device,
                 host,
             }))
-    }
-}
-impl std::ops::Deref for GpuMemory<'_> {
-    type Target = GpuAddressSpace;
-    fn deref(&self) -> &Self::Target {
-        self.guard.as_ref().unwrap()
-    }
-}
-impl nixe_gpu::native::ImageAddressSpace for GpuMemory<'_> {
-    fn image_space_id(&self) -> u64 {
-        self.id
-    }
-    fn image_device_address(&self, address: u64) -> Result<Option<u64>, MemoryError> {
-        self.guard.as_ref().unwrap().image_device_address(address)
-    }
-    fn image_mapped_ranges(
-        &self,
-        address: u64,
-        bytes: u64,
-    ) -> Result<impl Iterator<Item = MappedGpuRange>, MemoryError> {
-        self.guard
-            .as_ref()
-            .unwrap()
-            .image_mapped_ranges(address, bytes)
-    }
-}
-// SAFETY: the read guard owns the GSV mappings and their SMMU pins. Only a
-// mutable call can release it to commit backing, which advances the generation.
-unsafe impl nixe_gpu_ampere::RenderMemory for GpuMemory<'_> {
-    fn identity(&self) -> [u64; 3] {
-        [self.id, self.generation, self.memory.generation()]
     }
     fn read_span(
         &mut self,
@@ -1097,6 +1095,32 @@ mod tests {
         space.destroy_region(a, bytes).unwrap();
         space.destroy_region(b, bytes).unwrap();
         assert_eq!(account.used_bytes(), 0);
+    }
+
+    #[test]
+    fn probing_a_constant_bank_commits_only_the_written_pages() {
+        let machine = nixe_memory::Machine::new(4 << 20).unwrap();
+        let account = machine.account(1 << 20).unwrap();
+        let device = DeviceMemory::new(machine, 32);
+        let mut map = GpuAddressSpace::new(DeviceHeapMemory::new(device), AddressSpaceId::new(1));
+        map.create_region(VA_START, 2 * PAGE_SIZE, account, RegionKind::Sparse)
+            .unwrap();
+        let map = RwLock::new(map);
+        let mut memory = GpuMemory::new(&map);
+        let identity = memory.identity();
+        assert!(
+            memory
+                .mapped_read_span(VA_START, 2 * PAGE_SIZE)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(memory.identity(), identity);
+        assert!(memory.read_span(VA_START, 4).unwrap().is_some());
+        assert_ne!(memory.identity(), identity);
+        assert_eq!(
+            memory.image_device_address(VA_START + PAGE_SIZE).unwrap(),
+            None
+        );
     }
 
     #[test]

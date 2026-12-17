@@ -7,7 +7,7 @@ pub use buffer::BufferRange;
 mod buffer_download;
 pub(crate) mod cache_owners;
 mod channel_banks;
-use channel_banks::ChannelBanks;
+pub(crate) use channel_banks::ChannelBanks;
 mod command_pages;
 pub(crate) mod completion;
 use command_pages::CommandCopyRequests;
@@ -439,6 +439,7 @@ pub(crate) struct ResidencyRuntime {
     descriptor_resources: Vec<crate::cache::DescriptorResource>,
     descriptor_queue: crate::cache::UpdateDescriptorQueue,
     compute_pass_descriptor_queue: crate::cache::UpdateDescriptorQueue,
+    upload_copies: Vec<vk::BufferCopy>,
     dma_copy_regions: Vec<vk::BufferImageCopy>,
     dma_scratch: nixe_gpu::physical::PackedWrite,
     descriptor_offsets: Vec<u32>,
@@ -519,6 +520,7 @@ impl VulkanResidency {
                 compute_pass_descriptor_queue: crate::cache::UpdateDescriptorQueue::new(
                     crate::cache::UpdateDescriptorQueue::COMPUTE_FRAME_PAYLOAD_SIZE,
                 ),
+                upload_copies: Vec::new(),
                 dma_copy_regions: Vec::new(),
                 dma_scratch: Default::default(),
                 descriptor_offsets: Vec::new(),
@@ -628,13 +630,7 @@ impl Residency<'_> {
             if kind != RamWrite::MirroredImage {
                 self.texture_cache.write_memory(address, bytes);
             }
-            if self.caches.query_pages.any(address, bytes) {
-                self.caches
-                    .query_cache
-                    .lock()
-                    .unwrap()
-                    .invalidate_region(address, bytes);
-            }
+            self.caches.invalidate_queries([(address, bytes)]);
             self.shader_cache.invalidate_region(address, bytes);
         }
         Ok(())
@@ -907,7 +903,7 @@ impl Residency<'_> {
         self.record_buffer_upload(
             id,
             slice,
-            smallvec::smallvec![vk::BufferCopy::default().dst_offset(offset).size(size)],
+            &mut [vk::BufferCopy::default().dst_offset(offset).size(size)],
         )?;
         self.finish_buffer_write(id, offset, size, None)?;
         Ok(self.runtime.device.current_work())

@@ -4,109 +4,80 @@
 //! https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/video_core/engines/maxwell_3d.cpp
 use super::*;
 
-pub(super) use model::ConstantBinding as Binding;
-
 impl NativeGpuExecution {
-    pub(super) fn write_ampere_constants(
+    /// # Safety
+    /// The caller holds the complete contiguous destination pinned and
+    /// exclusively owns native GPU writes until this store completes.
+    pub(super) unsafe fn write_ampere_constants(
         &mut self,
         source: model::Source,
-        target: model::ConstantTarget,
-        offset: u32,
+        address: u64,
+        physical: u64,
         bytes: &[u8],
-        memory: &mut impl RenderMemory,
-    ) -> Result<Option<u64>, VulkanError> {
-        if self.state.ampere.constant_writes.is_empty() {
+    ) -> Result<(), VulkanError> {
+        if self.ampere.constant_writes.is_empty() {
             nixe_gpu::OwnerMemory::invalidate_gpu_cache(self).map_err(VulkanError::Memory)?;
         }
         let device_memory = self.residency.device_memory();
-        let location = self
-            .state
-            .ampere
-            .constants
-            .entry(source.channel)
-            .or_default()
-            .resolve(target, device_memory, memory)
-            .map_err(compilation)?;
-        if let Some((device, physical)) = location {
-            let address = device
-                .checked_add(u64::from(offset))
-                .ok_or_else(|| compilation("constant address overflow"))?;
-            let physical = physical + u64::from(offset);
-            // The binding retains a complete contiguous range for the current
-            // RenderMemory mapping. The ordered native rasterizer is its sole
-            // GPU producer. Previously written pages take coherent fallback.
-            use nixe_memory::device_memory::ConstantWrite;
-            let observed = || {
-                self.state.ampere.constant_observation
-                    == Some([
-                        source.submission,
-                        self.residency.caches.guest_memory_serial(),
-                        device_memory.generation(),
-                    ])
-            };
-            match unsafe {
-                device_memory.write_bound_constant(
-                    address,
-                    nixe_memory::ArenaOffset::new(physical),
-                    bytes,
-                    observed,
-                )?
-            } {
-                ConstantWrite::Unchanged => {
-                    self.state.statistics.ampere_direct_constant_writes += 1;
-                    #[cfg(feature = "performance-counters")]
-                    {
-                        self.state.statistics.ampere_equal_constant_writes += 1;
-                    }
-                    return Ok(Some(physical));
+        use nixe_memory::device_memory::ConstantWrite;
+        let observed = || {
+            self.ampere.constant_observation
+                == Some([
+                    source.submission,
+                    self.residency.caches.guest_memory_serial(),
+                    device_memory.generation(),
+                ])
+        };
+        // SAFETY: the ordered caller pins the contiguous mapping for the store.
+        match unsafe {
+            device_memory.write_bound_constant(
+                address,
+                nixe_memory::ArenaOffset::new(physical),
+                bytes,
+                observed,
+            )?
+        } {
+            ConstantWrite::Unchanged => {
+                self.state.statistics.ampere_direct_constant_writes += 1;
+                #[cfg(feature = "performance-counters")]
+                {
+                    self.state.statistics.ampere_equal_constant_writes += 1;
                 }
-                ConstantWrite::Changed => {
-                    self.state.statistics.ampere_direct_constant_writes += 1;
-                }
-                ConstantWrite::Coherent => {
-                    self.flush_ampere_writes()?;
-                    self.residency
-                        .access()
-                        .write_direct_memory(address, bytes)?;
-                    self.state.statistics.ampere_coherent_constant_writes += 1;
-                    return Ok(Some(physical));
-                }
+                return Ok(());
             }
-            let pending = &mut self.state.ampere.constant_writes;
-            let size = bytes.len() as u64;
-            if let Some(last) = pending.last_mut()
-                && physical <= last.start.get() + last.bytes
-                && last.start.get() <= physical + size
-            {
-                let end = (last.start.get() + last.bytes).max(physical + size);
-                last.start = nixe_memory::ArenaOffset::new(last.start.get().min(physical));
-                last.bytes = end - last.start.get();
-            } else {
-                pending.push(nixe_memory::Extent {
-                    start: nixe_memory::ArenaOffset::new(physical),
-                    bytes: size,
-                });
+            ConstantWrite::Changed => {
+                self.state.statistics.ampere_direct_constant_writes += 1;
             }
-            return Ok(Some(physical));
-        } else {
-            self.flush_ampere_writes()?;
-            let mut residency = self.residency.access();
-            // Fragmented destinations retain exact coherent writes.
-            let address = target
-                .address
-                .checked_add(u64::from(offset))
-                .ok_or_else(|| compilation("constant address overflow"))?;
-            let capture = memory
-                .capture_memory(address, bytes.len() as u64)
-                .map_err(compilation)?;
-            residency.write_captured_memory(&capture, bytes)?;
+            ConstantWrite::Coherent => {
+                self.flush_ampere_writes()?;
+                self.residency
+                    .access()
+                    .write_direct_memory(address, bytes)?;
+                self.state.statistics.ampere_coherent_constant_writes += 1;
+                return Ok(());
+            }
         }
-        Ok(None)
+        let pending = &mut self.ampere.constant_writes;
+        let size = bytes.len() as u64;
+        if let Some(last) = pending.last_mut()
+            && physical <= last.start.get() + last.bytes
+            && last.start.get() <= physical + size
+        {
+            let end = (last.start.get() + last.bytes).max(physical + size);
+            last.start = nixe_memory::ArenaOffset::new(last.start.get().min(physical));
+            last.bytes = end - last.start.get();
+        } else {
+            pending.push(nixe_memory::Extent {
+                start: nixe_memory::ArenaOffset::new(physical),
+                bytes: size,
+            });
+        }
+        Ok(())
     }
     pub(super) fn flush_ampere_writes(&mut self) -> Result<(), VulkanError> {
         self.residency
-            .write_constant_regions(&self.state.ampere.constant_writes)?;
-        self.state.ampere.constant_writes.clear();
+            .write_constant_regions(&self.ampere.constant_writes)?;
+        self.ampere.constant_writes.clear();
         Ok(())
     }
 }

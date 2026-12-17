@@ -771,8 +771,12 @@ impl NativeGpuExecution {
             next_id: 0,
         };
         let compiler = self.compiler.clone();
-        let outcome = fs::create_dir_all(&path)
-            .and_then(|()| disk.load(&compiler, stop, || self.service_warmup_ui()));
+        let outcome = fs::create_dir_all(&path).and_then(|()| {
+            disk.load(&compiler, stop, || {
+                self.state
+                    .service_warmup_ui(&self.compiler, &mut self.residency)
+            })
+        });
         if let Err(e) = outcome {
             log::warn!("NVN cache unavailable: {e}");
             return;

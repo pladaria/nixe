@@ -65,101 +65,99 @@ pub fn record_words(header: u64) -> usize {
         _ => 1,
     }
 }
+/// A packet in the current contiguous publication.
+/// An explicit offset starts a new store but keeps the same selected buffer.
 #[derive(Clone, Copy)]
-pub(crate) struct ConstantWord {
-    pub method: u32,
-    pub value: u32,
-    pub offset: u32,
+pub(crate) struct ConstantPacket<'a> {
+    pub offset: Option<u32>,
+    pub sequential: bool,
+    pub tail: &'a [u64],
+    pub consumed: usize,
+    pub next: Option<u64>,
 }
-/// One literal register/value word per upload word, including the compact
-/// first word of each packet. No reconstructed method array.
-#[derive(Clone)]
-pub(crate) struct ConstantRun<'a> {
-    words: &'a [u64],
-    tail: usize,
-    offset: u32,
-    remaining: usize,
-    sequential: bool,
-}
-impl<'a> ConstantRun<'a> {
-    /// Coalesce contiguous stores without crossing a new destination offset.
+impl<'a> ConstantPacket<'a> {
     /// # Safety
-    /// `header` must be the current admitted constant record header.
-    pub(crate) unsafe fn decode<T: WordEncoding>(
+    /// The current record at `at` is a complete admitted constant packet.
+    pub(crate) unsafe fn read<T: WordEncoding>(
         records: &'a ordered::Words<'_, T>,
+        at: usize,
         header: u64,
-        source: Source,
-    ) -> (Self, Option<u32>, usize) {
-        // SAFETY: the frontend admitted complete native constant records.
-        unsafe {
-            let mut values = constant_count(header);
-            let extra = constant_extension_words(header);
-            let offset = (header & CONSTANT_SET_OFFSET != 0).then(|| {
-                if extra != 0 {
-                    records.word(1) as u32
-                } else {
-                    constant_offset(header) * 4
-                }
-            });
-            let mut count = values + extra;
-            while values < 64 && count < records.remaining() {
-                let next = records.word(count);
-                if !is_constant(next) || next & CONSTANT_SET_OFFSET != 0 {
-                    break;
-                }
-                let length = constant_count(next);
-                if values + length > 64 {
-                    break;
-                }
-                values += length;
-                count += length + constant_extension_words(next);
-            }
-            (
-                Self {
-                    words: records.words(count),
-                    tail: 0,
-                    offset: source.offset,
-                    remaining: values,
-                    sequential: false,
-                },
-                offset,
-                count,
-            )
+        source: &mut Source,
+    ) -> Self {
+        let extra = constant_extension_words(header);
+        let consumed = at + constant_count(header) + extra;
+        // SAFETY: the prefix comprises only the packets in this run.
+        let words = unsafe { records.words(consumed) };
+        let destination = if extra != 0 {
+            let extended = words[at + 1];
+            source.offset = (extended >> 32) as u32;
+            extended as u32
+        } else {
+            source.offset += (header >> CONSTANT_SOURCE_SHIFT) as u32 & CONSTANT_SOURCE_MASK;
+            constant_offset(header) * 4
+        };
+        source.method = 0x2390 + (((header >> 8) & 0xf) as u32) * 4;
+        source.argument = (header >> 32) as u32;
+        // SAFETY: only inspect the next initialized header. A control
+        // or a wrap sentinel ends the run before any payload is touched.
+        let next = if consumed < records.remaining() {
+            let word = unsafe { records.word(consumed) };
+            is_constant(word).then_some(word)
+        } else {
+            None
+        };
+        Self {
+            offset: (header & CONSTANT_SET_OFFSET != 0).then_some(destination),
+            sequential: header & CONSTANT_SEQUENTIAL != 0,
+            tail: &words[at + 1 + extra..],
+            consumed,
+            next,
         }
     }
-}
-impl Iterator for ConstantRun<'_> {
-    type Item = ConstantWord;
-    fn next(&mut self) -> Option<Self::Item> {
-        let (word, rest) = self.words.split_first()?;
-        self.words = rest;
-        self.remaining -= 1;
-        let method = if self.tail == 0 {
-            self.tail = constant_count(*word) - 1;
-            if constant_extension_words(*word) != 0 {
-                self.offset = (rest[0] >> 32) as u32;
-                self.words = &rest[1..];
-            } else {
-                self.offset += (*word >> CONSTANT_SOURCE_SHIFT) as u32 & CONSTANT_SOURCE_MASK;
+
+    /// Near the binding end, check the entire logical store before changing
+    /// any payload register. Only a rejected store changes the source cursor.
+    ///
+    /// # Safety
+    /// Pass the same publication from which this packet was read.
+    pub(crate) unsafe fn validate<T: WordEncoding>(
+        mut self,
+        records: &'a ordered::Words<'_, T>,
+        available: usize,
+        source: &mut Source,
+    ) -> Result<()> {
+        let mut cursor = *source;
+        let mut used = 0;
+        loop {
+            let count = 1 + self.tail.len();
+            if used + count > available {
+                let failed = available - used;
+                if failed != 0 {
+                    let word = self.tail[failed - 1];
+                    cursor.method = word as u32;
+                    cursor.argument = (word >> 32) as u32;
+                    cursor.offset += u32::from(self.sequential) * failed as u32;
+                }
+                *source = cursor;
+                return Err(source.error("constant-buffer upload outside selected buffer"));
             }
-            self.sequential = *word & CONSTANT_SEQUENTIAL != 0;
-            0x2390 + (((*word >> 8) & 0xf) as u32) * 4
-        } else {
-            self.tail -= 1;
-            self.offset += u32::from(self.sequential);
-            *word as u32
-        };
-        Some(ConstantWord {
-            method,
-            value: (*word >> 32) as u32,
-            offset: self.offset,
+            used += count;
+            if !self.continues_store(used) {
+                return Ok(());
+            }
+            cursor.offset += u32::from(self.sequential) * self.tail.len() as u32;
+            // SAFETY: next came from the same contiguous publication and
+            // continues_store only accepts another complete constant packet.
+            self = unsafe { Self::read(records, self.consumed, self.next.unwrap(), &mut cursor) };
+        }
+    }
+
+    pub(crate) fn continues_store(&self, used: usize) -> bool {
+        self.next.is_some_and(|next| {
+            next & CONSTANT_SET_OFFSET == 0 && used + constant_count(next) <= 64
         })
     }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
-    }
 }
-impl ExactSizeIterator for ConstantRun<'_> {}
 
 /// A completed BEGIN/count/END sequence, with subsequent BEGINs selecting
 /// consecutive instances. Source identity is shared across the entire run.

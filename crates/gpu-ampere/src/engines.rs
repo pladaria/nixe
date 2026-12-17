@@ -2,7 +2,7 @@
 //! state and performing memory effects through the coherent owner.
 mod condition;
 mod macros;
-use crate::{Class, ConstantTarget, DirtyFlags, Registers, Result, Source, compute, registers};
+use crate::{Class, ConstantBinding, DirtyFlags, Registers, Result, Source, compute, registers};
 use nixe_gpu::native::GraphicsDirty as D;
 use nixe_gpu::ordered::{ENGINE, LOCATION, ORIGIN, WordEncoding, Words};
 use std::sync::Arc;
@@ -61,10 +61,10 @@ pub trait PreparationHost {
     fn read_indirect(&mut self, snapshot: &crate::IndirectSnapshot) -> Result<[u32; 3]>;
     /// One selected constant buffer for a consecutive ordered sequence.
     /// Each call performs its store before the ring publishes completion.
-    fn constant_writer(
-        &mut self,
-        target: ConstantTarget,
-    ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + '_;
+    fn constant_writer<'a>(
+        &'a mut self,
+        target: &'a mut ConstantBinding,
+    ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + 'a;
     fn flush_writes(&mut self) -> Result<()>;
     fn report(&mut self, address: u64, bytes: Vec<u8>) -> Result<()>;
     fn reduce_report(
@@ -254,6 +254,7 @@ pub struct Preparation {
     host: [u32; 64],
     shadow: Arc<registers::Bank>,
     macros: Option<macros::Execution>,
+    constant_binding: ConstantBinding,
 }
 impl Preparation {
     pub fn new(back: BackState) -> Self {
@@ -266,6 +267,7 @@ impl Preparation {
             engines,
             host: [0; 64],
             shadow: back.shadow,
+            constant_binding: ConstantBinding::default(),
             macros: Some(macros::Execution::new(back.mme_jit)),
         }
     }
@@ -322,58 +324,74 @@ impl Preparation {
         source: &mut Source,
         host: &mut impl PreparationHost,
     ) -> Result<()> {
-        use crate::ordered::{ConstantRun, is_constant, read_source};
+        use crate::ordered::{ConstantPacket, is_constant, read_source};
         let engine = &mut self.engines[Class::ThreeD.index()];
         engine.flush(host)?;
         let regs = &mut engine.regs;
         let track = regs.get(0x124) <= 1;
-        let size = u64::from(regs.get(0x2380));
-        let mut write = host.constant_writer(ConstantTarget::from_registers(regs));
+        let size = self.constant_binding.select(regs);
+        let mut write = host.constant_writer(&mut self.constant_binding);
         let mut bytes = [0u8; 256];
-        while let Some(header) = records.header() {
+        let mut offset = regs.get(0x238c);
+        while let Some(mut header) = records.header() {
             let consumed = if is_constant(header) {
-                // SAFETY: the current published record is an admitted constant.
-                let (run, offset, consumed) =
-                    unsafe { ConstantRun::decode(records, header, *source) };
-                let first = run.clone().next().unwrap();
-                source.method = first.method;
-                source.argument = first.value;
-                source.offset = first.offset;
-                if let Some(offset) = offset {
-                    if track {
-                        self.shadow.set(0x238c / 4, offset);
+                let mut used = 0;
+                let mut start = offset;
+                let mut first = *source;
+                let mut at = 0;
+                loop {
+                    // SAFETY: the first header and every succeeding constant
+                    // header name complete packets in this publication.
+                    let packet = unsafe { ConstantPacket::read(records, at, header, source) };
+                    if let Some(value) = packet.offset {
+                        offset = value;
+                        if track {
+                            self.shadow.set(0x238c / 4, offset);
+                        }
                     }
-                    regs.set(0x238c, offset);
-                }
-                let offset = regs.get(0x238c);
-                let count = run.len();
-                let end = u64::from(offset) + count as u64 * 4;
-                if end > size {
-                    let failed = (size.saturating_sub(u64::from(offset)) / 4) as usize;
-                    let word = run.clone().nth(failed.min(count - 1)).unwrap();
-                    return Err(Source {
-                        method: word.method,
-                        argument: word.value,
-                        offset: word.offset,
-                        ..*source
+                    if used == 0 {
+                        start = offset;
+                        first = *source;
+                        let available = size.saturating_sub(u64::from(start));
+                        // SAFETY: this packet came from records above.
+                        if available < bytes.len() as u64
+                            && let Err(error) =
+                                unsafe { packet.validate(records, available as usize / 4, source) }
+                        {
+                            regs.set(0x238c, start);
+                            return Err(error);
+                        }
                     }
-                    .error("constant-buffer upload outside selected buffer"));
-                }
-                let mut last = first;
-                for (i, word) in run.enumerate() {
-                    if track {
-                        self.shadow.set(word.method as usize / 4, word.value);
+                    let mut tail = packet.tail.iter();
+                    loop {
+                        let register = source.method as usize / 4;
+                        if track {
+                            self.shadow.set(register, source.argument);
+                        }
+                        regs.words.set(register, source.argument);
+                        bytes[used..used + 4].copy_from_slice(&source.argument.to_le_bytes());
+                        used += 4;
+                        let Some(&next) = tail.next() else { break };
+                        source.offset += u32::from(packet.sequential);
+                        source.method = next as u32;
+                        source.argument = (next >> 32) as u32;
                     }
-                    regs.set(word.method, word.value);
-                    bytes[i * 4..i * 4 + 4].copy_from_slice(&word.value.to_le_bytes());
-                    last = word;
+                    offset = start + used as u32;
+                    at = packet.consumed;
+                    if !packet.continues_store(used / 4) {
+                        // Each destination remains an independent store for
+                        // alias tracking and semaphore latching. Bound the
+                        // progress report interval even on long scatter runs.
+                        write(first, start, &bytes[..used]).map_err(|e| first.error(e))?;
+                        regs.words.set(0x238c / 4, offset);
+                        used = 0;
+                        if at >= 64 {
+                            break at;
+                        }
+                    }
+                    let Some(next) = packet.next else { break at };
+                    header = next;
                 }
-                write(*source, offset, &bytes[..count * 4]).map_err(|e| source.error(e))?;
-                regs.set(0x238c, end as u32);
-                source.method = last.method;
-                source.argument = last.value;
-                source.offset = last.offset;
-                consumed
             } else if matches!(header & 7, ORIGIN | LOCATION | ENGINE) {
                 // SAFETY: the current published record contains source metadata.
                 unsafe { read_source(header, records, source) }
@@ -1063,10 +1081,10 @@ mod primitive_tests {
         fn read_indirect(&mut self, _: &crate::IndirectSnapshot) -> Result<[u32; 3]> {
             unreachable!()
         }
-        fn constant_writer(
-            &mut self,
-            _: ConstantTarget,
-        ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + '_ {
+        fn constant_writer<'a>(
+            &'a mut self,
+            _: &'a mut ConstantBinding,
+        ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + 'a {
             self.constant_batches += 1;
             |source, offset, bytes| {
                 self.source = source;
@@ -1423,6 +1441,110 @@ mod primitive_tests {
             assert_eq!(written, offset);
             assert_eq!(bytes, value.to_le_bytes());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_constant_continuation_leaves_payload_and_shadow_untouched() -> Result<()> {
+        use nixe_gpu::ordered::{self, Read};
+        enum Control {}
+        // SAFETY: the writer emits complete native packets.
+        unsafe impl ordered::WordEncoding for Control {
+            fn record_words(header: u64) -> usize {
+                crate::ordered::record_words(header)
+            }
+        }
+        let (send, mut recv) = ordered::channel::<Control>(128);
+        let mut writer = crate::ordered::Writer::new(send);
+        let mut source = Source {
+            class: Class::ThreeD as u32,
+            ..Default::default()
+        };
+        writer.state(Class::ThreeD, 0x2380, 4, DirtyFlags::default())?;
+        writer.state(Class::ThreeD, 0x238c, 0, DirtyFlags::default())?;
+        writer.constant_words(source, &[0xface00002390], false)?;
+        writer.constant_words(source, &[0xbeef00002394], false)?;
+        writer.flush()?;
+        let mut prep = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        let Some(Read::Words(mut records)) = recv.try_recv() else {
+            panic!("missing constants")
+        };
+        let prior = prep.engines[0].regs.get(0x2390);
+        let shadow = prep.shadow.get(0x2390 / 4);
+        let error = prep
+            .consume(&mut records, &mut source, &mut host)
+            .unwrap_err();
+        assert!(error.contains("outside selected buffer"));
+        assert_eq!((source.method, source.argument), (0x2394, 0xbeef));
+        assert_eq!(prep.engines[0].regs.get(0x2390), prior);
+        assert_eq!(prep.shadow.get(0x2390 / 4), shadow);
+        assert_eq!(prep.engines[0].regs.get(0x238c), 0);
+        assert!(host.constant_uploads.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn scattered_constants_keep_order_shadow_and_final_cursor() -> Result<()> {
+        use nixe_gpu::ordered::{self, Read};
+        enum Control {}
+        // SAFETY: the writer emits complete native packets.
+        unsafe impl ordered::WordEncoding for Control {
+            fn record_words(header: u64) -> usize {
+                crate::ordered::record_words(header)
+            }
+        }
+        let (send, mut recv) = ordered::channel::<Control>(128);
+        let mut writer = crate::ordered::Writer::new(send);
+        let mut source = Source {
+            class: Class::ThreeD as u32,
+            offset: 50,
+            ..Default::default()
+        };
+        writer.state(Class::ThreeD, 0x2380, 64, DirtyFlags::default())?;
+        writer.constant_words(source, &[0x700002390], false)?;
+        writer.state(Class::ThreeD, 0x238c, 28, DirtyFlags::default())?;
+        writer.constant_words(
+            Source {
+                offset: 53,
+                ..source
+            },
+            &[0x800002394, 0x900002398],
+            true,
+        )?;
+        writer.state(Class::ThreeD, 0x238c, 0, DirtyFlags::default())?;
+        writer.constant_words(
+            Source {
+                offset: 54,
+                ..source
+            },
+            &[0xa00002390],
+            false,
+        )?;
+        writer.flush()?;
+        let mut prep = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        let Some(Read::Words(mut records)) = recv.try_recv() else {
+            panic!("missing constants")
+        };
+        prep.consume(&mut records, &mut source, &mut host)?;
+        assert_eq!(host.constant_batches, 1);
+        let stores: Vec<_> = host
+            .constant_uploads
+            .iter()
+            .map(|(src, off, data)| (src.method, src.offset, *off, data.as_slice()))
+            .collect();
+        assert_eq!(
+            stores,
+            vec![
+                (0x2390, 50, 0, &[7, 0, 0, 0][..]),
+                (0x2394, 53, 28, &[8, 0, 0, 0, 9, 0, 0, 0][..]),
+                (0x2390, 54, 0, &[10, 0, 0, 0][..])
+            ]
+        );
+        assert_eq!(prep.engines[0].regs.get(0x238c), 4);
+        assert_eq!(prep.shadow.get(0x238c / 4), 0);
+        assert_eq!(prep.shadow.get(0x2390 / 4), 10);
         Ok(())
     }
 

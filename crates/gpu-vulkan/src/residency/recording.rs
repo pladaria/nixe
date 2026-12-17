@@ -7,26 +7,13 @@ impl Residency<'_> {
         &mut self,
         id: BufferId,
         slice: crate::queue::Slice,
-        mut regions: smallvec::SmallVec<[vk::BufferCopy; 8]>,
+        regions: &mut [vk::BufferCopy],
     ) -> Result<(), VulkanError> {
         let source = self.runtime.device.submission.staging_buffer(&slice).handle;
-        for region in &mut regions {
+        let stream = self.runtime.device.submission.staging.is_stream(&slice);
+        for region in regions.iter_mut() {
             region.src_offset += slice.offset;
         }
-        self.record_buffer_upload_from(
-            id,
-            source,
-            regions,
-            self.runtime.device.submission.staging.is_stream(&slice),
-        )
-    }
-    pub(super) fn record_buffer_upload_from(
-        &mut self,
-        id: BufferId,
-        source: vk::Buffer,
-        regions: smallvec::SmallVec<[vk::BufferCopy; 8]>,
-        stream: bool,
-    ) -> Result<(), VulkanError> {
         let entry = self.buffer_cache.get(id);
         let reorder = stream
             && regions
@@ -39,12 +26,12 @@ impl Residency<'_> {
             // Uploads also write their destination. Later overlapping copies
             // must retain command order and the corresponding dependencies.
             // https://docs.vulkan.org/guide/latest/synchronization_examples.html
-            for region in &regions {
+            for region in regions.iter() {
                 entry.used.mark(region.dst_offset, region.size);
             }
             self.touch(Resource::Buffer(id));
         } else {
-            for region in &regions {
+            for region in regions.iter() {
                 self.use_buffer(id, region.dst_offset, region.size)?;
             }
             self.runtime.barriers.emit(&mut self.runtime.device)?;
@@ -58,19 +45,17 @@ impl Residency<'_> {
             if reorder {
                 device
                     .dispatch
-                    .cmd_upload_buffer(source, destination, &regions);
+                    .cmd_upload_buffer(source, destination, regions);
             } else {
                 device
                     .dispatch
-                    .cmd_copy_buffer(source, destination, &regions, true);
+                    .cmd_copy_buffer(source, destination, regions, true);
             }
         }
-        self.buffer_cache.get_mut(id).write_tick = self.runtime.device.current_work().tick();
-        for region in &regions {
-            self.buffer_cache
-                .get_mut(id)
-                .invalid
-                .subtract(region.dst_offset, region.size);
+        let entry = self.buffer_cache.get_mut(id);
+        entry.write_tick = self.runtime.device.current_work().tick();
+        for region in regions.iter() {
+            entry.invalid.subtract(region.dst_offset, region.size);
         }
         Ok(())
     }
@@ -106,11 +91,9 @@ impl Residency<'_> {
         self.record_buffer_upload(
             id,
             slice,
-            smallvec::smallvec![
-                vk::BufferCopy::default()
-                    .dst_offset(offset)
-                    .size(bytes.len() as u64),
-            ],
+            &mut [vk::BufferCopy::default()
+                .dst_offset(offset)
+                .size(bytes.len() as u64)],
         )?;
         self.runtime.statistics.cpu_uploaded_bytes += bytes.len() as u64;
         Ok(())

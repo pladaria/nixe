@@ -39,7 +39,7 @@ impl NativeExecution<'_> {
         index: u32,
         sampler: Option<u32>,
         kind: Option<usize>,
-    ) -> Result<Option<crate::residency::execution::ShaderImage>, VulkanError> {
+    ) -> Result<Option<sampled::ResolvedImage>, VulkanError> {
         #[cfg(feature = "performance-counters")]
         self.residency.note_sampled_slot(false);
         let view = kind
@@ -64,17 +64,19 @@ impl NativeExecution<'_> {
             })
             .transpose()?
             .unwrap_or(vk::Sampler::null());
-        Ok(Some(crate::residency::execution::ShaderImage {
-            view_revision: view.map_or(0, |id| self.residency.texture_cache.views[id].revision),
-            view,
-            descriptor: slot.descriptor,
-            native: vk::DescriptorImageInfo::default()
+        Ok(Some((
+            crate::residency::execution::ShaderImage {
+                view_revision: view.map_or(0, |id| self.residency.texture_cache.views[id].revision),
+                view,
+                descriptor: slot.descriptor,
+            },
+            vk::DescriptorImageInfo::default()
                 .image_view(view.map_or(vk::ImageView::null(), |id| {
                     self.residency.texture_cache.views[id].native.handle
                 }))
                 .image_layout(vk::ImageLayout::GENERAL)
                 .sampler(sampler),
-        }))
+        )))
     }
     pub(in crate::native) fn synchronize_shader_descriptors(
         &mut self,
