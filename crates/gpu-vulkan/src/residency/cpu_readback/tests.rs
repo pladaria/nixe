@@ -38,6 +38,55 @@ fn releases_without_downloads_preserve_pending_actions_in_order() -> Result<(), 
 }
 
 #[test]
+fn resolved_reduction_cannot_pass_a_pending_or_active_publication() -> Result<(), VulkanError> {
+    use completion::FenceSignal::ResolvedReduction;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let mut cache = VulkanResidency::new(
+        DeviceMemory::new(Machine::new(16 << 20)?, 32),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let fences = &mut cache.runtime.fences;
+    let (send, received) = channel();
+    let reduction = |value| {
+        let send = send.clone();
+        ResolvedReduction(Box::new(move |result| {
+            result?;
+            send.send(value).unwrap();
+            Ok(())
+        }))
+    };
+    let (entered, active) = channel();
+    let (resume, gate) = channel();
+    fences.sync_operation(Box::new(move |result| {
+        result?;
+        entered.send(()).unwrap();
+        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(())
+    }));
+    assert!(fences.commit(None, None, reduction(1))?.is_none());
+    active.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(fences.commit(None, None, reduction(2))?.is_none());
+    assert!(received.try_recv().is_err());
+    resume.send(()).unwrap();
+    fences.wait_pending()?;
+    assert!(received.try_iter().eq([1, 2]));
+
+    let ready = fences.commit(None, None, reduction(3))?.unwrap();
+    assert!(received.try_recv().is_err());
+    ready(Ok(())).unwrap();
+    assert_eq!(received.try_recv().unwrap(), 3);
+    validation.check()
+}
+
+#[test]
 fn semaphore_reductions_chain_pending_reports_and_defer_cpu_publication() -> Result<(), VulkanError>
 {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {

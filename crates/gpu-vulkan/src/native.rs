@@ -1,6 +1,7 @@
 //! Concrete native execution selected at startup. Cold compilation is polled by
 //! the owner; prepared references bypass content hashes and descriptor updates.
 use crate::residency::Resource;
+use crate::residency::completion::FenceSignal;
 use crate::{cache::*, *};
 use ash::vk;
 use nixe_gpu::{BackendRuntimeError, FrontendSubmissionId, GpuExecution, ResidentImage, native::*};
@@ -471,16 +472,18 @@ impl NativeExecution<'_> {
     }
 }
 impl NativeGpuExecution {
-    fn fence_caches(&mut self, action: Option<nixe_gpu::FenceAction>) -> Result<(), VulkanError> {
+    fn fence_caches(&mut self, signal: FenceSignal) -> Result<(), VulkanError> {
         self.residency.caches.sync_guest_memory();
         let mut residency = self.residency.access();
         let (flushes, work) = residency.commit_fence_downloads()?;
         if work.is_some_and(|work| work.tick() > residency.device().scheduled_tick()) {
             residency.flush()?;
         }
-        residency.runtime.fences.queue(work, flushes, action)?;
+        let ready = residency.runtime.fences.commit(work, flushes, signal)?;
         drop(residency);
-        // SignalFence queues its committed prefix before InvalidateGPUCache.
+        if let Some(action) = ready {
+            action(Ok(())).map_err(VulkanError::Memory)?;
+        }
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self).map_err(VulkanError::Memory)?;
         Ok(())
     }
@@ -929,7 +932,8 @@ impl GpuExecution for NativeGpuExecution {
             native.residency.report_query(target, bytes)
         })?;
         if fence {
-            self.fence_caches(Some(action)).map_err(runtime)?;
+            self.fence_caches(FenceSignal::Deferred(Some(action)))
+                .map_err(runtime)?;
         } else {
             self.residency.runtime.fences.sync_operation(action);
         }
@@ -965,13 +969,15 @@ impl GpuExecution for NativeGpuExecution {
         &mut self,
         action: Option<nixe_gpu::FenceAction>,
     ) -> Result<(), BackendRuntimeError> {
-        self.fence_caches(action).map_err(runtime)
+        self.fence_caches(FenceSignal::Deferred(action))
+            .map_err(runtime)
     }
     // A deferred submission can own the very work the fence worker needs.
     // Submit it before waiting, with no cache locks held.
     // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/fence_manager.h#L182-L205
     fn release_fences(&mut self) -> Result<(), BackendRuntimeError> {
-        self.fence_caches(None).map_err(runtime)?;
+        self.fence_caches(FenceSignal::Deferred(None))
+            .map_err(runtime)?;
         self.execution().flush_deferred()?;
         self.residency
             .runtime

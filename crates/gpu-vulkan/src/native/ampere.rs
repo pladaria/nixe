@@ -235,7 +235,7 @@ impl model::Rasterizer for NativeGpuExecution {
         self.ampere.delta.invalidate();
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
             .map_err(|e| e.to_string().into_boxed_str())?;
-        let action = self
+        let signal = self
             .state
             .execution(&self.compiler, &mut self.residency)
             .record(FrontendSubmissionId::new(source.submission), |native| {
@@ -246,7 +246,8 @@ impl model::Rasterizer for NativeGpuExecution {
                 {
                     return native
                         .residency
-                        .report_query(target, Arc::from(value.to_le_bytes()));
+                        .report_query(target, Arc::from(value.to_le_bytes()))
+                        .map(FenceSignal::ResolvedReduction);
                 }
                 // A device-produced operand needs the native atomic path.
                 // Only that path requires a physical mapping.
@@ -263,13 +264,13 @@ impl model::Rasterizer for NativeGpuExecution {
                     operation,
                     signed,
                 )?;
-                Ok(Box::new(move |result| {
+                Ok(FenceSignal::Deferred(Some(Box::new(move |result| {
                     drop(target);
                     result
-                }) as nixe_gpu::FenceAction)
+                }))))
             })
             .map_err(|e| e.to_string().into_boxed_str())?;
-        self.fence_caches(Some(action))
+        self.fence_caches(signal)
             .map_err(|e| e.to_string().into_boxed_str())
     }
     fn dispatch(

@@ -17,6 +17,10 @@ pub(crate) struct FenceFlushes {
     pub textures: usize,
     pub buffers: bool,
 }
+pub(crate) enum FenceSignal {
+    Deferred(Option<nixe_gpu::FenceAction>),
+    ResolvedReduction(nixe_gpu::FenceAction),
+}
 struct Fence {
     work: Option<WorkTicket>,
     flushes: Option<FenceFlushes>,
@@ -282,6 +286,18 @@ impl FenceManager {
         flushes: Option<FenceFlushes>,
         action: Option<nixe_gpu::FenceAction>,
     ) -> Result<(), VulkanError> {
+        self.commit(work, flushes, FenceSignal::Deferred(action))
+            .map(drop)
+    }
+
+    /// Return a ready publication to the sole producer. It must release the
+    /// residency guards before running it and before issuing the next fence.
+    pub fn commit(
+        &mut self,
+        work: Option<WorkTicket>,
+        flushes: Option<FenceFlushes>,
+        signal: FenceSignal,
+    ) -> Result<Option<nixe_gpu::FenceAction>, VulkanError> {
         let mut state = self.shared.queue.lock().unwrap();
         if let Some(cause) = self.shared.failure.get() {
             return Err(VulkanError::Memory(Arc::clone(cause)));
@@ -289,32 +305,32 @@ impl FenceManager {
         if self.shared.stopping.load(Ordering::Acquire) {
             return Err(VulkanError::QueueStopped);
         }
-        if let Some(action) = action {
-            self.uncommitted_operations.push(action);
+        let idle = !state.active && state.pending.is_empty();
+        let empty = work.is_none() && flushes.is_none() && self.uncommitted_operations.is_empty();
+        match signal {
+            FenceSignal::ResolvedReduction(action) if empty && idle => return Ok(Some(action)),
+            FenceSignal::Deferred(None) if empty => return Ok(None),
+            FenceSignal::Deferred(Some(action)) | FenceSignal::ResolvedReduction(action) => {
+                self.uncommitted_operations.push(action);
+            }
+            FenceSignal::Deferred(None) => {}
         }
         if let Some(ticket) = work
             && (flushes.is_some() || !self.uncommitted_operations.is_empty())
         {
             self.last_ordered_tick = self.last_ordered_tick.max(ticket.tick());
         }
-        // A forced release still flushes deferred commands and waits for
-        // every older fence in wait_pending. With no publication of its own
-        // it needs no extra round trip through the worker.
-        if work.is_none() && flushes.is_none() && self.uncommitted_operations.is_empty() {
-            return Ok(());
-        }
         let operations = std::mem::take(&mut self.uncommitted_operations);
-        let wake = !state.active && state.pending.is_empty();
         state.pending.push_back(Fence {
             work,
             flushes,
             operations,
         });
         drop(state);
-        if wake {
+        if idle {
             self.shared.changed.notify_one();
         }
-        Ok(())
+        Ok(None)
     }
     pub fn check(&self) -> Result<(), VulkanError> {
         if let Some(cause) = self.shared.failure.get() {
