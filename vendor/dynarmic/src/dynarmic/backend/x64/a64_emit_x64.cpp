@@ -496,7 +496,8 @@ void A64EmitX64::ClearCache() {
     EmitX64::ClearCache();
     block_ranges.ClearCache();
     ClearFastDispatchTable();
-    exit_stubs.clear();
+    for (auto& table : exit_stubs)
+        table.clear();
     ASSERT(pending_exit_stubs.empty() && !emitting_block);
 }
 
@@ -1250,20 +1251,20 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDesc
 }
 
 Xbyak::Label* A64EmitX64::PendingExitStub(const IR::LocationDescriptor& target) {
-    for (const auto& [value, label] : pending_exit_stubs) {
-        if (value == target.Value())
+    for (const auto& [location, label] : pending_exit_stubs) {
+        if (location == target)
             return label;
     }
     auto* label = &labels.emplace_back();
-    pending_exit_stubs.emplace_back(target.Value(), label);
+    pending_exit_stubs.emplace_back(target, label);
     return label;
 }
 
 void A64EmitX64::FlushPendingExitStubs() {
-    for (const auto& [value, label] : pending_exit_stubs) {
+    for (const auto& [target, label] : pending_exit_stubs) {
         code.L(*label);
-        exit_stubs.emplace(value, code.getCurr<CodePtr>());
-        code.mov(rax, A64::LocationDescriptor{IR::LocationDescriptor{value}}.PC());
+        exit_stubs[BlockShard(target)].emplace(target, code.getCurr<CodePtr>());
+        code.mov(rax, A64::LocationDescriptor{target}.PC());
         code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);
         code.ReturnFromRunCode();
     }
@@ -1272,12 +1273,7 @@ void A64EmitX64::FlushPendingExitStubs() {
 
 void A64EmitX64::EmitUnlinkedExit(const IR::LocationDescriptor& target) {
     if (conf.compact_block_exits) {
-        if (const auto it = exit_stubs.find(target.Value()); it != exit_stubs.end()) {
-            code.jmp(it->second, code.T_NEAR);
-        } else {
-            ASSERT(emitting_block);
-            code.jmp(*PendingExitStub(target), code.T_NEAR);
-        }
+        EmitCompactPatch(target, nullptr, 0);
     } else {
         code.mov(rax, A64::LocationDescriptor{target}.PC());
         code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);
@@ -1289,13 +1285,15 @@ void A64EmitX64::EmitUnlinkedExit(const IR::LocationDescriptor& target) {
 // can always retarget every fixed-size site without allocating executable code.
 void A64EmitX64::EmitCompactPatch(const IR::LocationDescriptor& target, CodePtr target_code_ptr, int condition) {
     const CodePtr patch_location = code.getCurr();
-    const auto it = exit_stubs.find(target.Value());
+    const auto& table = exit_stubs[BlockShard(target)];
+    const auto it = table.find(target);
+    const CodePtr stub = it == table.end() ? nullptr : it->second;
     Xbyak::Label* pending = nullptr;
-    if (it == exit_stubs.end()) {
+    if (!stub) {
         ASSERT(emitting_block);
         pending = PendingExitStub(target);
     }
-    const auto destination = target_code_ptr ? target_code_ptr : (it == exit_stubs.end() ? nullptr : it->second);
+    const auto destination = target_code_ptr ? target_code_ptr : stub;
     if (condition == 0) {
         if (destination)
             code.jmp(destination, code.T_NEAR);

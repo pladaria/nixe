@@ -115,6 +115,13 @@ public:
     void InvalidateBasicBlocks(const LocationDescriptorSet& locations);
 
 protected:
+    // Grow one small table at a time. Hash the full PC and FPCR within each shard.
+    template<typename Entry>
+    using BlockTables = std::array<tsl::robin_map<IR::LocationDescriptor, Entry, CodeCacheHash>, 256>;
+    static u8 BlockShard(IR::LocationDescriptor target) {
+        return static_cast<u8>(target.Value() >> 6);
+    }
+
     using DoNotFastmemMarker = std::tuple<IR::LocationDescriptor, unsigned>;
     struct FastmemMarkerHash {
         size_t operator()(const DoNotFastmemMarker& marker) const noexcept {
@@ -208,17 +215,13 @@ protected:
     ExceptionHandler exception_handler;
 
 private:
-    // Look up pending links and compiled code together. Grow only one small
-    // table at a time, keeping the full PC and FPCR in each table's hash.
+    // Look up pending links and compiled code together.
     struct BlockEntry {
         CodePtr entrypoint{};
         u32 size{};
         u32 incoming{};
     };
-    static u8 BlockShard(IR::LocationDescriptor target) {
-        return static_cast<u8>(target.Value() >> 6);
-    }
-    std::array<tsl::robin_map<IR::LocationDescriptor, BlockEntry, CodeCacheHash>, 256> blocks;
+    BlockTables<BlockEntry> blocks;
 
     // Like Lichii, encode each patch by offset and kind. Tag the one-based
     // link index instead of the offset so the whole code arena is addressable.

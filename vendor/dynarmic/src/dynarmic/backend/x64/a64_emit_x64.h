@@ -170,8 +170,8 @@ protected:
     void EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
     void EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
 
-    tsl::robin_map<u64, CodePtr, CodeCacheHash> exit_stubs;
-    std::vector<std::pair<u64, Xbyak::Label*>> pending_exit_stubs;
+    BlockTables<CodePtr> exit_stubs;
+    std::vector<std::pair<IR::LocationDescriptor, Xbyak::Label*>> pending_exit_stubs;
     bool emitting_block = false;
     Xbyak::Label* PendingExitStub(const IR::LocationDescriptor& target);
     void FlushPendingExitStubs();
