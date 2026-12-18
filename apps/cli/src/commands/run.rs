@@ -43,6 +43,16 @@ pub struct Arguments {
 }
 
 pub fn run(mut arguments: Arguments) -> Result<(), String> {
+    // Avoid synchronous huge-page compaction while graphics workers allocate
+    // resources and guest threads change page protections.
+    // SAFETY: PR_SET_THP_DISABLE takes four unsigned longs and no pointers.
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1usize, 0usize, 0usize, 0usize) } != 0 {
+        log::warn!(
+            "cannot disable transparent huge pages: {}",
+            std::io::Error::last_os_error()
+        );
+    }
     let config = load_config(arguments.config_path.take(), arguments.log_level_override)?;
     // SAFETY: main defers tracing for this command. No window, signal handler,
     // machine, profiler or worker has started, so environment access is exclusive.

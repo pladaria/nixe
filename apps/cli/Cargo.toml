@@ -31,6 +31,9 @@ nixe-scheduler.workspace = true
 nixe-video.workspace = true
 nixe-video-winit.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [features]
 execution-trace = ["nixe-gpu-vulkan/execution-trace"]
 performance-counters = ["nixe-scheduler/performance-counters", "nixe-gpu-vulkan/performance-counters", "nixe-gpu/performance-counters", "nixe-horizon/performance-counters", "nixe-cpu-jit/performance-counters", "nixe-audio/performance-counters", "nixe-video-winit/performance-counters"]

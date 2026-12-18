@@ -1354,6 +1354,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "ctrlc",
+ "libc",
  "log",
  "mimalloc",
  "nixe-applets",
