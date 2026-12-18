@@ -8,6 +8,7 @@ license.workspace = true
 performance-counters = ["nixe-gpu/performance-counters"]
 
 [dependencies]
+arrayvec = "0.7"
 nixe-gpu.workspace = true
 nixe-memory.workspace = true
 log.workspace = true

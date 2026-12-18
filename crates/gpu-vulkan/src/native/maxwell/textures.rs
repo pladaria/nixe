@@ -3,8 +3,9 @@
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h
 use super::*;
 use crate::VulkanError;
+use crate::native::textures::ShaderTexture;
 use crate::residency::texture_bindings::{
-    BoundDescriptor, DescriptorMapping, DescriptorSource, ImageDescriptor,
+    BoundDescriptor, DescriptorMapping, DescriptorRecord, DescriptorSource, ImageDescriptor,
 };
 use nixe_gpu::nvidia::TextureTiling;
 
@@ -17,7 +18,7 @@ impl super::super::NativeExecution<'_> {
         mut space: &MaxwellGpuMemory,
         compute: bool,
         index: u32,
-    ) -> Result<(&'r [u8; 32], u64), VulkanError> {
+    ) -> Result<&'r mut DescriptorRecord<T>, VulkanError> {
         self.residency.read_descriptor::<_, T>(
             &mut space,
             index,
@@ -56,11 +57,10 @@ impl super::super::NativeExecution<'_> {
         slot: &crate::native::pipeline_resources::ImageSlot,
         compute: bool,
         index: u32,
-        sampler: Option<u32>,
-    ) -> Result<Option<crate::native::sampled::ResolvedImage>, VulkanError> {
+    ) -> Result<Option<crate::residency::execution::ShaderImage>, VulkanError> {
         // Maxwell treats an out-of-pool TIC as a null texture. Ampere's
         // descriptor admission still rejects out-of-pool indices.
-        let kind = if index
+        let texture = if index
             <= self
                 .residency
                 .texture_cache
@@ -69,11 +69,11 @@ impl super::super::NativeExecution<'_> {
                 .image_descriptors[usize::from(compute)]
             .maximum
         {
-            self.admit_shader_texture(compute, slot.dimension, index, TextureTiling::Maxwell)?
+            self.admit_shader_texture(compute, slot, index, TextureTiling::Maxwell)?
         } else {
-            None
+            ShaderTexture::Null
         };
-        self.resolve_admitted_image(space, slot, compute, index, sampler, kind)
+        self.resolve_admitted_image(space, slot, compute, index, texture)
     }
 }
 
@@ -89,9 +89,9 @@ impl super::super::NativeExecution<'_> {
         for slot in &resources.texels {
             let handle = super::handles::read_handle(self, space, buffers, &slot.handle, computed)?;
             let index = handle & 0xfffff;
-            let (bytes, _) =
-                self.read_maxwell_descriptor::<ImageDescriptor>(space, stage == 5, index)?;
-            let bytes = *bytes;
+            let bytes = self
+                .read_maxwell_descriptor::<ImageDescriptor>(space, stage == 5, index)?
+                .bytes;
             self.bind_descriptor_texel(stage, slot, index, bytes, |_, address, _| {
                 space
                     .device_address(space.address(address).map_err(failed)?)

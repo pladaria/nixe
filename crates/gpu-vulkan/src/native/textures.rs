@@ -2,6 +2,14 @@
 use super::*;
 use crate::residency::texture_bindings::{ImageDescriptor, SamplerDescriptor};
 use nixe_gpu::nvidia::TextureDimension as Dimension;
+/// The selected view can be used immediately. Only a miss can require
+/// Ampere to commit storage backing and invalidate the descriptor table.
+pub(super) enum ShaderTexture {
+    Null,
+    Cached(ImageViewId),
+    Missing(usize),
+}
+
 fn failed(error: impl std::fmt::Display) -> VulkanError {
     VulkanError::Compilation(error.to_string().into())
 }
@@ -37,14 +45,17 @@ impl NativeExecution<'_> {
         slot: &pipeline_resources::ImageSlot,
         compute: bool,
         index: u32,
-        sampler: Option<u32>,
-        kind: Option<usize>,
-    ) -> Result<Option<sampled::ResolvedImage>, VulkanError> {
+        texture: ShaderTexture,
+    ) -> Result<Option<crate::residency::execution::ShaderImage>, VulkanError> {
         #[cfg(feature = "performance-counters")]
         self.residency.note_sampled_slot(false);
-        let view = kind
-            .map(|kind| self.resolve_shader_texture(compute, space, index, kind, slot.depth))
-            .transpose()?;
+        let view = match texture {
+            ShaderTexture::Null => None,
+            ShaderTexture::Cached(view) => Some(self.prepare_shader_texture_view(view)?),
+            ShaderTexture::Missing(kind) => {
+                Some(self.create_shader_texture_view(compute, space, index, kind, slot.depth)?)
+            }
+        };
         if self.residency.texture_cache.has_deleted_images {
             return Ok(None);
         }
@@ -57,26 +68,11 @@ impl NativeExecution<'_> {
         if self.residency.texture_cache.has_deleted_images {
             return Ok(None);
         }
-        let sampler = sampler
-            .map(|index| {
-                self.resolve_shader_sampler(compute, index)?;
-                self.sampler_for_view(compute, index, view, slot.depth)
-            })
-            .transpose()?
-            .unwrap_or(vk::Sampler::null());
-        Ok(Some((
-            crate::residency::execution::ShaderImage {
-                view_revision: view.map_or(0, |id| self.residency.texture_cache.views[id].revision),
-                view,
-                descriptor: slot.descriptor,
-            },
-            vk::DescriptorImageInfo::default()
-                .image_view(view.map_or(vk::ImageView::null(), |id| {
-                    self.residency.texture_cache.views[id].native.handle
-                }))
-                .image_layout(vk::ImageLayout::GENERAL)
-                .sampler(sampler),
-        )))
+        Ok(Some(crate::residency::execution::ShaderImage {
+            view_revision: view.map_or(0, |id| self.residency.texture_cache.views[id].revision),
+            view,
+            descriptor: slot.descriptor,
+        }))
     }
     pub(in crate::native) fn synchronize_shader_descriptors(
         &mut self,
@@ -116,10 +112,10 @@ impl NativeExecution<'_> {
     pub(in crate::native) fn admit_shader_texture(
         &mut self,
         compute: bool,
-        required: Dimension,
+        slot: &pipeline_resources::ImageSlot,
         index: u32,
         tiling: nixe_gpu::nvidia::TextureTiling,
-    ) -> Result<Option<usize>, VulkanError> {
+    ) -> Result<ShaderTexture, VulkanError> {
         let bank = usize::from(compute);
         let entry = self
             .residency
@@ -128,27 +124,26 @@ impl NativeExecution<'_> {
             .channel
             .image_descriptors[bank]
             .selection(index);
-        let bytes = entry.bytes;
-        let words = std::array::from_fn(|i| {
-            u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
-        });
-        let address = nixe_gpu::nvidia::texture_address(words);
-        // VisitImageView tests IsValidEntry before interpreting image geometry.
-        // Null selections still retain their descriptor bytes in the channel.
-        // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/texture_cache/texture_cache.h#L540-L569
-        if address == 0 || address >= 1 << 40 {
-            entry.value.get_or_insert(ImageDescriptor {
-                views: [None; 4],
-                info: None,
+        let required = slot.dimension;
+        let dimension = if let Some(selected) = &entry.value {
+            selected.dimension
+        } else {
+            // Check the address and dimension before decoding a format. A null
+            // or incompatible TIC need not contain a valid format.
+            let words = std::array::from_fn(|i| {
+                u32::from_le_bytes(entry.bytes[i * 4..i * 4 + 4].try_into().unwrap())
             });
-            return Ok(None);
-        }
-        let dimension = nixe_gpu::nvidia::texture_dimension(words).ok_or_else(|| {
-            failed(format_args!(
-                "unsupported TIC texture type {} at index {index}",
-                (words[4] >> 23) & 15
-            ))
-        })?;
+            let address = nixe_gpu::nvidia::texture_address(words);
+            if address == 0 || address >= 1 << 40 {
+                return Ok(ShaderTexture::Null);
+            }
+            nixe_gpu::nvidia::texture_dimension(words).ok_or_else(|| {
+                failed(format_args!(
+                    "unsupported TIC texture type {} at index {index}",
+                    (words[4] >> 23) & 15
+                ))
+            })?
+        };
         // Eden ImageView creates both array and non-array views for each 2D
         // or cube image. Shader dimensionality selects the view, not storage.
         // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_texture_cache.cpp#L2636-L2658
@@ -167,24 +162,42 @@ impl NativeExecution<'_> {
             // native views only for its own dimensional family; other slots
             // remain null, including a 3D TIC selected by a 2D shader binding.
             // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_texture_cache.h#L457-L459
-            return Ok(None);
+            return Ok(ShaderTexture::Null);
         }
         let arrayed = matches!(
             required,
             Dimension::OneArray | Dimension::TwoArray | Dimension::CubeArray
         );
-        let view_kind = usize::from(arrayed);
-        if entry.value.is_none() {
-            let info = nixe_gpu::nvidia::sampled_image_info(dimension, index, bytes, tiling)
-                .map_err(|error| failed(format_args!("{error}; TIC={words:08x?}")))?;
-            entry.value = Some(ImageDescriptor {
-                views: [None; 4],
-                info: Some(info),
-            });
-        }
-        Ok(Some(view_kind))
+        let kind = usize::from(arrayed) | (usize::from(slot.depth) << 1);
+        let selected = match &entry.value {
+            Some(selected) => selected,
+            None => {
+                let info =
+                    nixe_gpu::nvidia::sampled_image_info(dimension, index, entry.bytes, tiling)
+                        .map_err(|error| {
+                            failed(format_args!("{error}; TIC={:02x?}", entry.bytes))
+                        })?;
+                entry.value.insert(ImageDescriptor {
+                    views: [None; 4],
+                    dimension,
+                    info,
+                })
+            }
+        };
+        let view = selected.views[kind];
+        Ok(
+            match view.and_then(|selection| {
+                self.residency
+                    .texture_cache
+                    .resolve_view_selection(selection)
+            }) {
+                Some(view) => ShaderTexture::Cached(view),
+                None => ShaderTexture::Missing(kind),
+            },
+        )
     }
-    pub(in crate::native) fn resolve_shader_texture(
+
+    fn create_shader_texture_view(
         &mut self,
         compute: bool,
         space: &impl nixe_gpu::native::ImageAddressSpace,
@@ -193,21 +206,7 @@ impl NativeExecution<'_> {
         depth: bool,
     ) -> Result<ImageViewId, VulkanError> {
         let bank = usize::from(compute);
-        let entry = self
-            .residency
-            .texture_cache
-            .bindings
-            .channel
-            .image_descriptors[bank]
-            .selection(index);
-        let view_kind = view_kind | (usize::from(depth) << 1);
-        if let Some(view) = entry.value.as_ref().unwrap().views[view_kind].and_then(|selection| {
-            self.residency
-                .texture_cache
-                .resolve_view_selection(selection)
-        }) {
-            return self.prepare_shader_texture_view(view);
-        }
+        // Committing storage can change the mapping after admission.
         let nixe_gpu::nvidia::SampledImageInfo {
             image: mut info,
             view_mips,
@@ -217,15 +216,11 @@ impl NativeExecution<'_> {
             .bindings
             .channel
             .image_descriptors[bank]
-            .entries
-            .get(index)
-            .unwrap()
+            .selection(index)
             .value
             .as_ref()
             .unwrap()
             .info
-            .as_ref()
-            .unwrap()
             .clone();
         if depth {
             info.description = self.depth_comparison_description(info.description)?;
@@ -283,28 +278,6 @@ impl NativeExecution<'_> {
             .views[view_kind] = Some(selection);
         self.prepare_shader_texture_view(view)
     }
-    pub(in crate::native) fn resolve_shader_sampler(
-        &mut self,
-        compute: bool,
-        index: u32,
-    ) -> Result<u32, VulkanError> {
-        let table = &mut self
-            .residency
-            .texture_cache
-            .bindings
-            .channel
-            .sampler_descriptors[usize::from(compute)];
-        let entry = table.entries.record_mut(index);
-        if entry.value.is_none() {
-            let description =
-                nixe_gpu::nvidia::decode_sampler(index, entry.bytes).map_err(failed)?;
-            entry.value = Some(SamplerDescriptor {
-                description,
-                variants: [None; 8],
-            });
-        }
-        Ok(index)
-    }
     pub(in crate::native) fn sampler_for_view(
         &mut self,
         compute: bool,
@@ -316,29 +289,27 @@ impl NativeExecution<'_> {
         // the native cache retains each sampler for its complete GPU lifetime.
         // https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/video_core/renderer_vulkan/vk_texture_cache.cpp#L4813-L4921
         let bank = usize::from(compute);
-        let entry = self
-            .residency
-            .texture_cache
-            .bindings
-            .channel
-            .sampler_descriptors[bank]
+        let minmax = self.residency.device().profile().sampler_filter_minmax;
+        let textures = &mut *self.residency.texture_cache;
+        let view = view.map(|id| &textures.views[id]);
+        let record = textures.bindings.channel.sampler_descriptors[bank]
             .entries
-            .get(index)
-            .unwrap()
-            .value
-            .as_ref()
-            .unwrap();
+            .record_mut(index);
+        let entry = match &mut record.value {
+            Some(entry) => entry,
+            None => record.value.insert(SamplerDescriptor {
+                description: nixe_gpu::nvidia::decode_sampler(index, record.bytes)
+                    .map_err(failed)?,
+                variants: [None; 8],
+            }),
+        };
         let mut description = entry.description;
         let drop_reduction = description.reduction != nixe_gpu::SamplerReduction::WeightedAverage
-            && (!self.residency.device().profile().sampler_filter_minmax
-                || view.is_none_or(|view| {
-                    !self.residency.texture_cache.views[view].supports_minmax_filter
-                }));
+            && (!minmax || view.is_none_or(|v| !v.supports_minmax_filter));
         let drop_compare = description.compare.is_some() && !depth;
-        let force_nearest = view.is_some_and(|view| {
-            let view = &self.residency.texture_cache.views[view];
-            super::images::color_kind(view.description.format) != 0
-                || view.description.aspects == vk::ImageAspectFlags::STENCIL
+        let force_nearest = view.is_some_and(|v| {
+            super::images::color_kind(v.description.format) != 0
+                || v.description.aspects == vk::ImageAspectFlags::STENCIL
         }) && (description.min_filter == nixe_gpu::FilterMode::Linear
             || description.mag_filter == nixe_gpu::FilterMode::Linear
             || description.mip_filter == nixe_gpu::FilterMode::Linear

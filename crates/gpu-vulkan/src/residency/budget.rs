@@ -179,6 +179,11 @@ impl CachedEntry for ImageEntry {
         &mut self.contents
     }
 }
+impl Contents {
+    pub(super) fn touched_in(&self, epoch: u64) -> bool {
+        self.lru.is_some() && self.touched == epoch
+    }
+}
 #[derive(Default)]
 pub(super) struct ResourceLru {
     head: Option<SlotId>,
@@ -210,8 +215,7 @@ impl ResourceLru {
         id: SlotId,
         epoch: u64,
     ) {
-        let contents = pool[id].contents();
-        if contents.lru.is_some() && contents.touched == epoch {
+        if pool[id].contents().touched_in(epoch) {
             return;
         }
         self.unlink(pool, id);

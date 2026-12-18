@@ -9,10 +9,9 @@ use super::inputs::{self, Inputs, Observation};
 use super::reads::ReadSlot;
 use super::*;
 use crate::native::pipeline_resources::{HandleSource, ImageHandle, PipelineResources};
-use crate::native::sampled::{ImageBindings, SampledKey};
+use crate::native::sampled::{ImageBindings, SampledKey, selected_slots};
 use crate::residency::texture_bindings::{
-    BoundDescriptor, DescriptorMapping, DescriptorRecord, DescriptorSource, ImageDescriptor,
-    SamplerDescriptor,
+    BoundDescriptor, DescriptorMapping, DescriptorSource, ImageDescriptor, SamplerDescriptor,
 };
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Handle {
@@ -20,10 +19,9 @@ struct Handle {
     secondary: Option<ImageHandle>,
 }
 struct Entry {
+    word: usize,
     stage: u8,
     expression: Handle,
-    primary: ReadSlot<4>,
-    secondary: ReadSlot<4>,
     key: SampledKey,
 }
 /// Header observations live for a compatible sequence of draws, not one
@@ -40,15 +38,7 @@ enum HeaderBounds {
     Unknown,
 }
 impl HeaderBounds {
-    fn include<T>(
-        &mut self,
-        record: &DescriptorRecord<T>,
-        device: &nixe_memory::device_memory::DeviceMemory,
-    ) {
-        let extent = match record.source.as_ref() {
-            Some(DescriptorSource::Contiguous { host, .. }) => device.host_extent(*host, 32),
-            _ => None,
-        };
+    fn include(&mut self, extent: Option<nixe_memory::Extent>) {
         *self = match (&*self, extent) {
             (Self::Empty, Some(extent)) => Self::Known {
                 start: extent.start.get(),
@@ -77,11 +67,15 @@ impl HeaderBounds {
 pub(super) struct ValidatedInputs {
     pub(super) mapping: [u64; 3],
     serial: u64,
-    mode: Observation,
+    retained: bool,
 }
 pub(super) struct ResourceBindings {
     inputs: Inputs,
     entries: Vec<Entry>,
+    // In expression order, one slot per primary word, immediately followed
+    // by its secondary word when present.
+    words: Box<[ReadSlot<4>]>,
+    dirty_handles: u64,
     image_entries: Vec<usize>,
     pub bindings: ImageBindings,
     texels: [Vec<usize>; 6],
@@ -100,6 +94,8 @@ impl ResourceBindings {
         let mut result = Self {
             inputs,
             entries: Vec::new(),
+            words: Default::default(),
+            dirty_handles: 0,
             image_entries: Vec::with_capacity(resources.texture_count),
             bindings: ImageBindings::new(resources),
             texels: Default::default(),
@@ -141,6 +137,14 @@ impl ResourceBindings {
                 result.texels[stage].push(entry);
             }
         }
+        let mut word_count = 0;
+        for entry in &mut result.entries {
+            entry.word = word_count;
+            word_count += 1 + usize::from(entry.expression.secondary.is_some());
+        }
+        result.words = std::iter::repeat_with(ReadSlot::default)
+            .take(word_count)
+            .collect();
         Ok(result)
     }
     fn add_entry(&mut self, stage: u8, handle: Handle, sampler: bool) -> usize {
@@ -161,10 +165,9 @@ impl ResourceBindings {
             self.binds[stage as usize] |= 1 << secondary.cbuf;
         }
         self.entries.push(Entry {
+            word: 0,
             stage,
             expression: handle,
-            primary: Default::default(),
-            secondary: Default::default(),
             key: SampledKey {
                 image: 0,
                 sampler: sampler.then_some(0),
@@ -202,10 +205,18 @@ impl ResourceBindings {
             &|stage| &constants[groups[stage as usize].expect("active descriptor stage") as usize],
             observation,
         )?;
-        Ok(matches.then(|| ValidatedInputs {
-            mapping: memory.identity(),
-            serial: execution.residency.guest_memory_serial(),
-            mode: observation,
+        Ok(matches.then(|| {
+            // A coherent read in matches() can itself publish a guest write.
+            // Retained words belong to the serial that admitted the draw.
+            let (serial, retained) = match observation {
+                Observation::Retained(serial) => (serial, true),
+                _ => (execution.residency.guest_memory_serial(), false),
+            };
+            ValidatedInputs {
+                mapping: memory.identity(),
+                serial,
+                retained,
+            }
         }))
     }
     #[allow(clippy::too_many_arguments)]
@@ -217,20 +228,36 @@ impl ResourceBindings {
         constants: &[[Option<(u64, u32)>; 32]; 5],
         groups: [Option<u8>; 5],
         resources: &PipelineResources,
-        validated: ValidatedInputs,
+        validated: Option<ValidatedInputs>,
+        scope: [u64; 6],
+        sync: u64,
     ) -> Result<Option<bool>, VulkanError> {
-        let mut observation = validated.mode;
+        let Some(validated) = validated else {
+            // PreviousDraw already validated all handle and header inputs.
+            if execution.residency.guest_memory_serial() != sync {
+                return Ok(None);
+            }
+            if self.image_entries.is_empty() {
+                return Ok(Some(true));
+            }
+            if self.bindings.begin(scope, true) {
+                return Ok(None);
+            }
+            return self.prepare_images(execution, memory, resources, false, scope, false, true);
+        };
         if validated.mapping != memory.identity()
             || validated.serial != execution.residency.guest_memory_serial()
         {
-            observation = Observation::Live;
+            if validated.retained {
+                return Ok(None);
+            }
             if !self.inputs.matches(
                 &mut execution.residency,
                 memory,
                 &|stage| {
                     &constants[groups[stage as usize].expect("active descriptor stage") as usize]
                 },
-                observation,
+                Observation::Live,
             )? {
                 return Ok(None);
             }
@@ -242,7 +269,7 @@ impl ResourceBindings {
             resources,
             linked,
             false,
-            observation,
+            validated.retained.then_some(validated.serial),
         )
     }
     pub fn prepare_compute(
@@ -274,7 +301,7 @@ impl ResourceBindings {
             resources,
             linked,
             true,
-            observation,
+            None,
         )
     }
 
@@ -287,131 +314,155 @@ impl ResourceBindings {
         resources: &PipelineResources,
         linked: bool,
         compute: bool,
-        mut observation: Observation,
+        serial: Option<u64>,
     ) -> Result<Option<bool>, VulkanError> {
-        let identity = Self::identity(execution, memory, compute);
-        let force = self.bindings.begin(identity);
-        if force && observation == Observation::Retained {
-            observation = Observation::Live;
+        // Shader inputs have been validated. A texel buffer still has a
+        // handle and header, even if the pipeline has no image descriptors.
+        if self.entries.is_empty() {
+            return Ok(Some(true));
         }
-        let mut same = !force;
-        let retained = observation == Observation::Retained;
+        let identity = Self::identity(execution, memory, compute);
+        let retained = serial.is_some();
+        let force = self.bindings.begin(identity, retained);
+        if retained && force {
+            return Ok(None);
+        }
+        let keep_headers = retained && self.descriptor_epoch != 0;
         // The actual owner gives each full read of a program's header set
         // a unique epoch. Partial repairs keep it only while the producer's
         // journal excludes every header read since that observation.
-        if !retained || self.descriptor_epoch == 0 {
+        if !keep_headers {
             self.image_headers = HeaderBounds::Empty;
             self.sampler_headers = HeaderBounds::Empty;
-            self.descriptor_epoch = if self.entries.is_empty() {
-                0
-            } else {
-                execution.residency.runtime.descriptor_observation_epoch += 1;
-                execution.residency.runtime.descriptor_observation_epoch
-            };
+            execution.residency.runtime.descriptor_observation_epoch += 1;
+            self.descriptor_epoch = execution.residency.runtime.descriptor_observation_epoch;
         }
         let epoch = self.descriptor_epoch;
-        for entry in &mut self.entries {
+        let mut reuse_images = keep_headers;
+        for index in selected_slots(self.entries.len(), !keep_headers, self.dirty_handles) {
+            let entry = &mut self.entries[index];
+            let mut words = self.words[entry.word..].iter_mut();
             let Handle { primary, secondary } = entry.expression;
-            let constants = constants(entry.stage);
-            if !retained || !entry.primary.retained(memory) {
-                entry.primary.update(
+            let first = words.next().unwrap();
+            let mut second = secondary.map(|source| (source, words.next().unwrap()));
+            let mut changed = !keep_headers;
+            if !retained || !first.retained(memory) {
+                changed |= first.update(
                     &mut execution.residency,
                     memory,
-                    textures::constant_address(constants, primary)?,
+                    textures::constant_address(constants(entry.stage), primary)?,
                 )?;
             }
-            let mut handle = u32::from_le_bytes(entry.primary.bytes) << primary.shift;
-            if let Some(secondary) = secondary {
-                if !retained || !entry.secondary.retained(memory) {
-                    entry.secondary.update(
-                        &mut execution.residency,
-                        memory,
-                        textures::constant_address(constants, secondary)?,
-                    )?;
-                }
-                handle |= u32::from_le_bytes(entry.secondary.bytes) << secondary.shift;
+            if let Some((source, ref mut word)) = second
+                && (!retained || !word.retained(memory))
+            {
+                changed |= word.update(
+                    &mut execution.residency,
+                    memory,
+                    textures::constant_address(constants(entry.stage), source)?,
+                )?;
+            }
+            // A write can cover a handle without changing it. The journal
+            // already excluded writes to the headers selected by this entry.
+            if !changed {
+                continue;
+            }
+            let mut handle = u32::from_le_bytes(first.bytes) << primary.shift;
+            if let Some((source, word)) = second {
+                handle |= u32::from_le_bytes(word.bytes) << source.shift;
             }
             let (tic, tsc) = textures::indices(linked, handle);
-            let image_revision = Self::observe_descriptor::<ImageDescriptor>(
-                &mut self.image_headers,
-                epoch,
-                execution,
-                memory,
-                compute,
-                tic,
-            )?;
-            let (sampler, sampler_revision) = if entry.key.sampler.is_some() {
-                (
-                    Some(tsc),
-                    Self::observe_descriptor::<SamplerDescriptor>(
-                        &mut self.sampler_headers,
-                        epoch,
-                        execution,
-                        memory,
-                        compute,
-                        tsc,
-                    )?,
-                )
-            } else {
-                (None, 0)
-            };
-            entry.key = SampledKey {
-                image: tic,
-                sampler,
-                image_revision,
-                sampler_revision,
-            };
+            if !keep_headers || entry.key.image != tic {
+                reuse_images = false;
+                entry.key.image_revision = Self::observe_descriptor::<ImageDescriptor>(
+                    &mut self.image_headers,
+                    epoch,
+                    execution,
+                    memory,
+                    compute,
+                    tic,
+                )?;
+                entry.key.image = tic;
+            }
+            if let Some(previous) = entry.key.sampler
+                && (!keep_headers || previous != tsc)
+            {
+                reuse_images = false;
+                entry.key.sampler_revision = Self::observe_descriptor::<SamplerDescriptor>(
+                    &mut self.sampler_headers,
+                    epoch,
+                    execution,
+                    memory,
+                    compute,
+                    tsc,
+                )?;
+                entry.key.sampler = Some(tsc);
+            }
         }
         let changed_scope = identity != Self::identity(execution, memory, compute);
-        if retained && changed_scope {
-            // Lazy backing or descriptor publication invalidated the retained
-            // observation. Recheck only this actual coherence change.
-            if !self.inputs.matches(
-                &mut execution.residency,
-                memory,
-                &constants,
-                Observation::Live,
-            )? {
-                return Ok(None);
+        if let Some(serial) = serial
+            && (changed_scope || serial != execution.residency.guest_memory_serial())
+        {
+            // Retry through normal pipeline selection with live inputs.
+            return Ok(None);
+        }
+
+        self.prepare_images(
+            execution,
+            memory,
+            resources,
+            compute,
+            identity,
+            force || changed_scope,
+            reuse_images,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_images(
+        &mut self,
+        execution: &mut NativeExecution<'_>,
+        memory: &mut impl RenderMemory,
+        resources: &PipelineResources,
+        compute: bool,
+        identity: [u64; 6],
+        force: bool,
+        same_keys: bool,
+    ) -> Result<Option<bool>, VulkanError> {
+        // Only unchanged keys can skip directly to the first stale view.
+        // Resolve that slot once, then check the remaining slots in order.
+        let first = if same_keys {
+            let Some(first) = self.bindings.first_stale(execution)? else {
+                return Ok(Some(true));
+            };
+            first
+        } else {
+            0
+        };
+        let mut same = !force;
+        let slots = resources.stages.iter().flat_map(|stage| &stage.images);
+        for (index, slot) in slots.enumerate().skip(first) {
+            let force = force || (same_keys && index == first);
+            let mut key = self.entries[self.image_entries[index]].key;
+            if !slot.sampler {
+                key.sampler = None;
+                key.sampler_revision = 0;
             }
-            return self.prepare_bindings(
+            let Some(unchanged) = self.bindings.update(
                 execution,
-                memory,
-                constants,
-                resources,
-                linked,
+                index,
+                key,
+                force,
                 compute,
-                Observation::Live,
-            );
+                slot.depth,
+                |execution| execution.resolve_ampere_texture(memory, slot, compute, key.image),
+            )?
+            else {
+                return Ok(Some(false));
+            };
+            same &= unchanged;
         }
-        let force = force || changed_scope;
-        let mut index = 0;
-        for stage in &resources.stages {
-            for slot in &stage.images {
-                let mut key = self.entries[self.image_entries[index]].key;
-                if !slot.sampler {
-                    key.sampler = None;
-                    key.sampler_revision = 0;
-                }
-                let Some(unchanged) =
-                    self.bindings
-                        .update(execution, index, key, force, |execution| {
-                            execution.resolve_ampere_texture(
-                                memory,
-                                slot,
-                                compute,
-                                key.image,
-                                key.sampler.unwrap_or(0),
-                            )
-                        })?
-                else {
-                    return Ok(Some(false));
-                };
-                same &= unchanged;
-                index += 1;
-            }
-        }
-        debug_assert_eq!(index, self.bindings.images.len());
+        debug_assert_eq!(resources.texture_count, self.bindings.images.len());
         let current = Self::identity(execution, memory, compute);
         Ok(Some(self.bindings.finish(identity, current, same)))
     }
@@ -441,17 +492,21 @@ impl ResourceBindings {
                 return Ok(record.revision);
             }
         }
-        textures::descriptor::<T>(&mut execution.residency, memory, compute, index)?;
-        let table = T::table(
-            &mut execution.residency.texture_cache.bindings.channel,
-            compute,
-        );
-        let record = table.entries.record_mut(index);
+        let record = textures::descriptor::<T>(&mut execution.residency, memory, compute, index)?;
         record.observation_epoch = epoch;
+        let revision = record.revision;
         if !compute {
-            bounds.include(record, &execution.residency.runtime.device_memory);
+            let extent = match record.source {
+                Some(DescriptorSource::Contiguous { host, .. }) => execution
+                    .residency
+                    .runtime
+                    .device_memory
+                    .host_extent(host, 32),
+                _ => None,
+            };
+            bounds.include(extent);
         }
-        Ok(record.revision)
+        Ok(revision)
     }
 
     /// Apply the actual producer journal to the preceding draw's existing
@@ -461,7 +516,6 @@ impl ResourceBindings {
     pub(super) fn retain_delta(
         &mut self,
         memory: &nixe_memory::device_memory::DeviceMemory,
-        textures: &crate::residency::cache_owners::TextureCache,
         identity: [u64; 2],
         groups: [Option<u8>; 5],
         binds: [u32; 5],
@@ -474,28 +528,25 @@ impl ResourceBindings {
         {
             return Reuse::Full;
         }
-        let mut clean = true;
-        if !writes.is_empty() {
-            clean &= self.inputs.retain(memory, identity, writes);
-            for entry in &mut self.entries {
-                clean &= entry.primary.retain(memory, identity, writes);
-                if entry.expression.secondary.is_some() {
-                    clean &= entry.secondary.retain(memory, identity, writes);
+        if writes.is_empty() {
+            return Reuse::Ready;
+        }
+        let mut clean = self.inputs.retain(memory, identity, writes);
+        self.dirty_handles = 0;
+        for (index, entry) in self.entries.iter().enumerate() {
+            let mut valid = self.words[entry.word].retain(memory, identity, writes);
+            if entry.expression.secondary.is_some() {
+                valid &= self.words[entry.word + 1].retain(memory, identity, writes);
+            }
+            if !valid {
+                // Both words belong to one handle. A write beyond the mask
+                // requires live validation, without limiting the shader layout.
+                if index >= u64::BITS as usize {
+                    return Reuse::Full;
                 }
+                self.dirty_handles |= 1 << index;
             }
         }
-        // Content and view lifetime still belong to the texture cache.
-        // A dirty image repairs that selection without rereading clean
-        // handle or descriptor data.
-        clean = clean
-            && self.bindings.images.iter().all(|image| {
-                image.view.is_none_or(|id| {
-                    textures.sampled_selection_ready(crate::residency::ViewSelection {
-                        id,
-                        revision: image.view_revision,
-                    }) == Some(true)
-                })
-            });
         if !self.image_headers.disjoint(writes) || !self.sampler_headers.disjoint(writes) {
             // Header writes are rare. Expire the entire sequence instead
             // of maintaining a second per-record dirty index or walking
@@ -503,7 +554,11 @@ impl ResourceBindings {
             self.descriptor_epoch = 0;
             clean = false;
         }
-        if clean { Reuse::Ready } else { Reuse::Partial }
+        if clean && self.dirty_handles == 0 {
+            Reuse::Ready
+        } else {
+            Reuse::Partial
+        }
     }
 
     /// One buffer preparation path for the two Ampere engines, keeping
@@ -603,21 +658,12 @@ mod tests {
         let memory = DeviceMemory::new(machine.clone(), 32);
         let _first = memory.map(0x10000, backing.clone(), true)?;
         let _alias = memory.map(0x20000, backing, true)?;
-        let record = |address| DescriptorRecord::<ImageDescriptor> {
-            source: Some(DescriptorSource::Contiguous {
-                device: address,
-                host: machine
-                    .arena()
-                    .host_address(memory.physical_address(address).unwrap(), 32)
-                    .unwrap(),
-            }),
-            ..Default::default()
-        };
+        let extent = |address| memory.host_extent(memory.span(address, 32).unwrap(), 32);
         let mut bounds = HeaderBounds::default();
-        bounds.include(&record(0x10000), &memory);
+        bounds.include(extent(0x10000));
         // A later compatible draw need not reference the first header.
         // Its earlier physical coverage still owns the same observation.
-        bounds.include(&record(0x10080), &memory);
+        bounds.include(extent(0x10080));
         let mut cache = VulkanResidency::new(
             memory.clone(),
             vulkan,
@@ -638,10 +684,108 @@ mod tests {
         let epoch = publish(&mut cache, 0x20080)?;
         let writes = cache.runtime.uniform_streams.draw_writes(epoch).unwrap();
         assert!(!bounds.disjoint(&writes));
-        bounds.include(&DescriptorRecord::<ImageDescriptor>::default(), &memory);
+        bounds.include(None);
         let epoch = publish(&mut cache, 0x20100)?;
         let writes = cache.runtime.uniform_streams.draw_writes(epoch).unwrap();
         assert!(!bounds.disjoint(&writes));
+        Ok(())
+    }
+
+    #[test]
+    fn texel_delta_distinguishes_header_and_secondary_word_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::residency::{BufferDownloadPolicy, VulkanResidency};
+        use nixe_memory::{
+            AllocationRange, Extent, Machine, PAGE_SIZE, device_memory::DeviceMemory,
+        };
+        let Some(vulkan) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let machine = Machine::new(16 << 20)?;
+        let page = machine.account(4 << 20)?.allocate(PAGE_SIZE)?;
+        let memory = DeviceMemory::new(machine.clone(), 32);
+        let _mapping = memory.map(
+            0x10000,
+            Arc::from([AllocationRange::new(page.pin(), 0, PAGE_SIZE)?]),
+            true,
+        )?;
+        let base = memory.physical_address(0x10000).unwrap();
+        let span = nixe_gpu::native::ReadSpan {
+            address: 0x40000,
+            bytes: PAGE_SIZE,
+            device: 0x10000,
+            host: machine.arena().host_address(base, PAGE_SIZE).unwrap(),
+        };
+        let mut stages: [StageResources; 6] = Default::default();
+        stages[0].texels = (0..65)
+            .map(|slot| {
+                let offset = slot as u32 * 8;
+                TexelSlot {
+                    slot,
+                    descriptor: slot,
+                    handle: HandleSource::Direct {
+                        primary: ImageHandle {
+                            cbuf: 1,
+                            offset,
+                            shift: 0,
+                        },
+                        secondary: Some(ImageHandle {
+                            cbuf: 1,
+                            offset: offset + 4,
+                            shift: 12,
+                        }),
+                    },
+                    storage_format: None,
+                }
+            })
+            .collect();
+        let resources = PipelineResources {
+            uses_render_area: false,
+            computed_handle_count: 0,
+            uses_tessellation_levels: false,
+            stages,
+            texture_count: 0,
+        };
+        let mut bindings = ResourceBindings::new(&resources, &[])?;
+        let identity = [17, memory.generation()];
+        bindings.image_headers = HeaderBounds::Known {
+            start: base.get() + 1024,
+            end: base.get() + 1056,
+        };
+        let mut cache = VulkanResidency::new(
+            memory.clone(),
+            vulkan,
+            64 << 20,
+            BufferDownloadPolicy::OnRead,
+        )?;
+        for (offset, expected, header_epoch, dirty) in [
+            (1056, Reuse::Ready, 1, 0),
+            (1024, Reuse::Partial, 0, 0),
+            (4, Reuse::Partial, 1, 1),
+            (63 * 8 + 4, Reuse::Partial, 1, 1 << 63),
+            (64 * 8, Reuse::Full, 1, 0),
+        ] {
+            for (i, word) in bindings.words.iter_mut().enumerate() {
+                *word = ReadSlot::observed_word(identity, span, 4 * i as u64);
+            }
+            bindings.descriptor_epoch = 1;
+            let epoch = cache.runtime.uniform_streams.begin_draw();
+            cache.write_constant_regions(&[Extent {
+                start: memory.physical_address(0x10000 + offset).unwrap(),
+                bytes: 4,
+            }])?;
+            let writes = cache.runtime.uniform_streams.draw_writes(epoch).unwrap();
+            let reuse = bindings.retain_delta(
+                &memory,
+                identity,
+                [Some(0), None, None, None, None],
+                [0; 5],
+                &writes,
+            );
+            assert!(reuse == expected, "write offset {offset}");
+            assert_eq!(bindings.descriptor_epoch, header_epoch);
+            assert_eq!(bindings.dirty_handles, dirty);
+        }
         Ok(())
     }
 
@@ -701,6 +845,7 @@ mod tests {
         };
         let bindings = ResourceBindings::new(&resources, &[]).unwrap();
         assert_eq!(bindings.entries.len(), 2);
+        assert_eq!(bindings.words.len(), 2);
         assert_eq!(bindings.image_entries, [0, 0, 1]);
         assert_eq!(bindings.texels[0], [0]);
         assert!(bindings.entries[0].key.sampler.is_some());

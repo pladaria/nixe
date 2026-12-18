@@ -238,7 +238,7 @@ impl Current {
         observation: Observation,
     ) -> Result<Option<super::bindings::ValidatedInputs>, VulkanError> {
         // Partial repairs already proved these against the preceding draw.
-        if !matches!(observation, Observation::Retained)
+        if !matches!(observation, Observation::Retained(_))
             && (self.mapping != memory.identity()
                 || (!self.mesh && self.key.primitive != r.get(0x1618) & 0xffff)
                 || !self.shaders_valid())
@@ -577,7 +577,7 @@ impl NativeExecution<'_> {
         r: &Registers,
         draw: Draw,
         pipeline: &Pipeline,
-        images: &[crate::residency::execution::ShaderImage],
+        images: impl Iterator<Item = (ImageViewId, usize)>,
         descriptors: crate::residency::execution::DescriptorQueue,
         push: &[u8],
         buffers: &crate::residency::draw_bindings::DrawBuffers,
@@ -587,9 +587,7 @@ impl NativeExecution<'_> {
         self.residency.record_draw_inner(
             &pipeline.pipeline,
             &selection.framebuffer,
-            images
-                .iter()
-                .filter_map(|image| image.view.map(|view| (view, image.descriptor))),
+            images,
             descriptors,
             draw,
             push,
@@ -1016,7 +1014,7 @@ impl NativeExecution<'_> {
                 let observation = if retained == Reuse::Partial {
                     // A partial observation must not clear notifications
                     // for other CPU writes as though all RAM had been read.
-                    Observation::Retained
+                    Observation::Retained(sync)
                 } else {
                     let device = self.residency.device_memory();
                     device.machine().observe_gpu_memory();
@@ -1068,25 +1066,20 @@ impl NativeExecution<'_> {
             };
             let mut textures = pipeline.textures.borrow_mut();
             self.state.statistics.reuse.texture_attempts += 1;
-            let reused_textures = if let Some(observation) = texture_observation {
-                let Some(same) = textures.prepare(
-                    self,
-                    memory,
-                    linked,
-                    &state.constants,
-                    groups,
-                    &pipeline.resources,
-                    observation,
-                )?
-                else {
-                    // Guest descriptors changed while this pipeline was compiled.
-                    selection.current = None;
-
-                    continue 'draw;
-                };
-                same
-            } else {
-                true
+            let Some(reused_textures) = textures.prepare(
+                self,
+                memory,
+                linked,
+                &state.constants,
+                groups,
+                &pipeline.resources,
+                texture_observation,
+                scope,
+                sync,
+            )?
+            else {
+                selection.current = None;
+                continue 'draw;
             };
             if reused_textures {
                 self.state.statistics.reuse.texture_hits += 1;
@@ -1244,12 +1237,15 @@ impl NativeExecution<'_> {
             }
             self.residency.buffer_cache.release();
             let descriptors = self.residency.guest_descriptor_update();
+            // Only a compatible preceding draw proves disjointness. A cache
+            // hit in a different pipeline does not. Recheck all real feedback.
+            let check_feedback = textures.bindings.last_use.is_none() || selection.samples_target;
             self.residency
                 .configure_guest_images(&pipeline.pipeline, &mut textures.bindings)?;
             let mut push = textures
                 .bindings
                 .resource_constants(&pipeline.resources, &self.residency);
-            let images = &textures.bindings.images;
+            let images = textures.bindings.views_for_draw(check_feedback);
             push.set_instance_offset(primitive.first_instance);
             if pipeline.resources.uses_render_area {
                 return Err(compilation(
@@ -1288,10 +1284,6 @@ impl NativeExecution<'_> {
             } else {
                 None
             };
-            // Ready proves the same views, framebuffer and static state. A
-            // previously disjoint set needs no attachment overlap scan. Real
-            // feedback still depends on the active render pass and barriers.
-            let check_feedback = retained != Reuse::Ready || selection.samples_target;
             let (buffer_work, samples_target) = self.record_ampere_draw(
                 selection,
                 &state.dirty,
@@ -1299,7 +1291,7 @@ impl NativeExecution<'_> {
                 r,
                 draw,
                 &pipeline,
-                if check_feedback { images } else { &[] },
+                images.filter_map(|image| image.view.map(|view| (view, image.descriptor))),
                 descriptors,
                 push.as_bytes(),
                 &buffers,

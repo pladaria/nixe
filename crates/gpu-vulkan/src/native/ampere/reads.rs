@@ -193,6 +193,23 @@ mod tests {
         ));
     }
 
+    impl ReadSlot<4> {
+        pub(in crate::native::ampere) fn observed_word(
+            identity: [u64; 2],
+            span: nixe_gpu::native::ReadSpan,
+            offset: u64,
+        ) -> Self {
+            Self {
+                address: span.address + offset,
+                length: 4,
+                mapping: Some(identity),
+                pointer: Some(span),
+                retained: true,
+                ..Self::default()
+            }
+        }
+    }
+
     #[test]
     fn producer_delta_retires_only_the_affected_observed_input()
     -> Result<(), Box<dyn std::error::Error>> {

@@ -56,7 +56,7 @@ fn live_descriptor_reads_follow_publication_and_concurrent_remaps() -> Result<()
             },
             |_, _, _, _| unreachable!(),
         )
-        .map(|(bytes, revision)| (*bytes, revision))
+        .map(|record| (record.bytes, record.revision))
     };
     memory.write_contiguous(address, WriteSource::Bytes(&[1; 32]))?;
     let (bytes, first) = read(&mut r)?;
@@ -86,7 +86,7 @@ fn live_descriptor_reads_follow_publication_and_concurrent_remaps() -> Result<()
     // Force a remap inside the fragmented read, after its coherence call.
     // Only the retry's bytes and revision may be published to the table.
     let mut generation = 1;
-    let (bytes, revision) = r.read_descriptor::<_, ImageDescriptor>(
+    let record = r.read_descriptor::<_, ImageDescriptor>(
         &mut generation,
         0,
         false,
@@ -111,8 +111,8 @@ fn live_descriptor_reads_follow_publication_and_concurrent_remaps() -> Result<()
             Ok(())
         },
     )?;
-    assert_eq!(*bytes, [0; 32]);
-    assert_eq!(revision, third + 1);
+    assert_eq!(record.bytes, [0; 32]);
+    assert_eq!(record.revision, third + 1);
     drop(r);
     drop(cache);
     validation.check()?;

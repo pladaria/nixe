@@ -83,7 +83,7 @@ impl Residency<'_> {
             u64,
         ) -> Result<DescriptorSource, VulkanError>,
         mut read_virtual: impl FnMut(&mut Self, &mut M, u64, &mut [u8; 32]) -> Result<(), VulkanError>,
-    ) -> Result<(&'r [u8; 32], u64), VulkanError> {
+    ) -> Result<&'r mut DescriptorRecord<T>, VulkanError> {
         #[cfg(feature = "performance-counters")]
         {
             self.runtime.statistics.descriptor_reads += 1;
@@ -189,7 +189,7 @@ impl Residency<'_> {
                 relocated,
                 &mut self.runtime.statistics,
             );
-            return Ok((&entry.bytes, entry.revision));
+            return Ok(entry);
         }
     }
 }

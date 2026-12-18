@@ -128,7 +128,7 @@ impl crate::native::pipeline_cache::ComputePipeline {
             execution.residency.texture_cache.has_deleted_images = false;
             self.configure_resources(execution, launch, space, groups, &mut memo)?;
             let before = super::sampled::SampledTextures::identity(execution, space, true);
-            let force = memo.bindings.begin(before);
+            let force = memo.bindings.begin(before, false);
             let mut index = 0;
             let Some(reused) = memo.prepare_stage(
                 execution,

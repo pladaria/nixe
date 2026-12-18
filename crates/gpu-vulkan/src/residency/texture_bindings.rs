@@ -155,7 +155,8 @@ pub(crate) trait BoundDescriptor: Sized {
 pub(crate) struct ImageDescriptor {
     /// Array/non-array selections for ordinary and depth-comparison sampling.
     pub(crate) views: [Option<ViewSelection>; 4],
-    pub(crate) info: Option<nixe_gpu::nvidia::SampledImageInfo>,
+    pub(crate) dimension: nixe_gpu::nvidia::TextureDimension,
+    pub(crate) info: nixe_gpu::nvidia::SampledImageInfo,
 }
 impl BoundDescriptor for ImageDescriptor {
     fn table(channel: &mut TextureChannel, compute: bool) -> &mut DescriptorTable<Self> {

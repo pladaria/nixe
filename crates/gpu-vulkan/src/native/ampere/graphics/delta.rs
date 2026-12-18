@@ -60,7 +60,6 @@ impl PreviousDraw {
         {
             current.pipeline.textures.borrow_mut().retain_delta(
                 &residency.runtime.device_memory,
-                &residency.texture_cache,
                 [scope[1], scope[2]],
                 current.groups,
                 state.delta_binds,

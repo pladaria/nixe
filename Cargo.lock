@@ -1441,6 +1441,7 @@ dependencies = [
 name = "nixe-gpu-ampere"
 version = "0.1.0"
 dependencies = [
+ "arrayvec",
  "log",
  "nixe-gpu",
  "nixe-memory",

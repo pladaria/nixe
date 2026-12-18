@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 pub(super) enum Observation {
     Live,
     FlowProven,
-    Retained,
+    Retained(u64),
 }
 
 pub(super) struct Stage {
@@ -185,7 +185,7 @@ impl Inputs {
                 }
                 continue;
             }
-            if observation == Observation::Retained && word.slot.retained(memory) {
+            if matches!(observation, Observation::Retained(_)) && word.slot.retained(memory) {
                 continue;
             }
             word.slot.update_prefix(residency, memory, address, len)?;

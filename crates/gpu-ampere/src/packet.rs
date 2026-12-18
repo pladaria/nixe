@@ -107,6 +107,11 @@ impl Packet {
     #[inline]
     pub fn advance(&mut self, count: usize) {
         debug_assert!(count != 0 && count <= self.remaining as usize);
+        self.remaining -= count as u32;
+        // Only a continuation will read the next method and increment mode.
+        if self.remaining == 0 {
+            return;
+        }
         match self.mode {
             1 => self.method += count as u32 * 4,
             5 => {
@@ -115,7 +120,6 @@ impl Packet {
             }
             _ => (),
         }
-        self.remaining -= count as u32;
     }
     #[inline]
     pub fn pending(&self) -> bool {

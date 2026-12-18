@@ -2,9 +2,9 @@
 //! https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/class/clc797.h
 use super::*;
 use crate::{
-    native::pipeline_resources::ImageHandle,
+    native::{pipeline_resources::ImageHandle, textures::ShaderTexture},
     residency::texture_bindings::{
-        BoundDescriptor, DescriptorMapping, DescriptorSource, ImageDescriptor,
+        BoundDescriptor, DescriptorMapping, DescriptorRecord, DescriptorSource, ImageDescriptor,
     },
 };
 use nixe_gpu::nvidia::TextureTiling;
@@ -28,7 +28,7 @@ pub(super) fn descriptor<'r, T: BoundDescriptor + 'r>(
     memory: &mut impl RenderMemory,
     compute: bool,
     index: u32,
-) -> Result<(&'r [u8; 32], u64), VulkanError> {
+) -> Result<&'r mut DescriptorRecord<T>, VulkanError> {
     residency.read_descriptor::<_, T>(
         memory,
         index,
@@ -60,7 +60,7 @@ pub(super) fn texture_words(
     linked: bool,
 ) -> Result<[u32; 8], VulkanError> {
     let (index, _) = indices(linked, handle);
-    let (bytes, _) = descriptor::<ImageDescriptor>(residency, memory, compute, index)?;
+    let bytes = &descriptor::<ImageDescriptor>(residency, memory, compute, index)?.bytes;
     Ok(std::array::from_fn(|i| {
         u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
     }))
@@ -86,22 +86,17 @@ pub(super) fn constant_address(
 }
 
 impl NativeExecution<'_> {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_ampere_texture(
         &mut self,
         memory: &mut impl RenderMemory,
         slot: &crate::native::pipeline_resources::ImageSlot,
         compute: bool,
         tic: u32,
-        tsc: u32,
-    ) -> Result<Option<crate::native::sampled::ResolvedImage>, VulkanError> {
-        let kind =
-            self.admit_shader_texture(compute, slot.dimension, tic, TextureTiling::Ampere)?;
-        if let Some(kind) = kind {
-            // Sampling resolves the resident portions and reads zeros from
-            // holes. Committing a mip chain on read would turn sparse GPU
-            // reservations into large physical allocations.
-            let selected = self
+    ) -> Result<Option<crate::residency::execution::ShaderImage>, VulkanError> {
+        let texture = self.admit_shader_texture(compute, slot, tic, TextureTiling::Ampere)?;
+        if slot.storage_format.is_some() && matches!(texture, ShaderTexture::Missing(_)) {
+            // Only a new writable, non-sparse image needs committed backing.
+            let info = &self
                 .residency
                 .texture_cache
                 .bindings
@@ -112,18 +107,9 @@ impl NativeExecution<'_> {
             .unwrap()
             .value
             .as_ref()
-            .unwrap();
-            if slot.storage_format.is_some()
-                && selected.views[kind | (usize::from(slot.depth) << 1)]
-                    .and_then(|selection| {
-                        self.residency
-                            .texture_cache
-                            .resolve_view_selection(selection)
-                    })
-                    .is_none()
-                && !selected.info.as_ref().unwrap().image.sparse
-            {
-                let info = selected.info.as_ref().unwrap();
+            .unwrap()
+            .info;
+            if !info.image.sparse {
                 let mapping = (
                     memory.mapping_generation(),
                     self.residency.device_memory().generation(),
@@ -153,14 +139,7 @@ impl NativeExecution<'_> {
                 }
             }
         }
-        self.resolve_admitted_image(
-            memory,
-            slot,
-            compute,
-            tic,
-            slot.sampler.then_some(tsc),
-            kind,
-        )
+        self.resolve_admitted_image(memory, slot, compute, tic, texture)
     }
     pub(super) fn ampere_image_pools(
         &mut self,

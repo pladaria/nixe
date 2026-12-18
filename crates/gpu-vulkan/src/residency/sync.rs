@@ -334,6 +334,12 @@ impl Residency<'_> {
                 native_image_aspects(entry.description.format),
             ));
             entry.initialized = true;
+        } else if entry.contents.last_use == Some(work)
+            && entry.contents.touched_in(self.runtime.epoch)
+        {
+            // Partial draws can retain only some views. A prior use in this
+            // ticket already protects the image, including a different view.
+            return Ok(entry.native.handle);
         }
         entry.contents.last_use = Some(work);
         let handle = entry.native.handle;

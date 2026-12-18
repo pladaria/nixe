@@ -6,6 +6,7 @@ use crate::{
     mme::{self, Mme},
     packet::{Header, Packet, Run},
 };
+use arrayvec::ArrayVec;
 
 pub trait FrontendHost {
     fn hold_emission(&mut self, held: bool);
@@ -287,35 +288,29 @@ impl Channel {
                 host,
             };
             loop {
-                callback.source = source;
-                if class == Class::ThreeD && (0x2390..=0x23cc).contains(&source.method) {
-                    let mut end = i + 1;
-                    while end < run.count
-                        && end - i < 32
-                        && (0x2390..=0x23cc).contains(&run.method(end))
-                    {
-                        end += 1;
-                    }
-                    callback.constants(
-                        (i..end).map(|j| (run.method(j), read_word(bytes, j), None)),
-                        true,
-                    )?;
-                    i = end;
+                let method = callback.source.method;
+                if class == Class::ThreeD && (0x2390..=0x23cc).contains(&method) {
+                    let head = (method, callback.source.argument, None);
+                    let rest = (i + 1..run.count.min(i + 32)).map_while(|j| {
+                        let method = run.method(j);
+                        (0x2390..=0x23cc)
+                            .contains(&method)
+                            .then(|| (method, read_word(bytes, j), None))
+                    });
+                    i += callback.constants(std::iter::once(head).chain(rest), true)?;
                 } else {
-                    let result =
+                    let emission = callback
+                        .emit(method, callback.source.argument)
+                        .map_err(|e| callback.source.error(e))?;
+                    if emission == mme::Emission::Dma {
                         callback
-                            .emit(source.method, source.argument)
-                            .and_then(|emission| {
-                                if emission == mme::Emission::Dma {
-                                    callback.dma(
-                                        source.method,
-                                        &mut self.dram,
-                                        &mut engine.parameters.invocation(&[]),
-                                    )?;
-                                }
-                                Ok(())
-                            });
-                    result.map_err(|e| source.error(e))?;
+                            .dma(
+                                method,
+                                &mut self.dram,
+                                &mut engine.parameters.invocation(&[]),
+                            )
+                            .map_err(|e| callback.source.error(e))?;
+                    }
                     i += 1;
                 }
                 if i == run.count {
@@ -332,9 +327,9 @@ impl Channel {
                 {
                     break;
                 }
-                source.method = method;
-                source.argument = read_word(bytes, i);
-                source.offset = first + i as u32;
+                callback.source.method = method;
+                callback.source.argument = read_word(bytes, i);
+                callback.source.offset = first + i as u32;
             }
         }
         Ok(i)
@@ -514,15 +509,14 @@ impl<H: FrontendHost> MacroHost<'_, H> {
         &mut self,
         words: impl Iterator<Item = (u32, u32, Option<u32>)>,
         sequential: bool,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mode = self.regs.get(0x124);
         let offset = self.regs.get(0x238c);
         let address = self
             .regs
             .address(0x2384, 0x2388)
             .wrapping_add(u64::from(offset));
-        let mut admitted = [0u64; 32];
-        let mut count = 0;
+        let mut admitted = ArrayVec::<u64, 32>::new();
         for (method, value, pc) in words {
             let value = self
                 .admit(method, value, mode)
@@ -530,7 +524,8 @@ impl<H: FrontendHost> MacroHost<'_, H> {
                     let source = Source {
                         method,
                         argument: value,
-                        offset: self.source.offset + if sequential { count as u32 } else { 0 },
+                        offset: self.source.offset
+                            + if sequential { admitted.len() as u32 } else { 0 },
                         ..self.source
                     };
                     if let Some(pc) = pc {
@@ -540,21 +535,23 @@ impl<H: FrontendHost> MacroHost<'_, H> {
                     }
                 })?
                 .0;
-            admitted[count] = u64::from(method) | (u64::from(value) << 32);
-            count += 1;
+            admitted.push(u64::from(method) | (u64::from(value) << 32));
         }
         // A data span cannot change the destination or observe intermediate offsets.
         let end = offset
-            .checked_add(4 * count as u32)
+            .checked_add(4 * admitted.len() as u32)
             .ok_or("constant-buffer offset overflow")?;
         self.regs.words.set(0x238c / 4, end);
         self.host
-            .constant_words(self.source, &admitted[..count], address, sequential)
+            .constant_words(self.source, &admitted, address, sequential)?;
+        Ok(admitted.len())
     }
     /// The packet decoder or the JIT bitmap has already classified the method.
     /// A queued block cannot contain a shadow control write, so all of its
     /// words use the same mode. Scalar dispatch samples it for each method.
-    #[inline]
+    /// Inlining lets constants and effects use only the resolved value
+    /// without materializing the state publication flags.
+    #[inline(always)]
     fn admit(&mut self, m: u32, mut value: u32, mode: u32) -> Result<(u32, bool, bool)> {
         let class = self.regs.class;
         let mut force = self
@@ -574,8 +571,11 @@ impl<H: FrontendHost> MacroHost<'_, H> {
         } else if class.mme() {
             match mode {
                 0 | 1 => {
-                    shadow_changed = self.shadow[(m / 4) as usize] != value;
-                    self.shadow[(m / 4) as usize] = value;
+                    let shadow = &mut self.shadow[(m / 4) as usize];
+                    if *shadow != value {
+                        *shadow = value;
+                        shadow_changed = true;
+                    }
                 }
                 2 => (),
                 3 => value = self.shadow[(m / 4) as usize],
@@ -588,6 +588,100 @@ impl<H: FrontendHost> MacroHost<'_, H> {
             return Err("MME self-modifying code upload unsupported".into());
         }
         Ok((value, force, changed))
+    }
+    /// Direct packets and batched macro output publish ordinary state identically.
+    fn write_state(
+        &mut self,
+        m: u32,
+        value: u32,
+        mode: u32,
+        dirty: crate::DirtyFlags,
+    ) -> Result<()> {
+        let (value, force, changed) = self.admit(m, value, mode)?;
+        let class = self.regs.class;
+        // Transfer registers and frontend-only compute state have no backend copy.
+        if !(changed || force)
+            || matches!(class, Class::Copy | Class::TwoD)
+            || (class == Class::Compute && crate::compute::frontend_only(m))
+        {
+            return Ok(());
+        }
+        if force {
+            self.host.reconcile(Source {
+                method: m,
+                argument: value,
+                ..self.source
+            })
+        } else {
+            self.host.state(class, m, value, dirty)
+        }
+    }
+
+    fn effect(&mut self, m: u32, value: u32) -> Result<mme::Emission> {
+        let class = self.regs.class;
+        let source = Source {
+            method: m,
+            argument: value,
+            ..self.source
+        };
+        if class == Class::Compute && matches!(m, 0x41c | 0x2b8..=0x2c0) {
+            let grid = std::array::from_fn(|i| {
+                let tags = self.indirect.as_ref()?;
+                tags.registers
+                    .get(&(0x350 + i as u32 * 4))
+                    .map(|&tag| tags.word(tag))
+            });
+            let command = crate::compute::Command::decode(self.regs, m, grid)?;
+            self.host.compute(source, command)?;
+            return Ok(mme::Emission::Complete);
+        }
+        if matches!((class, m), (Class::Copy, 0x300) | (Class::TwoD, 0x8dc)) {
+            let transfer = crate::Transfer::decode(self.regs, value)?;
+            self.host.transfer(source, transfer)?;
+            return Ok(mme::Emission::Complete);
+        }
+        if class.mme() && matches!(m, 0x55c | 0x560) {
+            return Ok(mme::Emission::Dma);
+        }
+        if class == Class::ThreeD && m == 0x2310 {
+            super::engines::validate_firmware_write(value)?;
+            // @SPECULATIVE: the SDK's Falcon-4 mailbox uses scratch[1]/[2]
+            // as value/mask, then polls scratch[0] for 1. Lichii acknowledges
+            // every call; retain the identified configuration writes instead.
+            // No DMA, shader or guest fence is completed by this mailbox.
+            self.host.method(source, crate::MemoryWrites::None)?;
+            self.regs.set(0x3400, 1);
+            return Ok(mme::Emission::Complete);
+        }
+        if m == 0x1b0 && matches!(class, Class::ThreeD | Class::Compute | Class::Inline) {
+            self.upload_writes.launch(self.regs);
+        }
+        let writes = if class == Class::ThreeD
+            && m == 0x1558
+            && matches!(value, 2..=4)
+            && (self.regs.get(0x1944) == 0
+                || self
+                    .ownership
+                    .as_ref()
+                    .is_some_and(|owner| owner.produced(0x1944)))
+        {
+            // A coherent condition read may publish dirty cache contents. Its
+            // completion must precede subsequent frontend memory reads, even
+            // when an asynchronously produced override is not yet known here.
+            crate::MemoryWrites::Cache
+        } else if m == 0x1b4 && matches!(class, Class::ThreeD | Class::Compute | Class::Inline) {
+            self.upload_writes.data(self.regs, Some(value))
+        } else {
+            crate::writes::method(self.regs, m)
+        };
+        if m == 0x1b4
+            && let Some((address, bytes)) = self.upload_writes.kept()
+        {
+            self.host.inline_upload(source, writes, address, bytes)
+        } else {
+            self.host.method(source, writes)
+        }
+        .map(|()| mme::Emission::Complete)
     }
 }
 impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
@@ -645,7 +739,6 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
         self.host.hold_emission(true);
         let result = (|| {
             let source = self.source;
-            let class = self.regs.class;
             let mode = self.regs.get(0x124);
             let mut cursor = 0;
             while cursor < words.len() {
@@ -655,8 +748,7 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
                         0x1618 | 0x1614 | 0xd78 | 0x17e0
                     )
                 {
-                    let mut primitives = [0u64; 32];
-                    let mut admitted = 0;
+                    let mut primitives = ArrayVec::<u64, 32>::new();
                     while cursor < words.len()
                         && matches!(
                             words[cursor] as u16 as u32,
@@ -668,52 +760,44 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
                         let pc = (word as u32) >> 16;
                         // Admission can wait for a retained backend shadow word.
                         // Do not keep any earlier effects behind such a wait.
-                        if admitted != 0
+                        if !primitives.is_empty()
                             && self
                                 .ownership
                                 .as_ref()
                                 .is_some_and(|owner| owner.shadow_dependency(m, mode))
                         {
-                            self.host.primitive_words(source, &primitives[..admitted])?;
-                            admitted = 0;
+                            self.host.primitive_words(source, &primitives)?;
+                            primitives.clear();
                         }
                         let value = (word >> 32) as u32;
                         let value = match self.admit(m, value, mode) {
                             Ok((value, _, _)) => value,
                             Err(error) => {
-                                if admitted != 0 {
-                                    self.host.primitive_words(source, &primitives[..admitted])?;
+                                if !primitives.is_empty() {
+                                    self.host.primitive_words(source, &primitives)?;
                                 }
                                 return Err(
                                     format!("MME primitive output pc={pc:#x}: {error}").into()
                                 );
                             }
                         };
-                        primitives[admitted] = u64::from(m) | (u64::from(value) << 32);
-                        admitted += 1;
+                        primitives.push(u64::from(m) | (u64::from(value) << 32));
                         cursor += 1;
                     }
-                    if admitted != 0 {
-                        self.host.primitive_words(source, &primitives[..admitted])?;
-                    }
+                    self.host.primitive_words(source, &primitives)?;
                     continue;
                 }
                 if self.regs.class == Class::ThreeD
                     && matches!(words[cursor] as u16 as u32, 0x2390..=0x23cc)
                 {
-                    let first = cursor;
-                    while cursor < words.len()
-                        && matches!(words[cursor] as u16 as u32, 0x2390..=0x23cc)
-                    {
-                        cursor += 1;
-                    }
-                    self.constants(
-                        words[first..cursor].iter().map(|&word| {
-                            (
-                                word as u16 as u32,
+                    cursor += self.constants(
+                        words[cursor..].iter().map_while(|&word| {
+                            let method = word as u16 as u32;
+                            (0x2390..=0x23cc).contains(&method).then_some((
+                                method,
                                 (word >> 32) as u32,
                                 Some((word as u32) >> 16),
-                            )
+                            ))
                         }),
                         false,
                     )?;
@@ -729,21 +813,8 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
                     .method(m)
                     .filter(|info| info.ordinary())
                     .ok_or("nonordinary output in admission block")?;
-                let (value, force, changed) = self
-                    .admit(m, value, mode)
+                self.write_state(m, value, mode, info.dirty())
                     .map_err(|error| format!("MME ordinary output pc={pc:#x}: {error}"))?;
-                if self.regs.class == Class::Compute && crate::compute::frontend_only(m) {
-                    continue;
-                }
-                if force {
-                    self.host.reconcile(Source {
-                        method: m,
-                        argument: value,
-                        ..source
-                    })?;
-                } else if changed {
-                    self.host.state(class, m, value, info.dirty())?;
-                }
             }
             Ok(())
         })();
@@ -759,112 +830,13 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
         let info = self.regs.method(m).ok_or_else(|| {
             format!("unknown method {m:#x}, emitted argument={value:#x}").into_boxed_str()
         })?;
-        let (value, force, changed) = self.admit(m, value, self.regs.get(0x124))?;
+        let mode = self.regs.get(0x124);
         if info.ordinary() {
-            // Transfer registers have one owner: only completed effects travel
-            // to preparation. No backend copy of their state is consumed.
-            if matches!(class, Class::Copy | Class::TwoD)
-                || (class == Class::Compute && crate::compute::frontend_only(m))
-            {
-                return Ok(mme::Emission::Complete);
-            }
-            return if force {
-                self.host.reconcile(Source {
-                    method: m,
-                    argument: value,
-                    ..self.source
-                })
-            } else if changed {
-                self.host.state(class, m, value, info.dirty())
-            } else {
-                Ok(())
-            }
-            .map(|()| mme::Emission::Complete);
-        }
-        if class == Class::Compute && matches!(m, 0x41c | 0x2b8..=0x2c0) {
-            let grid = std::array::from_fn(|i| {
-                let tags = self.indirect.as_ref()?;
-                tags.registers
-                    .get(&(0x350 + i as u32 * 4))
-                    .map(|&tag| tags.word(tag))
-            });
-            let command = crate::compute::Command::decode(self.regs, m, grid)?;
-            self.host.compute(
-                Source {
-                    method: m,
-                    argument: value,
-                    ..self.source
-                },
-                command,
-            )?;
+            self.write_state(m, value, mode, info.dirty())?;
             return Ok(mme::Emission::Complete);
         }
-        if matches!((class, m), (Class::Copy, 0x300) | (Class::TwoD, 0x8dc)) {
-            let transfer = crate::Transfer::decode(self.regs, value)?;
-            self.host.transfer(
-                Source {
-                    method: m,
-                    argument: value,
-                    ..self.source
-                },
-                transfer,
-            )?;
-            return Ok(mme::Emission::Complete);
-        }
-        if class.mme() && matches!(m, 0x55c | 0x560) {
-            return Ok(mme::Emission::Dma);
-        }
-        if class == Class::ThreeD && m == 0x2310 {
-            super::engines::validate_firmware_write(value)?;
-            // @SPECULATIVE: the SDK's Falcon-4 mailbox uses scratch[1]/[2]
-            // as value/mask, then polls scratch[0] for 1. Lichii acknowledges
-            // every call; retain the identified configuration writes instead.
-            // No DMA, shader or guest fence is completed by this mailbox.
-            self.host.method(
-                Source {
-                    method: m,
-                    argument: value,
-                    ..self.source
-                },
-                crate::MemoryWrites::None,
-            )?;
-            self.regs.set(0x3400, 1);
-            return Ok(mme::Emission::Complete);
-        }
-        if m == 0x1b0 && matches!(class, Class::ThreeD | Class::Compute | Class::Inline) {
-            self.upload_writes.launch(self.regs);
-        }
-        let writes = if class == Class::ThreeD
-            && m == 0x1558
-            && matches!(value, 2..=4)
-            && (self.regs.get(0x1944) == 0
-                || self
-                    .ownership
-                    .as_ref()
-                    .is_some_and(|owner| owner.produced(0x1944)))
-        {
-            // A coherent condition read may publish dirty cache contents. Its
-            // completion must precede subsequent frontend memory reads, even
-            // when an asynchronously produced override is not yet known here.
-            crate::MemoryWrites::Cache
-        } else if m == 0x1b4 && matches!(class, Class::ThreeD | Class::Compute | Class::Inline) {
-            self.upload_writes.data(self.regs, Some(value))
-        } else {
-            crate::writes::method(self.regs, m)
-        };
-        let source = Source {
-            method: m,
-            argument: value,
-            ..self.source
-        };
-        if m == 0x1b4
-            && let Some((address, bytes)) = self.upload_writes.kept()
-        {
-            self.host.inline_upload(source, writes, address, bytes)
-        } else {
-            self.host.method(source, writes)
-        }
-        .map(|()| mme::Emission::Complete)
+        let (value, _, _) = self.admit(m, value, mode)?;
+        self.effect(m, value)
     }
     fn dma(&mut self, m: u32, dram: &mut [u32], fifo: &mut mme::Fifo<'_>) -> Result<()> {
         let value = self.regs.get(m);
@@ -1019,6 +991,26 @@ mod packet_tests {
         assert_eq!(host.methods.len(), 1);
         let write = host.methods[0];
         assert_eq!((write.method, write.argument, write.offset), (0x20, 42, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn constant_blocks_split_at_capacity_without_losing_the_tail() -> Result<()> {
+        let (mut channel, _) = Channel::new(false);
+        let mut host = Host::default();
+        let mut packet = vec![
+            1 << 29 | 1 << 16,
+            Class::ThreeD as u32,
+            3 << 29 | 33 << 16 | 0x2390 / 4,
+        ];
+        packet.extend(1..=33);
+        let bytes: Vec<_> = packet.into_iter().map(u32::to_le_bytes).collect();
+        channel.execute(Source::default(), bytes.as_flattened(), &mut host)?;
+        assert_eq!(host.constants.len(), 2);
+        assert_eq!(host.constants[0].1.len(), 32);
+        assert_eq!(host.constants[1].1, [33 << 32 | 0x2390]);
+        assert_eq!(host.constants[1].2, 128);
+        assert_eq!(host.constants[1].0.offset, 35);
         Ok(())
     }
 

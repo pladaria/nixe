@@ -70,7 +70,7 @@ impl SampledTextures {
             let image_revision = if image <= limit {
                 execution
                     .read_maxwell_descriptor::<ImageDescriptor>(space, compute, image)?
-                    .1
+                    .revision
             } else {
                 0
             };
@@ -79,18 +79,22 @@ impl SampledTextures {
                     execution.read_maxwell_descriptor::<SamplerDescriptor>(space, compute, index)
                 })
                 .transpose()?
-                .map_or(0, |(_, revision)| revision);
+                .map_or(0, |record| record.revision);
             let key = SampledKey {
                 image,
                 sampler,
                 image_revision,
                 sampler_revision,
             };
-            let Some(same) = self
-                .bindings
-                .update(execution, *index, key, force, |execution| {
-                    execution.resolve_maxwell_texture(space, slot, compute, image, sampler)
-                })?
+            let Some(same) = self.bindings.update(
+                execution,
+                *index,
+                key,
+                force,
+                compute,
+                slot.depth,
+                |execution| execution.resolve_maxwell_texture(space, slot, compute, image),
+            )?
             else {
                 return Ok(None);
             };
@@ -109,7 +113,7 @@ impl SampledTextures {
         via_header: bool,
     ) -> Result<bool, VulkanError> {
         let before = Self::identity(execution, space, false);
-        let force = self.bindings.begin(before);
+        let force = self.bindings.begin(before, false);
         let mut reused = !force;
         let mut index = 0;
         for (stage, group) in resources.stages[..5].iter().zip(groups) {

@@ -359,27 +359,31 @@ impl Residency<'_> {
         pipeline: &NativePipeline,
         bindings: &mut ImageBindings,
     ) -> Result<(), VulkanError> {
-        // Only a retained read-only draw keeps the access proof. begin()
-        // clears it for every new selection, dispatch and partial repair.
+        if bindings.images.is_empty() {
+            return Ok(());
+        }
+        // A read-only draw can retain the access proof after rechecking
+        // written handles. New selections and dispatches clear it in begin().
         let now = (
             self.runtime.device.current_work().tick(),
             self.runtime.epoch,
         );
-        if bindings.last_use != Some(now) || self.runtime.device.submission.deferred_clear.is_some()
-        {
-            for image in &bindings.images {
-                if let Some(view) = image.view {
-                    let id = self.texture_cache.views[view].image;
-                    if pipeline.resources[image.descriptor].writes() {
-                        self.mark_storage_view_written(view)?;
-                    }
-                    self.shader_image(id)?;
-                } else if !self.runtime.device.profile().null_descriptor {
-                    return Err(VulkanError::InvalidResource(
-                        "null guest image requires nullDescriptor support",
-                    ));
+        let all = bindings.last_use != Some(now)
+            || self.runtime.device.submission.deferred_clear.is_some();
+        for image in bindings.views_for_draw(all) {
+            if let Some(view) = image.view {
+                let id = self.texture_cache.views[view].image;
+                if pipeline.resources[image.descriptor].writes() {
+                    self.mark_storage_view_written(view)?;
                 }
+                self.shader_image(id)?;
+            } else if !self.runtime.device.profile().null_descriptor {
+                return Err(VulkanError::InvalidResource(
+                    "null guest image requires nullDescriptor support",
+                ));
             }
+        }
+        if all {
             bindings.last_use = Some(now);
         }
         bindings.write_images(&mut self.runtime.descriptor_queue);
