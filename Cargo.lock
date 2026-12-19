@@ -1622,9 +1622,11 @@ dependencies = [
 name = "nixe-runtime"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "corosensei",
  "getrandom 0.4.3",
  "log",
+ "memchr",
  "nixe-cpu",
  "nixe-cpu-direct-memory",
  "nixe-cpu-jit",

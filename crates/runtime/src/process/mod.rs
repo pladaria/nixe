@@ -1,5 +1,6 @@
 //! Construction of a runnable CPU process from an immutable launch plan.
 
+pub(crate) mod agl;
 pub(crate) mod nvn;
 mod request;
 pub use request::KernelRequest;
@@ -64,6 +65,7 @@ const HORIZON_REGION_ALIGNMENT: u64 = 0x20_0000;
 
 /// A process whose executable bytes are visible only through process memory.
 pub struct RunnableProcess {
+    pub(crate) agl: Option<agl::Compaction>,
     pub(crate) nvn: Option<nvn::NvnHooks>,
     process_id: u64,
     state: Mutex<ProcessState>,

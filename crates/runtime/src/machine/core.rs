@@ -379,6 +379,13 @@ pub(crate) fn run_guest<D: ExceptionDispatcher>(
         match report.stop {
             ExecutionStop::Safepoint => continue,
             ExecutionStop::SupervisorCall { source, immediate } => {
+                if immediate == crate::process::agl::SVC
+                    && let Some(hook) = &process.agl
+                    && hook.pc == source.pc.get()
+                {
+                    hook.publish(&mut guest.execution.thread, process.memory());
+                    continue;
+                }
                 if immediate == crate::process::nvn::NVN_SVC
                     && let Some(hooks) = &process.nvn
                 {

@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytemuck.workspace = true
+memchr = "2"
 nixe-nvn.workspace = true
 corosensei.workspace = true
 nixe-memory.workspace = true

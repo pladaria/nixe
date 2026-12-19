@@ -79,7 +79,8 @@ pub struct PreparedModule {
 }
 
 impl PreparedModule {
-    pub(crate) fn patch_region(&mut self, offset: u64) -> Option<&mut [u8]> {
+    /// Bytes available to a pre-launch patch, bounded by the containing mapping.
+    pub fn patch_region(&mut self, offset: u64) -> Option<&mut [u8]> {
         let i = self
             .mappings
             .partition_point(|m| m.image_offset <= offset)
