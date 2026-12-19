@@ -278,12 +278,15 @@ impl UniformStreams {
         true
     }
 
-    fn check_sync(&mut self) {
+    /// Return whether the existing clean slots survived the ordering boundary.
+    fn check_sync(&mut self) -> bool {
         let sync = self.sync.load(Ordering::Acquire);
-        if self.seen_sync != sync {
-            self.invalidate();
-            self.seen_sync = sync;
+        if self.seen_sync == sync {
+            return true;
         }
+        self.invalidate();
+        self.seen_sync = sync;
+        false
     }
 
     pub(crate) fn begin_draw(&mut self) -> u64 {
@@ -485,6 +488,14 @@ impl Residency<'_> {
             .receive(&mut self.buffer_cache.uniform_writes)
     }
 
+    pub(super) fn synchronize_uniform_writes(&mut self) {
+        self.collect_uniform_writes();
+        self.runtime.uniform_streams.apply_writes(
+            &self.runtime.device_memory,
+            self.runtime.device.current_work().tick(),
+        );
+    }
+
     pub(crate) fn guest_memory_serial(&self) -> u64 {
         self.caches.guest_memory_serial()
     }
@@ -499,15 +510,9 @@ impl Residency<'_> {
     }
     pub(super) fn prepare_host_uniforms(&mut self, slots: usize, nvn: bool) {
         if nvn {
-            self.collect_uniform_writes();
+            self.synchronize_uniform_writes();
         }
         let streams = &mut self.runtime.uniform_streams;
-        if nvn {
-            streams.apply_writes(
-                &self.runtime.device_memory,
-                self.runtime.device.current_work().tick(),
-            );
-        }
         if streams.host.len() < slots {
             streams.host.resize_with(slots, Default::default);
         }
@@ -519,19 +524,17 @@ impl Residency<'_> {
         address: u64,
         size: u64,
     ) -> Option<crate::queue::Slice> {
-        if STAGE >= STAGES {
+        let streams = &mut self.runtime.uniform_streams;
+        // Guest synchronization can advance independently of the cache guard.
+        // A slot that is already dirty doesn't need this check.
+        if STAGE >= STAGES || streams.clean[STAGE] & (1 << index) == 0 || !streams.check_sync() {
             return None;
         }
-        let tick = self.runtime.device.current_work().tick();
-        self.collect_uniform_writes();
-        let streams = &mut self.runtime.uniform_streams;
-        streams.apply_writes(&self.runtime.device_memory, tick);
         let slot = &streams.slots[STAGE * SLOTS + index];
-        if streams.clean[STAGE] & (1 << index) != 0
-            && slot.location.address == address
+        if slot.location.address == address
             && slot.location.size == size
             && slot.location.generation == self.runtime.device_memory.generation()
-            && slot.tick == tick
+            && slot.tick == self.runtime.device.current_work().tick()
             && let Some(slice) = slot.allocation
         {
             self.runtime.statistics.uniform_keeps += 1;
@@ -551,7 +554,9 @@ impl Residency<'_> {
         mapping_generation: u64,
         groups: [Option<u8>; STAGES],
     ) {
-        self.collect_uniform_writes();
+        // The buffer guard stays held across all graphics stages. External
+        // writes are serialized by it and shader writes publish after the draw.
+        // Consume their journal once, after discarding changed bindings.
         let binds = std::mem::take(&mut self.runtime.buffer_bindings.channel.uniform_bind_changes);
         self.runtime.uniform_streams.begin(
             [
@@ -566,6 +571,7 @@ impl Residency<'_> {
             groups,
             binds,
         );
+        self.synchronize_uniform_writes();
     }
     pub(super) fn stream_guest_uniform<const STAGE: usize>(
         &mut self,
@@ -744,6 +750,36 @@ mod tests {
         for i in 0..=MAX_WRITES {
             assert!(writes.touches(&device, 0x10000 + i as u64 * 8, 4));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn graphics_uniforms_share_write_consumption_across_stages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let machine = Machine::new(16 << 20)?;
+        let allocation = machine.account(4 << 20)?.allocate(PAGE_SIZE)?;
+        let source = DeviceMemory::new(machine, 32);
+        let backing = Arc::from([AllocationRange::new(allocation.pin(), 0, PAGE_SIZE)?]);
+        let _input = source.map(0x10000, Arc::clone(&backing), true)?;
+        let _alias = source.map(0x20000, backing, true)?;
+        let mut cache =
+            VulkanResidency::new(source, device, 64 << 20, BufferDownloadPolicy::OnRead)?;
+        let mut r = cache.access();
+        r.runtime.buffer_bindings.create_channel(1, 0, 5, 32);
+        r.runtime.buffer_bindings.bind_channel(1);
+        let groups = [Some(0), None, None, None, Some(4)];
+        r.begin_graphics_uniforms(1, 1, groups);
+        r.stream_guest_uniform::<0>(0, 0x10000, 16, 256)?;
+        r.stream_guest_uniform::<4>(0, 0x10040, 16, 256)?;
+        r.buffer_cache.note_uniform_write(0x20044, 4);
+        r.begin_graphics_uniforms(1, 1, groups);
+        assert!(r.kept_uniform::<0>(0, 0x10000, 16).is_some());
+        assert!(r.kept_uniform::<4>(0, 0x10040, 16).is_none());
+        r.caches.sync_guest_memory();
+        assert!(r.kept_uniform::<0>(0, 0x10000, 16).is_none());
         Ok(())
     }
 

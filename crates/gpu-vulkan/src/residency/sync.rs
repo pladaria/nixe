@@ -312,8 +312,11 @@ impl Residency<'_> {
             .nvn_sample_pending
             .load(std::sync::atomic::Ordering::Acquire)
             && let Some(address) = entry.device_address
+            && self.resolve_nvn_sample_access(address + offset, size)?
         {
-            self.resolve_nvn_sample_access(address + offset, size)?;
+            // This producer can publish RAM writes while the draw itself
+            // holds the buffer guard. Later stages must see them immediately.
+            self.synchronize_uniform_writes();
         }
         if grid {
             self.materialize_grids(id, offset, size)?;

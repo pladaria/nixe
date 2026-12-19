@@ -152,6 +152,11 @@ impl Residency<'_> {
         group: Option<u8>,
         buffers: &mut DrawBuffers,
     ) -> Result<(), VulkanError> {
+        // UniformSlot is built exclusively from ConstantBuffer descriptors.
+        // Vulkan specifies a power of two for minUniformBufferOffsetAlignment.
+        let limits = &self.runtime.device.profile().limits;
+        let alignment = limits.min_uniform_buffer_offset_alignment.max(4);
+        let max_size = u64::from(limits.max_uniform_buffer_range);
         for slot in &resources.uniforms {
             let Some((address, range)) = self.guest_uniform::<STAGE>(slot, group) else {
                 self.runtime.uniform_streams.forget::<STAGE>(slot.slot);
@@ -168,23 +173,12 @@ impl Residency<'_> {
                 );
                 continue;
             };
-            let scope = pipeline.resources[slot.descriptor];
-            if range.size == 0
-                || range.size
-                    > u64::from(
-                        self.runtime
-                            .device
-                            .profile()
-                            .limits
-                            .max_uniform_buffer_range,
-                    )
-            {
+            if range.size == 0 || range.size > max_size {
                 return Err(VulkanError::InvalidResource(
                     "guest uniform descriptor exceeds maxUniformBufferRange",
                 ));
             }
-            let alignment = scope.buffer_alignment(&self.runtime.device.profile().limits);
-            let unaligned = !range.offset.is_multiple_of(alignment);
+            let unaligned = range.offset & (alignment - 1) != 0;
             self.runtime.buffer_bindings.channel.uniform_cache_shots[0] += 1;
             // BindHostGraphicsUniformBuffer consumes the hardware bank's DAddr
             // directly. Guest uniforms never reclassify physical footprints or
@@ -201,12 +195,8 @@ impl Residency<'_> {
                         .gpu_modified_ranges
                         .intersects(address, range.size)
                 {
-                    let native = self.stream_guest_uniform::<STAGE>(
-                        slot.slot,
-                        address,
-                        range.size,
-                        alignment.max(4),
-                    )?;
+                    let native = self
+                        .stream_guest_uniform::<STAGE>(slot.slot, address, range.size, alignment)?;
                     self.touch(Resource::Buffer(range.buffer));
                     (native.buffer, native.offset)
                 } else if unaligned {
