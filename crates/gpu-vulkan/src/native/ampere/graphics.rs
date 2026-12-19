@@ -6,9 +6,11 @@ pub(super) mod shading_rate;
 use super::super::pipeline_resources::{PipelineResources, hardware_resource_stage};
 use super::inputs::Observation;
 use super::*;
+use crate::cache::ShaderPair;
 use delta::Reuse;
 pub(super) use disk::compute_key;
 use nixe_gpu::native::GraphicsDirty as D;
+use nixe_gpu::shader_compilation::ShaderInputs;
 use nixe_shader_recompiler::{self as compiler, environment::*, types::*};
 use std::{
     cell::{Cell, RefCell},
@@ -31,11 +33,73 @@ pub(in crate::native) struct PipelineCache {
     pub(super) compute: super::compute::Cache,
     programs: HashMap<(u64, Stage, Option<u64>), Rc<shader::Program>>,
     graphics: HashMap<Key, disk::CachedPipeline>,
+    pairs: Pairs,
     recent_pipelines: disk::RecentPipelines,
     selections: HashMap<Rc<SelectionKey>, Rc<Current>>,
     use_serial: u64,
     pub(super) archive: Option<crate::cache::archive::EnvironmentArchive>,
 }
+type Variants = smallvec::SmallVec<[ShaderPair; 1]>;
+#[derive(Default)]
+struct Pairs {
+    variants: HashMap<([u64; 2], [u32; 2]), Variants>,
+    hits: u64,
+    lookups: u64,
+}
+impl Drop for Pairs {
+    fn drop(&mut self) {
+        if self.lookups != 0 {
+            log::info!(
+                "Ampere linked shader reuse: {} hits in {} graphics pipeline misses",
+                self.hits,
+                self.lookups
+            );
+        }
+    }
+}
+
+impl Key {
+    fn pair(&self) -> Option<[u64; 2]> {
+        match self.shaders {
+            [0, v, 0, 0, 0, f] if v != 0 && f != 0 => Some([v, f]),
+            _ => None,
+        }
+    }
+}
+
+impl ShaderPair {
+    fn matches_state(&self, runtime: &compiler::passes::GraphicsRuntimeState) -> bool {
+        // Vertex formats for slots never read by the emitted vertex stage
+        // cannot affect SPIR-V. A fixed point size matters only for points.
+        let mut live = runtime.clone();
+        let mask = self.shader.vertex_input_mask().unwrap_or(u32::MAX);
+        for (i, attr) in live.vertex_input_types.iter_mut().enumerate() {
+            if mask & (1 << i) == 0 {
+                *attr = self.runtime.vertex_input_types[i];
+            }
+        }
+        if live.input_topology != InputTopology::Points {
+            live.point_size = self.runtime.point_size;
+        }
+        if live.alpha_test_func == CompareFunction::Always {
+            live.alpha_test_reference = self.runtime.alpha_test_reference;
+        }
+        live == *self.runtime
+            && live.point_size.to_bits() == self.runtime.point_size.to_bits()
+            && live.alpha_test_reference.to_bits() == self.runtime.alpha_test_reference.to_bits()
+    }
+}
+
+impl PipelineCache {
+    pub(super) fn add_pair(&mut self, ids: [u64; 2], scale: [u32; 2], pair: ShaderPair) {
+        self.pairs
+            .variants
+            .entry((ids, scale))
+            .or_default()
+            .push(pair);
+    }
+}
+
 enum Selected {
     Retry,
     Pending,
@@ -132,33 +196,123 @@ impl Selection {
         self.current.as_ref().filter(|_| self.current_matches)
     }
 }
+impl PipelineCache {
+    /// @SPECULATIVE Predict one render pass, never a cross product of all
+    /// programs and render states. A cold library targets an HDR triangle pass.
+    /// The actual linked modules, layout and pass are verified at first use.
+    pub(super) fn library_template(
+        &self,
+        compiler: &crate::cache::PipelineCompiler,
+        profile: &DeviceProfile,
+    ) -> Option<crate::cache::GraphicsTemplate> {
+        if !profile.fast_graphics_link {
+            return None;
+        }
+        let mut frequencies = HashMap::default();
+        let mut layouts = HashMap::default();
+        for key in self.graphics.keys() {
+            if key.pair().is_some()
+                && key.topology == InputTopology::Triangles
+                && !key.graphics.raster_discard()
+            {
+                *frequencies.entry(&key.graphics).or_insert(0usize) += 1;
+                *layouts.entry(key.types).or_insert(0usize) += 1;
+            }
+        }
+        // Prefer the smallest observed layout covering all declared inputs.
+        // Ties go to the common layout, then a stable order across boots.
+        let mut layouts: Vec<_> = layouts
+            .into_iter()
+            .map(|(types, count)| {
+                let mask = types.iter().enumerate().fold(0u32, |mask, (i, kind)| {
+                    mask | (u32::from(*kind != AttributeType::Disabled) << i)
+                });
+                (mask, std::cmp::Reverse(count), types)
+            })
+            .collect();
+        layouts.sort_unstable_by_key(|(mask, count, types)| (mask.count_ones(), *count, *types));
+        let graphics = if let Some((state, _)) =
+            frequencies.into_iter().max_by_key(|(state, count)| {
+                let mut bytes = vec![];
+                state.encode(&mut bytes);
+                (*count, bytes)
+            }) {
+            state.clone()
+        } else {
+            let mut s = crate::cache::GraphicsState::color(vk::Format::B10G11R11_UFLOAT_PACK32);
+            s.depth_format = vk::Format::D24_UNORM_S8_UINT;
+            s.stencil_format = s.depth_format;
+            if profile.shading_rate_image {
+                s.shading_rate_image = true;
+                s.viewport_count = shading_rate::TABLE_COUNT as u32;
+            }
+            if profile.provoking_vertex_last {
+                s.provoking = vk::ProvokingVertexModeEXT::LAST_VERTEX;
+            }
+            compiler.normalize_graphics(&s)
+        };
+        let runtime = shader_runtime(
+            &graphics,
+            [AttributeType::Float; 32],
+            InputTopology::Triangles,
+            1f32.to_bits(),
+            (CompareFunction::Always, 0),
+            true,
+        );
+        Some(crate::cache::GraphicsTemplate {
+            state: graphics,
+            runtime,
+            layouts: layouts
+                .into_iter()
+                .map(|(mask, _, types)| (mask, types))
+                .collect(),
+        })
+    }
+}
+fn shader_runtime(
+    graphics: &crate::cache::StaticGraphicsState,
+    types: [AttributeType; 32],
+    topology: InputTopology,
+    point_size: u32,
+    alpha_test: (CompareFunction, u32),
+    ndc: bool,
+) -> compiler::passes::GraphicsRuntimeState {
+    compiler::passes::GraphicsRuntimeState {
+        primitive_shading_rate_palette: graphics.shading_rate_image()
+            && graphics.viewport_count() == shading_rate::TABLE_COUNT as u32,
+        fragment_shading_rate_image: graphics.shading_rate_image(),
+        instance_offset: true,
+        vertex_input_types: types,
+        input_topology: topology,
+        point_size: f32::from_bits(point_size),
+        alpha_test_func: alpha_test.0,
+        alpha_test_reference: f32::from_bits(alpha_test.1),
+        ndc_minus_one_to_one: ndc,
+        use_integer_fragment_outputs: true,
+        color_output_types: std::array::from_fn(|slot| {
+            match graphics
+                .color_format(slot)
+                .map(super::super::images::color_kind)
+            {
+                Some(1) => AttributeType::UnsignedInt,
+                Some(2) => AttributeType::SignedInt,
+                _ => AttributeType::Float,
+            }
+        }),
+        ..Default::default()
+    }
+}
+
 impl Key {
     fn runtime(&self) -> compiler::passes::GraphicsRuntimeState {
-        compiler::passes::GraphicsRuntimeState {
-            primitive_shading_rate_palette: self.graphics.shading_rate_image()
-                && self.graphics.viewport_count() == shading_rate::TABLE_COUNT as u32,
-            fragment_shading_rate_image: self.graphics.shading_rate_image(),
-            instance_offset: true,
-            vertex_input_types: self.types,
-            input_topology: self.topology,
-            point_size: f32::from_bits(self.point_size),
-            alpha_test_func: self.alpha_test.0,
-            alpha_test_reference: f32::from_bits(self.alpha_test.1),
-            ndc_minus_one_to_one: self.ndc,
-            use_integer_fragment_outputs: true,
-            color_output_types: std::array::from_fn(|slot| {
-                match self
-                    .graphics
-                    .color_format(slot)
-                    .map(super::super::images::color_kind)
-                {
-                    Some(1) => AttributeType::UnsignedInt,
-                    Some(2) => AttributeType::SignedInt,
-                    _ => AttributeType::Float,
-                }
-            }),
-            ..Default::default()
-        }
+        shader_runtime(
+            &self.graphics,
+            self.types,
+            self.topology,
+            self.point_size,
+            self.alpha_test,
+            self.ndc,
+        )
     }
     fn from_state(
         r: &Registers,
@@ -776,20 +930,72 @@ impl NativeExecution<'_> {
             pipeline.clone()
         } else {
             let linked = textures::graphics_linked(r)?;
-            let (shader, inputs) = self.translate_ampere(
-                programs.iter().map(|(program, base, group)| {
-                    (
-                        program.as_ref(),
-                        *base,
-                        &state.constants[*group as usize][..],
-                    )
-                }),
-                r,
-                memory,
-                linked,
-                key.gp_passthrough_mask,
-                Some(&key.runtime()),
-            )?;
+            let runtime = key.runtime();
+            let variants = key.pair().filter(|_| programs.len() == 2).map(|ids| {
+                cache.pairs.lookups += 1;
+                cache.pairs.variants.entry((ids, key.scale)).or_default()
+            });
+            let reuse = variants.as_deref().and_then(|variants| {
+                variants.iter().find_map(|candidate| {
+                    if !candidate.matches_state(&runtime) {
+                        return None;
+                    }
+                    let stages = programs
+                        .iter()
+                        .zip(&candidate.inputs.stages)
+                        .map(|((program, base, group), snapshot)| {
+                            shader::EnvironmentReader::new(
+                                program,
+                                *base,
+                                &state.constants[*group as usize],
+                                r,
+                                linked,
+                                memory,
+                                &mut self.residency,
+                                key.gp_passthrough_mask,
+                            )
+                            .rebind(program, snapshot)
+                        })
+                        .collect::<Option<Box<[_]>>>()?;
+                    Some((
+                        candidate.shader.clone(),
+                        Arc::new(ShaderInputs {
+                            stages,
+                            serializable: true,
+                        }),
+                    ))
+                })
+            });
+            let (shader, inputs) = if let Some(reused) = reuse {
+                cache.pairs.hits += 1;
+                for (program, _, _) in &programs {
+                    program.analysis.borrow_mut().take();
+                }
+                reused
+            } else {
+                let (shader, inputs) = self.translate_ampere(
+                    programs.iter().map(|(program, base, group)| {
+                        (
+                            program.as_ref(),
+                            *base,
+                            &state.constants[*group as usize][..],
+                        )
+                    }),
+                    r,
+                    memory,
+                    linked,
+                    key.gp_passthrough_mask,
+                    Some(&runtime),
+                )?;
+                if let Some(variants) = variants {
+                    variants.push(ShaderPair {
+                        runtime: Arc::new(runtime),
+                        shader: shader.clone(),
+                        inputs: inputs.clone(),
+                    });
+                }
+                (shader, inputs)
+            };
             let observations = inputs
                 .stages
                 .iter()

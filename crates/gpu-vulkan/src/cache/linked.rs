@@ -132,10 +132,14 @@ pub(crate) struct LinkedEntry {
     id: Hash,
 }
 impl LinkedEntry {
-    pub(super) fn load(&self, loaded: &LoadedStages) -> Option<Arc<ShaderArtifact>> {
+    pub(super) fn load<T>(
+        &self,
+        loaded: &LoadedStages,
+        decode: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Option<(Arc<ShaderArtifact>, T)> {
         let index = path(&self.root, &self.id).with_extension("stages");
         let size = fs::metadata(&index).ok()?.len();
-        if !(64..=7 * 32).contains(&size) || !size.is_multiple_of(32) {
+        if !(65..=LIMIT).contains(&size) {
             return None;
         }
         let index = fs::read(index).ok()?;
@@ -143,6 +147,12 @@ impl LinkedEntry {
         if index.len() != size as usize || self.checksum(refs).as_slice() != checksum {
             return None;
         }
+        let (&count, body) = refs.split_first()?;
+        if !(1..=6).contains(&count) {
+            return None;
+        }
+        let (refs, extra) = body.split_at_checked(usize::from(count) * 32)?;
+        let decoded = decode(extra)?;
         let stages = refs
             .chunks_exact(32)
             .map(|key| {
@@ -165,12 +175,13 @@ impl LinkedEntry {
                     .clone()
             })
             .collect::<Option<Box<[_]>>>()?;
-        Some(Arc::new(ShaderArtifact::new(stages)))
+        Some((Arc::new(ShaderArtifact::new(stages)), decoded))
     }
-    pub(crate) fn save(&self, stages: &[Arc<CompiledStage>]) -> io::Result<()> {
+    pub(crate) fn save(&self, stages: &[Arc<CompiledStage>], extra: &[u8]) -> io::Result<()> {
         fs::create_dir_all(&*self.root)?;
-        let mut index = Vec::with_capacity((1 + stages.len()) * 32);
+        let mut index = Vec::with_capacity((1 + stages.len()) * 32 + 1 + extra.len());
         index.resize(32, 0);
+        index.push(stages.len() as u8);
         for stage in stages {
             let mut stored = stage.stored.lock().unwrap();
             let key = if let Some((root, key)) =
@@ -198,6 +209,7 @@ impl LinkedEntry {
             };
             index.extend(key);
         }
+        index.extend_from_slice(extra);
         let checksum = self.checksum(&index[32..]);
         index[..32].copy_from_slice(&checksum);
         save(&path(&self.root, &self.id).with_extension("stages"), &index)

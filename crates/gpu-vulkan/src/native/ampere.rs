@@ -13,17 +13,57 @@ use super::*;
 use nixe_gpu_ampere::{self as model, Registers, RenderMemory};
 
 impl NativeGpuExecution {
-    pub fn load_ampere_disk_resources(&mut self, stop: &Arc<std::sync::atomic::AtomicBool>) {
+    /// Use the title's recorded render passes to predict unobserved shader permutations.
+    pub fn precompile_ampere(
+        &mut self,
+        stop: &Arc<std::sync::atomic::AtomicBool>,
+        content: &[u8],
+        scan: impl FnOnce(
+            &mut dyn FnMut(&[u8], [u32; 3], u32, u32),
+            &mut dyn FnMut(&[u8], &[u8]),
+        ) -> bool,
+    ) {
+        use sha2::{Digest, Sha256};
         let compiler = self.compiler.clone();
-        let Some(directory) = compiler.disk_directory() else {
-            return;
-        };
+        let mut configuration = self.residency.device().profile().shader_compiler.clone();
+        configuration.settings.resolution_info = self.residency.access().resolution();
+        let profile = self.residency.device().profile_handle();
+        let mut stamp = Sha256::new();
+        stamp.update(b"NX compute precompilation 1");
+        stamp.update(profile.pipeline_cache_uuid);
+        stamp.update(profile.driver_version.to_le_bytes());
+        stamp.update(format!("{configuration:?}"));
+        stamp.update(content);
+        let template = self.ampere.pipelines.library_template(&compiler, &profile);
+        let scale = configuration.settings.resolution_info;
+        compiler.precompile_romfs(
+            stop,
+            configuration,
+            stamp.finalize().into(),
+            &profile,
+            template,
+            scan,
+            |keys, pair| {
+                self.ampere
+                    .pipelines
+                    .add_pair(keys, [scale.up_scale, scale.down_shift], pair)
+            },
+            || self.state.service_warmup_ui(&compiler, &mut self.residency),
+        );
+    }
+
+    pub fn load_ampere_disk_resources(
+        &mut self,
+        stop: &Arc<std::sync::atomic::AtomicBool>,
+        precompile: bool,
+    ) {
+        let compiler = self.compiler.clone();
         let mut configuration = self.residency.device().profile().shader_compiler.clone();
         configuration.settings.resolution_info = self.residency.access().resolution();
         let profile = self.residency.device().profile_handle();
         self.ampere
             .pipelines
-            .load(directory, &compiler, &profile, configuration, stop, || {
+            .load(&compiler, &profile, configuration, precompile, stop, || {
                 self.state.service_warmup_ui(&compiler, &mut self.residency)
             });
     }

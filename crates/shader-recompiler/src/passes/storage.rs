@@ -147,6 +147,14 @@ pub fn global_memory_to_storage(
             let Some(op) = storage_opcode(inst.opcode()) else {
                 continue;
             };
+            // Capture the load/store policy before global addresses become
+            // descriptor indices and the original instruction is replaced.
+            if inst.flags == crate::ir::GLOBAL_COHERENT
+                && (inst.num_args() == 1
+                    || inst.opcode().signature().result == crate::ir::Type::Void)
+            {
+                program.info.requires_coherent_global_memory = true;
+            }
             global_stores += usize::from(inst.may_have_side_effects());
             let Some((low, high, _)) = low_address(ir, id)? else {
                 continue;
@@ -259,6 +267,7 @@ pub fn global_memory_to_storage(
     Ok(())
 }
 pub(super) fn join_storage_info(base: &mut ShaderInfo, source: &ShaderInfo) -> Result<Vec<u32>> {
+    base.requires_coherent_global_memory |= source.requires_coherent_global_memory;
     let mut indices = Vec::with_capacity(source.storage_buffers_descriptors.len());
     for descriptor in source.storage_buffers_descriptors.iter() {
         let index = base.storage_buffers_descriptors.iter().position(|d| {

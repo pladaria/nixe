@@ -15,6 +15,7 @@ const SOURCES: &[&str] = &[
     "../gpu-maxwell/src/shader.rs",
     "../gpu-maxwell/src/shader",
     "src/cache/linked.rs",
+    "src/cache/precompile.rs",
     "src/cache/shader.rs",
     "src/cache/shader",
     "src/cache/pipeline/encoding.rs",

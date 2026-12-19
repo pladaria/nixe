@@ -230,7 +230,9 @@ impl LoadedEnvironment {
         &self.input
     }
     pub(crate) fn linked_shader(&self) -> Option<Arc<super::ShaderArtifact>> {
-        let shader = self.linked.load(&self.stages)?;
+        let (shader, ()) = self
+            .linked
+            .load(&self.stages, |extra| extra.is_empty().then_some(()))?;
         self.restored.fetch_add(1, Ordering::Relaxed);
         Some(shader)
     }
@@ -468,7 +470,7 @@ impl EnvironmentArchive {
                 let write = || -> std::io::Result<()> {
                     let bytes = shader_encoding::encode_inputs(&inputs);
                     let entry = store.entry(&key, &bytes, scale);
-                    if let Err(error) = entry.save(&stages) {
+                    if let Err(error) = entry.save(&stages, &[]) {
                         log::warn!("linked shader cache write: {error}");
                     }
                     if !new_environment {

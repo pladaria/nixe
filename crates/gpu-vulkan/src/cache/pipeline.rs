@@ -18,6 +18,7 @@ mod static_state;
 pub use state::*;
 pub use static_state::StaticGraphicsState;
 mod create;
+use create::GraphicsLibraries;
 #[derive(Clone, Debug)]
 pub enum PipelineRecipe {
     Compute(Arc<ShaderArtifact>),
@@ -193,7 +194,7 @@ impl Build {
         nixe_gpu::trace::event("pipeline_compile", worker as u64, 0, 0);
         let _trace = nixe_gpu::trace::span("pipeline_build", worker as u64, 0, 0);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let executable = self.compiler.build(&self.pipeline, code)?;
+            let executable = self.compiler.build(&self.pipeline, &shader, code)?;
             // Rebuildable contracts retain compressed words after first driver use.
             // A packing error must still release an already constructed pipeline.
             if let Err(error) = shader.compress_retained() {
@@ -223,6 +224,7 @@ impl Drop for Build {
     }
 }
 struct Compiler {
+    libraries: OnceLock<GraphicsLibraries>,
     failure: OnceLock<Arc<CompileError>>,
     owner: Arc<DeviceOwner>,
     driver: Arc<DriverCache>,
@@ -346,6 +348,7 @@ impl PipelineCompiler {
                     .map_err(|e| VulkanError::Loader(e.to_string().into()))?,
             ),
             compiler: Arc::new(Compiler {
+                libraries: OnceLock::new(),
                 failure: OnceLock::new(),
                 owner: Arc::clone(&device.owner),
                 driver,
@@ -690,7 +693,7 @@ impl PipelineCompiler {
         let stages = shader.stages.clone();
         shader.on_emitted(move |_| {
             if let Err(error) = writer.submit(move |_| {
-                if let Err(error) = entry.save(&stages) {
+                if let Err(error) = entry.save(&stages, &[]) {
                     log::warn!("linked shader cache write: {error}");
                 }
             }) {
@@ -755,15 +758,26 @@ impl Compiler {
     fn build(
         &self,
         pipeline: &NativePipeline,
+        shader: &ShaderArtifact,
         code: &[(ShaderStage, super::shader::CodeWords)],
     ) -> Result<Executable, CompileError> {
-        let modules = self.modules(code)?;
         let start = Instant::now();
         let mut metrics = PipelineMetrics::default();
         let handle = if let Some(state) = &pipeline.graphics {
-            self.graphics(&modules, &pipeline.layout, state, &mut metrics)?
+            let library = self
+                .libraries
+                .get()
+                .and_then(|libraries| libraries.find(state, &pipeline.layout, shader, code));
+            let modules;
+            let parts = if let Some(handle) = library {
+                create::Parts::Link(handle)
+            } else {
+                modules = self.modules(code)?;
+                create::Parts::Full(&modules)
+            };
+            self.graphics(parts, &pipeline.layout, state, &mut metrics)?
         } else {
-            self.compute(&modules, &pipeline.layout, &mut metrics)?
+            self.compute(&self.modules(code)?, &pipeline.layout, &mut metrics)?
         };
         metrics.wall_ns = start.elapsed().as_nanos() as u64;
         nixe_gpu::metrics::record(nixe_gpu::metrics::Counter::HostPipelineCompilations, 1);

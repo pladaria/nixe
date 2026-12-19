@@ -193,6 +193,7 @@ pub struct ShaderInfo {
     pub uses_atomic_s32_max: bool,
     pub uses_int64_bit_atomics: bool,
     pub uses_global_memory: bool,
+    pub requires_coherent_global_memory: bool,
     pub uses_atomic_image_u32: bool,
     pub uses_shadow_lod: bool,
     pub uses_rescaling_uniform: bool,

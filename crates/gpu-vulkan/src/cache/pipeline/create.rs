@@ -1,5 +1,88 @@
 //! Synchronous Vulkan construction on compilation workers.
 use super::*;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub(super) enum Parts<'a> {
+    Full(&'a ShaderModules),
+    Shaders(&'a ShaderModules),
+    Link(vk::Pipeline),
+}
+
+// A guessed texture format or vertex input can change the emitted SPIR-V.
+// Index by the final module pair and exact interned layout, never guest addresses.
+type LibraryKey = (vk::PipelineLayout, [u8; 32]);
+type LibrarySlot = Arc<OnceLock<Result<vk::Pipeline, CompileError>>>;
+fn library_key(
+    layout: &PipelineLayout,
+    shader: &ShaderArtifact,
+    code: &[(ShaderStage, super::super::shader::CodeWords)],
+) -> LibraryKey {
+    let digest = shader.library_digest.get_or_init(|| {
+        let mut hash = Sha256::new();
+        for (stage, words) in code {
+            hash.update([*stage as u8]);
+            hash.update((words.len() as u64).to_le_bytes());
+            hash.update(bytemuck::cast_slice::<u32, u8>(words));
+        }
+        hash.finalize().into()
+    });
+    (layout.handle, *digest)
+}
+
+pub(in crate::cache) struct GraphicsLibraries {
+    pub(in crate::cache) state: StaticGraphicsState,
+    owner: Arc<DeviceOwner>,
+    entries: Mutex<HashMap<LibraryKey, LibrarySlot>>,
+    hits: AtomicUsize,
+    requests: AtomicUsize,
+}
+impl GraphicsLibraries {
+    pub(super) fn find(
+        &self,
+        state: &StaticGraphicsState,
+        layout: &PipelineLayout,
+        shader: &ShaderArtifact,
+        code: &[(ShaderStage, super::super::shader::CodeWords)],
+    ) -> Option<vk::Pipeline> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        if !self.state.same_shader_state(state) || code.len() != 2 {
+            return None;
+        }
+        let key = library_key(layout, shader, code);
+        let handle = *self
+            .entries
+            .lock()
+            .unwrap()
+            .get(&key)?
+            .get()?
+            .as_ref()
+            .ok()?;
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(handle)
+    }
+}
+impl Drop for GraphicsLibraries {
+    fn drop(&mut self) {
+        let entries = self.entries.get_mut().unwrap();
+        log::info!(
+            "RomFS graphics libraries: {} resident, {} links in {} graphics builds",
+            entries
+                .values()
+                .filter(|s| matches!(s.get(), Some(Ok(_))))
+                .count(),
+            self.hits.load(Ordering::Relaxed),
+            self.requests.load(Ordering::Relaxed)
+        );
+        for (_, slot) in entries.drain() {
+            // All links are complete before the last compiler reference goes away.
+            if let Some(Ok(handle)) = slot.get() {
+                unsafe { self.owner.device.destroy_pipeline(*handle, None) };
+            }
+        }
+    }
+}
 pub(super) struct ShaderModules {
     owner: Arc<DeviceOwner>,
     handles: Vec<(ShaderStage, vk::ShaderModule)>,
@@ -72,17 +155,17 @@ impl Compiler {
     }
     pub(super) fn graphics(
         &self,
-        modules: &ShaderModules,
+        parts: Parts<'_>,
         layout: &PipelineLayout,
         s: &StaticGraphicsState,
         metrics: &mut PipelineMetrics,
     ) -> Result<vk::Pipeline, CompileError> {
-        let mesh = modules
-            .handles
-            .iter()
-            .any(|(stage, _)| *stage == ShaderStage::Mesh);
-        let stages: Vec<_> = modules
-            .handles
+        let handles = match parts {
+            Parts::Full(modules) | Parts::Shaders(modules) => &modules.handles[..],
+            Parts::Link(_) => &[],
+        };
+        let mesh = handles.iter().any(|(stage, _)| *stage == ShaderStage::Mesh);
+        let stages: Vec<_> = handles
             .iter()
             .map(|&(stage, module)| {
                 vk::PipelineShaderStageCreateInfo::default()
@@ -221,6 +304,23 @@ impl Compiler {
             .logic_op_enable(s.logic_enabled())
             .logic_op(s.logic_op());
         let mut dynamic_states = self.dynamic_states(s).into_vec();
+        // https://docs.vulkan.org/spec/latest/chapters/pipelines.html#pipelines-graphics-subsets
+        if !matches!(parts, Parts::Full(_)) {
+            dynamic_states.retain(|&state| {
+                let interface = matches!(
+                    state,
+                    vk::DynamicState::PRIMITIVE_RESTART_ENABLE
+                        | vk::DynamicState::PRIMITIVE_TOPOLOGY
+                        | vk::DynamicState::VERTEX_INPUT_EXT
+                        | vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE
+                        | vk::DynamicState::BLEND_CONSTANTS
+                        | vk::DynamicState::COLOR_BLEND_ENABLE_EXT
+                        | vk::DynamicState::COLOR_BLEND_EQUATION_EXT
+                        | vk::DynamicState::COLOR_WRITE_MASK_EXT
+                );
+                interface == matches!(parts, Parts::Link(_))
+            });
+        }
         if mesh {
             dynamic_states.retain(|&state| {
                 !matches!(
@@ -256,20 +356,42 @@ impl Compiler {
             .stages(&stages)
             .render_pass(render_pass)
             .subpass(0);
-        if !mesh {
-            info = info
-                .vertex_input_state(&vertex)
-                .input_assembly_state(&assembly);
+        info = info.multisample_state(&multisample).dynamic_state(&dynamic);
+        if !matches!(parts, Parts::Shaders(_)) {
+            if !mesh {
+                info = info
+                    .vertex_input_state(&vertex)
+                    .input_assembly_state(&assembly);
+            }
+            info = info.color_blend_state(&color);
         }
-        info = info
-            .viewport_state(&viewport)
-            .rasterization_state(&raster)
-            .depth_stencil_state(&depth)
-            .multisample_state(&multisample)
-            .color_blend_state(&color)
-            .dynamic_state(&dynamic);
-        if s.patch_points() != 0 {
-            info = info.tessellation_state(&tessellation);
+        if !matches!(parts, Parts::Link(_)) {
+            info = info
+                .viewport_state(&viewport)
+                .rasterization_state(&raster)
+                .depth_stencil_state(&depth);
+            if s.patch_points() != 0 {
+                info = info.tessellation_state(&tessellation);
+            }
+        }
+        use vk::GraphicsPipelineLibraryFlagsEXT as Subsets;
+        let mut subset = vk::GraphicsPipelineLibraryCreateInfoEXT::default();
+        let mut link;
+        let libraries;
+        match parts {
+            Parts::Full(_) => {}
+            Parts::Shaders(_) => {
+                subset.flags = Subsets::PRE_RASTERIZATION_SHADERS | Subsets::FRAGMENT_SHADER;
+                info = info
+                    .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
+                    .push_next(&mut subset);
+            }
+            Parts::Link(library) => {
+                libraries = [library];
+                link = vk::PipelineLibraryCreateInfoKHR::default().libraries(&libraries);
+                subset.flags = Subsets::VERTEX_INPUT_INTERFACE | Subsets::FRAGMENT_OUTPUT_INTERFACE;
+                info = info.push_next(&mut link).push_next(&mut subset);
+            }
         }
         if self.feedback {
             info = info.push_next(&mut feedback_info);
@@ -301,5 +423,152 @@ fn feedback_metrics(metrics: &mut PipelineMetrics, feedback: vk::PipelineCreatio
         metrics.application_cache_hit = feedback
             .flags
             .contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT);
+    }
+}
+
+impl PipelineCompiler {
+    pub(in crate::cache) fn start_libraries(
+        &self,
+        state: StaticGraphicsState,
+    ) -> Result<(), CompileError> {
+        self.compiler.check_graphics(&state)?;
+        self.compiler
+            .libraries
+            .set(GraphicsLibraries {
+                state,
+                owner: self.compiler.owner.clone(),
+                entries: Mutex::default(),
+                hits: AtomicUsize::new(0),
+                requests: AtomicUsize::new(0),
+            })
+            .map_err(|_| CompileError::Failed("graphics libraries already initialized".into()))
+    }
+    pub(in crate::cache) fn warm_graphics(
+        &self,
+        shader: &ShaderArtifact,
+    ) -> Result<Option<bool>, CompileError> {
+        let compiler = &self.compiler;
+        let cache = compiler.libraries.get().unwrap();
+        compiler.check_stages(shader, Some(&cache.state))?;
+        let layout = compiler
+            .layouts
+            .create_guest(shader.abi()?, vk::PipelineBindPoint::GRAPHICS)?;
+        let code = shader.prepare_code()?;
+        let key = library_key(&layout, shader, &code);
+        // Distinct guest programs can lower to identical modules. Reserve
+        // before creating modules, without serializing unrelated keys.
+        let slot = cache
+            .entries
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .clone();
+        let mut hit = None;
+        slot.get_or_init(|| {
+            let modules = compiler.modules(&code)?;
+            let mut metrics = PipelineMetrics::default();
+            let handle = compiler.graphics(
+                Parts::Shaders(&modules),
+                &layout,
+                &cache.state,
+                &mut metrics,
+            )?;
+            hit = Some(metrics.application_cache_hit);
+            Ok(handle)
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+        Ok(hit)
+    }
+
+    /// Speculative programs never enter NativeObjects, whose pipelines live
+    /// until shutdown. Only the driver cache needs to outlive this job.
+    pub(in crate::cache) fn warm_compute(
+        &self,
+        shader: &ShaderArtifact,
+    ) -> Result<bool, CompileError> {
+        let compiler = &self.compiler;
+        compiler.check_stages(shader, None)?;
+        let layout = compiler
+            .layouts
+            .create_guest(shader.abi()?, vk::PipelineBindPoint::COMPUTE)?;
+        let modules = compiler.modules(&shader.prepare_code()?)?;
+        let mut metrics = PipelineMetrics::default();
+        let handle = compiler.compute(&modules, &layout, &mut metrics)?;
+        // SAFETY: this pipeline is never bound or submitted.
+        unsafe { compiler.owner.device.destroy_pipeline(handle, None) };
+        Ok(metrics.application_cache_hit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    mod support {
+        use crate as nixe_gpu_vulkan;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/device.rs"
+        ));
+    }
+    #[test]
+    fn library_accepts_new_blend_state_but_not_another_render_pass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        if !device.profile().fast_graphics_link {
+            return Ok(());
+        }
+        let validation = device.validation_monitor();
+        let compiler = PipelineCompiler::new(
+            &device,
+            &CacheConfiguration {
+                workers: 1,
+                ..Default::default()
+            },
+        )?;
+        let mut state = GraphicsState::color(vk::Format::R8G8B8A8_UNORM);
+        if device.profile().shading_rate_image {
+            state.shading_rate_image = true;
+            state.viewport_count = 16;
+        }
+        let shader = Arc::new(ShaderArtifact::new(Box::new([
+            crate::residency::helper_stage(
+                ShaderStage::Vertex,
+                include_bytes!("../../../shaders/spv/solid.vert.spv"),
+                Box::new([]),
+                0,
+            ),
+            crate::residency::helper_stage(
+                ShaderStage::Fragment,
+                include_bytes!("../../../shaders/spv/solid.frag.spv"),
+                Box::new([]),
+                16,
+            ),
+        ])));
+        compiler.start_libraries(compiler.normalize_graphics(&state))?;
+        assert!(compiler.warm_graphics(&shader)?.is_some());
+        assert_eq!(compiler.warm_graphics(&shader)?, None);
+        let build = |s: &GraphicsState| -> Result<_, CompileError> {
+            compiler.request_with_layout(
+                PipelineRecipe::Graphics {
+                    shader: shader.clone(),
+                    state: compiler.normalize_graphics(s),
+                },
+                true,
+            )
+        };
+        Arc::make_mut(&mut state.colors)[0].1.write_mask = vk::ColorComponentFlags::R;
+        build(&state)?.handle()?;
+        Arc::make_mut(&mut state.colors)[0].0 = vk::Format::R16G16B16A16_SFLOAT;
+        build(&state)?.handle()?;
+        let libraries = compiler.compiler.libraries.get().unwrap();
+        assert_eq!(libraries.requests.load(Ordering::Relaxed), 2);
+        assert_eq!(libraries.hits.load(Ordering::Relaxed), 1);
+        drop(compiler);
+        validation.check()?;
+        Ok(())
     }
 }

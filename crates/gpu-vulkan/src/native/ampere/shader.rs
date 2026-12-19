@@ -5,7 +5,7 @@ use nixe_shader_recompiler::{self as shader, Environment, environment::*, types:
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    hash::{Hash, Hasher},
+    hash::Hash,
     rc::Rc,
 };
 
@@ -136,6 +136,75 @@ impl<M: RenderMemory> ParallelEnvironment<'_, M> {
         }))
     }
 }
+/// Replay only the compiler's queries. The handle values of two materials
+/// can differ while selecting identical texture properties. Resolve every
+/// binding independently, even when guessed handles aliased in the archive.
+fn replay_queries(env: &mut impl Environment, obs: &Observations) -> shader::Result<bool> {
+    for (&key, &value) in &obs.cbuf_words {
+        if env.read_cbuf_value(key.index, key.offset)? != value {
+            return Ok(false);
+        }
+    }
+    for (&key, &expected) in &obs.storage_pointer_types {
+        if env.is_cbuf_storage_pointer(key)? != expected {
+            return Ok(false);
+        }
+    }
+    for (&key, &value) in &obs.replacements {
+        if env.get_replace_const_buffer(key.index, key.offset)? != value {
+            return Ok(false);
+        }
+    }
+    if let Some(expected) = obs.viewport_transform_state
+        && env.read_viewport_transform_state()? != expected
+    {
+        return Ok(false);
+    }
+    for (&key, old) in &obs.texture_handles {
+        let handle = env.read_texture_handle(key)?;
+        if let Some(&ty) = obs.texture_types.get(old)
+            && env.read_texture_type(handle)? != ty
+        {
+            return Ok(false);
+        }
+        if let Some(&format) = obs.texture_pixel_formats.get(old)
+            && env.read_texture_pixel_format(handle)? != format
+        {
+            return Ok(false);
+        }
+        if let Some(&integer) = obs.texture_integer_formats.get(old)
+            && env.is_texture_pixel_format_integer(handle)? != integer
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+impl<M: RenderMemory> EnvironmentReader<'_, '_, M> {
+    pub(super) fn rebind(
+        &mut self,
+        program: &Program,
+        snapshot: &SnapshotEnvironment,
+    ) -> Option<SnapshotEnvironment> {
+        if snapshot.metadata() != self.metadata() {
+            return None;
+        }
+        let mut env = RecordingEnvironment::resume(
+            self,
+            Observations {
+                instructions: program.instructions.clone(),
+                ..Default::default()
+            },
+        );
+        // A failed prediction is a miss. Only translation against actual
+        // guest inputs can establish whether a draw is unsupported.
+        replay_queries(&mut env, snapshot.observations())
+            .ok()?
+            .then(|| env.into_snapshot())
+    }
+}
+
 fn translate_recorded(
     mut reader: impl Environment,
     analysis: Option<shader::ampere::flow::Analysis>,
@@ -616,27 +685,7 @@ pub(super) fn capture(
     mesh: Option<&super::graphics::mesh::MeshState>,
 ) -> Result<Program, VulkanError> {
     let header = read::<128>(residency, memory, address)?;
-    let sph = shader::header::ProgramHeader::try_from(&header[..80]).map_err(compilation)?;
-    if header[80..].iter().any(|&byte| byte != 0) {
-        return Err(compilation(
-            "extended native shader-header fields are not implemented",
-        ));
-    }
-    if sph.version() != 4 || (!stage.uses_mesh_pipeline() && sph.shader_type() != stage as u32 + 1)
-    {
-        return Err(compilation(
-            "native shader header version/stage differs from its pipeline slot",
-        ));
-    }
-    let mut metadata = EnvironmentMetadata {
-        isa: ShaderIsa::Ampere,
-        stage,
-        local_memory_size: EnvironmentMetadata::graphics_local_memory_size(&sph)
-            .map_err(compilation)?,
-        sph,
-        is_proprietary_driver: true,
-        ..Default::default()
-    };
+    let mut metadata = EnvironmentMetadata::ampere_graphics(&header, stage).map_err(compilation)?;
     if let Some(state) = mesh {
         let support = residency
             .device()
@@ -711,12 +760,8 @@ pub(super) fn capture_program(
         .filter(|r| r.gpu == address && r.size == size as u64)
         .ok_or_else(|| compilation("fragmented native shader code mapping is not implemented"))?
         .device;
-    let mut hash = rustc_hash::FxHasher::default();
-    ShaderIsa::Ampere.hash(&mut hash);
-    env.metadata.hash(&mut hash);
-    instructions.hash(&mut hash);
-    flow_constants.hash(&mut hash);
-    let unique_hash = hash.finish();
+    let unique_hash =
+        crate::cache::ampere_program_hash(&env.metadata, &instructions, &flow_constants);
     // Physical invalidation is shared by captures with different launch state.
     // Their compilation identities remain separate, including QMD dimensions.
     if let Some(old) = env
@@ -773,6 +818,39 @@ pub(super) fn dependencies(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::hash::Hasher;
+
+    #[test]
+    fn replay_checks_each_live_binding_of_an_aliased_prediction() {
+        let a = HandleKey::default();
+        let b = HandleKey {
+            offset: ByteOffset(4),
+            ..a
+        };
+        let mut predicted = Observations::default();
+        for key in [a, b] {
+            predicted.texture_handles.insert(key, TextureHandle(0));
+        }
+        predicted
+            .texture_types
+            .insert(TextureHandle(0), TextureType::Color2D);
+        let mut actual = Observations::default();
+        for (key, index) in [(a, 7), (b, 12)] {
+            actual.texture_handles.insert(key, TextureHandle(index));
+            actual
+                .texture_types
+                .insert(TextureHandle(index), TextureType::Color2D);
+        }
+        let accepts = |inputs| {
+            let mut env = SnapshotEnvironment::new(EnvironmentMetadata::default(), inputs);
+            replay_queries(&mut env, &predicted).unwrap()
+        };
+        assert!(accepts(actual.clone()));
+        actual
+            .texture_types
+            .insert(TextureHandle(12), TextureType::ColorArray2D);
+        assert!(!accepts(actual));
+    }
 
     #[test]
     fn instruction_capture_records_only_reached_words_in_program_order() {

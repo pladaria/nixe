@@ -1555,6 +1555,7 @@ dependencies = [
  "aes",
  "flate2",
  "log",
+ "memchr",
  "nixe-loader-storage",
  "sha2",
  "tempfile",

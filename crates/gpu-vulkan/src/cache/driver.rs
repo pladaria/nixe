@@ -64,6 +64,13 @@ impl DriverCache {
                 cache.path.as_ref().unwrap().display()
             );
         } else if let Some(path) = &cache.path {
+            // The marker is only meaningful with a successfully loaded driver cache.
+            let marker = path.with_file_name(super::precompile::MARKER);
+            if let Err(error) = std::fs::remove_file(marker)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!("cannot clear compute precompilation marker: {error}");
+            }
             if saved.is_some() {
                 log::warn!(
                     "Deleting outdated Vulkan driver pipeline cache at {}",

@@ -145,6 +145,33 @@ impl EnvironmentMetadata {
             })
     }
 
+    /// The same native header is present in BNSH and in bound GPU memory.
+    pub fn ampere_graphics(header: &[u8; 128], stage: Stage) -> Result<Self> {
+        let sph = ProgramHeader::try_from(&header[..80])?;
+        if header[80..].iter().any(|&byte| byte != 0) {
+            return Err(CompileError::new(
+                FailureCategory::Unsupported,
+                "extended native shader-header fields are not implemented",
+            ));
+        }
+        if sph.version() != 4
+            || (!stage.uses_mesh_pipeline() && sph.shader_type() != stage as u32 + 1)
+        {
+            return Err(CompileError::new(
+                FailureCategory::InvalidArgument,
+                "native shader header version/stage differs from its pipeline slot",
+            ));
+        }
+        Ok(Self {
+            isa: ShaderIsa::Ampere,
+            stage,
+            local_memory_size: Self::graphics_local_memory_size(&sph)?,
+            sph,
+            is_proprietary_driver: true,
+            ..Default::default()
+        })
+    }
+
     pub fn graphics_local_memory_size(sph: &ProgramHeader) -> Result<u32> {
         u32::try_from(sph.local_memory_size() + u64::from(sph.shader_local_memory_crs_size()))
             .map_err(|_| {

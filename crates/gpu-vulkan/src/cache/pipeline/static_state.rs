@@ -130,6 +130,13 @@ impl StaticGraphicsState {
         }
         Self(out)
     }
+    /// The pre-raster and fragment libraries include multisampling, depth,
+    /// stencil and the render pass. Blend factors and vertex input are supplied
+    /// at link time. Keep the whole header as a conservative compatibility key.
+    pub(super) fn same_shader_state(&self, other: &Self) -> bool {
+        self.0[..HEADER] == other.0[..HEADER] && self.color_formats().eq(other.color_formats())
+    }
+
     pub(crate) fn topology(&self) -> vk::PrimitiveTopology {
         vk::PrimitiveTopology::from_raw(self.0[0] as _)
     }

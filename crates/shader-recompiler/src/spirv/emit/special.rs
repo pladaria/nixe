@@ -227,7 +227,11 @@ impl EmitContext<'_> {
                     Scope::Workgroup
                 } as u32)?;
                 let semantics = if opcode == O::Barrier {
-                    M::ACQUIRE_RELEASE | M::WORKGROUP_MEMORY
+                    let mut semantics = M::ACQUIRE_RELEASE | M::WORKGROUP_MEMORY;
+                    if self.requires_coherent_global_memory {
+                        semantics |= M::UNIFORM_MEMORY;
+                    }
+                    semantics
                 } else {
                     M::ACQUIRE_RELEASE
                         | M::UNIFORM_MEMORY

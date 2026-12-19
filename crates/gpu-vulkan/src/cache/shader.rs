@@ -9,6 +9,22 @@ use std::sync::{
 pub(super) mod emission;
 mod preparation;
 pub(crate) use emission::ShaderPools;
+/// The same reached Ampere instructions and control-flow constants must
+/// identify a program regardless of whether it came from BNSH or guest memory.
+pub(crate) fn ampere_program_hash(
+    metadata: &nixe_shader_recompiler::environment::EnvironmentMetadata,
+    instructions: &[(nixe_shader_recompiler::types::ProgramOffset, u64)],
+    flow: &std::collections::BTreeMap<nixe_shader_recompiler::environment::CbufWordKey, u32>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = rustc_hash::FxHasher::default();
+    metadata.isa.hash(&mut hash);
+    metadata.hash(&mut hash);
+    instructions.hash(&mut hash);
+    flow.hash(&mut hash);
+    hash.finish()
+}
+
 #[derive(Debug)]
 pub struct CompiledStage {
     pub stage: ShaderStage,
@@ -103,6 +119,7 @@ impl CompiledStage {
 #[derive(Debug)]
 pub struct ShaderArtifact {
     pub stages: Box<[Arc<CompiledStage>]>,
+    pub(super) library_digest: OnceLock<[u8; 32]>,
     emission: Arc<EmissionSlot>,
     abi: OnceLock<Result<super::layout::ReflectedAbi, CompileError>>,
 }
@@ -149,12 +166,14 @@ impl ShaderArtifact {
         Arc::new(Self {
             stages,
             emission: self.emission.clone(),
+            library_digest: OnceLock::new(),
             abi: OnceLock::new(),
         })
     }
     pub fn new<S: Into<Arc<CompiledStage>>>(stages: Box<[S]>) -> Self {
         Self {
             stages: stages.into_iter().map(Into::into).collect(),
+            library_digest: OnceLock::new(),
             abi: OnceLock::new(),
             emission: Arc::new(EmissionSlot {
                 state: Mutex::new(EmissionState {
@@ -457,6 +476,7 @@ pub(crate) fn compile_guest(
     let bytes = pending.bytes();
     let shader = Arc::new(ShaderArtifact {
         stages: stages.into_boxed_slice(),
+        library_digest: OnceLock::new(),
         abi: OnceLock::new(),
         emission: Arc::new(EmissionSlot {
             state: Mutex::new(EmissionState {

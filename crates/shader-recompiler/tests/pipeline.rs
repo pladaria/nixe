@@ -620,3 +620,90 @@ fn reused_ampere_flow_keeps_original_instruction_observations_for_disk_replay() 
         replay.program(replayed).unwrap().stage
     );
 }
+
+#[test]
+fn ampere_strong_gpu_access_keeps_storage_coherent_through_rebasing() {
+    use nixe_shader_recompiler::{
+        environment::{CbufWordKey, ShaderIsa},
+        types::{ByteOffset, CbufIndex},
+    };
+    for (load, store, coherent) in [
+        (0x0c1e8900u128, 0x0c10a904u128, false),
+        (0x0c1ee900, 0x0c10a904, true),
+        (0x0c1e8900, 0x0c10e904, true),
+    ] {
+        let pt = 7u128 << 12;
+        let words = [
+            pt | 0xab9 | 4 << 16 | 0x310 << 38 | 5 << 73, // ULDC.64 UR4, c[0][0x310]
+            pt | 0x981 | 0xff << 24 | 4 << 32 | load << 64, // LDG R0, [UR4]
+            pt | 0xb1d,                                   // BAR.SYNC
+            pt | 0x986 | 0xff << 24 | 4 << 40 | store << 64, // STG [UR4+4], R0
+            pt | 0x94d | 7 << 87,                         // EXIT
+        ];
+        let instructions = words
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, w)| {
+                let pc = i as u32 * 16;
+                [
+                    (ProgramOffset(pc), w as u64),
+                    (ProgramOffset(pc + 8), (w >> 64) as u64),
+                ]
+            })
+            .collect();
+        let pointer = CbufWordKey {
+            index: CbufIndex(0),
+            offset: ByteOffset(0x310),
+        };
+        let mut env = SnapshotEnvironment::new(
+            EnvironmentMetadata {
+                isa: ShaderIsa::Ampere,
+                stage: Stage::Compute,
+                workgroup_size: [32, 1, 1],
+                ..Default::default()
+            },
+            Observations {
+                instructions,
+                storage_pointer_types: [(pointer, true)].into(),
+                ..Default::default()
+            },
+        );
+        let mut compiler = Compiler::new().unwrap();
+        let settings = CompilerSettings::default();
+        let host = HostTranslateInfo {
+            min_ssbo_alignment: 16,
+            ..Default::default()
+        };
+        let id = compiler.translate(&mut env, &host, &settings).unwrap();
+        let artifact = compiler
+            .emit(
+                id,
+                &profile(),
+                &RuntimeInfo::default(),
+                &settings,
+                &mut Bindings::default(),
+            )
+            .unwrap();
+        let ops = operations(&artifact.words);
+        assert_eq!(
+            ops.iter().any(|(op, args)| *op == Op::MemberDecorate
+                && args[2] == spirv::Decoration::Coherent as u32),
+            coherent
+        );
+        let semantics = ops
+            .iter()
+            .find(|(op, _)| *op == Op::ControlBarrier)
+            .unwrap()
+            .1[2];
+        let value = ops
+            .iter()
+            .find(|(op, args)| *op == Op::Constant && args[1] == semantics)
+            .unwrap()
+            .1[2];
+        assert_eq!(
+            value & spirv::MemorySemantics::UNIFORM_MEMORY.bits() != 0,
+            coherent
+        );
+        validate(&artifact, "ampere-storage-coherence");
+    }
+}

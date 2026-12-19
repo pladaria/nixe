@@ -99,6 +99,11 @@ impl EmitContext<'_> {
         self.builder.decorate(structure, D::Block, &[])?;
         self.builder
             .member_decorate(structure, 0, D::Offset, &[0])?;
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp#L317-L319
+        if info.requires_coherent_global_memory {
+            self.builder
+                .member_decorate(structure, 0, D::Coherent, &[])?;
+        }
         let pointer = self.builder.type_pointer(S::StorageBuffer, structure)?;
         let element = self.builder.type_pointer(S::StorageBuffer, element)?;
         self.storage_types[kind as usize] = StoragePointers {

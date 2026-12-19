@@ -47,6 +47,7 @@ pub struct DeviceProfile {
     pub device_uuid: [u8; 16],
     pub pipeline_cache_uuid: [u8; 16],
     pub pipeline_creation_feedback: bool,
+    pub fast_graphics_link: bool,
     pub emulate_scaled_formats: bool,
     pub limits: vk::PhysicalDeviceLimits,
     pub texel_buffer_alignment: TexelBufferAlignment,
@@ -327,6 +328,10 @@ macro_rules! fixed {
     };
 }
 optional_features! {
+    graphics_library: vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT<'static> => |_, e: &ExtensionSet| {
+        supported(e, ash::khr::pipeline_library::NAME)?;
+        supported(e, ash::ext::graphics_pipeline_library::NAME)
+    },
     fault: vk::PhysicalDeviceFaultFeaturesEXT<'static> => fixed!(ash::ext::device_fault::NAME),
     texel_alignment: vk::PhysicalDeviceTexelBufferAlignmentFeaturesEXT<'static> => |version, e: &ExtensionSet| {
         if version < vk::API_VERSION_1_3 { supported(e, ash::ext::texel_buffer_alignment::NAME) } else { None }
@@ -359,6 +364,9 @@ impl FeatureSet {
     pub fn finish_enabling(&mut self, ext: &ExtensionSet, version: u32) {
         // Only request the textual fault report and address/vendor records.
         self.fault.device_fault_vendor_binary = vk::FALSE;
+        if self.chains.graphics_library {
+            self.names.push(ash::khr::pipeline_library::NAME);
+        }
         if version < vk::API_VERSION_1_3 {
             self.names.push(ash::khr::synchronization2::NAME);
         }
@@ -487,6 +495,7 @@ impl FeatureSet {
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut subgroup_control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut mesh = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+        let mut library = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
         let mut shading_rate = vk::PhysicalDeviceShadingRateImagePropertiesNV::default();
         let mut descriptors = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
         let mut push = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
@@ -507,6 +516,9 @@ impl FeatureSet {
         }
         if self.chains.mesh {
             props = props.push_next(&mut mesh);
+        }
+        if self.chains.graphics_library {
+            props = props.push_next(&mut library);
         }
         if self.chains.shading_rate {
             props = props.push_next(&mut shading_rate);
@@ -553,6 +565,8 @@ impl FeatureSet {
             device_id: properties.device_id,
             device_uuid: id.device_uuid,
             pipeline_cache_uuid: properties.pipeline_cache_uuid,
+            fast_graphics_link: self.graphics_library.graphics_pipeline_library != 0
+                && library.graphics_pipeline_library_fast_linking != 0,
             pipeline_creation_feedback: version >= vk::API_VERSION_1_3
                 || self
                     .names

@@ -387,6 +387,8 @@ fn run_machine(
     };
     let ampere = machine_profile.graphics() == GraphicsGeneration::Ampere;
     let hle = process.uses_nvn_hle();
+    let precompile = ampere && !hle && config.gpu.precompile_shaders;
+    let shader_source = plan.primary_file_system().filter(|_| precompile).cloned();
     let graphics_emulation = match (hle, ampere) {
         (true, false) => GraphicsEmulation::NvnHle,
         (true, true) => GraphicsEmulation::Nvn2Hle,
@@ -503,7 +505,19 @@ fn run_machine(
                 if hle {
                     renderer.load_nvn_disk_resources(&cache_load_stop);
                 } else {
-                    renderer.load_ampere_disk_resources(&cache_load_stop);
+                    renderer.load_ampere_disk_resources(&cache_load_stop, precompile);
+                    if let Some(mount) = shader_source {
+                        let identity = format!("{:?}", mount.content_identity());
+                        renderer.precompile_ampere(
+                            &cache_load_stop,
+                            identity.as_bytes(),
+                            |compute, graphics| {
+                                mount
+                                    .romfs()
+                                    .visit_shaders(&cache_load_stop, compute, graphics)
+                            },
+                        );
+                    }
                 }
                 let _ =
                     diagnostics_sender.send((renderer.cache_monitor(), renderer.frame_metrics()));

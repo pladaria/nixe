@@ -66,6 +66,8 @@ pub struct GpuConfig {
     pub nvn_hle: bool,
     /// Allow bounded waits and selective omission while guest pipelines compile.
     pub async_shaders: bool,
+    /// Precompile RomFS compute programs, graphics libraries and all known Switch 2 LLE pipelines.
+    pub precompile_shaders: bool,
     pub resolution_scale: ResolutionScale,
     /// Maximum estimated host backing size for a transcoded ASTC image, in MiB.
     /// Zero disables mip trimming.
@@ -78,6 +80,7 @@ impl Default for GpuConfig {
             mme_jit: true,
             nvn_hle: false,
             async_shaders: true,
+            precompile_shaders: false,
             resolution_scale: ResolutionScale::default(),
             astc_max_image_mib: default_astc_max_image_mib(),
         }
@@ -158,6 +161,7 @@ impl NixeConfig {
             mme_jit: raw.gpu.mme_jit,
             nvn_hle: raw.gpu.nvn_hle,
             async_shaders: raw.gpu.async_shaders,
+            precompile_shaders: raw.gpu.precompile_shaders,
             resolution_scale: raw.gpu.resolution_scale,
             astc_max_image_mib: raw.gpu.astc_max_image_mib,
         };
@@ -528,6 +532,8 @@ struct RawGpuConfig {
     #[serde(default = "default_true")]
     async_shaders: bool,
     #[serde(default)]
+    precompile_shaders: bool,
+    #[serde(default)]
     resolution_scale: ResolutionScale,
     #[serde(default = "default_astc_max_image_mib")]
     astc_max_image_mib: u32,
@@ -540,6 +546,7 @@ impl Default for RawGpuConfig {
             mme_jit: true,
             nvn_hle: false,
             async_shaders: true,
+            precompile_shaders: false,
             resolution_scale: ResolutionScale::default(),
             astc_max_image_mib: default_astc_max_image_mib(),
         }
@@ -949,6 +956,22 @@ mod tests {
             }
         );
         assert!(config.input.profiles.is_empty());
+    }
+
+    #[test]
+    fn static_precompilation_is_opt_in_and_independent_of_async_shaders() {
+        let base = "version = 2\n[library]\npaths = []\n[system]\npreferred_languages = []\nkeys = 'keys'\nis_docked = true";
+        for (line, enabled) in [
+            ("", false),
+            ("precompile_shaders = false", false),
+            ("precompile_shaders = true", true),
+        ] {
+            let file =
+                TemporaryConfig::new(&format!("{base}\n[gpu]\nasync_shaders = false\n{line}\n"));
+            let config = NixeConfig::load(&file.path).unwrap();
+            assert_eq!(config.gpu.precompile_shaders, enabled);
+            assert!(!config.gpu.async_shaders);
+        }
     }
 
     #[test]

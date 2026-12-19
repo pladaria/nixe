@@ -17,6 +17,7 @@ mod nsz;
 mod nup;
 mod pfs0;
 mod romfs;
+mod shader;
 mod tree;
 mod version;
 mod xci;

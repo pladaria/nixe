@@ -234,7 +234,7 @@ impl DiskKey {
     }
 }
 enum Loaded {
-    Graphics(Box<Key>, Box<Pipeline>),
+    Graphics(Box<Key>, Box<Pipeline>, Option<ShaderPair>),
     Compute(u64, Box<super::super::compute::Pipeline>),
 }
 fn restore_record(
@@ -278,8 +278,8 @@ fn restore_record(
             super::super::inputs::FlowRun::pack(flow),
         ));
     }
-    let (shader, linked) = if let Some(shader) = linked {
-        (shader, None)
+    let (shader, linked, restored_inputs) = if let Some(shader) = linked {
+        (shader, None, Some(inputs))
     } else {
         let runtime = match &key {
             DiskKey::Graphics(k, _) => Some(k.runtime()),
@@ -288,14 +288,21 @@ fn restore_record(
         let (shader, entry) = record
             .translate(compiler, configuration, runtime.as_ref(), inputs, analyses)
             .map_err(compilation)?;
-        (shader, Some(entry))
+        (shader, Some(entry), None)
     };
     let saved = shader.clone();
     let result = match key {
         DiskKey::Graphics(key, usage) => {
             let pipeline =
                 Pipeline::build(compiler, &key, shader, observations, usage, Some(worker))?;
-            Ok(Loaded::Graphics(key, Box::new(pipeline)))
+            let pair = restored_inputs
+                .filter(|i| key.pair().is_some() && i.stages.len() == 2)
+                .map(|inputs| ShaderPair {
+                    runtime: Arc::new(key.runtime()),
+                    shader: saved.clone(),
+                    inputs: Arc::new(inputs),
+                });
+            Ok(Loaded::Graphics(key, Box::new(pipeline), pair))
         }
         DiskKey::Compute(hash)
             if shader.stages.len() == 1
@@ -465,13 +472,16 @@ impl PipelineCache {
     }
     pub(in crate::native) fn load(
         &mut self,
-        directory: &Path,
         compiler: &Arc<crate::cache::PipelineCompiler>,
         profile: &DeviceProfile,
         configuration: Configuration,
+        precompile: bool,
         stop: &Arc<AtomicBool>,
         mut service: impl FnMut(),
     ) {
+        let Some(directory) = compiler.disk_directory() else {
+            return;
+        };
         let began = std::time::Instant::now();
         let scale = [
             configuration.settings.resolution_info.up_scale,
@@ -495,19 +505,26 @@ impl PipelineCache {
                     if !compiler.static_state_is_normalized(&graphics.graphics) {
                         return None;
                     }
-                    let age = cache.recent_pipelines.age(usage, graphics_queued);
-                    if age >= PREWARM_AGE {
-                        order.push((age, std::cmp::Reverse(record.position()), key, record));
-                        return None;
+                    // Full precompilation admits every compatible recorded
+                    // pipeline to the existing parallel startup batch.
+                    if !precompile {
+                        let age = cache.recent_pipelines.age(usage, graphics_queued);
+                        if age >= PREWARM_AGE {
+                            order.push((age, std::cmp::Reverse(record.position()), key, record));
+                            return None;
+                        }
+                        graphics_queued += 1;
                     }
-                    graphics_queued += 1;
                 }
                 Some((key, record))
             },
             restore_record,
             |cache, pipeline| {
                 match pipeline {
-                    Loaded::Graphics(key, pipeline) => {
+                    Loaded::Graphics(key, pipeline, pair) => {
+                        if let Some(pair) = pair {
+                            cache.add_pair(key.pair().unwrap(), key.scale, pair);
+                        }
                         cache
                             .graphics
                             .insert(*key, CachedPipeline::Ready(Rc::from(pipeline)));
@@ -522,6 +539,9 @@ impl PipelineCache {
                 true
             },
         );
+        if order.is_empty() {
+            return;
+        }
         // Stages stay shared across the admitted jobs and are released when
         // the last job finishes. Unadmitted records keep only their usage ID.
         order.sort_unstable_by_key(|(age, position, ..)| (*age, *position));
@@ -559,7 +579,7 @@ impl PipelineCache {
                         context,
                     )
                     .map(|loaded| match loaded {
-                        Loaded::Graphics(_, pipeline) => pipeline,
+                        Loaded::Graphics(_, pipeline, _) => pipeline,
                         Loaded::Compute(..) => unreachable!("background graphics recipe"),
                     })
                 },
