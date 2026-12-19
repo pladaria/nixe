@@ -197,10 +197,9 @@ impl Selection {
     }
 }
 impl PipelineCache {
-    /// @SPECULATIVE Use a stable HDR pass for unknown programs. The archive
-    /// already restores observed layouts and passes with their exact keys.
-    /// Changing every speculative key as layout frequencies evolve would
-    /// retranslate unrelated programs on subsequent launches.
+    /// @SPECULATIVE The HDR passes all use floating-point outputs. The two
+    /// single-viewport passes share the existing full-rate shader variant.
+    /// The archive restores observed layouts and passes with their exact keys.
     pub(super) fn library_template(
         compiler: &crate::cache::PipelineCompiler,
         profile: &DeviceProfile,
@@ -227,8 +226,15 @@ impl PipelineCache {
             (CompareFunction::Always, 0),
             true,
         );
+        s.shading_rate_image = false;
+        s.viewport_count = 1;
+        s.colors = Arc::new([s.colors[0]; 2]);
+        let dual_hdr = compiler.normalize_graphics(&s);
+        s.colors = Arc::new([(vk::Format::R16G16B16A16_SFLOAT, s.colors[0].1)]);
         Some(crate::cache::GraphicsTemplate {
-            state: graphics,
+            primary: graphics,
+            dual_hdr,
+            rgba16: compiler.normalize_graphics(&s),
             runtime,
         })
     }

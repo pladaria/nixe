@@ -1,5 +1,5 @@
 //! Vulkan pipeline creation and direct linking of resident graphics libraries.
-use super::super::shader::CodeWords;
+use super::super::{precompile::LibraryPass, shader::CodeWords};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -12,8 +12,8 @@ pub(super) enum Parts<'a> {
 }
 
 // A guessed texture format or vertex input can change the emitted SPIR-V.
-// Index by the final module pair and exact interned layout, never guest addresses.
-type LibraryKey = (vk::PipelineLayout, [u8; 32]);
+// Even identical modules and layouts need separate libraries for each pass.
+type LibraryKey = (usize, vk::PipelineLayout, [u8; 32]);
 type LibrarySlot = Arc<OnceLock<Result<vk::Pipeline, CompileError>>>;
 pub(super) fn library_digest(
     shader: &ShaderArtifact,
@@ -31,7 +31,7 @@ pub(super) fn library_digest(
 }
 
 pub(in crate::cache) struct GraphicsLibraries {
-    pub(in crate::cache) state: StaticGraphicsState,
+    states: [StaticGraphicsState; 3],
     owner: Arc<DeviceOwner>,
     entries: Mutex<HashMap<LibraryKey, LibrarySlot>>,
     hits: AtomicUsize,
@@ -46,10 +46,14 @@ impl GraphicsLibraries {
     ) -> Option<vk::Pipeline> {
         let state = pipeline.graphics.as_ref()?;
         self.requests.fetch_add(1, Ordering::Relaxed);
-        if shader.stages.len() != 2 || !self.state.same_shader_state(state) {
+        if shader.stages.len() != 2 {
             return None;
         }
-        let key = (pipeline.layout.handle, digest());
+        let pass = self
+            .states
+            .iter()
+            .position(|s| s.same_shader_state(state))?;
+        let key = (pass, pipeline.layout.handle, digest());
         let handle = *self
             .entries
             .lock()
@@ -432,13 +436,15 @@ fn feedback_metrics(metrics: &mut PipelineMetrics, feedback: vk::PipelineCreatio
 impl PipelineCompiler {
     pub(in crate::cache) fn start_libraries(
         &self,
-        state: StaticGraphicsState,
+        states: [StaticGraphicsState; 3],
     ) -> Result<(), CompileError> {
-        self.compiler.check_graphics(&state)?;
+        for state in &states {
+            self.compiler.check_graphics(state)?;
+        }
         self.compiler
             .libraries
             .set(GraphicsLibraries {
-                state,
+                states,
                 owner: self.compiler.owner.clone(),
                 entries: Mutex::default(),
                 hits: AtomicUsize::new(0),
@@ -449,15 +455,17 @@ impl PipelineCompiler {
     pub(in crate::cache) fn warm_graphics(
         &self,
         shader: &ShaderArtifact,
+        pass: LibraryPass,
     ) -> Result<Option<bool>, CompileError> {
         let compiler = &self.compiler;
         let cache = compiler.libraries.get().unwrap();
-        compiler.check_stages(shader, Some(&cache.state))?;
+        let state = &cache.states[pass as usize];
+        compiler.check_stages(shader, Some(state))?;
         let layout = compiler
             .layouts
             .create_guest(shader.abi()?, vk::PipelineBindPoint::GRAPHICS)?;
         let code = shader.prepare_code()?;
-        let key = (layout.handle, library_digest(shader, &code));
+        let key = (pass as usize, layout.handle, library_digest(shader, &code));
         // Distinct guest programs can lower to identical modules. Reserve
         // before creating modules, without serializing unrelated keys.
         let slot = cache
@@ -470,8 +478,7 @@ impl PipelineCompiler {
         let mut hit = None;
         slot.get_or_init(|| {
             let mut metrics = PipelineMetrics::default();
-            let handle =
-                compiler.graphics(Parts::Shaders(&code), &layout, &cache.state, &mut metrics)?;
+            let handle = compiler.graphics(Parts::Shaders(&code), &layout, state, &mut metrics)?;
             hit = Some(metrics.application_cache_hit);
             Ok(handle)
         })
@@ -542,9 +549,18 @@ mod tests {
                 16,
             ),
         ])));
-        compiler.start_libraries(compiler.normalize_graphics(&state))?;
-        assert!(compiler.warm_graphics(&shader)?.is_some());
-        assert_eq!(compiler.warm_graphics(&shader)?, None);
+        let wide = GraphicsState::color(vk::Format::R16G16B16A16_SFLOAT);
+        let mut dual = GraphicsState::color(vk::Format::B10G11R11_UFLOAT_PACK32);
+        dual.colors = Arc::new([dual.colors[0]; 2]);
+        compiler.start_libraries([&state, &dual, &wide].map(|s| compiler.normalize_graphics(s)))?;
+        for pass in [
+            LibraryPass::Primary,
+            LibraryPass::DualHdr,
+            LibraryPass::Rgba16,
+        ] {
+            assert!(compiler.warm_graphics(&shader, pass)?.is_some());
+            assert_eq!(compiler.warm_graphics(&shader, pass)?, None);
+        }
         let build = |s: &GraphicsState, shader: &Arc<ShaderArtifact>| -> Result<_, CompileError> {
             compiler.request_with_layout(
                 PipelineRecipe::Graphics {
@@ -559,11 +575,13 @@ mod tests {
         shader.compress_retained()?;
         assert!(shader.raw_code().is_none());
         let submitted = compiler.statistics().submitted;
-        let linked = build(&state, &shader)?;
-        assert!(linked.is_built());
-        assert!(linked.job.get().is_none());
+        for pass in [&state, &dual, &wide] {
+            let linked = build(pass, &shader)?;
+            assert!(linked.is_built());
+            assert!(linked.job.get().is_none());
+            linked.handle()?;
+        }
         assert_eq!(compiler.statistics().submitted, submitted);
-        linked.handle()?;
 
         // A fresh artifact can match the library only after its worker
         // has prepared the words and established their identity.
@@ -572,13 +590,13 @@ mod tests {
         assert!(late.job.get().is_some());
         late.handle()?;
 
-        Arc::make_mut(&mut state.colors)[0].0 = vk::Format::R16G16B16A16_SFLOAT;
+        Arc::make_mut(&mut state.colors)[0].0 = vk::Format::B8G8R8A8_UNORM;
         let full = build(&state, &shader)?;
         assert!(full.job.get().is_some());
         full.handle()?;
         let libraries = compiler.compiler.libraries.get().unwrap();
-        assert_eq!(libraries.requests.load(Ordering::Relaxed), 3);
-        assert_eq!(libraries.hits.load(Ordering::Relaxed), 2);
+        assert_eq!(libraries.requests.load(Ordering::Relaxed), 5);
+        assert_eq!(libraries.hits.load(Ordering::Relaxed), 4);
         drop(compiler);
         validation.check()?;
         Ok(())

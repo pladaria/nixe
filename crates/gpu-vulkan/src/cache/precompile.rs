@@ -11,7 +11,7 @@ use nixe_gpu::{
     shader_encoding,
 };
 use nixe_shader_recompiler::{self as sc, environment::*, types::*};
-use sc::{Environment, passes::GraphicsRuntimeState};
+use sc::{Environment, header::ProgramHeader, passes::GraphicsRuntimeState};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -90,8 +90,43 @@ impl sc::Environment for Candidate {
 }
 
 pub(crate) struct GraphicsTemplate {
-    pub state: super::StaticGraphicsState,
+    pub primary: super::StaticGraphicsState,
+    pub dual_hdr: super::StaticGraphicsState,
+    pub rgba16: super::StaticGraphicsState,
     pub runtime: sc::passes::GraphicsRuntimeState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LibraryPass {
+    Primary,
+    DualHdr,
+    Rgba16,
+}
+
+impl LibraryPass {
+    // @SPECULATIVE Headers do not encode attachment formats. Two complete
+    // exports suggest dual HDR, while a second scalar often uses one target.
+    // In observed full-rate RGBA16F passes, wide discard shaders read at
+    // least 12 interpolants without screen XY. Spend one library per pair
+    // and require an exact state and module match when linking.
+    fn predict(vertex: &ProgramHeader, fragment: &ProgramHeader) -> Self {
+        let position = fragment.fragment_input_system_b();
+        match fragment.fragment_output_mask() {
+            0xff => Self::DualHdr,
+            0xf if vertex.vtg_output_shading_rate_table()
+                && fragment.kills_pixels() != 0
+                && !position.position_x()
+                && !position.position_y()
+                && (0..32)
+                    .filter(|&i| fragment.is_generic_vector_active(i))
+                    .count()
+                    >= 12 =>
+            {
+                Self::Rgba16
+            }
+            _ => Self::Primary,
+        }
+    }
 }
 
 struct Work {
@@ -374,16 +409,23 @@ impl PipelineCompiler {
         let mut primary = stages.into_vec();
         let alternate = (primary.len() == 4).then(|| primary.split_off(2));
         let shader = Arc::new(ShaderArtifact::new(primary.into_boxed_slice()));
+        let alternate =
+            alternate.map(|pair| Arc::new(ShaderArtifact::new(pair.into_boxed_slice())));
         if work.library {
-            result.driver_hit = self.warm_graphics(&shader)?;
+            let pass =
+                LibraryPass::predict(&work.stages[0].metadata.sph, &work.stages[1].metadata.sph);
+            let pair = match pass {
+                LibraryPass::Primary => &shader,
+                LibraryPass::DualHdr | LibraryPass::Rgba16 => alternate.as_ref().unwrap_or(&shader),
+            };
+            result.driver_hit = self.warm_graphics(pair, pass)?;
         }
         shader.retain_code();
         shader.compress_retained()?;
         if shader.stages.len() == 2
             && let Some(runtime) = graphics.full_rate
         {
-            let other = if let Some(stages) = alternate {
-                let other = Arc::new(ShaderArtifact::new(stages.into_boxed_slice()));
+            let other = if let Some(other) = alternate {
                 other.retain_code();
                 other.compress_retained()?;
                 other
@@ -447,12 +489,12 @@ impl PipelineCompiler {
         let Some(dir) = self.disk_directory() else {
             return;
         };
-        let runtime = template.and_then(|GraphicsTemplate { state, runtime }| {
-            if let Err(err) = self.start_libraries(state) {
+        let runtime = template.and_then(|t| {
+            if let Err(err) = self.start_libraries([t.primary, t.dual_hdr, t.rgba16]) {
                 log::warn!("cannot prepare graphics libraries: {err}");
                 return None;
             }
-            Some(runtime)
+            Some(t.runtime)
         });
         if stop.load(Ordering::Relaxed) {
             return;
@@ -657,6 +699,36 @@ impl PipelineCompiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn predicted_library_matches_fragment_interface() {
+        use LibraryPass::*;
+        for (rate, kill, xy, vectors, mask, expected) in [
+            (0, 0, 0, 0, 0xff, DualHdr),
+            (0x80, 0x80, 0, 12, 0x1f, Primary),
+            (0x80, 0x80, 0, 12, 0xf, Rgba16),
+            (0x80, 0x80, 0, 11, 0xf, Primary),
+            (0x80, 0x80, 0x10, 12, 0xf, Primary),
+            (0x80, 0x80, 0x20, 12, 0xf, Primary),
+            (0x80, 0, 0, 12, 0xf, Primary),
+            (0, 0x80, 0, 12, 0xf, Primary),
+        ] {
+            let mut vs = ProgramHeader::default().to_bytes();
+            let mut fs = ProgramHeader::default().to_bytes();
+            vs[52] = rate;
+            fs[1] = kill;
+            fs[23] = xy;
+            fs[24..24 + vectors].fill(1);
+            fs[72] = mask;
+            assert_eq!(
+                LibraryPass::predict(
+                    &ProgramHeader::from_bytes(&vs),
+                    &ProgramHeader::from_bytes(&fs)
+                ),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn unsigned_prediction_requires_all_components_and_unambiguous_uses() -> sc::Result<()> {
