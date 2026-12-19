@@ -1,12 +1,13 @@
-//! Synchronous Vulkan construction on compilation workers.
+//! Vulkan pipeline creation and direct linking of resident graphics libraries.
+use super::super::shader::CodeWords;
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) enum Parts<'a> {
-    Full(&'a ShaderModules),
-    Shaders(&'a ShaderModules),
+    Full(&'a [(ShaderStage, CodeWords)]),
+    Shaders(&'a [(ShaderStage, CodeWords)]),
     Link(vk::Pipeline),
 }
 
@@ -14,12 +15,11 @@ pub(super) enum Parts<'a> {
 // Index by the final module pair and exact interned layout, never guest addresses.
 type LibraryKey = (vk::PipelineLayout, [u8; 32]);
 type LibrarySlot = Arc<OnceLock<Result<vk::Pipeline, CompileError>>>;
-fn library_key(
-    layout: &PipelineLayout,
+pub(super) fn library_digest(
     shader: &ShaderArtifact,
-    code: &[(ShaderStage, super::super::shader::CodeWords)],
-) -> LibraryKey {
-    let digest = shader.library_digest.get_or_init(|| {
+    code: &[(ShaderStage, CodeWords)],
+) -> [u8; 32] {
+    *shader.library_digest.get_or_init(|| {
         let mut hash = Sha256::new();
         for (stage, words) in code {
             hash.update([*stage as u8]);
@@ -27,8 +27,7 @@ fn library_key(
             hash.update(bytemuck::cast_slice::<u32, u8>(words));
         }
         hash.finalize().into()
-    });
-    (layout.handle, *digest)
+    })
 }
 
 pub(in crate::cache) struct GraphicsLibraries {
@@ -41,16 +40,16 @@ pub(in crate::cache) struct GraphicsLibraries {
 impl GraphicsLibraries {
     pub(super) fn find(
         &self,
-        state: &StaticGraphicsState,
-        layout: &PipelineLayout,
+        pipeline: &NativePipeline,
         shader: &ShaderArtifact,
-        code: &[(ShaderStage, super::super::shader::CodeWords)],
+        digest: impl FnOnce() -> [u8; 32],
     ) -> Option<vk::Pipeline> {
+        let state = pipeline.graphics.as_ref()?;
         self.requests.fetch_add(1, Ordering::Relaxed);
-        if !self.state.same_shader_state(state) || code.len() != 2 {
+        if shader.stages.len() != 2 || !self.state.same_shader_state(state) {
             return None;
         }
-        let key = library_key(layout, shader, code);
+        let key = (pipeline.layout.handle, digest());
         let handle = *self
             .entries
             .lock()
@@ -99,7 +98,7 @@ impl Drop for ShaderModules {
 impl Compiler {
     pub(super) fn modules(
         &self,
-        code: &[(ShaderStage, super::super::shader::CodeWords)],
+        code: &[(ShaderStage, CodeWords)],
     ) -> Result<ShaderModules, CompileError> {
         let mut result = ShaderModules {
             owner: Arc::clone(&self.owner),
@@ -160,8 +159,12 @@ impl Compiler {
         s: &StaticGraphicsState,
         metrics: &mut PipelineMetrics,
     ) -> Result<vk::Pipeline, CompileError> {
+        let modules;
         let handles = match parts {
-            Parts::Full(modules) | Parts::Shaders(modules) => &modules.handles[..],
+            Parts::Full(code) | Parts::Shaders(code) => {
+                modules = self.modules(code)?;
+                &modules.handles[..]
+            }
             Parts::Link(_) => &[],
         };
         let mesh = handles.iter().any(|(stage, _)| *stage == ShaderStage::Mesh);
@@ -454,7 +457,7 @@ impl PipelineCompiler {
             .layouts
             .create_guest(shader.abi()?, vk::PipelineBindPoint::GRAPHICS)?;
         let code = shader.prepare_code()?;
-        let key = library_key(&layout, shader, &code);
+        let key = (layout.handle, library_digest(shader, &code));
         // Distinct guest programs can lower to identical modules. Reserve
         // before creating modules, without serializing unrelated keys.
         let slot = cache
@@ -466,14 +469,9 @@ impl PipelineCompiler {
             .clone();
         let mut hit = None;
         slot.get_or_init(|| {
-            let modules = compiler.modules(&code)?;
             let mut metrics = PipelineMetrics::default();
-            let handle = compiler.graphics(
-                Parts::Shaders(&modules),
-                &layout,
-                &cache.state,
-                &mut metrics,
-            )?;
+            let handle =
+                compiler.graphics(Parts::Shaders(&code), &layout, &cache.state, &mut metrics)?;
             hit = Some(metrics.application_cache_hit);
             Ok(handle)
         })
@@ -491,7 +489,7 @@ impl PipelineCompiler {
         let pipeline = self.prepare(&PipelineRecipe::Compute(shader.clone()), false)?;
         let executable = self
             .compiler
-            .build(&pipeline, shader, &shader.prepare_code()?)?;
+            .build(&pipeline, Parts::Full(&shader.prepare_code()?))?;
         let hit = executable.metrics.application_cache_hit;
         pipeline.complete(Ok(executable), &self.compiler.failure);
         Ok((pipeline, hit))
@@ -547,7 +545,7 @@ mod tests {
         compiler.start_libraries(compiler.normalize_graphics(&state))?;
         assert!(compiler.warm_graphics(&shader)?.is_some());
         assert_eq!(compiler.warm_graphics(&shader)?, None);
-        let build = |s: &GraphicsState| -> Result<_, CompileError> {
+        let build = |s: &GraphicsState, shader: &Arc<ShaderArtifact>| -> Result<_, CompileError> {
             compiler.request_with_layout(
                 PipelineRecipe::Graphics {
                     shader: shader.clone(),
@@ -557,12 +555,30 @@ mod tests {
             )
         };
         Arc::make_mut(&mut state.colors)[0].1.write_mask = vk::ColorComponentFlags::R;
-        build(&state)?.handle()?;
+        shader.retain_code();
+        shader.compress_retained()?;
+        assert!(shader.raw_code().is_none());
+        let submitted = compiler.statistics().submitted;
+        let linked = build(&state, &shader)?;
+        assert!(linked.is_built());
+        assert!(linked.job.get().is_none());
+        assert_eq!(compiler.statistics().submitted, submitted);
+        linked.handle()?;
+
+        // A fresh artifact can match the library only after its worker
+        // has prepared the words and established their identity.
+        let other = ShaderArtifact::new(shader.stages.clone());
+        let late = build(&state, &Arc::new(other))?;
+        assert!(late.job.get().is_some());
+        late.handle()?;
+
         Arc::make_mut(&mut state.colors)[0].0 = vk::Format::R16G16B16A16_SFLOAT;
-        build(&state)?.handle()?;
+        let full = build(&state, &shader)?;
+        assert!(full.job.get().is_some());
+        full.handle()?;
         let libraries = compiler.compiler.libraries.get().unwrap();
-        assert_eq!(libraries.requests.load(Ordering::Relaxed), 2);
-        assert_eq!(libraries.hits.load(Ordering::Relaxed), 1);
+        assert_eq!(libraries.requests.load(Ordering::Relaxed), 3);
+        assert_eq!(libraries.hits.load(Ordering::Relaxed), 2);
         drop(compiler);
         validation.check()?;
         Ok(())

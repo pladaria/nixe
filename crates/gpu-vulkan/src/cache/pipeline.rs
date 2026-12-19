@@ -18,7 +18,7 @@ mod static_state;
 pub use state::*;
 pub use static_state::StaticGraphicsState;
 mod create;
-use create::GraphicsLibraries;
+use create::{GraphicsLibraries, Parts};
 #[derive(Clone, Debug)]
 pub enum PipelineRecipe {
     Compute(Arc<ShaderArtifact>),
@@ -158,6 +158,7 @@ impl Drop for NativePipelineData {
     }
 }
 struct Build {
+    lookup_after_emission: bool,
     compiler: Arc<Compiler>,
     pipeline: NativePipeline,
     _progress: Option<super::progress::CompilationJob>,
@@ -194,7 +195,17 @@ impl Build {
         nixe_gpu::trace::event("pipeline_compile", worker as u64, 0, 0);
         let _trace = nixe_gpu::trace::span("pipeline_build", worker as u64, 0, 0);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let executable = self.compiler.build(&self.pipeline, &shader, code)?;
+            let library = if self.lookup_after_emission {
+                self.compiler.libraries.get().and_then(|libraries| {
+                    libraries.find(&self.pipeline, &shader, || {
+                        create::library_digest(&shader, code)
+                    })
+                })
+            } else {
+                None
+            };
+            let source = library.map_or(Parts::Full(code), Parts::Link);
+            let executable = self.compiler.build(&self.pipeline, source)?;
             // Rebuildable contracts retain compressed words after first driver use.
             // A packing error must still release an already constructed pipeline.
             if let Err(error) = shader.compress_retained() {
@@ -469,20 +480,6 @@ impl PipelineCompiler {
     pub(crate) fn queued_guest_pipeline(&self) -> Option<super::progress::CompilationJob> {
         self.progress.as_ref().map(|p| p.pipeline())
     }
-    fn building_pipeline(
-        &self,
-        recipe: &PipelineRecipe,
-        guest_layout: bool,
-    ) -> Option<super::progress::CompilationJob> {
-        let shader = match recipe {
-            PipelineRecipe::Graphics { shader, .. } | PipelineRecipe::Compute(shader) => shader,
-        };
-        if guest_layout || shader.stages.iter().any(|s| s.guest.is_some()) {
-            self.progress.as_ref().map(|p| p.pipeline())
-        } else {
-            None
-        }
-    }
     pub fn request_graphics(
         &self,
         shader: Arc<ShaderArtifact>,
@@ -520,15 +517,31 @@ impl PipelineCompiler {
         guest_layout: bool,
         priority: Priority,
     ) -> Result<NativePipeline, CompileError> {
-        let progress = self.building_pipeline(&recipe, guest_layout);
         let pipeline = self.prepare(&recipe, guest_layout)?;
         let shader = match recipe {
             PipelineRecipe::Compute(shader) | PipelineRecipe::Graphics { shader, .. } => shader,
         };
+        // A warmed pair already has its final module identity. Link before
+        // allocating a job or unpacking retained SPIR-V. A shader still in
+        // translation can only be identified once its worker emits the code.
+        let digest = shader.library_digest.get();
+        if let Some(digest) = digest
+            && let Some(libraries) = self.compiler.libraries.get()
+            && let Some(handle) = libraries.find(&pipeline, &shader, || *digest)
+        {
+            let executable = self.compiler.build(&pipeline, Parts::Link(handle))?;
+            pipeline.complete(Ok(executable), &self.compiler.failure);
+            return Ok(pipeline);
+        }
         let build = Build {
+            lookup_after_emission: digest.is_none(),
             compiler: self.compiler.clone(),
             pipeline: pipeline.clone(),
-            _progress: progress,
+            _progress: if pipeline.guest {
+                self.queued_guest_pipeline()
+            } else {
+                None
+            },
             completed: false,
         };
         let source = shader.clone();
@@ -559,6 +572,7 @@ impl PipelineCompiler {
             PipelineRecipe::Compute(shader) | PipelineRecipe::Graphics { shader, .. } => shader,
         };
         let build = Build {
+            lookup_after_emission: true,
             compiler: self.compiler.clone(),
             pipeline: pipeline.clone(),
             _progress: None,
@@ -758,26 +772,16 @@ impl Compiler {
     fn build(
         &self,
         pipeline: &NativePipeline,
-        shader: &ShaderArtifact,
-        code: &[(ShaderStage, super::shader::CodeWords)],
+        source: Parts<'_>,
     ) -> Result<Executable, CompileError> {
         let start = Instant::now();
         let mut metrics = PipelineMetrics::default();
-        let handle = if let Some(state) = &pipeline.graphics {
-            let library = self
-                .libraries
-                .get()
-                .and_then(|libraries| libraries.find(state, &pipeline.layout, shader, code));
-            let modules;
-            let parts = if let Some(handle) = library {
-                create::Parts::Link(handle)
-            } else {
-                modules = self.modules(code)?;
-                create::Parts::Full(&modules)
-            };
-            self.graphics(parts, &pipeline.layout, state, &mut metrics)?
-        } else {
-            self.compute(&self.modules(code)?, &pipeline.layout, &mut metrics)?
+        let handle = match (&pipeline.graphics, source) {
+            (Some(state), parts) => self.graphics(parts, &pipeline.layout, state, &mut metrics)?,
+            (None, Parts::Full(code)) => {
+                self.compute(&self.modules(code)?, &pipeline.layout, &mut metrics)?
+            }
+            (None, _) => unreachable!("compute has no graphics library"),
         };
         metrics.wall_ns = start.elapsed().as_nanos() as u64;
         nixe_gpu::metrics::record(nixe_gpu::metrics::Counter::HostPipelineCompilations, 1);
