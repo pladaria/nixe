@@ -488,21 +488,68 @@ impl PreparedStage {
                 + self.translated.program.post_order.capacity())
                 * std::mem::size_of::<crate::arena::BlockId>()
     }
+    /// Only the last raster output and a fragment rate read depend on VRS.
+    /// A plain vertex/fragment pair keeps the same linkage and descriptor ABI.
+    /// Geometry needs a varying for the palette and must be linked separately.
+    pub fn emit_without_shading_rate(
+        &mut self,
+        profile: &Profile,
+        settings: &CompilerSettings,
+    ) -> Result<Option<Box<[u32]>>> {
+        use crate::ir::Attribute;
+        let info = &self.program().info;
+        let affected = match self.stage {
+            Stage::VertexB => {
+                self.runtime.primitive_shading_rate_palette
+                    && (info.stores.get(Attribute::ShadingRateTableIndex)
+                        || info.stores.get(Attribute::ViewportIndex))
+            }
+            Stage::Fragment => {
+                self.runtime.fragment_shading_rate_image
+                    && info.loads.get(Attribute::FragmentShadingRate)
+            }
+            _ => false,
+        };
+        if !affected {
+            return Ok(None);
+        }
+        let mut runtime = self.runtime.clone();
+        runtime.primitive_shading_rate_palette = false;
+        runtime.fragment_shading_rate_image = false;
+        crate::spirv::emit_planned_words(
+            &mut self.translated.compiler.ir,
+            &self.translated.program,
+            profile,
+            &runtime,
+            settings,
+            self.layout.clone(),
+        )
+        .map(Some)
+    }
+
     pub fn emit(self, profile: &Profile, settings: &CompilerSettings) -> Result<StageArtifact> {
+        self.emit_with_scratch(profile, settings).1
+    }
+    pub fn emit_with_scratch(
+        self,
+        profile: &Profile,
+        settings: &CompilerSettings,
+    ) -> (Compiler, Result<StageArtifact>) {
         let Self {
             mut translated,
             runtime,
             layout,
             ..
         } = self;
-        crate::spirv::emit_planned(
+        let result = crate::spirv::emit_planned(
             &mut translated.compiler.ir,
             translated.program,
             profile,
             &runtime,
             settings,
             layout,
-        )
+        );
+        (translated.compiler, result)
     }
     /// Return the same scratch on success or error so worker-local capacity can
     /// be recycled without retaining translated instructions after emission.
@@ -519,7 +566,7 @@ impl PreparedStage {
         } = self;
         let result = crate::spirv::emit_planned_words(
             &mut translated.compiler.ir,
-            translated.program,
+            &translated.program,
             profile,
             &runtime,
             settings,

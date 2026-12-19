@@ -529,11 +529,14 @@ impl NativeExecution<'_> {
                 }
                 shader::Input::Uniform(..)
                 | shader::Input::Storage(..)
+                | shader::Input::StorageField(..)
                 | shader::Input::StoragePointer(..)
                 | shader::Input::Constants(..) => {
                     let storage = matches!(
                         input,
-                        shader::Input::Storage(..) | shader::Input::StoragePointer(..)
+                        shader::Input::Storage(..)
+                            | shader::Input::StoragePointer(..)
+                            | shader::Input::StorageField(..)
                     );
                     let range = match *input {
                         shader::Input::Uniform(stage, slot, size) => {
@@ -555,6 +558,17 @@ impl NativeExecution<'_> {
                                 stage,
                                 key,
                             )?);
+                            Range { address, size: 0 }
+                        }
+                        shader::Input::StorageField(stage, key, offset) => {
+                            let address = shader::read_storage_field(
+                                &mut self.residency,
+                                bindings,
+                                pipeline,
+                                stage,
+                                key,
+                                offset,
+                            )?;
                             Range { address, size: 0 }
                         }
                         shader::Input::Constants(stage, size) => {
@@ -643,7 +657,9 @@ impl NativeExecution<'_> {
         input: &shader::Input,
     ) -> Result<HostBinding, VulkanError> {
         let stage = match *input {
-            shader::Input::Storage(stage, _) | shader::Input::StoragePointer(stage, _) => stage,
+            shader::Input::Storage(stage, _)
+            | shader::Input::StoragePointer(stage, _)
+            | shader::Input::StorageField(stage, ..) => stage,
             _ => unreachable!(),
         };
         let shader = &pipeline

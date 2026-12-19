@@ -42,13 +42,13 @@ pub(crate) fn emit_planned(
 }
 pub(crate) fn emit_planned_words(
     ir: &mut Ir,
-    program: Program,
+    program: &Program,
     profile: &Profile,
     runtime: &RuntimeInfo,
     settings: &CompilerSettings,
     layout: StageLayout,
 ) -> Result<Box<[u32]>> {
-    emit_code(ir, &program, profile, runtime, settings, layout).map(|(words, _)| words)
+    emit_code(ir, program, profile, runtime, settings, layout).map(|(words, _)| words)
 }
 fn emit_code(
     ir: &mut Ir,
@@ -64,7 +64,7 @@ fn emit_code(
         .info
         .storage_buffers_descriptors
         .iter()
-        .any(|d| d.pointer_table.is_some());
+        .any(|d| matches!(d.address, crate::artifact::StorageAddress::Table(_)));
     if physical && !profile.support_buffer_device_address {
         return Err(CompileError::new(
             FailureCategory::Unsupported,

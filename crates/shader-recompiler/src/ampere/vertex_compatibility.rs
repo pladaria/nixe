@@ -73,6 +73,9 @@ impl<'a, E: Environment> VertexEnvironment<'a, E> {
 }
 
 impl<E: Environment> Environment for VertexEnvironment<'_, E> {
+    fn predict_vertex_inputs(&self) -> bool {
+        self.source.predict_vertex_inputs()
+    }
     fn metadata(&self) -> &EnvironmentMetadata {
         &self.metadata
     }

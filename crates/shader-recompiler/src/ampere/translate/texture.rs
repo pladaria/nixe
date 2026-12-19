@@ -111,12 +111,17 @@ impl Visitor<'_> {
         let array = dimension == 5;
         let level = i.bits(87, 3) == 3;
         let offsets = i.bits(76, 1) != 0;
+        // TLD.MS appends a sample index after the integer coordinates
+        // and optional offset. Multisampled views have only level zero.
+        // https://github.com/scarletnx/ScarletNX/blob/0f252c66f63c955a199ae671454d171573a2b508/src/nx/gpu/shader/sm86_translate.c#L3657-L3714
+        let multisample = i.bits(78, 1) != 0;
         let half = i.bits(79, 1) != 0;
         if !matches!(dimension, 0 | 1 | 2 | 5)
             || i.bits(60, 1) == 0
             || i.bits(59, 1) != u32::from(bindless)
             || i.bits(72, 4) == 0
-            || i.bits(76, 5) & !9 != 0
+            || i.bits(76, 5) & !0xd != 0
+            || (multisample && (uniform || bindless || level || !matches!(dimension, 1 | 5)))
             || i.bits(81, 3) != 7
             || !matches!(i.bits(87, 3), 1 | 3)
             || i.bits(91, 1) != u32::from(uniform)
@@ -137,7 +142,11 @@ impl Visitor<'_> {
             _ => 2,
         };
         let coordinates = spatial + usize::from(array);
-        let count = coordinates + usize::from(level) + usize::from(offsets) + usize::from(bindless);
+        let count = coordinates
+            + usize::from(level)
+            + usize::from(offsets)
+            + usize::from(bindless)
+            + usize::from(multisample);
         let in_a = count.div_ceil(2);
         let mut operands = [Value::None; 4];
         for (index, value) in operands.iter_mut().enumerate().take(count) {
@@ -176,6 +185,11 @@ impl Visitor<'_> {
         } else {
             self.emit.composite_construct(&coords[..coordinates])?
         };
+        let sample = if multisample {
+            operands[count - 1]
+        } else {
+            Value::None
+        };
         let lod = if level {
             operands[coordinates]
         } else {
@@ -204,7 +218,7 @@ impl Visitor<'_> {
         info.set_relaxed_precision(half);
         let value = self
             .emit
-            .image_fetch(handle, coords, offset, lod, Value::None, info)?;
+            .image_fetch(handle, coords, offset, lod, sample, info)?;
         self.texture_result(value, false, half)
     }
 

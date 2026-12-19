@@ -4,7 +4,11 @@
 use super::*;
 use nixe_nvn::{ComputeLayout, Range, Sampled};
 use nixe_shader_recompiler::{
-    self as ir, artifact::ResourceSource, environment::*, passes::GraphicsRuntimeState, types::*,
+    self as ir,
+    artifact::{ResourceSource, StorageAddress},
+    environment::*,
+    passes::GraphicsRuntimeState,
+    types::*,
 };
 mod bindless;
 mod disk;
@@ -32,6 +36,7 @@ pub(super) enum Input {
     Uniform(u32, u32, u64),
     Storage(u32, u32),
     StoragePointer(u32, CbufWordKey),
+    StorageField(u32, CbufWordKey, u32),
     PointerTable {
         stage: u32,
         slot: u32,
@@ -196,7 +201,8 @@ impl Dependencies {
                     bindless: Some(_), ..
                 }
                 | Input::TexelBuffer { .. }
-                | Input::PointerTable { .. } => result.bindless |= bit,
+                | Input::PointerTable { .. }
+                | Input::StorageField(..) => result.bindless |= bit,
                 Input::StoragePointer(_, key) => {
                     if (24..32).contains(&key.index.0) {
                         result.driver |= bit;
@@ -434,6 +440,43 @@ fn driver_pointer(stage: u32, offset: u32, compute: Option<ComputeLayout>) -> Op
         return Some(Input::Uniform(stage, slot, u64::MAX));
     }
     Some(Input::Storage(stage, buffer_slot(offset, base)?))
+}
+
+pub(super) fn read_storage_field(
+    residency: &mut Residency<'_>,
+    bindings: &nixe_nvn::Bindings,
+    program: &Program,
+    stage: u32,
+    key: CbufWordKey,
+    field: u32,
+) -> Result<u64, VulkanError> {
+    let holder = if key.index.0 == 0 {
+        let compute = (stage == 5).then(|| program.usage.stages[0].shader.compute_layout());
+        let (storage, slot) = match driver_pointer(stage, key.offset.0, compute) {
+            Some(Input::Storage(_, slot)) => (true, slot),
+            Some(Input::Uniform(_, slot, _)) => (false, slot),
+            _ => return Err(error("unknown NVN pointer field holder")),
+        };
+        let range = bindings
+            .buffers
+            .get(storage, stage, slot)
+            .unwrap_or_default();
+        if range.size != 0 && u64::from(field) + 8 > range.size {
+            return Err(error("NVN pointer field exceeds buffer"));
+        }
+        range.address
+    } else {
+        u64::from_le_bytes(read_cbuf(residency, bindings, stage, key)?)
+    };
+    if holder == 0 {
+        return Ok(0);
+    }
+    let address = holder
+        .checked_add(u64::from(field))
+        .ok_or_else(|| error("NVN pointer field address overflow"))?;
+    Ok(u64::from_le_bytes(bindless::read_device(
+        residency, address,
+    )?))
 }
 
 fn handle_slot(bank: CbufIndex, offset: ByteOffset, compute: Option<ComputeLayout>) -> Option<u32> {
@@ -1062,14 +1105,26 @@ fn translate(
                     Input::Constants(id, range.size)
                 }
                 ResourceSource::StorageBuffer(d)
-                    if d.cbuf_index.0 == 0 && d.pointer_table.is_some() =>
+                    if ampere && let StorageAddress::Field(offset) = d.address =>
+                {
+                    Input::StorageField(
+                        id,
+                        CbufWordKey {
+                            index: d.cbuf_index,
+                            offset: d.cbuf_offset,
+                        },
+                        offset,
+                    )
+                }
+                ResourceSource::StorageBuffer(d)
+                    if d.cbuf_index.0 == 0
+                        && let StorageAddress::Table(span) = d.address =>
                 {
                     let Some(Input::Storage(stage, slot)) =
                         driver_pointer(id, d.cbuf_offset.0, compute)
                     else {
                         return Err(error("NVN pointer table is not backed by a storage slot"));
                     };
-                    let span = d.pointer_table.as_ref().unwrap();
                     Input::PointerTable {
                         stage,
                         slot,
@@ -1079,7 +1134,7 @@ fn translate(
                     }
                 }
                 ResourceSource::StorageBuffer(d)
-                    if d.cbuf_index.0 == 0 && d.pointer_table.is_none() =>
+                    if d.cbuf_index.0 == 0 && d.address == StorageAddress::Direct =>
                 {
                     driver_pointer(id, d.cbuf_offset.0, compute).ok_or_else(|| {
                         error(format!(
@@ -1089,7 +1144,9 @@ fn translate(
                     })?
                 }
                 ResourceSource::StorageBuffer(d)
-                    if ampere && d.pointer_table.is_none() && pointer_bank(d.cbuf_index) =>
+                    if ampere
+                        && d.address == StorageAddress::Direct
+                        && pointer_bank(d.cbuf_index) =>
                 {
                     Input::StoragePointer(
                         id,

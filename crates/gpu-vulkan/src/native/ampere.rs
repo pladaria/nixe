@@ -13,40 +13,45 @@ use super::*;
 use nixe_gpu_ampere::{self as model, Registers, RenderMemory};
 
 impl NativeGpuExecution {
-    /// Use the title's recorded render passes to predict unobserved shader permutations.
+    /// Index speculative programs separately from the verified disk recipes.
     pub fn precompile_ampere(
         &mut self,
         stop: &Arc<std::sync::atomic::AtomicBool>,
-        content: &[u8],
         scan: impl FnOnce(
             &mut dyn FnMut(&[u8], [u32; 3], u32, u32),
             &mut dyn FnMut(&[u8], &[u8]),
         ) -> bool,
     ) {
-        use sha2::{Digest, Sha256};
+        use crate::cache::Precompiled;
         let compiler = self.compiler.clone();
         let mut configuration = self.residency.device().profile().shader_compiler.clone();
         configuration.settings.resolution_info = self.residency.access().resolution();
         let profile = self.residency.device().profile_handle();
-        let mut stamp = Sha256::new();
-        stamp.update(b"NX compute precompilation 1");
-        stamp.update(profile.pipeline_cache_uuid);
-        stamp.update(profile.driver_version.to_le_bytes());
-        stamp.update(format!("{configuration:?}"));
-        stamp.update(content);
-        let template = self.ampere.pipelines.library_template(&compiler, &profile);
-        let scale = configuration.settings.resolution_info;
+        let template = graphics::PipelineCache::library_template(&compiler, &profile);
+        let resolution = configuration.settings.resolution_info;
+        let scale = [resolution.up_scale, resolution.down_shift];
+        let cache = &mut self.ampere.pipelines;
+        let loaded = cache
+            .compute
+            .pipelines
+            .keys()
+            .filter_map(|&(id, up, down)| ([up, down] == scale).then_some(id))
+            .collect();
         compiler.precompile_romfs(
             stop,
             configuration,
-            stamp.finalize().into(),
+            loaded,
             &profile,
             template,
             scan,
-            |keys, pair| {
-                self.ampere
-                    .pipelines
-                    .add_pair(keys, [scale.up_scale, scale.down_shift], pair)
+            |candidate| match candidate {
+                Precompiled::Graphics(ids, pair) => cache.add_pair(ids, scale, pair),
+                Precompiled::Compute(id, candidate) => {
+                    cache
+                        .compute
+                        .candidates
+                        .insert((id, scale[0], scale[1]), candidate);
+                }
             },
             || self.state.service_warmup_ui(&compiler, &mut self.residency),
         );

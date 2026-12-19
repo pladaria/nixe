@@ -80,6 +80,165 @@ fn environment(stage: Stage) -> SnapshotEnvironment {
 }
 
 #[test]
+fn ampere_bra_mode_one_preserves_targets_and_predicates() {
+    use nixe_shader_recompiler::ampere::instruction::Instruction;
+    for delta in [32i64, -48] {
+        let bits = ((delta as u128) & ((1 << 50) - 1)) << 32;
+        let ordinary = Instruction(0x8947 | (3 << 87) | bits);
+        let uniform = Instruction(ordinary.0 | (1 << 32));
+        assert_eq!(
+            uniform.branch_target(ProgramOffset(64)).unwrap(),
+            ProgramOffset((80 + delta) as u32)
+        );
+        assert_eq!(
+            uniform.control_predicates().unwrap(),
+            ordinary.control_predicates().unwrap()
+        );
+        for invalid in [2 << 32, 1 << 91, 1 << 92, 4 << 32] {
+            assert!(
+                Instruction(uniform.0 | invalid)
+                    .branch_target(ProgramOffset(64))
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn ampere_pointer_fields_require_a_matching_guard_and_a_fixed_offset()
+-> nixe_shader_recompiler::Result<()> {
+    use nixe_shader_recompiler::{
+        artifact::StorageAddress,
+        environment::{CbufWordKey, ShaderIsa},
+        ir::Emitter,
+        passes::global_memory_to_storage,
+        types::{ByteOffset, CbufIndex},
+    };
+    for (same_guard, dynamic, accepted) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let mut ir = Ir::new()?;
+        let mut program = Program::new(Stage::Compute);
+        let head = ir.new_block()?;
+        let load = ir.new_block()?;
+        let join = ir.new_block()?;
+        let access = ir.new_block()?;
+        let end = ir.new_block()?;
+        for (from, to) in [
+            (head, load),
+            (head, join),
+            (load, join),
+            (join, access),
+            (join, end),
+            (access, end),
+        ] {
+            ir.add_branch(from, to)?;
+        }
+        program.post_order = ir.post_order(&N::Block(head))?;
+        let mut e = Emitter::new(&mut ir, head)?;
+        let lane = e.emit(O::LaneId, &[], 0)?;
+        let guard = e.emit(O::INotEqual, &[lane, V::U32(0)], 0)?;
+        e.condition_ref(guard)?;
+        let mut e = Emitter::new(&mut ir, load)?;
+        let mut low = e.get_cbuf(V::U32(1), V::U32(8), 32, false)?;
+        let high = e.get_cbuf(V::U32(1), V::U32(12), 32, false)?;
+        low = e.i_add(low, if dynamic { lane } else { V::U32(16) })?;
+        let pair = e.emit(O::CompositeConstructU32x2, &[low, high], 0)?;
+        let address = e.emit(O::PackUint2x32, &[pair], 0)?;
+        let address = e.i_add(address, V::U64(8))?;
+        let pointer = e.emit(O::LoadGlobal64, &[address], 0)?;
+        let mut words = [V::None; 2];
+        for (i, word) in words.iter_mut().enumerate() {
+            let part = e.emit(O::CompositeExtractU32x2, &[pointer, V::U32(i as u32)], 0)?;
+            let phi = e.ir.new_phi(join, Type::U32)?;
+            e.ir.add_phi_operand(phi, head, V::U32(0))?;
+            e.ir.add_phi_operand(phi, load, part)?;
+            *word = V::Inst(phi);
+        }
+        let mut e = Emitter::new(&mut ir, join)?;
+        let condition = if same_guard {
+            guard
+        } else {
+            e.emit(O::IEqual, &[lane, V::U32(4)], 0)?
+        };
+        e.condition_ref(condition)?;
+        let mut e = Emitter::new(&mut ir, access)?;
+        words[0] = e.i_add(words[0], lane)?;
+        let pair = e.emit(O::CompositeConstructU32x2, &words, 0)?;
+        let address = e.emit(O::PackUint2x32, &[pair], 0)?;
+        let read = e.emit(O::LoadGlobal32, &[address], 0)?;
+        e.emit(O::LoadGlobal64, &[address], 0)?;
+        let key = CbufWordKey {
+            index: CbufIndex(1),
+            offset: ByteOffset(8),
+        };
+        let mut env = SnapshotEnvironment::new(
+            EnvironmentMetadata {
+                isa: ShaderIsa::Ampere,
+                stage: Stage::Compute,
+                ..Default::default()
+            },
+            Observations {
+                storage_pointer_types: [(key, true)].into(),
+                ..Default::default()
+            },
+        );
+        global_memory_to_storage(
+            &mut ir,
+            &mut program,
+            &HostTranslateInfo::default(),
+            &mut env,
+        )?;
+        let buffers = &program.info.storage_buffers_descriptors;
+        assert_eq!(buffers.len(), if accepted { 2 } else { 1 });
+        let V::Inst(read) = ir.resolve(read)? else {
+            panic!()
+        };
+        if accepted {
+            assert_eq!(buffers[1].address, StorageAddress::Field(24));
+            assert_eq!(ir.inst(read)?.opcode(), O::LoadStorage32);
+            assert_eq!(ir.inst(read)?.arg(0)?, V::U32(1));
+        } else {
+            assert_eq!(ir.inst(read)?.opcode(), O::LoadGlobal32);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn subgroup_masks_and_votes_work_with_ballot_alone() -> nixe_shader_recompiler::Result<()> {
+    let mut ir = Ir::new()?;
+    let block = ir.new_block()?;
+    let mask = ir.append(block, O::SubgroupLtMask, &[], 0)?;
+    let first = ir.append(block, O::IEqual, &[V::Inst(mask), V::U32(0)], 0)?;
+    ir.append(block, O::VoteAny, &[V::Inst(first)], 0)?;
+    let mut program = Program::new(Stage::Compute);
+    program.blocks.push(block);
+    program.syntax = vec![N::Block(block), N::Return];
+    program.execution.workgroup_size = [32, 1, 1];
+    program.info.uses_subgroup_mask = true;
+    program.info.uses_subgroup_vote = true;
+    let shader = emit_spirv(
+        &mut ir,
+        program,
+        &Profile {
+            support_vote: false,
+            ..profile()
+        },
+        &RuntimeInfo::default(),
+        &CompilerSettings::default(),
+        &mut Bindings::default(),
+    )?;
+    validate(&shader, "ballot-without-vote");
+    let ops = operations(&shader.words);
+    assert!(ops.iter().any(|(op, _)| *op == Op::GroupNonUniformBallot));
+    assert!(!ops.iter().any(|(op, _)| *op == Op::GroupNonUniformAny));
+    Ok(())
+}
+
+#[test]
 fn ampere_workgroup_barrier_survives_a_uniform_branch() {
     use nixe_shader_recompiler::environment::ShaderIsa;
     let pt = 7u128 << 12;
@@ -706,4 +865,45 @@ fn ampere_strong_gpu_access_keeps_storage_coherent_through_rebasing() {
         );
         validate(&artifact, "ampere-storage-coherence");
     }
+}
+
+#[test]
+fn shading_rate_variants_preserve_pseudo_results_in_the_same_ir() {
+    use nixe_shader_recompiler::ir::{Attribute, Emitter};
+    let mut ir = Ir::new().unwrap();
+    let entry = ir.new_block().unwrap();
+    let mut emitter = Emitter::new(&mut ir, entry).unwrap();
+    let rate = emitter
+        .get_attribute_u32(Attribute::FragmentShadingRate)
+        .unwrap();
+    let sum = emitter.i_add(rate, V::U32(1)).unwrap();
+    let zero = emitter.get_zero_from_op(sum).unwrap();
+    let color = emitter.select(zero, V::U32(0), sum).unwrap();
+    let bits = emitter.bit_cast(Type::F32, color).unwrap();
+    emitter.set_frag_color(0, 0, bits).unwrap();
+    let mut emit = |enabled| {
+        let mut p = Program::new(Stage::Fragment);
+        p.blocks.push(entry);
+        p.syntax = vec![N::Block(entry), N::Return];
+        p.info.loads.set(Attribute::FragmentShadingRate, true);
+        p.info.stores_frag_color[0] = true;
+        emit_spirv(
+            &mut ir,
+            p,
+            &profile(),
+            &RuntimeInfo {
+                fragment_shading_rate_image: enabled,
+                ..Default::default()
+            },
+            &CompilerSettings::default(),
+            &mut Bindings::default(),
+        )
+        .unwrap()
+    };
+    let full = emit(false);
+    let variable = emit(true);
+    validate(&full, "full-rate-flags");
+    validate(&variable, "variable-rate-flags");
+    assert_ne!(variable.words, full.words);
+    assert_eq!(emit(false).words, full.words);
 }

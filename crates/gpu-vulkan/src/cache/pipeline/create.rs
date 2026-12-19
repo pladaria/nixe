@@ -482,23 +482,19 @@ impl PipelineCompiler {
         Ok(hit)
     }
 
-    /// Speculative programs never enter NativeObjects, whose pipelines live
-    /// until shutdown. Only the driver cache needs to outlive this job.
+    /// Reuse the executable only after a live dispatch validates the captured
+    /// observations. The handle follows the usual native object lifetime.
     pub(in crate::cache) fn warm_compute(
         &self,
-        shader: &ShaderArtifact,
-    ) -> Result<bool, CompileError> {
-        let compiler = &self.compiler;
-        compiler.check_stages(shader, None)?;
-        let layout = compiler
-            .layouts
-            .create_guest(shader.abi()?, vk::PipelineBindPoint::COMPUTE)?;
-        let modules = compiler.modules(&shader.prepare_code()?)?;
-        let mut metrics = PipelineMetrics::default();
-        let handle = compiler.compute(&modules, &layout, &mut metrics)?;
-        // SAFETY: this pipeline is never bound or submitted.
-        unsafe { compiler.owner.device.destroy_pipeline(handle, None) };
-        Ok(metrics.application_cache_hit)
+        shader: &Arc<ShaderArtifact>,
+    ) -> Result<(NativePipeline, bool), CompileError> {
+        let pipeline = self.prepare(&PipelineRecipe::Compute(shader.clone()), false)?;
+        let executable = self
+            .compiler
+            .build(&pipeline, shader, &shader.prepare_code()?)?;
+        let hit = executable.metrics.application_cache_hit;
+        pipeline.complete(Ok(executable), &self.compiler.failure);
+        Ok((pipeline, hit))
     }
 }
 

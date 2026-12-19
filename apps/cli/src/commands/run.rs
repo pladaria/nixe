@@ -507,16 +507,11 @@ fn run_machine(
                 } else {
                     renderer.load_ampere_disk_resources(&cache_load_stop, precompile);
                     if let Some(mount) = shader_source {
-                        let identity = format!("{:?}", mount.content_identity());
-                        renderer.precompile_ampere(
-                            &cache_load_stop,
-                            identity.as_bytes(),
-                            |compute, graphics| {
-                                mount
-                                    .romfs()
-                                    .visit_shaders(&cache_load_stop, compute, graphics)
-                            },
-                        );
+                        renderer.precompile_ampere(&cache_load_stop, |compute, graphics| {
+                            mount
+                                .romfs()
+                                .visit_shaders(&cache_load_stop, compute, graphics)
+                        });
                     }
                 }
                 let _ =

@@ -1,25 +1,27 @@
 //! Prime Vulkan libraries and index linked shaders. The guest must validate
 //! the inputs observed during translation before adopting a speculative pair.
 //! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp#L2099-L2260
-use super::{CompileError, PipelineCompiler, Priority, archive::WarmupUi};
+use super::{
+    CompileError, CompiledStage, NativePipeline, PipelineCompiler, Priority, ShaderArtifact,
+    archive::WarmupUi,
+    linked::{LinkedEntry, Stages},
+};
 use nixe_gpu::{
     shader_compilation::{Configuration, ShaderInputs},
     shader_encoding,
 };
 use nixe_shader_recompiler::{self as sc, environment::*, types::*};
-use sc::Environment;
+use sc::{Environment, passes::GraphicsRuntimeState};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::Instant,
 };
-
-pub(super) const MARKER: &str = "precompiled-compute.bin";
 
 struct Candidate {
     metadata: EnvironmentMetadata,
@@ -31,6 +33,9 @@ struct Candidate {
 // A wrong guess only costs a pipeline cache miss at dispatch.
 // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/shader_environment.h#L234-L241
 impl sc::Environment for Candidate {
+    fn predict_vertex_inputs(&self) -> bool {
+        true
+    }
     fn metadata(&self) -> &EnvironmentMetadata {
         &self.metadata
     }
@@ -87,33 +92,12 @@ impl sc::Environment for Candidate {
 pub(crate) struct GraphicsTemplate {
     pub state: super::StaticGraphicsState,
     pub runtime: sc::passes::GraphicsRuntimeState,
-    pub layouts: Vec<(u32, [AttributeType; 32])>,
-}
-
-fn vertex_types(
-    header: &sc::header::ProgramHeader,
-    layouts: &[(u32, [AttributeType; 32])],
-) -> [AttributeType; 32] {
-    let used = (0..32).fold(0u32, |mask, i| {
-        mask | (u32::from(header.input_generic(i).contains(&true)) << i)
-    });
-    let mut types = [AttributeType::Float; 32];
-    if let Some((_, layout)) = layouts.iter().find(|(mask, _)| used & !mask == 0) {
-        for (i, kind) in layout.iter().enumerate() {
-            if used & (1 << i) != 0 {
-                types[i] = *kind;
-            }
-        }
-    }
-    types
 }
 
 struct Work {
     stages: Vec<Candidate>,
-    graphics: Option<(
-        super::linked::LinkedEntry,
-        Arc<sc::passes::GraphicsRuntimeState>,
-    )>,
+    entry: LinkedEntry,
+    library: bool,
 }
 impl Work {
     fn bytes(&self) -> usize {
@@ -121,156 +105,324 @@ impl Work {
     }
 }
 
+#[derive(Clone)]
+struct GraphicsVariants {
+    primary: Arc<GraphicsRuntimeState>,
+    full_rate: Option<Arc<GraphicsRuntimeState>>,
+}
+impl GraphicsVariants {
+    fn new(primary: GraphicsRuntimeState) -> Self {
+        let full_rate = primary.fragment_shading_rate_image.then(|| {
+            let mut off = primary.clone();
+            off.primitive_shading_rate_palette = false;
+            off.fragment_shading_rate_image = false;
+            Arc::new(off)
+        });
+        Self {
+            primary: Arc::new(primary),
+            full_rate,
+        }
+    }
+}
+
 struct Batch {
     config: Configuration,
     loaded: super::linked::LoadedStages,
+    compute: HashSet<u64>,
+    graphics: Option<GraphicsVariants>,
+    formats: Mutex<HashMap<u32, GraphicsVariants>>,
     stop: Arc<AtomicBool>,
+}
+impl Batch {
+    // Both rate modes must use exactly the attribute formats baked into the
+    // SPIR-V. Share their large runtime states across all pairs of one format.
+    fn graphics(&self, unsigned: u32) -> GraphicsVariants {
+        let base = self.graphics.as_ref().unwrap();
+        if unsigned == 0 {
+            return base.clone();
+        }
+        self.formats
+            .lock()
+            .unwrap()
+            .entry(unsigned)
+            .or_insert_with(|| {
+                let mut state = (*base.primary).clone();
+                for (slot, ty) in state.vertex_input_types.iter_mut().enumerate() {
+                    if unsigned & (1 << slot) != 0 {
+                        *ty = AttributeType::UnsignedInt;
+                    }
+                }
+                GraphicsVariants::new(state)
+            })
+            .clone()
+    }
 }
 
 /// Paired stages share interface and descriptor allocation. Never splice
 /// separately compiled vertex and fragment modules into a new program.
 pub(crate) struct ShaderPair {
     pub runtime: Arc<sc::passes::GraphicsRuntimeState>,
-    pub shader: Arc<super::ShaderArtifact>,
+    pub shader: Arc<ShaderArtifact>,
     pub inputs: Arc<ShaderInputs>,
+}
+
+pub(crate) struct ComputeCandidate {
+    pub shader: Arc<ShaderArtifact>,
+    pub native: NativePipeline,
+    pub snapshot: SnapshotEnvironment,
+}
+
+pub(crate) enum Precompiled {
+    Graphics([u64; 2], ShaderPair),
+    Compute(u64, Box<ComputeCandidate>),
 }
 
 struct Completed {
     driver_hit: Option<bool>,
     restored: bool,
-    pair: Option<([u64; 2], ShaderPair)>,
+    programs: smallvec::SmallVec<[Precompiled; 2]>,
 }
 
 type CompletedJob = (bool, Result<Completed, CompileError>);
 
-// The live capture already owns the instructions. Persist just the same
-// program identities and the observations needed to validate specialization.
-fn pair_inputs(bytes: &[u8]) -> Option<([u64; 2], ShaderInputs)> {
-    let (keys, body) = bytes.split_at_checked(16)?;
-    let inputs = shader_encoding::decode_inputs(body, true)?;
-    let [v, f] = &*inputs.stages else { return None };
-    if v.metadata().stage != Stage::VertexB || f.metadata().stage != Stage::Fragment {
-        return None;
+struct Program {
+    keys: [u64; 2],
+    graphics: Option<GraphicsVariants>,
+    inputs: ShaderInputs,
+    stages: Stages,
+}
+impl Program {
+    // The live capture supplies instructions. Persist only the identities
+    // and specialization observations required to validate each binding.
+    fn load(work: &Work, batch: &Batch) -> Option<Self> {
+        let (stages, (keys, unsigned, inputs)) = work.entry.load(&batch.loaded, |bytes| {
+            let (keys, body) = bytes.split_at_checked(16)?;
+            let (unsigned, body) = if work.stages.len() == 2 {
+                let (mask, body) = body.split_first_chunk()?;
+                (u32::from_le_bytes(*mask), body)
+            } else {
+                (0, body)
+            };
+            let inputs = shader_encoding::decode_inputs(body, true)?;
+            if inputs.stages.len() != work.stages.len()
+                || !inputs
+                    .stages
+                    .iter()
+                    .zip(&work.stages)
+                    .all(|(s, c)| s.metadata() == &c.metadata)
+            {
+                return None;
+            }
+            Some((
+                [
+                    u64::from_le_bytes(keys[..8].try_into().ok()?),
+                    u64::from_le_bytes(keys[8..].try_into().ok()?),
+                ],
+                unsigned,
+                inputs,
+            ))
+        })?;
+        use nixe_gpu::ShaderStage::*;
+        let graphics = match (
+            work.stages.len(),
+            stages
+                .iter()
+                .map(|s| s.stage)
+                .collect::<smallvec::SmallVec<[_; 4]>>()
+                .as_slice(),
+        ) {
+            (1, [Compute]) => None,
+            (2, [Vertex, Fragment] | [Vertex, Geometry, Fragment]) => {
+                Some(batch.graphics(unsigned))
+            }
+            (2, [Vertex, Fragment, Vertex, Fragment]) => {
+                let variants = batch.graphics(unsigned);
+                variants.full_rate.as_ref()?;
+                Some(variants)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            keys,
+            graphics,
+            inputs,
+            stages,
+        })
     }
-    Some((
-        [
-            u64::from_le_bytes(keys[..8].try_into().ok()?),
-            u64::from_le_bytes(keys[8..].try_into().ok()?),
-        ],
-        inputs,
-    ))
+
+    fn translate(
+        compiler: &PipelineCompiler,
+        work: &mut Work,
+        batch: &Batch,
+    ) -> Result<Self, CompileError> {
+        let _job = compiler.compiling_shaders(work.stages.len());
+        let config = &batch.config;
+        let mut programs = Vec::with_capacity(work.stages.len());
+        let mut snapshots = Vec::with_capacity(work.stages.len());
+        let mut keys = [0; 2];
+        for (candidate, key) in work.stages.iter_mut().zip(&mut keys) {
+            let mut scratch = compiler.shader_compiler()?;
+            let mut env = RecordingEnvironment::new(candidate);
+            let id = scratch.translate(&mut env, &config.host, &config.settings)?;
+            programs.push(scratch.into_stage(id)?);
+            let mut obs = env.into_snapshot().into_observations();
+            *key =
+                super::ampere_program_hash(&candidate.metadata, &obs.instructions, &obs.cbuf_words);
+            obs.instructions = Default::default();
+            snapshots.push(SnapshotEnvironment::new(candidate.metadata.clone(), obs));
+        }
+        let unsigned = programs[0].program().unsigned_vertex_inputs;
+        let graphics = (programs.len() == 2).then(|| batch.graphics(unsigned));
+        let runtime = graphics.as_ref().map(|g| g.primary.as_ref());
+        let plans = super::shader::prepare_stages(programs, config, runtime)?;
+        let dual = plans.len() == 2 && graphics.as_ref().is_some_and(|g| g.full_rate.is_some());
+        let mut stages = Vec::with_capacity(if dual { 4 } else { plans.len() });
+        let mut alternate = [None, None];
+        for (i, mut plan) in plans.into_iter().enumerate() {
+            if dual {
+                alternate[i] = plan.emit_without_shading_rate(&config.profile, &config.settings)?;
+            }
+            let (scratch, artifact) = plan.emit_with_scratch(&config.profile, &config.settings);
+            compiler.shader_pools.recycle(scratch);
+            stages.push(Arc::new(CompiledStage::from_guest(artifact?)?));
+        }
+        // One atomic manifest per program. An unchanged stage has the same
+        // content reference in both pairs, including after a disk restore.
+        if alternate.iter().any(Option::is_some) {
+            for (i, words) in alternate.into_iter().enumerate() {
+                let stage = &stages[i];
+                stages.push(match words {
+                    Some(words) => Arc::new(stage.with_words(words)),
+                    None => stage.clone(),
+                });
+            }
+        }
+        let inputs = ShaderInputs {
+            stages: snapshots.into_boxed_slice(),
+            serializable: false,
+        };
+        let mut proof = Vec::new();
+        for key in keys {
+            proof.extend(key.to_le_bytes());
+        }
+        if graphics.is_some() {
+            proof.extend(unsigned.to_le_bytes());
+        }
+        proof.extend(shader_encoding::encode_inputs(&inputs));
+        if let Err(e) = work.entry.save(&stages, &proof) {
+            log::warn!("cannot save RomFS shader: {e}");
+        }
+        Ok(Self {
+            keys,
+            graphics,
+            inputs,
+            stages: stages.into_boxed_slice(),
+        })
+    }
 }
 
 #[derive(Default)]
 struct Counts {
     built: usize,
     restored: usize,
-    shared: usize,
     hits: usize,
     unsupported: usize,
+    variants: usize,
 }
 
 impl PipelineCompiler {
+    fn build_candidate(&self, mut work: Work, batch: &Batch) -> Result<Completed, CompileError> {
+        if batch.stop.load(Ordering::Relaxed) {
+            return Err(CompileError::Stopped);
+        }
+        let loaded = Program::load(&work, batch);
+        let restored = loaded.is_some();
+        let Program {
+            keys,
+            graphics,
+            inputs,
+            stages,
+        } = match loaded {
+            Some(program) => program,
+            None => Program::translate(self, &mut work, batch)?,
+        };
+        if batch.stop.load(Ordering::Relaxed) {
+            return Err(CompileError::Stopped);
+        }
+        let mut result = Completed {
+            driver_hit: None,
+            restored,
+            programs: Default::default(),
+        };
+        let Some(graphics) = graphics else {
+            if !batch.compute.contains(&keys[0]) {
+                let shader = Arc::new(ShaderArtifact::new(stages));
+                let (native, hit) = self.warm_compute(&shader)?;
+                result.driver_hit = Some(hit);
+                result.programs.push(Precompiled::Compute(
+                    keys[0],
+                    Box::new(ComputeCandidate {
+                        native,
+                        shader,
+                        snapshot: inputs.stages.into_iter().next().unwrap(),
+                    }),
+                ));
+            }
+            return Ok(result);
+        };
+        let inputs = Arc::new(inputs);
+        let mut primary = stages.into_vec();
+        let alternate = (primary.len() == 4).then(|| primary.split_off(2));
+        let shader = Arc::new(ShaderArtifact::new(primary.into_boxed_slice()));
+        if work.library {
+            result.driver_hit = self.warm_graphics(&shader)?;
+        }
+        shader.retain_code();
+        shader.compress_retained()?;
+        if shader.stages.len() == 2
+            && let Some(runtime) = graphics.full_rate
+        {
+            let other = if let Some(stages) = alternate {
+                let other = Arc::new(ShaderArtifact::new(stages.into_boxed_slice()));
+                other.retain_code();
+                other.compress_retained()?;
+                other
+            } else {
+                shader.clone()
+            };
+            result.programs.push(Precompiled::Graphics(
+                keys,
+                ShaderPair {
+                    runtime,
+                    shader: other,
+                    inputs: inputs.clone(),
+                },
+            ));
+        }
+        result.programs.push(Precompiled::Graphics(
+            keys,
+            ShaderPair {
+                runtime: graphics.primary,
+                shader,
+                inputs,
+            },
+        ));
+        Ok(result)
+    }
+
     fn queue_candidate(
         self: &Arc<Self>,
-        mut work: Work,
+        work: Work,
         batch: Arc<Batch>,
         tx: mpsc::Sender<CompletedJob>,
     ) -> Result<super::JobHandle, CompileError> {
-        // Before launch there are no latency-sensitive draws. Let every CPU
-        // worker build through to Vulkan. Account for both phases.
         let bytes = (work.bytes() as u64 * 512).clamp(8 << 20, 512 << 20) + (96 << 20);
         let pipeline_job = self.queued_guest_pipeline();
         let compiler = self.clone();
         self.pool.submit_cpu(Priority::Background, bytes, move |_| {
             let _job = pipeline_job;
-            let graphics = work.graphics.is_some();
-            let result = (|| {
-                if batch.stop.load(Ordering::Relaxed) {
-                    return Err(CompileError::Stopped);
-                }
-                let config = &batch.config;
-                let Some((entry, runtime)) = work.graphics else {
-                    let job = compiler.compiling_shaders(1);
-                    let mut scratch = compiler.shader_compiler()?;
-                    let id =
-                        scratch.translate(&mut work.stages[0], &config.host, &config.settings)?;
-                    let shader = super::compile_guest(
-                        &compiler,
-                        vec![scratch.into_stage(id)?],
-                        config,
-                        None,
-                        job,
-                    )?;
-                    if batch.stop.load(Ordering::Relaxed) {
-                        return Err(CompileError::Stopped);
-                    }
-                    return Ok(Completed {
-                        driver_hit: Some(compiler.warm_compute(&shader)?),
-                        restored: false,
-                        pair: None,
-                    });
-                };
-                let (shader, keys, inputs, restored) = if let Some((shader, (keys, inputs))) =
-                    entry.load(&batch.loaded, pair_inputs)
-                {
-                    (shader, keys, inputs, true)
-                } else {
-                    let job = compiler.compiling_shaders(2);
-                    let mut stages = Vec::with_capacity(2);
-                    let mut snapshots = Vec::with_capacity(2);
-                    let mut keys = [0; 2];
-                    for (candidate, key) in work.stages.iter_mut().zip(&mut keys) {
-                        let mut scratch = compiler.shader_compiler()?;
-                        let mut env = RecordingEnvironment::new(candidate);
-                        let id = scratch.translate(&mut env, &config.host, &config.settings)?;
-                        stages.push(scratch.into_stage(id)?);
-                        let mut obs = env.into_snapshot().into_observations();
-                        *key = super::ampere_program_hash(
-                            &candidate.metadata,
-                            &obs.instructions,
-                            &obs.cbuf_words,
-                        );
-                        obs.instructions = Default::default();
-                        snapshots.push(SnapshotEnvironment::new(candidate.metadata.clone(), obs));
-                    }
-                    let shader =
-                        super::compile_guest(&compiler, stages, config, Some(&runtime), job)?;
-                    let inputs = ShaderInputs {
-                        stages: snapshots.into_boxed_slice(),
-                        serializable: false,
-                    };
-                    (shader, keys, inputs, false)
-                };
-                if batch.stop.load(Ordering::Relaxed) {
-                    return Err(CompileError::Stopped);
-                }
-                let driver_hit = compiler.warm_graphics(&shader)?;
-                if !restored {
-                    let mut proof = Vec::new();
-                    for key in keys {
-                        proof.extend_from_slice(&key.to_le_bytes());
-                    }
-                    proof.extend(shader_encoding::encode_inputs(&inputs));
-                    if let Err(e) = entry.save(&shader.stages, &proof) {
-                        log::warn!("cannot save RomFS shader pair: {e}");
-                    }
-                }
-                shader.retain_code();
-                shader.compress_retained()?;
-                Ok(Completed {
-                    driver_hit,
-                    restored,
-                    pair: Some((
-                        keys,
-                        ShaderPair {
-                            shader,
-                            runtime,
-                            inputs: Arc::new(inputs),
-                        },
-                    )),
-                })
-            })();
+            let graphics = work.stages.len() == 2;
+            let result = compiler.build_candidate(work, &batch);
             let status = result.as_ref().map(|_| ()).map_err(Clone::clone);
             let _ = tx.send((graphics, result));
             status
@@ -282,69 +434,66 @@ impl PipelineCompiler {
         self: &Arc<Self>,
         stop: &Arc<AtomicBool>,
         config: Configuration,
-        stamp: [u8; 32],
+        compute: HashSet<u64>,
         profile: &crate::DeviceProfile,
         template: Option<GraphicsTemplate>,
         scan: impl FnOnce(
             &mut dyn FnMut(&[u8], [u32; 3], u32, u32),
             &mut dyn FnMut(&[u8], &[u8]),
         ) -> bool,
-        mut publish: impl FnMut([u64; 2], ShaderPair),
+        mut publish: impl FnMut(Precompiled),
         service: impl FnMut(),
     ) {
         let Some(dir) = self.disk_directory() else {
             return;
         };
-        let marker = dir.join(MARKER);
-        let compute_cached = std::fs::read(&marker).is_ok_and(|bytes| bytes == stamp);
-        if compute_cached {
-            log::info!(
-                "RomFS compute pipelines already precompiled for this driver and configuration"
-            );
-        }
-        let template = template.and_then(
-            |GraphicsTemplate {
-                 state,
-                 runtime,
-                 layouts,
-             }| {
-                if let Err(err) = self.start_libraries(state) {
-                    log::warn!("cannot prepare graphics libraries: {err}");
-                    return None;
-                }
-                Some((runtime, layouts))
-            },
-        );
-        if compute_cached && template.is_none() || stop.load(Ordering::Relaxed) {
+        let runtime = template.and_then(|GraphicsTemplate { state, runtime }| {
+            if let Err(err) = self.start_libraries(state) {
+                log::warn!("cannot prepare graphics libraries: {err}");
+                return None;
+            }
+            Some(runtime)
+        });
+        if stop.load(Ordering::Relaxed) {
             return;
         }
         let start = Instant::now();
         let store = super::linked::Store::new(dir, profile);
         let scale = config.settings.resolution_info;
-        let mut variants = HashMap::new();
+        let scale = [scale.up_scale, scale.down_shift];
+        let runtime_key = runtime
+            .as_ref()
+            .map(|runtime| Sha256::digest(format!("NX RomFS pair 5 {runtime:?}")));
         let mut ui = WarmupUi::new(service);
         let (tx, rx) = mpsc::channel();
         let mut seen = HashSet::new();
         let mut pairs = HashSet::new();
         let mut programs = Vec::new();
         let mut graphics = Vec::new();
-        // @SPECULATIVE Budget one sixteenth of RAM for optional libraries.
-        // Count both large code allocations and the driver's per-library cost.
-        let mut budget = super::host_memory_bytes().unwrap_or(8 << 30) / 16;
+        // @SPECULATIVE Bound retained SPIR-V and Vulkan libraries separately.
+        // A pair without a speculative render pass can still supply both shaders.
+        let memory = super::host_memory_bytes().unwrap_or(8 << 30);
+        let mut budget = memory / 32;
+        let mut library_budget = memory / 16;
         let mut deferred = 0usize;
         log::info!(
             "precompiling shaders and pipelines from RomFS (fast graphics linking={})",
-            template.is_some()
+            runtime.is_some()
         );
         // The two callbacks are synchronous and borrow the mapped container.
         let poll = std::cell::RefCell::new(&mut ui);
         let complete = scan(
             &mut |code, group, shared, local| {
                 poll.borrow_mut().poll();
-                if compute_cached
-                    || stop.load(Ordering::Relaxed)
-                    || !seen.insert((Sha256::digest(code), group, shared, local))
-                {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let mut key = Sha256::new().chain_update(b"NX RomFS compute 1");
+                for v in group.into_iter().chain([shared, local]) {
+                    key.update(v.to_le_bytes());
+                }
+                let key = key.chain_update(code).finalize();
+                if !seen.insert(key) {
                     return;
                 }
                 programs.push(Work {
@@ -361,12 +510,13 @@ impl PipelineCompiler {
                         },
                         code: code.into(),
                     }],
-                    graphics: None,
+                    entry: store.entry(&key, &[], scale),
+                    library: false,
                 });
             },
             &mut |vertex, fragment| {
                 poll.borrow_mut().poll();
-                let Some((runtime, layouts)) = &template else {
+                let Some(runtime_key) = &runtime_key else {
                     return;
                 };
                 if stop.load(Ordering::Relaxed) {
@@ -380,7 +530,7 @@ impl PipelineCompiler {
                 if !pairs.insert(key) {
                     return;
                 }
-                let cost = ((vertex.len() + fragment.len()) as u64 * 8).max(256 << 10);
+                let cost = ((vertex.len() + fragment.len()) as u64 * 4).max(64 << 10);
                 if cost > budget {
                     deferred += 1;
                     return;
@@ -400,34 +550,37 @@ impl PipelineCompiler {
                     });
                 }
                 budget -= cost;
-                // Unread input locations must not invalidate unrelated cached
-                // programs when the title introduces a new vertex layout.
-                let types = vertex_types(&stages[0].metadata.sph, layouts);
-                let (runtime_key, runtime) = variants.entry(types).or_insert_with(|| {
-                    let mut runtime = runtime.clone();
-                    runtime.vertex_input_types = types;
-                    (
-                        Sha256::digest(format!("NX RomFS pair 3 {runtime:?}")),
-                        Arc::new(runtime),
-                    )
-                });
-                let entry = store.entry(runtime_key, &key, [scale.up_scale, scale.down_shift]);
                 graphics.push(Work {
                     stages,
-                    graphics: Some((entry, runtime.clone())),
+                    entry: store.entry(runtime_key, &key, scale),
+                    library: false,
                 });
             },
         );
+        // Prefer passes that use the predicted rate image when memory is tight.
+        graphics.sort_by_key(|w| !w.stages[0].metadata.sph.vtg_output_shading_rate_table());
+        let mut libraries = 0;
+        for work in &mut graphics {
+            let cost = (work.bytes() as u64 * 8).max(256 << 10);
+            if cost <= library_budget {
+                library_budget -= cost;
+                work.library = true;
+                libraries += 1;
+            }
+        }
         let total = programs.len();
         let graphics_total = graphics.len();
         programs.append(&mut graphics);
         let batch = Arc::new(Batch {
+            compute,
+            graphics: runtime.map(GraphicsVariants::new),
+            formats: Default::default(),
             config,
             loaded: Default::default(),
             stop: stop.clone(),
         });
         log::info!(
-            "RomFS candidates: {total} compute pipelines, {graphics_total} graphics pairs, {deferred} deferred, {} invalid headers, scan {:?}",
+            "RomFS candidates: {total} compute pipelines, {graphics_total} graphics pairs, {libraries} library candidates, {deferred} deferred, {} invalid headers, scan {:?}",
             pairs.len() - graphics_total - deferred,
             start.elapsed()
         );
@@ -450,14 +603,14 @@ impl PipelineCompiler {
                 Ok(Completed {
                     driver_hit,
                     restored,
-                    pair,
+                    programs,
                 }) => {
-                    if let Some((keys, pair)) = pair {
-                        publish(keys, pair);
+                    count.variants += programs.len();
+                    for program in programs {
+                        publish(program);
                     }
                     count.built += 1;
                     count.hits += usize::from(driver_hit == Some(true));
-                    count.shared += usize::from(driver_hit.is_none());
                     count.restored += usize::from(restored);
                 }
                 Err(error @ CompileError::Source { .. }) => {
@@ -470,35 +623,33 @@ impl PipelineCompiler {
         }
         let [compute, graphics] = counts;
         log::info!(
-            "RomFS precompilation in {:?}: compute {}/{total} ({} unsupported, {} driver hits), graphics {}/{graphics_total} ({} unsupported, {} restored pairs, {} shared libraries, {} driver hits)",
+            "RomFS precompilation in {:?}: compute {}/{total} ({} translated, {} restored, {} unsupported, {} driver hits), graphics {}/{graphics_total} ({} translated, {} restored pairs, {} unsupported, {} driver hits, {} variants)",
             start.elapsed(),
             compute.built,
+            compute.built - compute.restored,
+            compute.restored,
             compute.unsupported,
             compute.hits,
             graphics.built,
-            graphics.unsupported,
+            graphics.built - graphics.restored,
             graphics.restored,
-            graphics.shared,
-            graphics.hits
+            graphics.unsupported,
+            graphics.hits,
+            graphics.variants
         );
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        if !complete || compute.built + compute.unsupported != total {
-            log::warn!("incomplete RomFS compute precompilation, will retry next launch");
-            return;
+        if !complete
+            || compute.built + compute.unsupported != total
+            || graphics.built + graphics.unsupported != graphics_total
+        {
+            log::warn!("incomplete RomFS precompilation, will retry missing programs next launch");
         }
-        if compute_cached && graphics.built == graphics.restored {
-            return;
-        }
-        match self.checkpoint() {
-            Ok(n) if n > 32 => {
-                if !compute_cached && let Err(e) = std::fs::write(marker, stamp) {
-                    log::warn!("cannot save compute precompilation marker: {e}");
-                }
-            }
-            Ok(_) => log::debug!("driver did not return persistent pipeline data"),
-            Err(e) => log::warn!("cannot checkpoint precompiled pipelines: {e}"),
+        if (compute.built != compute.restored || graphics.built != graphics.restored)
+            && let Err(e) = self.checkpoint()
+        {
+            log::warn!("cannot checkpoint precompiled pipelines: {e}");
         }
     }
 }
@@ -506,6 +657,50 @@ impl PipelineCompiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsigned_prediction_requires_all_components_and_unambiguous_uses() -> sc::Result<()> {
+        use sc::ir::{Attribute, Emitter, Ir, Program, Type, Value};
+        let mut ir = Ir::new()?;
+        let mut program = Program::new(Stage::VertexB);
+        let block = ir.new_block()?;
+        program.post_order.push(block);
+        let mut e = Emitter::new(&mut ir, block)?;
+        for attr in [
+            Attribute::Generic3X,
+            Attribute::Generic3Y,
+            Attribute::Generic5X,
+        ] {
+            let input = e.get_attribute(attr)?;
+            let index = e.bit_cast(Type::U32, input)?;
+            e.i_mul(index, Value::U32(16))?;
+        }
+        // Location 5 has a float component too. A repeated integer operand at
+        // location 9 must not account for that location's second component.
+        e.get_attribute(Attribute::Generic5Y)?;
+        let input = e.get_attribute(Attribute::Generic9X)?;
+        let index = e.bit_cast(Type::U32, input)?;
+        e.i_add(index, index)?;
+        e.get_attribute(Attribute::Generic9Y)?;
+        let mut vertex = Candidate {
+            metadata: EnvironmentMetadata {
+                stage: Stage::VertexB,
+                ..Default::default()
+            },
+            code: Default::default(),
+            next_handle: 0,
+        };
+        let env = RecordingEnvironment::new(&mut vertex);
+        sc::passes::collect_shader_info(&env, &ir, &mut program)?;
+        assert_eq!(program.unsigned_vertex_inputs, 1 << 3);
+        let snapshot = env.into_snapshot();
+        let mut live = Program::new(Stage::VertexB);
+        live.post_order.push(block);
+        sc::passes::collect_shader_info(&snapshot, &ir, &mut live)?;
+        assert_eq!(live.unsigned_vertex_inputs, 0);
+        Ok(())
+    }
+
     #[test]
     fn speculative_queries_keep_texture_properties_local_to_each_binding() {
         let mut stage = Candidate {
@@ -527,20 +722,5 @@ mod tests {
         env.is_texture_pixel_format_integer(y).unwrap();
         assert!(!env.observations().texture_types.contains_key(&y));
         assert!(!env.observations().texture_integer_formats.contains_key(&x));
-    }
-
-    #[test]
-    fn vertex_types_follow_program_reads_and_ignore_unused_bindings() {
-        let mut bytes = [0; 80];
-        bytes[24] = 15;
-        bytes[27] = 0xf0;
-        let header = sc::header::ProgramHeader::from_bytes(&bytes);
-        let mut layout = [AttributeType::Float; 32];
-        layout[7] = AttributeType::UnsignedInt;
-        layout[9] = AttributeType::SignedInt;
-        let types = vertex_types(&header, &[(1, [AttributeType::Float; 32]), (0x281, layout)]);
-        assert_eq!(types[7], AttributeType::UnsignedInt);
-        assert_eq!(types[9], AttributeType::Float);
-        assert_eq!(vertex_types(&header, &[]), [AttributeType::Float; 32]);
     }
 }

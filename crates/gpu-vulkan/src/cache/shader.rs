@@ -75,6 +75,23 @@ pub struct GuestStageMetadata {
     pub execution: nixe_shader_recompiler::artifact::ExecutionMetadata,
 }
 impl CompiledStage {
+    /// A shading-rate variant shares the linked descriptor ABI and reflection.
+    pub(super) fn with_words(&self, words: Box<[u32]>) -> Self {
+        let mut variant = Self::new(
+            self.stage,
+            spirv::Module {
+                words,
+                bindings: self.bindings.clone(),
+                push_constant_bytes: self.push_constant_bytes,
+            },
+            self.workgroup_size,
+            self.shared_memory_bytes,
+            self.output_control_points,
+        );
+        variant.guest = self.guest.clone();
+        variant
+    }
+
     pub fn from_guest(
         artifact: nixe_shader_recompiler::StageArtifact,
     ) -> Result<Self, CompileError> {
@@ -91,29 +108,24 @@ impl CompiledStage {
             interface,
             execution,
         } = artifact;
-        Ok(Self {
-            stage: nixe_gpu::shader_compilation::neutral_stage(stage),
-            bindings,
-            push_constant_bytes,
-            word_count: AtomicUsize::new(words.len()),
-            retained: AtomicBool::new(false),
-            code_ready: Condvar::new(),
-            stored: Mutex::new(None),
-            code: Mutex::new(Code::Source {
-                words: Arc::new(words),
-                packing: false,
-            }),
-            workgroup_size: (stage == Stage::Compute).then_some(execution.workgroup_size),
-            shared_memory_bytes: execution.shared_memory_size,
-            output_control_points: (stage == Stage::TessellationControl)
-                .then_some(execution.output_vertices),
-            guest: Some(Arc::new(GuestStageMetadata {
-                info,
-                bindings: origins,
-                interface,
-                execution,
-            })),
-        })
+        let mut compiled = Self::new(
+            nixe_gpu::shader_compilation::neutral_stage(stage),
+            spirv::Module {
+                words,
+                bindings,
+                push_constant_bytes,
+            },
+            (stage == Stage::Compute).then_some(execution.workgroup_size),
+            execution.shared_memory_size,
+            (stage == Stage::TessellationControl).then_some(execution.output_vertices),
+        );
+        compiled.guest = Some(Arc::new(GuestStageMetadata {
+            info,
+            bindings: origins,
+            interface,
+            execution,
+        }));
+        Ok(compiled)
     }
 }
 #[derive(Debug)]
@@ -404,22 +416,15 @@ impl ShaderArtifact {
         result
     }
 }
-/// Capture a complete immutable ABI, then give the actual IR arenas to the
-/// pipeline job. No placeholder binary or duplicated emission queue exists.
-pub(crate) fn compile_guest(
-    pipeline: &PipelineCompiler,
+pub(super) fn prepare_stages(
     programs: Vec<nixe_shader_recompiler::TranslatedStage>,
     configuration: &nixe_gpu::shader_compilation::Configuration,
     runtime: Option<&nixe_shader_recompiler::passes::GraphicsRuntimeState>,
-    progress: Option<super::progress::CompilationJob>,
-) -> Result<Arc<ShaderArtifact>, CompileError> {
-    use nixe_shader_recompiler::{
-        Stage,
-        artifact::{Bindings, StageInterface},
-    };
+) -> Result<Vec<nixe_shader_recompiler::PreparedStage>, CompileError> {
+    use nixe_shader_recompiler::artifact::Bindings;
     let _link = nixe_gpu::metrics::timer(nixe_gpu::metrics::Counter::ShaderLinkNanoseconds);
     let mut bindings = Bindings::default();
-    let prepared = if let Some(runtime) = runtime {
+    if let Some(runtime) = runtime {
         nixe_shader_recompiler::TranslatedStage::prepare_graphics(
             programs,
             runtime,
@@ -438,7 +443,20 @@ pub(crate) fn compile_guest(
             "compute pipeline requires exactly one program".into(),
         ));
     }
-    .map_err(CompileError::from)?;
+    .map_err(CompileError::from)
+}
+
+/// Capture a complete immutable ABI, then give the actual IR arenas to the
+/// pipeline job. No placeholder binary or duplicated emission queue exists.
+pub(crate) fn compile_guest(
+    pipeline: &PipelineCompiler,
+    programs: Vec<nixe_shader_recompiler::TranslatedStage>,
+    configuration: &nixe_gpu::shader_compilation::Configuration,
+    runtime: Option<&nixe_shader_recompiler::passes::GraphicsRuntimeState>,
+    progress: Option<super::progress::CompilationJob>,
+) -> Result<Arc<ShaderArtifact>, CompileError> {
+    use nixe_shader_recompiler::{Stage, artifact::StageInterface};
+    let prepared = prepare_stages(programs, configuration, runtime)?;
     let mut stages = Vec::with_capacity(prepared.len());
     for plan in &prepared {
         let p = plan.program();

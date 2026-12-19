@@ -127,9 +127,9 @@ nvn_hle = false
 # draws/dispatches, then omit them until ready; required resource producers wait.
 # False waits for every pipeline and renders all work.
 async_shaders = true
-# Switch 2 LLE: prepare all recorded pipelines and precompile RomFS compute
-# shaders before launch. On Vulkan devices with fast graphics pipeline linking,
-# also prepare vertex/fragment libraries from paired BNSH programs in parallel.
+# Switch 2 LLE prepares recorded pipelines and RomFS compute shaders at startup.
+# Devices with fast graphics linking also prepare BNSH and BAHS graphics pairs.
+# Later launches reuse SPIR-V from disk and recreate Vulkan objects in parallel.
 # Trades startup time and memory for fewer first-use stalls.
 # Defaults to false when omitted. Independent of async_shaders.
 precompile_shaders = true

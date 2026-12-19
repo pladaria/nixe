@@ -160,7 +160,7 @@ pub fn lower_pointer_tables(
         }
         descriptor.is_written = written;
         descriptor.write_extent = Default::default();
-        descriptor.pointer_table = Some(span);
+        descriptor.address = crate::artifact::StorageAddress::Table(span);
         indices.insert(index, program.info.storage_buffers_descriptors.len() as u32);
         program.info.storage_buffers_descriptors.push(descriptor)?;
     }
@@ -216,7 +216,7 @@ pub fn compact_storage(ir: &mut Ir, program: &mut Program) -> Result<()> {
         .info
         .storage_buffers_descriptors
         .iter()
-        .any(|d| d.pointer_table.is_some())
+        .any(|d| matches!(d.address, crate::artifact::StorageAddress::Table(_)))
     {
         return Ok(());
     }

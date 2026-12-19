@@ -20,7 +20,7 @@ pub(crate) struct StorageSlot {
     pub(crate) cbuf: u32,
     pub(crate) offset: u32,
     pub(crate) written: bool,
-    pub(crate) pointer_table: Option<nixe_shader_recompiler::artifact::PointerTableSpan>,
+    pub(crate) address: nixe_shader_recompiler::artifact::StorageAddress,
     pub(crate) has_declared_size: bool,
     pub(crate) write_extent: nixe_shader_recompiler::artifact::StorageWriteExtent,
     pub(crate) descriptor: usize,
@@ -230,7 +230,7 @@ impl PipelineResources {
                         offset: d.cbuf_offset.0,
                         written: d.is_written,
                         write_extent: d.write_extent,
-                        pointer_table: d.pointer_table.clone(),
+                        address: d.address,
                         has_declared_size: metadata.info.uses_nvn_descriptor(d),
                         descriptor,
                     });

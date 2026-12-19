@@ -298,7 +298,6 @@ impl EmitContext<'_> {
             || info.uses_subgroup_invocation_id
             || info.uses_subgroup_shuffles
             || info.uses_subgroup_mask)
-            && profile.support_vote
             && profile.supports_subgroup_stage(self.stage)
         {
             self.builder.capability(C::GroupNonUniformBallot)?;
@@ -306,7 +305,7 @@ impl EmitContext<'_> {
             if info.uses_subgroup_shuffles && profile.support_shuffle_relative {
                 self.builder.capability(C::GroupNonUniformShuffleRelative)?;
             }
-            if !profile.warp_size_potentially_larger_than_guest {
+            if profile.support_vote && !profile.warp_size_potentially_larger_than_guest {
                 self.builder.capability(C::GroupNonUniformVote)?;
             }
         }

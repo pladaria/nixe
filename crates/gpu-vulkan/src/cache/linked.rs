@@ -1,5 +1,5 @@
 //! Content-addressed, linked shader stages. The environment remains the recovery source.
-use super::{CompiledStage, GuestStageMetadata, ShaderArtifact};
+use super::{CompiledStage, GuestStageMetadata};
 use bincode::Options;
 use sha2::{Digest, Sha256};
 use std::{
@@ -122,6 +122,7 @@ impl Store {
         }
     }
 }
+pub(super) type Stages = Box<[Arc<CompiledStage>]>;
 type StageCell = std::sync::OnceLock<Option<Arc<CompiledStage>>>;
 /// One load session may queue many pipelines sharing the same immutable stage.
 #[derive(Default)]
@@ -136,7 +137,7 @@ impl LinkedEntry {
         &self,
         loaded: &LoadedStages,
         decode: impl FnOnce(&[u8]) -> Option<T>,
-    ) -> Option<(Arc<ShaderArtifact>, T)> {
+    ) -> Option<(Stages, T)> {
         let index = path(&self.root, &self.id).with_extension("stages");
         let size = fs::metadata(&index).ok()?.len();
         if !(65..=LIMIT).contains(&size) {
@@ -175,7 +176,7 @@ impl LinkedEntry {
                     .clone()
             })
             .collect::<Option<Box<[_]>>>()?;
-        Some((Arc::new(ShaderArtifact::new(stages)), decoded))
+        Some((stages, decoded))
     }
     pub(crate) fn save(&self, stages: &[Arc<CompiledStage>], extra: &[u8]) -> io::Result<()> {
         fs::create_dir_all(&*self.root)?;

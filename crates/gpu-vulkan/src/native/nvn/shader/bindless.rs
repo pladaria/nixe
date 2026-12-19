@@ -470,7 +470,7 @@ fn operand<'a, const N: usize, T>(
     load(source, offset)
 }
 
-fn read_device<const N: usize>(
+pub(super) fn read_device<const N: usize>(
     residency: &mut Residency<'_>,
     address: u64,
 ) -> Result<[u8; N], VulkanError> {

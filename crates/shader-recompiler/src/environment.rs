@@ -194,6 +194,10 @@ impl EnvironmentMetadata {
 
 pub trait Environment {
     fn metadata(&self) -> &EnvironmentMetadata;
+    /// Only speculative compilation without a vertex layout needs input hints.
+    fn predict_vertex_inputs(&self) -> bool {
+        false
+    }
     /// NVN2 compute programs locate their storage table per shader.
     fn nvn_storage_table(&self) -> Option<(u32, u8)> {
         None
@@ -484,6 +488,9 @@ macro_rules! record_texture {
 }
 
 impl<E: Environment> Environment for RecordingEnvironment<'_, E> {
+    fn predict_vertex_inputs(&self) -> bool {
+        self.source.predict_vertex_inputs()
+    }
     fn is_cbuf_storage_pointer(&mut self, key: CbufWordKey) -> Result<bool> {
         if let Some(&value) = self.snapshot.observations.storage_pointer_types.get(&key) {
             return Ok(value);

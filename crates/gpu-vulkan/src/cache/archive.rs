@@ -230,11 +230,11 @@ impl LoadedEnvironment {
         &self.input
     }
     pub(crate) fn linked_shader(&self) -> Option<Arc<super::ShaderArtifact>> {
-        let (shader, ()) = self
+        let (stages, ()) = self
             .linked
             .load(&self.stages, |extra| extra.is_empty().then_some(()))?;
         self.restored.fetch_add(1, Ordering::Relaxed);
-        Some(shader)
+        Some(Arc::new(super::ShaderArtifact::new(stages)))
     }
     pub fn inputs(&self, linked: bool) -> Result<ShaderInputs, super::CompileError> {
         shader_encoding::decode_inputs(self.input_bytes(), linked)

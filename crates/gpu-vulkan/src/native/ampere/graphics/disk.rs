@@ -309,12 +309,11 @@ fn restore_record(
                 && observations.len() == 1
                 && observations[0].index == 5 =>
         {
-            let pipeline = super::super::compute::Pipeline::build(
-                compiler,
-                shader,
-                observations.remove(0),
-                Some(worker),
-            )?;
+            let native = compiler
+                .prepare_for_job(PipelineRecipe::Compute(shader.clone()), worker)
+                .map_err(compilation)?;
+            let pipeline =
+                super::super::compute::Pipeline::build(native, &shader, observations.remove(0))?;
             Ok(Loaded::Compute(hash, Box::new(pipeline)))
         }
         DiskKey::Compute(_) => Err(compilation("invalid native compute environment")),

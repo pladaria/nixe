@@ -22,7 +22,7 @@ mod objects;
 mod precompile;
 pub use objects::NativeObject;
 pub(crate) use objects::{NativeObjects, NativeReference};
-pub(crate) use precompile::{GraphicsTemplate, ShaderPair};
+pub(crate) use precompile::{ComputeCandidate, GraphicsTemplate, Precompiled, ShaderPair};
 mod pipeline;
 pub(crate) use pipeline::encoding;
 pub use pipeline::{

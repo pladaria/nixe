@@ -162,6 +162,8 @@ pub struct Program {
     pub syntax: Vec<SyntaxNode>,
     pub blocks: Vec<BlockId>,
     pub post_order: Vec<BlockId>,
+    /// Advisory only when no live vertex input state is available.
+    pub unsigned_vertex_inputs: u32,
     pub info: ShaderInfo,
     pub stage: Stage,
     pub execution: ExecutionMetadata,
@@ -174,6 +176,7 @@ impl Program {
             syntax: Vec::new(),
             blocks: Vec::new(),
             post_order: Vec::new(),
+            unsigned_vertex_inputs: 0,
             info: ShaderInfo::default(),
             stage,
             execution: ExecutionMetadata::default(),

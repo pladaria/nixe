@@ -114,6 +114,17 @@ impl<'a> StoreExtentAnalysis<'a> {
             guard_failed: false,
         }
     }
+    /// A pointer field needs an exact offset. A bound on a dynamic index
+    /// would let the host treat unrelated words as addresses.
+    pub(super) fn fixed_offset(&mut self, value: Value) -> Option<u32> {
+        let bound = self.evaluate(value, 0)?;
+        (bound.exact
+            && bound.base == 1
+            && bound.coef == [0; 6]
+            && self.guard.is_none()
+            && !self.guard_failed)
+            .then(|| u32::try_from(bound.c).ok())?
+    }
     pub(super) fn store(&mut self, id: InstId) -> Option<StorageWriteExtent> {
         let (low, _, offset) = low_address(self.ir, id).ok()??;
         let low = self.evaluate(low, 0)?;

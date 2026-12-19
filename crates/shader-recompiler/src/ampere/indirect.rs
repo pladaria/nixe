@@ -207,6 +207,9 @@ fn general_words(i: Instruction, pc: ProgramOffset) -> Result<u32> {
         | 0x212 | 0x812 | 0xa12 | 0xc12 | 0x224 | 0x424 | 0x624 | 0x824 | 0xa24 | 0xc24 | 0xe24 => {
             1
         }
+        // SEL, FSEL, F2I and I2FP write one GPR for every accepted source form.
+        0x207 | 0x807 | 0xa07 | 0x208 | 0x808 | 0xa08 => 1,
+        0x305 | 0xb05 | 0xd05 | 0x245 | 0xa45 | 0xc45 => 1,
         // Accepted ATOMS/SUATOM forms return one 32-bit word. SURED and
         // no-result ATOMS.POPC only change memory, not a register definition.
         0x38c | 0x593 => 1,
@@ -388,6 +391,19 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_and_conversions_only_clobber_their_destination_register() {
+        for op in [
+            0x207, 0x807, 0xa07, 0x208, 0x808, 0xa08, 0x305, 0xb05, 0xd05, 0x245, 0xa45, 0xc45,
+        ] {
+            let insn = Instruction(op | (5 << 16));
+            let writes = |r| writes_register(insn, ProgramOffset(0), r).unwrap();
+            assert!(writes(Register::General(5)));
+            assert!(!writes(Register::General(6)));
+            assert!(!writes(Register::Uniform(5)));
+        }
+    }
 
     #[test]
     fn dependency_barrier_preserves_the_branch_table_register() {

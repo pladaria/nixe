@@ -197,60 +197,28 @@ impl Selection {
     }
 }
 impl PipelineCache {
-    /// @SPECULATIVE Predict one render pass, never a cross product of all
-    /// programs and render states. A cold library targets an HDR triangle pass.
-    /// The actual linked modules, layout and pass are verified at first use.
+    /// @SPECULATIVE Use a stable HDR pass for unknown programs. The archive
+    /// already restores observed layouts and passes with their exact keys.
+    /// Changing every speculative key as layout frequencies evolve would
+    /// retranslate unrelated programs on subsequent launches.
     pub(super) fn library_template(
-        &self,
         compiler: &crate::cache::PipelineCompiler,
         profile: &DeviceProfile,
     ) -> Option<crate::cache::GraphicsTemplate> {
         if !profile.fast_graphics_link {
             return None;
         }
-        let mut frequencies = HashMap::default();
-        let mut layouts = HashMap::default();
-        for key in self.graphics.keys() {
-            if key.pair().is_some()
-                && key.topology == InputTopology::Triangles
-                && !key.graphics.raster_discard()
-            {
-                *frequencies.entry(&key.graphics).or_insert(0usize) += 1;
-                *layouts.entry(key.types).or_insert(0usize) += 1;
-            }
+        let mut s = crate::cache::GraphicsState::color(vk::Format::B10G11R11_UFLOAT_PACK32);
+        s.depth_format = vk::Format::D24_UNORM_S8_UINT;
+        s.stencil_format = s.depth_format;
+        if profile.shading_rate_image {
+            s.shading_rate_image = true;
+            s.viewport_count = shading_rate::TABLE_COUNT as u32;
         }
-        // Prefer the smallest observed layout covering all declared inputs.
-        // Ties go to the common layout, then a stable order across boots.
-        let mut layouts: Vec<_> = layouts
-            .into_iter()
-            .map(|(types, count)| {
-                let mask = types.iter().enumerate().fold(0u32, |mask, (i, kind)| {
-                    mask | (u32::from(*kind != AttributeType::Disabled) << i)
-                });
-                (mask, std::cmp::Reverse(count), types)
-            })
-            .collect();
-        layouts.sort_unstable_by_key(|(mask, count, types)| (mask.count_ones(), *count, *types));
-        let graphics = if let Some((state, _)) =
-            frequencies.into_iter().max_by_key(|(state, count)| {
-                let mut bytes = vec![];
-                state.encode(&mut bytes);
-                (*count, bytes)
-            }) {
-            state.clone()
-        } else {
-            let mut s = crate::cache::GraphicsState::color(vk::Format::B10G11R11_UFLOAT_PACK32);
-            s.depth_format = vk::Format::D24_UNORM_S8_UINT;
-            s.stencil_format = s.depth_format;
-            if profile.shading_rate_image {
-                s.shading_rate_image = true;
-                s.viewport_count = shading_rate::TABLE_COUNT as u32;
-            }
-            if profile.provoking_vertex_last {
-                s.provoking = vk::ProvokingVertexModeEXT::LAST_VERTEX;
-            }
-            compiler.normalize_graphics(&s)
-        };
+        if profile.provoking_vertex_last {
+            s.provoking = vk::ProvokingVertexModeEXT::LAST_VERTEX;
+        }
+        let graphics = compiler.normalize_graphics(&s);
         let runtime = shader_runtime(
             &graphics,
             [AttributeType::Float; 32],
@@ -262,10 +230,6 @@ impl PipelineCache {
         Some(crate::cache::GraphicsTemplate {
             state: graphics,
             runtime,
-            layouts: layouts
-                .into_iter()
-                .map(|(mask, _, types)| (mask, types))
-                .collect(),
         })
     }
 }
@@ -966,6 +930,7 @@ impl NativeExecution<'_> {
                     ))
                 })
             });
+            let translated = reuse.is_none();
             let (shader, inputs) = if let Some(reused) = reuse {
                 cache.pairs.hits += 1;
                 for (program, _, _) in &programs {
@@ -1028,7 +993,7 @@ impl NativeExecution<'_> {
             }
             slot.insert_entry(CachedPipeline::Ready(Rc::clone(&pipeline)));
             log::debug!(
-                "compiled native graphics pipeline: vertex={:#x} fragment={:#x}",
+                "compiled native graphics pipeline: vertex={:#x} fragment={:#x} translated={translated}",
                 hashes[1],
                 hashes[5]
             );

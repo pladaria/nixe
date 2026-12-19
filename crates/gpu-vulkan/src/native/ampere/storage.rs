@@ -5,6 +5,7 @@ use crate::{
     native::pipeline_resources::StorageSlot,
     residency::{StorageBuffer, StorageBufferKey},
 };
+use nixe_shader_recompiler::artifact::{PointerTableSpan, StorageAddress};
 
 use crate::residency::{
     MAX_UNSIZED_STORAGE_BYTES as BARE_STORAGE_BYTES, aligned_storage_pointer, storage_binding_size,
@@ -15,7 +16,10 @@ use crate::residency::{
 // shader parameters. Only a larger read that fits its mapping extends the range.
 // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L4666-L4686
 fn can_hint_read_size(stage: usize, slot: &StorageSlot, bank_bytes: u32) -> bool {
-    if slot.written || u64::from(slot.offset) + 16 > u64::from(bank_bytes) {
+    if slot.written
+        || slot.address != StorageAddress::Direct
+        || u64::from(slot.offset) + 16 > u64::from(bank_bytes)
+    {
         return false;
     }
     let table = 0x110 + stage as u32 * 0x100;
@@ -63,8 +67,8 @@ impl NativeExecution<'_> {
         input: &mut ReadSlot<16>,
         write_extent: Option<u64>,
     ) -> Result<(), VulkanError> {
-        if slot.pointer_table.is_some() {
-            return self.ampere_pointer_table(memory, constants, stage, slot, input);
+        if let StorageAddress::Table(span) = slot.address {
+            return self.ampere_pointer_table(memory, constants, stage, slot, input, span);
         }
         let (base, size) = constants
             .get(slot.cbuf as usize)
@@ -84,7 +88,20 @@ impl NativeExecution<'_> {
         let length = if hint { 16 } else { descriptor_bytes as usize };
         input.update_prefix(&mut self.residency, memory, descriptor, length)?;
         let bytes = &input.bytes;
-        let target = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let mut target = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        // Only the field offset belongs to the pipeline. Its contents can
+        // change even when the constant buffer and its address are unchanged.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L2126-L2144
+        if let StorageAddress::Field(offset) = slot.address
+            && target != 0
+        {
+            let field = target
+                .checked_add(u64::from(offset))
+                .ok_or_else(|| compilation("storage pointer field address overflow"))?;
+            let mut pointer = [0; 8];
+            shader::read_into(&mut self.residency, memory, field, &mut pointer)?;
+            target = u64::from_le_bytes(pointer);
+        }
         let declared_size = slot
             .has_declared_size
             .then(|| u64::from(u32::from_le_bytes(bytes[8..12].try_into().unwrap())));
@@ -199,8 +216,8 @@ impl NativeExecution<'_> {
         stage: usize,
         slot: &StorageSlot,
         input: &mut ReadSlot<16>,
+        span: PointerTableSpan,
     ) -> Result<(), VulkanError> {
-        let span = slot.pointer_table.as_ref().unwrap();
         let (base, size) = constants
             .get(slot.cbuf as usize)
             .copied()
@@ -323,7 +340,7 @@ mod tests {
             cbuf: 0,
             offset: 0x520,
             written: false,
-            pointer_table: None,
+            address: StorageAddress::Direct,
             has_declared_size: false,
             write_extent: Default::default(),
             descriptor: 12,

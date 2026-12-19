@@ -19,6 +19,7 @@ fn candidate(path: &str) -> bool {
         ".bnsh",
         ".bfsha",
         ".sarc",
+        ".blarc",
         ".sharcb",
         ".esetb.byml",
         ".vsetb.byml",
@@ -67,7 +68,7 @@ impl RomFsArchive {
                         let size = if head.starts_with(MAGIC) {
                             parse_bnsh(head, &mut compute, &mut graphics)
                         } else if head.starts_with(b"BAHS") {
-                            parse_bahs(head, &mut compute)
+                            parse_bahs(head, &mut compute, &mut graphics)
                         } else {
                             continue;
                         };
@@ -149,7 +150,11 @@ fn parse_bnsh(
 // AGL sharcb v11 stores code in a separate pool. The signed control
 // displacement allows later variants to reuse an earlier control block.
 // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/shader_warm/shader_archives.cpp#L630-L728
-fn parse_bahs(data: &[u8], visit: &mut impl FnMut(&[u8], [u32; 3], u32, u32)) -> Option<usize> {
+fn parse_bahs(
+    data: &[u8],
+    compute: &mut impl FnMut(&[u8], [u32; 3], u32, u32),
+    graphics: &mut impl FnMut(&[u8], &[u8]),
+) -> Option<usize> {
     let header = data.get(..32)?;
     let size = read_u32(header, 8) as usize;
     let base = read_u32(header, 20) as usize;
@@ -167,6 +172,7 @@ fn parse_bahs(data: &[u8], visit: &mut impl FnMut(&[u8], [u32; 3], u32, u32)) ->
     let table = data.get(base.checked_add(0x150)?..pool)?;
     let table = table.get(..read_u32(table.get(..8)?, 0) as usize)?;
     let count = read_u32(table.get(..8)?, 4) as usize;
+    let mut vertex = None;
     let mut pos = 8usize;
     for _ in 0..count {
         let rec = table.get(pos..)?.get(..32)?;
@@ -174,30 +180,42 @@ fn parse_bahs(data: &[u8], visit: &mut impl FnMut(&[u8], [u32; 3], u32, u32)) ->
         if len < 32 || read_u32(rec, 12) as usize != len - 16 || len > table.len() - pos {
             return None;
         }
-        if read_u32(rec, 4) == 3 {
+        let slot = read_u32(rec, 4);
+        let previous = vertex.take();
+        if matches!(slot, 0 | 1 | 3) {
             let at = (pos + 16).checked_add_signed(read_i32(rec, 28) as isize)?;
             let control = table.get(at..)?.get(..read_u32(rec, 24) as usize)?;
             if at < 8
-                || control.len() < 108
+                || control.len() < if slot == 3 { 108 } else { 104 }
                 || read_u64(control, 0) != 0xc998761234
-                || read_u32(control, 84) >> 16 != 5
+                || read_u32(control, 84) >> 16 != if slot == 3 { 5 } else { slot }
             {
                 return None;
             }
             let n = read_u32(control, 56) as usize;
             let reserved = read_u32(control, 64) as usize;
             let alloc = read_u32(control, 68) as usize;
-            if n == 0
-                || n > MAX_PROGRAM
-                || !n.is_multiple_of(16)
-                || n > reserved
-                || reserved > alloc
-            {
+            if n == 0 || !n.is_multiple_of(16) || n > reserved || reserved > alloc {
                 return None;
             }
             let offset = usize::try_from(read_u64(rec, 16)).ok()?;
             let buffer = data[pool..].get(offset..)?.get(..alloc)?;
-            emit(&buffer[..n], control, visit)?;
+            if slot == 3 {
+                if n <= MAX_PROGRAM {
+                    emit(&buffer[..n], control, compute)?;
+                }
+            } else if (129..=MAX_PROGRAM).contains(&reserved) && reserved.is_multiple_of(16) {
+                let code = &buffer[..reserved];
+                // @SPECULATIVE Consecutive vertex/fragment records are warmup
+                // candidates only. A draw must confirm both program identities,
+                // all specialization inputs and the render state. Never cross
+                // a compute, task, mesh or other intervening record.
+                match (slot, (read_u32(code, 0) >> 10) & 15, previous) {
+                    (0, 1, _) => vertex = Some(code),
+                    (1, 5, Some(v)) => graphics(v, code),
+                    _ => {}
+                }
+            }
         }
         pos += len;
     }
@@ -288,6 +306,59 @@ mod tests {
             |_, _, _, _| unreachable!(),
             |_, _| unreachable!()
         ));
+    }
+    #[test]
+    fn bahs_requires_adjacent_graphics_slots_and_uses_the_instruction_allocation() {
+        let table = 32 + 0x150;
+        let pool = table + 8 + 136 * 2 + 32 * 4;
+        let mut archive = vec![0; pool + 1024];
+        archive[..4].copy_from_slice(b"BAHS");
+        for (i, n) in [11, pool as u32 + 1024, 5, 0, 32, 1024, pool as u32]
+            .into_iter()
+            .enumerate()
+        {
+            write(&mut archive, 4 + i * 4, n);
+        }
+        let records = &mut archive[table..pool];
+        write(records, 0, (pool - table) as u32);
+        write(records, 4, 6);
+        let mut pos = 8;
+        for (i, slot) in [0, 1, 0, 5, 1, 1].into_iter().enumerate() {
+            let len = if i < 2 { 136 } else { 32 };
+            write(records, pos, len);
+            write(records, pos + 4, slot);
+            write(records, pos + 12, len - 16);
+            write(records, pos + 16, slot * 512);
+            write(records, pos + 24, 104);
+            let at = 40 + slot * 136;
+            write(records, pos + 28, at.wrapping_sub(pos as u32 + 16));
+            if i < 2 {
+                let control = &mut records[at as usize..];
+                control[..8].copy_from_slice(&0xc998761234u64.to_le_bytes());
+                write(control, 56, 16);
+                write(control, 64, 256);
+                write(control, 68, 512);
+                write(control, 84, slot << 16);
+            }
+            pos += len as usize;
+        }
+        write(&mut archive, pool, 1 << 10);
+        write(&mut archive, pool + 512, 5 << 10);
+        let mut pairs = Vec::new();
+        let size = parse_bahs(&archive, &mut |_, _, _, _| unreachable!(), &mut |v, f| {
+            pairs.push((v.len(), f.len()))
+        });
+        assert_eq!(size, Some(archive.len()));
+        assert_eq!(pairs, [(256, 256)]);
+        write(&mut archive, table + 8 + 16, 1024);
+        assert!(
+            parse_bahs(
+                &archive,
+                &mut |_, _, _, _| unreachable!(),
+                &mut |_, _| unreachable!()
+            )
+            .is_none()
+        );
     }
     #[test]
     fn bnsh_preserves_graphics_pairs_and_skips_partial_pipelines() {

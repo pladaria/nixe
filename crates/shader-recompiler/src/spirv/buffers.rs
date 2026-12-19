@@ -116,7 +116,7 @@ impl EmitContext<'_> {
                 .layout
                 .binding(crate::artifact::Category::Storage, descriptor);
             let id = self.builder.variable(pointer, S::StorageBuffer, None)?;
-            if d.pointer_table.is_some() {
+            if matches!(d.address, crate::artifact::StorageAddress::Table(_)) {
                 self.builder.decorate(id, D::NonWritable, &[])?;
             }
             self.bind(id, binding)?;

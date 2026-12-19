@@ -44,6 +44,7 @@ pub(super) struct Cache {
     recent: HashMap<ComputeKey, Rc<Selection>>,
     programs: HashMap<(u64, EnvironmentMetadata), Rc<shader::Program>>,
     pub(super) pipelines: HashMap<(u64, u32, u32), Rc<Pipeline>>,
+    pub(super) candidates: HashMap<(u64, u32, u32), Box<crate::cache::ComputeCandidate>>,
 }
 pub(super) struct Pipeline {
     pub(super) native: NativePipeline,
@@ -240,22 +241,57 @@ impl NativeExecution<'_> {
         let pipeline = if let Some(pipeline) = pipeline {
             pipeline
         } else {
-            let (shader, inputs) = self.translate_ampere(
-                std::iter::once((program.as_ref(), launch.program, &constants[..])),
-                registers,
-                memory,
-                linked,
-                [0; 8],
-                None,
-            )?;
+            // The program hash includes the captured CFG, launch dimensions,
+            // shared/local memory and flow constants. Validate the remaining
+            // queries against live descriptors before publishing any pipeline.
+            let reuse = cache
+                .compute
+                .candidates
+                .get(&pipeline_key)
+                .and_then(|candidate| {
+                    shader::EnvironmentReader::new(
+                        &program,
+                        launch.program,
+                        constants,
+                        registers,
+                        linked,
+                        memory,
+                        &mut self.residency,
+                        [0; 8],
+                    )
+                    .rebind(&program, &candidate.snapshot)
+                });
+            let (shader, inputs, native) = if let Some(snapshot) = reuse {
+                let candidate = cache.compute.candidates.remove(&pipeline_key).unwrap();
+                program.analysis.borrow_mut().take();
+                log::debug!("reused RomFS compute pipeline: shader={hash:#x}");
+                (
+                    candidate.shader,
+                    Arc::new(nixe_gpu::shader_compilation::ShaderInputs {
+                        stages: Box::new([snapshot]),
+                        serializable: true,
+                    }),
+                    candidate.native,
+                )
+            } else {
+                let (shader, inputs) = self.translate_ampere(
+                    std::iter::once((program.as_ref(), launch.program, &constants[..])),
+                    registers,
+                    memory,
+                    linked,
+                    [0; 8],
+                    None,
+                )?;
+                let native = self
+                    .compiler
+                    .request(PipelineRecipe::Compute(shader.clone()))
+                    .map_err(compilation)?;
+                log::debug!("compiled native compute pipeline: shader={hash:#x}");
+                (shader, inputs, native)
+            };
             let observations =
                 shader::dependencies(&inputs.stages[0], program.flow_constants.clone());
-            let pipeline = Rc::new(Pipeline::build(
-                self.compiler,
-                shader.clone(),
-                observations,
-                None,
-            )?);
+            let pipeline = Rc::new(Pipeline::build(native, &shader, observations)?);
             if let Some(archive) = &mut cache.archive {
                 archive.serialize(
                     graphics::compute_key(hash, self.residency.device().profile()),
@@ -275,7 +311,6 @@ impl NativeExecution<'_> {
                     .recent
                     .retain(|_, selection| !Rc::ptr_eq(&selection.pipeline, &old));
             }
-            log::debug!("compiled native compute pipeline: shader={hash:#x}");
             pipeline
         };
         let selection = Rc::new(Selection {
@@ -390,24 +425,17 @@ impl NativeExecution<'_> {
 
 impl Pipeline {
     pub(super) fn build(
-        compiler: &crate::cache::PipelineCompiler,
-        shader: Arc<crate::cache::ShaderArtifact>,
+        native: NativePipeline,
+        shader: &crate::cache::ShaderArtifact,
         observations: super::inputs::Stage,
-        worker: Option<&mut crate::cache::CpuContext>,
     ) -> Result<Self, VulkanError> {
-        let resources = PipelineResources::new(&shader, [8; 6])?;
+        let resources = PipelineResources::new(shader, [8; 6])?;
         if resources.computed_handle_count != 0 {
             return Err(compilation(
                 "native compute image resource class is not implemented",
             ));
         }
         let textures = super::bindings::ResourceBindings::new(&resources, &[observations])?;
-        let recipe = PipelineRecipe::Compute(Arc::clone(&shader));
-        let native = match worker {
-            Some(worker) => compiler.prepare_for_job(recipe, worker),
-            None => compiler.request(recipe),
-        }
-        .map_err(compilation)?;
         Ok(Self {
             native,
             resources,

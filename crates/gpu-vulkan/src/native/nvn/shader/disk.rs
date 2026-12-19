@@ -315,6 +315,11 @@ impl Input {
                     word(out, v);
                 }
             }
+            Input::StorageField(stage, key, field) => {
+                for v in [12, stage, key.index.0, key.offset.0, field] {
+                    word(out, v);
+                }
+            }
             Input::PointerTable {
                 stage,
                 slot,
@@ -395,13 +400,17 @@ impl Input {
             3 => Self::Uniform(stage, buffer_slot(r)?, r.u64()?),
             4 => Self::Storage(stage, buffer_slot(r)?),
             5 => Self::Constants(stage, r.u64()?),
-            9 => Self::StoragePointer(
-                stage,
-                CbufWordKey {
+            9 | 12 => {
+                let key = CbufWordKey {
                     index: CbufIndex(r.u32()?),
                     offset: ByteOffset(r.u32()?),
-                },
-            ),
+                };
+                if kind == 9 {
+                    Self::StoragePointer(stage, key)
+                } else {
+                    Self::StorageField(stage, key, r.u32()?)
+                }
+            }
             10 => Self::PointerTable {
                 stage,
                 slot: r.u32()?,
@@ -826,6 +835,14 @@ mod native_reflection_tests {
                     index: key.index,
                     offset: key.offset,
                 },
+            ),
+            Input::StorageField(
+                5,
+                CbufWordKey {
+                    index: CbufIndex(0),
+                    offset: ByteOffset(32),
+                },
+                24,
             ),
             Input::PointerTable {
                 stage: 4,

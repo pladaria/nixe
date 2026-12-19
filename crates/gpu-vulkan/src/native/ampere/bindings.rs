@@ -829,7 +829,7 @@ mod tests {
                     cbuf,
                     offset: 0,
                     written: false,
-                    pointer_table: None,
+                    address: Default::default(),
                     has_declared_size: true,
                     write_extent: Default::default(),
                     descriptor: 4 + slot,

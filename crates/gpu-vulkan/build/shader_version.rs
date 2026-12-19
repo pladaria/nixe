@@ -6,6 +6,7 @@ const SOURCES: &[&str] = &[
     "../../vendor/lichii-ampere",
     "../shader-recompiler/Cargo.toml",
     "../shader-recompiler/src",
+    "../loader/content/src/shader.rs",
     "../gpu/src/shader_compilation.rs",
     "../gpu/src/shader_encoding.rs",
     "../gpu/src/shader_identity.rs",
