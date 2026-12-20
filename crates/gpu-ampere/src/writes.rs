@@ -111,15 +111,14 @@ pub(crate) fn method(r: &Registers, method: u32) -> MemoryWrites {
     match (r.class, method) {
         (Class::ThreeD | Class::Compute, 0x1b0c) => {
             let value = r.get(method);
-            let address = r.address(0x1b00, 0x1b04);
+            let Some(address) = r.report_destination(value) else {
+                return Cache;
+            };
             let literal = if r.class == Class::Compute {
                 value & !0x1000_0004 == 0
             } else {
                 value & !0x1f80_f017 == 0 && matches!(value & 3, 0 | 2) && ((value >> 23) & 31) == 0
             };
-            if r.class == Class::Compute && address == 0 {
-                return Cache;
-            }
             Range {
                 address,
                 bytes: if literal && value & (1 << 28) != 0 {

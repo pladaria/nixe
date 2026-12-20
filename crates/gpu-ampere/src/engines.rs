@@ -675,15 +675,9 @@ impl Preparation {
                         return Err("unsupported compute semaphore operation/flags".into());
                     }
                     host.barrier()?;
-                    let address = regs.address(0x1b00, 0x1b04);
-                    if address == 0 {
-                        // @SPECULATIVE: the native SDK also emits null-target
-                        // compute releases. Preserve ordering without writing
-                        // a nonexistent destination, as the reference query
-                        // cache does for an unmapped report.
-                        // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/query_cache/query_cache.h
+                    let Some(address) = regs.report_destination(value) else {
                         return Ok(());
-                    }
+                    };
                     let payload = regs.get(0x1b08);
                     let bytes = if value & (1 << 28) != 0 {
                         payload.to_le_bytes().to_vec()
@@ -756,14 +750,9 @@ impl Preparation {
                         return Err("graphics query report not implemented".into());
                     }
                     host.barrier()?;
-                    let address = regs.address(0x1b00, 0x1b04);
-                    if address == 0 && value & 3 == 0 && report == 0 {
-                        // @SPECULATIVE: native SDK streams use a null-target
-                        // release to drain preceding work. The reference drops
-                        // the unmapped report; retain the dependency explicitly,
-                        // without inventing writable backing or a counter signal.
+                    let Some(address) = regs.report_destination(value) else {
                         return Ok(());
-                    }
+                    };
                     let payload = if report == 20 {
                         host.timestamp()
                     } else {
@@ -1163,6 +1152,51 @@ mod primitive_tests {
         }
         assert_eq!(host.dispatches, [[4, 1, 2], [0, 1, 2]]);
         assert_eq!(host.idle_barriers, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn null_releases_order_work_without_announcing_a_store() -> Result<()> {
+        use crate::MemoryWrites::{Cache, Range};
+        let mut preparation = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        for class in [Class::ThreeD, Class::Compute] {
+            let mut regs = Registers::new(class);
+            for (argument, bytes) in [(0, 16), (1 << 28, 4)] {
+                regs.set(0x1b04, 0);
+                regs.set(0x1b0c, argument);
+                assert_eq!(crate::writes::method(&regs, 0x1b0c), Cache);
+                preparation.execute(
+                    Source {
+                        class: class as u32,
+                        method: 0x1b0c,
+                        argument,
+                        ..Source::default()
+                    },
+                    &mut host,
+                )?;
+                regs.set(0x1b04, 0x4000);
+                assert_eq!(
+                    crate::writes::method(&regs, 0x1b0c),
+                    Range {
+                        address: 0x4000,
+                        bytes
+                    }
+                );
+            }
+        }
+        assert_eq!(host.idle_barriers, 4);
+        let mut regs = Registers::new(Class::ThreeD);
+        for query in [2, 20 << 23, (21 << 23) | 0xf002] {
+            regs.set(0x1b0c, query);
+            assert_eq!(
+                crate::writes::method(&regs, 0x1b0c),
+                Range {
+                    address: 0,
+                    bytes: 16
+                }
+            );
+        }
         Ok(())
     }
 

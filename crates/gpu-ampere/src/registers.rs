@@ -153,6 +153,16 @@ impl Registers {
     pub fn address(&self, high: u32, low: u32) -> u64 {
         (u64::from(self.get(high)) << 32) | u64::from(self.get(low))
     }
+    /// @SPECULATIVE The SDK uses null releases to order prior work. Keep
+    /// the barrier, but announce no store to an unmapped address. Graphics
+    /// counter reports still require a destination even when it is zero.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/gpu_split.cpp#L768-L782
+    pub(crate) fn report_destination(&self, control: u32) -> Option<u64> {
+        let address = self.address(0x1b00, 0x1b04);
+        let release =
+            self.class == Class::Compute || (control & 3 == 0 && (control >> 23) & 31 == 0);
+        (address != 0 || !release).then_some(address)
+    }
     /// Apply admitted state without repeating classification or same-value
     /// checks. Transfer-only engines retain their registers on the frontend.
     pub(crate) fn store_state(&mut self, writes: &[u64], shadow: Option<&Bank>) {
