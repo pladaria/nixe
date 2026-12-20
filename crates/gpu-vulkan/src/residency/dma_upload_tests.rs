@@ -721,6 +721,78 @@ fn image_budget_reclaims_unused_original_storage() -> Result<(), VulkanError> {
 }
 
 #[test]
+fn draw_exports_do_not_unbind_color_views_for_later_draws_or_clears() -> Result<(), VulkanError> {
+    use crate::cache::FragmentOutputs;
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let bytes = 64 * 320;
+    let allocation = machine.account(4 << 20)?.allocate(2 * bytes)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let _mapping = memory.map(
+        0x10000,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 2 * bytes)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(memory, device, 64 << 20, BufferDownloadPolicy::OnRead)?;
+    let mut r = cache.access();
+    r.change_resolution(crate::ResolutionScaling::new(2, 0))?;
+    r.texture_cache.bindings.channel.render_targets.size = [16, 320];
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::BlockLinear {
+            row_alignment_log2: 0,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        },
+        layer_stride: bytes,
+    };
+    for (slot, address) in [(0, 0x10000), (2, 0x10000 + bytes)] {
+        let mut target = info(address, ImageFormat::R32Uint, 16, 320, layout);
+        target.layer_stride = bytes;
+        target.maybe_unaligned_layer_stride = bytes;
+        target.size = bytes;
+        let image = r.insert_guest_image(&target, &SPACE)?;
+        r.scale_image(image, true, false)?;
+        let view = r.attachment_view(image, 0)?;
+        r.bind_render_target(slot, Some(view));
+    }
+    r.rescale_render_targets()?;
+    assert!(r.is_rescaling());
+    let bound = r.texture_cache.bindings.channel.render_targets;
+    let rgba = FragmentOutputs(0xf);
+    assert!(!bound.color_attachments_changed(rgba, FragmentOutputs(7)));
+    assert!(!bound.color_attachments_changed(rgba, FragmentOutputs(0xff)));
+    assert!(bound.color_attachments_changed(rgba, FragmentOutputs(0x10f)));
+    assert!(bound.color_attachments_changed(rgba, FragmentOutputs(0)));
+
+    let full = r.current_framebuffer()?;
+    assert_eq!(
+        full.render_area().extent,
+        vk::Extent2D {
+            width: 32,
+            height: 640
+        }
+    );
+    let empty = r.draw_framebuffer(FragmentOutputs::default())?;
+    assert_eq!(empty.canonical_views().count(), 0);
+    assert_eq!(empty.render_area(), full.render_area());
+    let read = r.draw_framebuffer(FragmentOutputs(0xff))?;
+    assert_eq!(read.render_area(), full.render_area());
+    assert!(read.has_color(0) && !read.has_color(2));
+    assert_eq!(read.canonical_views().count(), 1);
+    assert!(Arc::ptr_eq(
+        &full,
+        &r.draw_framebuffer(FragmentOutputs(0x10f))?
+    ));
+    assert!(Arc::ptr_eq(&full, &r.current_framebuffer()?));
+    assert!(Arc::ptr_eq(&read, &r.draw_framebuffer(FragmentOutputs(1))?));
+    drop(r);
+    validation.check()
+}
+
+#[test]
 fn explicit_render_targets_publish_each_gpu_version_on_demand() -> Result<(), VulkanError> {
     use nixe_memory::device_memory::DeviceMemoryInterface;
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {

@@ -280,6 +280,17 @@ impl PreparedTargets {
     pub(crate) fn has_color(&self, slot: usize) -> bool {
         self.colors.get(slot).is_some_and(Option::is_some)
     }
+    /// Depth and stencil share one attachment view.
+    pub(crate) fn canonical_views(&self) -> impl Iterator<Item = ImageViewId> {
+        self.colors
+            .iter()
+            .flatten()
+            .chain(self.depth.as_ref().or(self.stencil.as_ref()))
+            .filter_map(|a| match a.description.source {
+                AttachmentSource::Canonical { view, .. } => Some(view),
+                AttachmentSource::ResidentOnly(_) => None,
+            })
+    }
     pub(crate) fn depth_stencil_aspects(&self) -> vk::ImageAspectFlags {
         let mut aspects = vk::ImageAspectFlags::empty();
         if self.depth.is_some() {
@@ -834,18 +845,11 @@ impl Residency<'_> {
         Ok((feedback_aspects, samples_target))
     }
     pub(crate) fn retain_target_resources(&mut self, targets: &PreparedTargets) {
-        self.runtime
-            .constructing
-            .extend(
-                targets
-                    .attachments()
-                    .filter_map(|a| match a.description.source {
-                        AttachmentSource::Canonical { view, .. } => {
-                            Some(Resource::Image(self.texture_cache.views[view].image))
-                        }
-                        AttachmentSource::ResidentOnly(_) => None,
-                    }),
-            );
+        self.runtime.constructing.extend(
+            targets
+                .canonical_views()
+                .map(|view| Resource::Image(self.texture_cache.views[view].image)),
+        );
     }
     /// Consume immediately, synchronizing contents independently of cached bindings.
     pub fn draw(

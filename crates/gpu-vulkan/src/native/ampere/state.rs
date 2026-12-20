@@ -312,12 +312,17 @@ pub(super) fn refresh(
 pub(super) fn record_dynamic(
     residency: &mut Residency<'_>,
     r: &Registers,
-    fixed: &GraphicsState,
-    shader: &ShaderState,
-    vertex_input: &Arc<crate::native::VertexInput>,
+    selection: &graphics::Selection,
     pipeline: &NativePipeline,
     flags: &nixe_gpu::native::GraphicsDirty,
 ) -> Result<(), VulkanError> {
+    let graphics::Selection {
+        fixed,
+        outputs,
+        shader,
+        vertex_input,
+        ..
+    } = selection;
     use crate::residency::execution::{
         validate_depth_bias, validate_depth_bounds, validate_line_width, validate_scissor,
         validate_viewport,
@@ -493,7 +498,13 @@ pub(super) fn record_dynamic(
             .dynamic_states
             .contains(&vk::DynamicState::COLOR_BLEND_ENABLE_EXT)
     {
-        let blending = crate::native::Blending::host(fixed);
+        let mut blending = crate::native::Blending::host(fixed);
+        for (slot, blend) in blending.attachments[..blending.count]
+            .iter_mut()
+            .enumerate()
+        {
+            blend.write_mask &= outputs.components(slot);
+        }
         blending.record(raw, dirty);
         if blending.count != 0 {
             emitted += (dirty & D::COLOR_OUTPUT).count_ones() as u64;

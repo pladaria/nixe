@@ -3,6 +3,7 @@
 //! the texture mutex, without sharing the GPU engine's register flags.
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h
 use super::*;
+use crate::cache::FragmentOutputs;
 /// Current TIC entries belong to the channel, not to a shader's descriptor ABI.
 /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h
 pub(crate) struct DescriptorTable<T> {
@@ -204,6 +205,18 @@ pub(crate) struct FramebufferKey {
     pub(crate) draw_buffers: [u8; 8],
     pub(crate) size: [u32; 2],
 }
+impl FramebufferKey {
+    pub(crate) fn color_attachments_changed(
+        &self,
+        before: FragmentOutputs,
+        after: FragmentOutputs,
+    ) -> bool {
+        self.views[..8].iter().enumerate().any(|(slot, view)| {
+            view.is_some()
+                && before.components(slot).is_empty() != after.components(slot).is_empty()
+        })
+    }
+}
 impl TextureChannel {
     pub(crate) fn render_targets_changed(&mut self) {
         self.render_targets_serial = self
@@ -244,6 +257,27 @@ impl TextureCache {
     }
 }
 impl Residency<'_> {
+    /// Leave the channel's full binding intact for clears. A draw can
+    /// sample an unexported color surface without attaching it to its pass.
+    pub(crate) fn draw_framebuffer(
+        &mut self,
+        outputs: FragmentOutputs,
+    ) -> Result<Arc<execution::PreparedTargets>, VulkanError> {
+        let mut key = self.texture_cache.bindings.channel.render_targets;
+        for (slot, view) in key.views[..8].iter_mut().enumerate() {
+            if outputs.components(slot).is_empty() {
+                *view = None;
+            }
+        }
+        // The channel still scales the viewport and scissor for draws that
+        // only write storage. No attachment remains to supply that scale.
+        if self.is_rescaling() && key.views.iter().all(Option::is_none) {
+            key.size = key.size.map(|v| self.resolution().scale(v));
+        }
+        let id = self.framebuffer_id(key)?;
+        Ok(Arc::clone(&self.texture_cache.slot_framebuffers[id]))
+    }
+
     /// GetFramebuffer returns the slot selected at the current render-target
     /// serial. Changed combinations resolve through TextureCache's single map.
     /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/texture_cache/texture_cache.h#L529-L582

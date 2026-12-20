@@ -1,6 +1,16 @@
 //! Owned pipeline state; dynamic values are canonicalized out of cache keys.
 use ash::vk;
 use std::sync::Arc;
+
+/// Four component bits per fragment output location, in RGBA order.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct FragmentOutputs(pub u32);
+impl FragmentOutputs {
+    pub(crate) fn components(self, slot: usize) -> vk::ColorComponentFlags {
+        vk::ColorComponentFlags::from_raw((self.0 >> (slot * 4)) & 15)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct BlendState {
     pub enabled: bool,

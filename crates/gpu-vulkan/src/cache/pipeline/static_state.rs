@@ -232,6 +232,26 @@ impl StaticGraphicsState {
     pub(crate) fn color_count(&self) -> usize {
         self.0[24] as usize
     }
+    /// Keep output locations stable through holes. Remove trailing unused
+    /// slots before hashing, archiving or compiling the render pass.
+    pub(crate) fn retain_color_outputs(&mut self, outputs: super::FragmentOutputs) {
+        let stride = self.color_stride();
+        let end = self.binding_offset();
+        let mut count = 0;
+        for (slot, row) in self.0[HEADER..end].chunks_exact_mut(stride).enumerate() {
+            let components = outputs.components(slot);
+            if components.is_empty() {
+                row[0] = vk::Format::UNDEFINED.as_raw() as u32;
+            } else if row[0] != vk::Format::UNDEFINED.as_raw() as u32 {
+                count = slot + 1;
+            }
+            if stride == 9 {
+                row[8] &= components.as_raw();
+            }
+        }
+        self.0.drain(HEADER + count * stride..end);
+        self.0[24] = count as u32;
+    }
     fn color_stride(&self) -> usize {
         if self.0[15] & DYNAMIC_BLEND != 0 {
             1
@@ -424,6 +444,40 @@ impl StaticGraphicsState {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    #[test]
+    fn fragment_exports_preserve_output_slots_and_vertex_layout() {
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let mut raw = GraphicsState::color(format);
+        raw.colors = Arc::new([raw.colors[0]; 4]);
+        Arc::make_mut(&mut raw.colors)[2].1.write_mask =
+            vk::ColorComponentFlags::R | vk::ColorComponentFlags::G;
+        raw.vertex_bindings = [VertexBinding {
+            binding: 3,
+            stride: 24,
+            rate: vk::VertexInputRate::VERTEX,
+        }]
+        .into();
+        for dynamic in [&[][..], &[vk::DynamicState::COLOR_BLEND_ENABLE_EXT]] {
+            let mut state = StaticGraphicsState::new(&raw, dynamic);
+            state.retain_color_outputs(crate::cache::FragmentOutputs(0x050f));
+            assert_eq!(
+                state.color_formats().collect::<Vec<_>>(),
+                [format, vk::Format::UNDEFINED, format]
+            );
+            assert_eq!(state.color_write_mask(), 0b101);
+            if dynamic.is_empty() {
+                assert_eq!(
+                    state.colors().nth(2).unwrap().1.write_mask,
+                    vk::ColorComponentFlags::R
+                );
+            }
+            assert_eq!(state.vertex_bindings().next(), Some(raw.vertex_bindings[0]));
+            state.retain_color_outputs(crate::cache::FragmentOutputs(0));
+            assert_eq!(state.color_count(), 0);
+            assert_eq!(state.vertex_bindings().next(), Some(raw.vertex_bindings[0]));
+        }
+    }
+
     #[test]
     fn dynamic_state_changes_share_the_static_contract_but_formats_remain_distinct() {
         let dynamic = [

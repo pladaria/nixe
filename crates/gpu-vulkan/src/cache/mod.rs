@@ -29,7 +29,9 @@ pub use pipeline::{
     BlendState, GraphicsState, NativePipeline, PipelineCompiler, PipelineMetrics, PipelineRecipe,
     StaticGraphicsState, StencilState, VertexAttribute, VertexBinding,
 };
-pub(crate) use pipeline::{NativePipelineData, color_write_mask, restart_supported};
+pub(crate) use pipeline::{
+    FragmentOutputs, NativePipelineData, color_write_mask, restart_supported,
+};
 mod descriptors;
 mod update_queue;
 pub use descriptors::{

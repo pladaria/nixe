@@ -54,7 +54,10 @@ impl PreviousDraw {
             && last.sync == sync
             && last.topology == topology
             && last.tick == residency.device().current_work().tick()
-            && residency.rendering_matches(&selection.framebuffer)
+            && selection
+                .framebuffer
+                .as_ref()
+                .is_some_and(|targets| residency.rendering_matches(targets))
             && current.shaders_valid()
             && let Some(writes) = residency.runtime.uniform_streams.draw_writes(last.journal)
         {

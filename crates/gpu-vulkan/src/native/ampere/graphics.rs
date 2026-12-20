@@ -6,7 +6,7 @@ pub(super) mod shading_rate;
 use super::super::pipeline_resources::{PipelineResources, hardware_resource_stage};
 use super::inputs::Observation;
 use super::*;
-use crate::cache::ShaderPair;
+use crate::cache::{FragmentOutputs, ShaderPair};
 use delta::Reuse;
 pub(super) use disk::compute_key;
 use nixe_gpu::native::GraphicsDirty as D;
@@ -110,22 +110,24 @@ enum Selected {
     ),
 }
 pub(super) struct Selection {
-    fixed: crate::cache::GraphicsState,
-    shader: state::ShaderState,
+    pub(super) fixed: crate::cache::GraphicsState,
+    pub(super) shader: state::ShaderState,
     formats: state::TargetFormats,
     key: Option<SelectionKey>,
     current_matches: bool,
-    framebuffer: Arc<PreparedTargets>,
+    framebuffer: Option<Arc<PreparedTargets>>,
+    pub(super) outputs: FragmentOutputs,
     target_serial: u64,
     samples_target: bool,
     scale: [u32; 3],
     current: Option<Rc<Current>>,
     geometry: Option<(u32, u32)>,
-    vertex_input: Arc<crate::native::VertexInput>,
+    pub(super) vertex_input: Arc<crate::native::VertexInput>,
 }
 /// A retained program selection with immutable shader and raster dependencies.
 struct Current {
     pub(super) pipeline: Rc<Pipeline>,
+    outputs: FragmentOutputs,
     key: Rc<SelectionKey>,
     transitions: RefCell<Vec<Weak<Current>>>,
     shaders: smallvec::SmallVec<[Arc<nixe_gpu::shader_memory::ShaderInfo>; 7]>,
@@ -167,6 +169,39 @@ struct SelectionKey {
     state: crate::cache::StaticGraphicsState,
 }
 impl Selection {
+    /// The same targets can stay bound while fragment programs alternate
+    /// between producing and sampling one of them. A register change alone
+    /// cannot identify which images belong in the render pass.
+    fn select_outputs(
+        &mut self,
+        residency: &mut Residency<'_>,
+        dirty: &D,
+        outputs: FragmentOutputs,
+    ) -> Result<(), VulkanError> {
+        if self.outputs != outputs {
+            dirty.mark(D::COLOR_MASK);
+            // Component changes alone leave the pass and its feedback checks valid.
+            let targets = &residency.texture_cache.bindings.channel.render_targets;
+            if self.framebuffer.is_some()
+                && targets.color_attachments_changed(self.outputs, outputs)
+            {
+                self.framebuffer = None;
+            }
+            self.outputs = outputs;
+        }
+        if self.framebuffer.is_none() {
+            self.framebuffer = Some(residency.draw_framebuffer(outputs)?);
+            self.samples_target = true;
+        }
+        Ok(())
+    }
+
+    fn targets(&self) -> &Arc<PreparedTargets> {
+        self.framebuffer
+            .as_ref()
+            .expect("selected fragment outputs")
+    }
+
     fn rate_matches(&self, mode: shading_rate::Mode) -> bool {
         self.fixed.shading_rate_image == (mode != shading_rate::Mode::Disabled)
             && self.fixed.viewport_count == mode.viewport_count()
@@ -175,8 +210,13 @@ impl Selection {
     fn may_skip(&self, owner: &NativeExecution<'_>) -> bool {
         owner.may_skip_graphics(
             self.fixed.depth_test,
-            crate::cache::color_write_mask(self.fixed.colors.iter().copied()),
-            &self.framebuffer,
+            crate::cache::color_write_mask(self.fixed.colors.iter().copied().enumerate().map(
+                |(slot, (format, mut blend))| {
+                    blend.write_mask &= self.outputs.components(slot);
+                    (format, blend)
+                },
+            )),
+            self.targets(),
             true,
             self.key.as_ref().expect("prepared selection").mesh_enabled,
             None,
@@ -184,10 +224,12 @@ impl Selection {
     }
 
     fn pipeline_key(&self, r: &Registers, shaders: [u64; 6]) -> Key {
+        let mut graphics = self.key.as_ref().expect("prepared selection").state.clone();
+        graphics.retain_color_outputs(self.outputs);
         Key::from_state(
             r,
             shaders,
-            self.key.as_ref().expect("prepared selection").state.clone(),
+            graphics,
             &self.shader,
             [self.scale[0], self.scale[1]],
         )
@@ -555,19 +597,19 @@ impl NativeExecution<'_> {
         let target_changed = slot.as_ref().is_none_or(|s| s.target_serial != serial);
         let mut formats_changed = first;
         if target_changed {
-            let framebuffer = self.residency.current_framebuffer()?;
             let formats = state::TargetFormats::resident(&self.residency);
             if let Some(selected) = slot {
                 formats_changed = selected.formats != formats;
                 selected.formats = formats;
-                selected.framebuffer = framebuffer;
+                selected.framebuffer = None;
                 selected.target_serial = serial;
             } else {
                 *slot = Some(Selection {
                     fixed: crate::cache::GraphicsState::color(vk::Format::UNDEFINED),
                     shader: state::ShaderState::default(),
                     formats,
-                    framebuffer,
+                    framebuffer: None,
+                    outputs: FragmentOutputs::default(),
                     target_serial: serial,
                     samples_target: true,
                     scale,
@@ -710,7 +752,7 @@ impl NativeExecution<'_> {
     ) -> Result<(crate::WorkTicket, bool), VulkanError> {
         self.residency.record_draw_inner(
             &pipeline.pipeline,
-            &selection.framebuffer,
+            selection.targets(),
             images,
             descriptors,
             draw,
@@ -725,15 +767,7 @@ impl NativeExecution<'_> {
                 ))
             },
             |residency| {
-                state::record_dynamic(
-                    residency,
-                    r,
-                    &selection.fixed,
-                    &selection.shader,
-                    &selection.vertex_input,
-                    &pipeline.pipeline,
-                    dirty,
-                )?;
+                state::record_dynamic(residency, r, selection, &pipeline.pipeline, dirty)?;
                 buffers.play(&mut residency.runtime.device);
                 if rate_enabled {
                     shading_rate.bind(residency, rate_view)?;
@@ -758,11 +792,9 @@ impl NativeExecution<'_> {
             && let Some(validated) = current.accepts(self, memory, r, state, observation)?
         {
             self.state.statistics.reuse.pipeline_hits += 1;
-            return Ok(Selected::Ready(
-                Rc::clone(&current.pipeline),
-                current.groups,
-                validated,
-            ));
+            let ready = Selected::Ready(Rc::clone(&current.pipeline), current.groups, validated);
+            selection.select_outputs(&mut self.residency, &state.dirty, current.outputs)?;
+            return Ok(ready);
         }
         let key = selection.key.as_ref().expect("refreshed selection key");
         self.state.statistics.ampere_selection_lookups += 1;
@@ -792,6 +824,7 @@ impl NativeExecution<'_> {
                 u64::from(source == SelectionSource::Transition);
             let selected =
                 Selected::Ready(Rc::clone(&candidate.pipeline), candidate.groups, validated);
+            selection.select_outputs(&mut self.residency, &state.dirty, candidate.outputs)?;
             cache.choose(selection, candidate, source);
             return Ok(selected);
         }
@@ -879,6 +912,16 @@ impl NativeExecution<'_> {
                 "native draw has no {required_stage:?} program"
             )));
         }
+        // export_fragment emits exactly the enabled components from the SPH.
+        // Match the native write mask without reading shader memory twice.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp#L445-L450
+        let outputs = programs
+            .last()
+            .filter(|(p, _, _)| p.metadata.stage == Stage::Fragment)
+            .map_or(FragmentOutputs::default(), |(p, _, _)| {
+                FragmentOutputs(p.metadata.sph.fragment_output_mask())
+            });
+        selection.select_outputs(&mut self.residency, &state.dirty, outputs)?;
         let key = selection.pipeline_key(r, hashes);
         use disk::CachedPipeline;
         use std::collections::hash_map::Entry;
@@ -1029,6 +1072,7 @@ impl NativeExecution<'_> {
         };
         let current = Rc::new(Current {
             pipeline: Rc::clone(&pipeline),
+            outputs,
             key: Rc::new(selection.key.as_ref().unwrap().clone()),
             transitions: RefCell::new(Vec::new()),
             shaders: programs
@@ -1434,16 +1478,7 @@ impl NativeExecution<'_> {
             }
             // Attachment writes participate in the same alias and CPU-publication
             // contract as shader storage writes, even if the target stays bound.
-            for view in self
-                .residency
-                .texture_cache
-                .bindings
-                .channel
-                .render_targets
-                .views
-                .into_iter()
-                .flatten()
-            {
+            for view in selection.targets().canonical_views() {
                 let image = self.residency.texture_cache.views[view].image;
                 self.residency
                     .prepare_image(image, !draw.is_empty(), false)?;
@@ -1494,7 +1529,7 @@ impl NativeExecution<'_> {
                 && !pipeline.writes_images
                 && self.sampled_scope(memory.identity(), false) == scope
                 && self.residency.guest_memory_serial() == sync
-                && self.residency.rendering_matches(&selection.framebuffer)
+                && self.residency.rendering_matches(selection.targets())
                 && current.is_some()
                 && let Some(journal) = journal
             {
