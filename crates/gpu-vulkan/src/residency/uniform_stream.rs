@@ -53,9 +53,21 @@ impl Location {
         device: &nixe_memory::device_memory::DeviceMemory,
         address: u64,
         size: u64,
+        (generation, source): (u64, Option<nixe_memory::HostAddress>),
     ) {
-        let generation = device.generation();
         if self.address == address && self.size == size && self.generation == generation {
+            return;
+        }
+        self.address = address;
+        self.size = size;
+        self.generation = generation;
+        // A single-page read already resolved exactly this physical extent.
+        // Keep its generation so a concurrent remap invalidates the slot.
+        if let Some(host) = source {
+            self.physical = device.host_extent(host, size).map(|extent| WriteRange {
+                start: extent.start.get(),
+                end: extent.start.get() + size,
+            });
             return;
         }
         let mut start = u64::MAX;
@@ -69,12 +81,7 @@ impl Location {
         });
         // Fragmented uniform ranges use enclosing physical bounds. Gaps can
         // cause additional invalidation but never a false clean result.
-        *self = Self {
-            address,
-            size,
-            generation,
-            physical: (mapped == size && start < end).then_some(WriteRange { start, end }),
-        };
+        self.physical = (mapped == size && start < end).then_some(WriteRange { start, end });
     }
     fn modified(self, generation: u64, writes: &DrawWrites<'_>) -> bool {
         self.generation != generation
@@ -84,25 +91,14 @@ impl Location {
     }
 }
 
+#[derive(Default)]
 struct Slot {
     allocation: Option<crate::queue::Slice>,
     tick: u64,
     location: Location,
     snapshot_valid: bool,
     policy: StreamPolicy,
-    bytes: [u8; MAX_BYTES],
-}
-impl Default for Slot {
-    fn default() -> Self {
-        Self {
-            allocation: None,
-            tick: 0,
-            location: Location::default(),
-            snapshot_valid: false,
-            policy: StreamPolicy::default(),
-            bytes: [0; MAX_BYTES],
-        }
-    }
+    snapshot: usize,
 }
 
 /// Host programs select staging by descriptor slot. A dirty source can still
@@ -148,7 +144,10 @@ impl HostUniformUpload {
 
 pub(crate) struct UniformStreams {
     slots: Box<[Slot]>,
-    scratch: [u8; MAX_BYTES],
+    // Each slot owns one snapshot. The extra one rotates with changed
+    // slots so a successful upload never needs another copy of its bytes.
+    snapshots: Box<[[u8; MAX_BYTES]]>,
+    scratch: usize,
     clean: [u32; STAGES],
     pub(super) host: Vec<HostUniformUpload>,
     pub(super) host_scratch: Vec<u8>,
@@ -167,8 +166,14 @@ pub(crate) struct UniformStreams {
 impl UniformStreams {
     pub(super) fn new(sync: Arc<AtomicU64>) -> Self {
         Self {
-            slots: (0..STAGES * SLOTS).map(|_| Slot::default()).collect(),
-            scratch: [0; MAX_BYTES],
+            slots: (0..STAGES * SLOTS)
+                .map(|snapshot| Slot {
+                    snapshot,
+                    ..Slot::default()
+                })
+                .collect(),
+            snapshots: vec![[0; MAX_BYTES]; STAGES * SLOTS + 1].into_boxed_slice(),
+            scratch: STAGES * SLOTS,
             clean: [0; STAGES],
             host: Vec::new(),
             host_scratch: Vec::new(),
@@ -221,7 +226,7 @@ impl UniformStreams {
         slot.guest = Some((tick, slice));
         slot.source = source.map(|(epoch, address)| {
             let mut location = slot.source.map_or_else(Location::default, |(_, loc)| loc);
-            location.update(device, address, slice.size);
+            location.update(device, address, slice.size, (device.generation(), None));
             (epoch, location)
         });
         self.host_live |= slot.source.is_some();
@@ -523,7 +528,7 @@ impl Residency<'_> {
         index: usize,
         address: u64,
         size: u64,
-    ) -> Option<crate::queue::Slice> {
+    ) -> Option<&crate::queue::Slice> {
         let streams = &mut self.runtime.uniform_streams;
         // Guest synchronization can advance independently of the cache guard.
         // A slot that is already dirty doesn't need this check.
@@ -535,17 +540,17 @@ impl Residency<'_> {
             && slot.location.size == size
             && slot.location.generation == self.runtime.device_memory.generation()
             && slot.tick == self.runtime.device.current_work().tick()
-            && let Some(slice) = slot.allocation
+            && let Some(slice) = slot.allocation.as_ref()
         {
             self.runtime.statistics.uniform_keeps += 1;
             self.runtime
                 .device
                 .submission
                 .staging
-                .retain_for_draw(&slice);
+                .retain_for_draw(slice);
             return Some(slice);
         }
-        streams.forget::<STAGE>(index);
+        streams.clean[STAGE] &= !(1 << index);
         None
     }
     pub(crate) fn begin_graphics_uniforms(
@@ -579,7 +584,7 @@ impl Residency<'_> {
         address: u64,
         bytes: u64,
         alignment: u64,
-    ) -> Result<crate::queue::Slice, VulkanError> {
+    ) -> Result<(vk::Buffer, u64), VulkanError> {
         let size = bytes as usize;
         let tick = self.runtime.device.current_work().tick();
         let streams = &mut self.runtime.uniform_streams;
@@ -591,21 +596,21 @@ impl Residency<'_> {
         if !reusable || streams.slots[STAGE * SLOTS + index].policy.take_direct() {
             let slice =
                 submission.reserve_slice(bytes, crate::queue::staging::Usage::Upload, alignment)?;
-            unsafe {
+            let source = unsafe {
                 submission.staging.write_with(&slice, |target| {
                     self.runtime
                         .device_reader
-                        .read_block_unsafe(address, target)
+                        .read_block_with_source(address, target)
                         .map_err(memory_error)
-                })?;
-            }
+                })?
+            };
             stats.cpu_streamed_bytes += bytes;
             if reusable {
                 let slot = &mut streams.slots[STAGE * SLOTS + index];
                 slot.allocation = Some(slice);
                 slot.tick = tick;
                 slot.location
-                    .update(&self.runtime.device_memory, address, bytes);
+                    .update(&self.runtime.device_memory, address, bytes, source);
                 slot.snapshot_valid = false;
                 streams.clean[STAGE] |= 1 << index;
                 stats.uniform_read_bytes += bytes;
@@ -613,22 +618,24 @@ impl Residency<'_> {
                 stats.adaptive_uniform_uploads += 1;
             }
             submission.staging.retain_for_draw(&slice);
-            return Ok(slice);
+            return Ok((slice.buffer, slice.offset));
         }
         let slot = &mut streams.slots[STAGE * SLOTS + index];
-        let bytes = &mut streams.scratch[..size];
-        self.runtime
+        let bytes = &mut streams.snapshots[streams.scratch][..size];
+        let source = self
+            .runtime
             .device_reader
-            .read_block_unsafe(address, bytes)
+            .read_block_with_source(address, bytes)
             .map_err(memory_error)?;
         stats.uniform_read_bytes += size as u64;
+        let bytes = &streams.snapshots[streams.scratch][..size];
         let same_bytes = slot.snapshot_valid
             && slot.location.size == size as u64
-            && slot.bytes[..size] == *bytes;
+            && streams.snapshots[slot.snapshot][..size] == *bytes;
         slot.policy.observe(same_bytes);
         let slice = if same_bytes
             && slot.tick == tick
-            && let Some(slice) = slot.allocation
+            && let Some(slice) = slot.allocation.as_ref()
         {
             stats.uniform_reuses += 1;
             slice
@@ -636,19 +643,18 @@ impl Residency<'_> {
             let slice = submission.reserve_upload_aligned(bytes, alignment)?;
             stats.cpu_streamed_bytes += size as u64;
             stats.uniform_uploads += 1;
-            slot.allocation = Some(slice);
             slot.tick = tick;
             if !same_bytes {
-                slot.bytes[..size].copy_from_slice(bytes);
+                std::mem::swap(&mut slot.snapshot, &mut streams.scratch);
                 slot.snapshot_valid = true;
             }
-            slice
+            slot.allocation.insert(slice)
         };
         slot.location
-            .update(&self.runtime.device_memory, address, size as u64);
+            .update(&self.runtime.device_memory, address, size as u64, source);
         streams.clean[STAGE] |= 1 << index;
-        submission.staging.retain_for_draw(&slice);
-        Ok(slice)
+        submission.staging.retain_for_draw(slice);
+        Ok((slice.buffer, slice.offset))
     }
 }
 
@@ -750,6 +756,51 @@ mod tests {
         for i in 0..=MAX_WRITES {
             assert!(writes.touches(&device, 0x10000 + i as u64 * 8, 4));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn uniform_snapshots_survive_other_slots_and_expire_on_direct_upload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let machine = Machine::new(16 << 20)?;
+        let allocation = machine.account(4 << 20)?.allocate(PAGE_SIZE)?;
+        let memory = DeviceMemory::new(machine, 32);
+        let _mapping = memory.map(
+            0x10000,
+            Arc::from([AllocationRange::new(allocation.pin(), 0, PAGE_SIZE)?]),
+            true,
+        )?;
+        let mut cache = VulkanResidency::new(
+            memory.clone(),
+            device,
+            64 << 20,
+            BufferDownloadPolicy::OnRead,
+        )?;
+        let mut r = cache.access();
+        let upload = |r: &mut Residency<'_>, index, byte| -> Result<_, VulkanError> {
+            memory.write_contiguous(0x10000, WriteSource::Bytes(&[byte; 16]))?;
+            r.stream_guest_uniform::<0>(index, 0x10000, 16, 256)
+        };
+        let first = upload(&mut r, 0, 1)?;
+        let second = upload(&mut r, 1, 2)?;
+        assert_eq!(upload(&mut r, 0, 1)?, first);
+        for byte in 3..=10 {
+            upload(&mut r, 0, byte)?;
+        }
+        assert_eq!(upload(&mut r, 1, 2)?, second);
+        for _ in 0..64 {
+            upload(&mut r, 0, 11)?;
+        }
+        assert_eq!(r.runtime.statistics.adaptive_uniform_uploads, 64);
+        // The last compared bytes (10) differ from the last direct upload (11).
+        let uploads = r.runtime.statistics.uniform_uploads;
+        let refreshed = upload(&mut r, 0, 10)?;
+        assert_eq!(r.runtime.statistics.uniform_uploads, uploads + 1);
+        assert_eq!(upload(&mut r, 0, 10)?, refreshed);
+        assert_eq!(upload(&mut r, 1, 2)?, second);
         Ok(())
     }
 

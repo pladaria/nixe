@@ -3,7 +3,7 @@
 //! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp#L1397-L1418
 use super::graphics::ShaderImage;
 use super::*;
-use crate::cache::DescriptorEntry;
+use crate::cache::{DescriptorEntry, LayoutBinding};
 use crate::native::ImageBindings;
 use crate::native::pipeline_resources::{PipelineResources, StageResources, UniformSlot};
 use crate::residency::bindings::StorageBufferBinding;
@@ -120,7 +120,7 @@ impl Residency<'_> {
         self.begin_guest_descriptors(pipeline)?;
         graphics_stages!(stages, |STAGE| {
             self.configure_guest_buffers::<STAGE, STORAGE>(
-                pipeline,
+                &pipeline.layout.key.bindings,
                 &resources.stages[STAGE],
                 groups[STAGE],
                 buffers,
@@ -145,9 +145,9 @@ impl Residency<'_> {
         Ok(native)
     }
 
-    fn configure_guest_buffers<const STAGE: usize, const STORAGE: bool>(
+    pub(super) fn configure_guest_buffers<const STAGE: usize, const STORAGE: bool>(
         &mut self,
-        pipeline: &NativePipeline,
+        bindings: &[LayoutBinding],
         resources: &StageResources,
         group: Option<u8>,
         buffers: &mut DrawBuffers,
@@ -186,7 +186,9 @@ impl Residency<'_> {
             // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/buffer_cache/buffer_cache.h#L931-L980
             let native =
                 if let Some(native) = self.kept_uniform::<STAGE>(slot.slot, address, range.size) {
-                    self.touch(Resource::Buffer(range.buffer));
+                    // This draw uses only the retained staging slice. Touch the
+                    // source buffer when reading it, not when rebinding the slice.
+                    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L2790-L2801
                     (native.buffer, native.offset)
                 } else if (unaligned
                     || range.size <= self.runtime.buffer_bindings.channel.uniform_stream_limit)
@@ -195,10 +197,10 @@ impl Residency<'_> {
                         .gpu_modified_ranges
                         .intersects(address, range.size)
                 {
-                    let native = self
+                    let binding = self
                         .stream_guest_uniform::<STAGE>(slot.slot, address, range.size, alignment)?;
                     self.touch(Resource::Buffer(range.buffer));
-                    (native.buffer, native.offset)
+                    binding
                 } else if unaligned {
                     let copy = self.aligned_uniform_copy(range.buffer, range.offset, range.size)?;
                     self.runtime
@@ -292,7 +294,7 @@ impl Residency<'_> {
                     .native
                     .ok_or(VulkanError::InvalidResource("texel buffer not prepared"))?;
                 let limits = &self.runtime.device.profile().limits;
-                let kind = pipeline.layout.key.bindings[slot.descriptor].kind;
+                let kind = bindings[slot.descriptor].kind;
                 let alignment = self
                     .runtime
                     .device
@@ -462,7 +464,7 @@ impl Residency<'_> {
         let mut buffers = DrawBuffers::default();
         self.begin_guest_descriptors(pipeline)?;
         self.configure_guest_buffers::<5, true>(
-            pipeline,
+            &pipeline.layout.key.bindings,
             &resources.stages[5],
             None,
             &mut buffers,

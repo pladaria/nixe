@@ -49,6 +49,77 @@ mod tests {
     }
 
     #[test]
+    fn rebinding_staging_allows_the_source_buffer_to_age_out()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::native::pipeline_resources::{StageResources, UniformSlot};
+        use nixe_gpu::native::GuestBufferRange;
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let machine = Machine::new(16 << 20)?;
+        let allocation = machine.account(4 << 20)?.allocate(PAGE_SIZE)?;
+        let memory = DeviceMemory::new(machine, 32);
+        let address = 0x10000;
+        let _mapping = memory.map(
+            address,
+            Arc::from([AllocationRange::new(allocation.pin(), 0, PAGE_SIZE)?]),
+            true,
+        )?;
+        // A one-byte budget forces actual collection without exhausting the GPU.
+        let mut cache = VulkanResidency::new(memory, device, 1, BufferDownloadPolicy::OnRead)?;
+        let mut r = cache.access();
+        r.runtime.buffer_bindings.create_channel(1, 0, 5, 32);
+        r.runtime.buffer_bindings.bind_channel(1);
+        r.runtime.buffer_bindings.bind_uniform(
+            Some(0),
+            0,
+            Some(GuestBufferRange { address, size: 16 }),
+        );
+        r.update_uniform(Some(0), 0)?;
+        let work = r.flush()?;
+        assert!(
+            r.runtime
+                .device
+                .wait_for_work(work, std::time::Duration::from_secs(5))?
+        );
+        let mut stage = StageResources::default();
+        stage.uniforms = Box::new([UniformSlot {
+            slot: 0,
+            size: 16,
+            descriptor: 0,
+        }]);
+        let bind = |r: &mut Residency<'_>| -> Result<(), VulkanError> {
+            r.begin_graphics_uniforms(1, 1, [Some(0), None, None, None, None]);
+            r.runtime
+                .descriptor_queue
+                .acquire(&mut r.runtime.device.dispatch, 1)?;
+            r.configure_guest_buffers::<0, false>(&[], &stage, Some(0), &mut Default::default())?;
+            r.finish_guest_uniforms(r.runtime.device.current_work());
+            Ok(())
+        };
+        bind(&mut r)?;
+        r.runtime.epoch += 150;
+        bind(&mut r)?;
+        assert_eq!(r.runtime.statistics.uniform_keeps, 1);
+        r.maintain_budget(true)?;
+        assert_eq!(r.runtime.statistics.evictions, 1);
+        assert!(
+            r.runtime.buffer_bindings.channel.uniform_buffers[0][0]
+                .unwrap()
+                .native
+                .is_none()
+        );
+        assert!(r.kept_uniform::<0>(0, address, 16).is_none());
+        r.runtime
+            .device_memory
+            .write_contiguous(address, nixe_memory::WriteSource::Bytes(&[1; 16]))?;
+        r.update_uniform(Some(0), 0)?;
+        bind(&mut r)?;
+        assert_eq!(r.runtime.statistics.uniform_uploads, 2);
+        Ok(())
+    }
+
+    #[test]
     fn indirect_instance_uniform_reads_each_gpu_produced_argument_version()
     -> Result<(), Box<dyn std::error::Error>> {
         let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
