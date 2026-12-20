@@ -1760,6 +1760,32 @@ mod tests {
     }
 
     #[test]
+    fn sparse_watch_batch_keeps_gaps_writable_and_distinguishes_gpu_writes() {
+        let machine = Machine::new(5 * PAGE_SIZE).unwrap();
+        let base = 0x10000;
+        let (space, input) = cpu_pages(&machine, base, 5 * PAGE_SIZE);
+        let memory = DeviceMemory::new(machine, 34);
+        let _mapping = memory.map(base, input, true).unwrap();
+        let pages = [base + PAGE_SIZE, base + 3 * PAGE_SIZE];
+        let ranges = pages.map(|address| (address, PAGE_SIZE));
+        memory.mark_gpu_written(pages[1], 4);
+        let core = space.register_core(Arc::new(|| {}));
+        let native = core.enter_native().unwrap();
+        for delta in [1, -1, 1, -1] {
+            memory.update_pages_cached_batch(&ranges, delta).unwrap();
+            for address in (base..base + 5 * PAGE_SIZE).step_by(PAGE_SIZE as usize) {
+                let va = crate::GuestVirtualAddress::new(address);
+                let watched = delta > 0 && pages.contains(&address);
+                assert_eq!(space.write_native(&native, va, &[7]).unwrap(), !watched);
+                assert_eq!(
+                    space.read_native(&native, va, 1).unwrap().is_none(),
+                    watched && address == pages[1]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn shared_cached_page_counts_change_real_cpu_protection_only_at_zero_and_one() {
         let machine = Machine::new(4 * PAGE_SIZE).unwrap();
         let (space, input) = cpu_pages(&machine, 0x10000, 2 * PAGE_SIZE);

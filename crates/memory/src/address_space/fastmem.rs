@@ -23,6 +23,11 @@ struct Segment {
     permissions: MemoryPermissions,
 }
 
+struct Cuts {
+    points: [Option<(u64, u64)>; 2],
+    cost: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Residency {
     segments: BTreeMap<u64, Segment>,
@@ -112,56 +117,68 @@ impl Residency {
         }
     }
 
-    // A cut inside a resident run adds one VMA and no gap. Keep the left
-    // mapping and its age entry in place.
+    // Find both boundaries before reserving. Eviction can change residency
+    // but does not move the boundaries. Split the high end first so both
+    // cuts may refer to the same original segment.
+    fn cuts(&self, start: u64, end: u64) -> Cuts {
+        let mut cost = 0;
+        let points = [end, start].map(|at| {
+            let (&base, left) = self.segments.range(..at).next_back()?;
+            if at >= left.end {
+                return None;
+            }
+            cost += usize::from(left.resident_age.is_some());
+            Some((base, at))
+        });
+        Cuts { points, cost }
+    }
+
+    // A cut inside a resident run adds one VMA and no gap.
     // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/common/heap_tracker.cpp#L235-L270
-    fn split(&mut self, at: u64) {
-        let Some((&start, left)) = self.segments.range_mut(..at).next_back() else {
-            return;
-        };
-        if left.end <= at {
-            return;
+    fn split(&mut self, cuts: Cuts) {
+        for (base, at) in cuts.points.into_iter().flatten() {
+            let left = self.segments.get_mut(&base).unwrap();
+            let right = Segment {
+                physical: left.physical + (at - base),
+                ..*left
+            };
+            left.end = at;
+            if let Some(age) = right.resident_age {
+                self.vma_cost += 1;
+                assert!(self.ages.insert((age, at)));
+            }
+            assert!(self.segments.insert(at, right).is_none());
         }
-        let right = Segment {
-            physical: left.physical + (at - start),
-            ..*left
-        };
-        left.end = at;
-        if let Some(age) = right.resident_age {
-            self.vma_cost += 1;
-            assert!(self.ages.insert((age, at)));
-        }
-        assert!(self.segments.insert(at, right).is_none());
     }
 
     fn forget(&mut self, start: u64, end: u64) {
-        self.split(start);
-        self.split(end);
         while let Some((&base, _)) = self.segments.range(start..end).next() {
             self.remove(base);
         }
     }
 
     fn coalesce(&mut self, start: u64, end: u64) {
-        let mut base = self
+        let base = self
             .segments
             .range(..start)
             .next_back()
             .map_or(start, |(&at, _)| at);
-        while base < end {
-            let mut pair = self.segments.range_mut(base..);
-            let (Some((&at, left)), Some((&next, right))) = (pair.next(), pair.next()) else {
-                break;
-            };
-            if next > end {
-                break;
-            }
+        let mut segments = self.segments.range_mut(base..=end);
+        let Some((&first, mut left)) = segments.next() else {
+            return;
+        };
+        let mut at = first;
+        // Keep one tree cursor through both neighbours. Deleting nodes
+        // during the walk would require seeking back after each merge.
+        let mut removed = smallvec::SmallVec::<[u64; 2]>::new();
+        for (&next, right) in segments {
             if left.end != next
                 || left.resident_age.is_some() != right.resident_age.is_some()
                 || left.permissions != right.permissions
                 || left.physical + (next - at) != right.physical
             {
-                base = next;
+                at = next;
+                left = right;
                 continue;
             }
 
@@ -179,6 +196,9 @@ impl Residency {
                 }
             }
             left.end = right.end;
+            removed.push(next);
+        }
+        for next in removed {
             self.segments.remove(&next);
         }
     }
@@ -219,20 +239,6 @@ impl Residency {
         }
     }
 
-    // Cutting a resident segment for a permission change or an unmap
-    // needs one extra VMA for each boundary strictly inside the segment.
-    fn split_cost(&self, start: u64, end: u64) -> usize {
-        [start, end]
-            .into_iter()
-            .filter(|&at| {
-                self.segments
-                    .range(..at)
-                    .next_back()
-                    .is_some_and(|(_, s)| at < s.end && s.resident_age.is_some())
-            })
-            .count()
-    }
-
     unsafe fn discard(
         &mut self,
         arena: &VirtualArena,
@@ -240,7 +246,8 @@ impl Residency {
         bytes: u64,
     ) -> Result<(), MemoryError> {
         let end = start.get() + bytes;
-        let reserved = unsafe { self.reserve(arena, self.split_cost(start.get(), end)) }?;
+        let cuts = self.cuts(start.get(), end);
+        let reserved = unsafe { self.reserve(arena, cuts.cost) }?;
         let before = self.vma_cost;
         if self
             .segments
@@ -251,6 +258,7 @@ impl Residency {
         {
             unsafe { arena.unmap(start, bytes) }?;
         }
+        self.split(cuts);
         self.forget(start.get(), end);
         if let Some(reserved) = reserved {
             reserved.finish(before, self.vma_cost);
@@ -277,6 +285,8 @@ impl FastmemMappings {
         let before = state.vma_cost;
         let resident_age = if reserved.is_some() {
             unsafe { arena.map(start, physical, bytes, permissions) }?;
+            let cuts = state.cuts(start.get(), start.get() + bytes);
+            state.split(cuts);
             state.forget(start.get(), start.get() + bytes);
             Some(state.mark_resident())
         } else {
@@ -388,10 +398,10 @@ impl Residency {
     ) -> Result<(), MemoryError> {
         let end = start + bytes;
         // Both page-table writers already pass runs of changed permissions.
-        let reserved = unsafe { self.reserve(arena, self.split_cost(start, end)) }?;
+        let cuts = self.cuts(start, end);
+        let reserved = unsafe { self.reserve(arena, cuts.cost) }?;
         let before = self.vma_cost;
-        self.split(start);
-        self.split(end);
+        self.split(cuts);
 
         // Evicted aliases only need the new permissions for fault recovery.
         // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/common/heap_tracker.cpp#L106-L162

@@ -1702,103 +1702,52 @@ impl AddressSpace {
         }
         Ok(keys)
     }
-    // The single atomic store keeps pointer and attributes coherent.
-    unsafe fn publish_tracking(&self, address: u64, entry: MappedPage) {
-        unsafe {
-            self.set_entry(address, entry);
-        }
-    }
-    /// Publish CPU page types for the current physical alias index. The
-    /// caller holds the machine alias lock, excluding VA remapping.
-    pub(crate) fn publish_cached_region(
+    /// The machine alias lock excludes remaps. Keep the writer and fastmem
+    /// lock for the entire address space batch, including sparse runs.
+    pub(crate) fn publish_cached_regions(
         &self,
-        start: GuestVirtualAddress,
-        bytes: u64,
+        ranges: &crate::RangeSet,
         device: &crate::device_memory::DeviceMemory,
     ) -> Result<(), MemoryError> {
-        let end = self.pages(start, bytes)?;
         let _writer = self.quiescence.writer.lock().unwrap();
-        unsafe {
-            self.update_tracking_flags(start.get(), end - start.get(), |entry| {
-                entry.cache_tracking(device)
-            })
-        }
-    }
-    unsafe fn update_tracking_flags(
-        &self,
-        start: u64,
-        bytes: u64,
-        update: impl Fn(MappedPage) -> MappedPage + Copy,
-    ) -> Result<(), MemoryError> {
         let mut aliases = self.fastmem.lock();
-        let mut run: Option<(u64, MemoryPermissions, bool)> = None;
-        for address in (start..start + bytes).step_by(PAGE_SIZE as usize) {
-            let old = unsafe { self.entry(address) };
-            let entry = update(old);
-            let permissions = entry.direct_permissions();
-            let changed = old.direct_permissions() != permissions;
-            let relaxing = !old.direct_permissions().contains(permissions);
-            if let Some((base, previous, was_relaxing)) =
-                run.filter(|(_, previous, was_relaxing)| {
-                    !changed || *previous != permissions || *was_relaxing != relaxing
-                })
-            {
-                unsafe {
-                    self.protect_tracking_run(
-                        &mut aliases,
-                        base,
-                        address - base,
-                        previous,
-                        was_relaxing,
-                        update,
-                    )?;
+        for (start, bytes) in ranges.iter() {
+            let end = self.pages(GuestVirtualAddress::new(start), bytes)?;
+            let mut run: Option<(u64, MemoryPermissions, bool)> = None;
+            let mut protect = |(base, permissions, relaxing), limit| -> Result<(), MemoryError> {
+                unsafe { aliases.protect(&self.arena, base, limit - base, permissions)? };
+                // On relaxation, publish only after the host mapping is
+                // writable/readable. Another alias may have changed the watch.
+                if relaxing {
+                    for address in (base..limit).step_by(PAGE_SIZE as usize) {
+                        let entry = unsafe { self.entry(address) }.cache_tracking(device);
+                        unsafe { self.set_entry(address, entry) };
+                    }
                 }
-                run = None;
-            }
-            if old == entry {
-                continue;
-            }
-            if !changed || !relaxing {
-                unsafe {
-                    self.publish_tracking(address, entry);
+                Ok(())
+            };
+            for address in (start..end).step_by(PAGE_SIZE as usize) {
+                let old = unsafe { self.entry(address) };
+                let entry = old.cache_tracking(device);
+                let previous = old.direct_permissions();
+                let permissions = entry.direct_permissions();
+                let changed = previous != permissions;
+                let relaxing = !previous.contains(permissions);
+                if let Some(active) = run
+                    && (!changed || active.1 != permissions || active.2 != relaxing)
+                {
+                    protect(active, address)?;
+                    run = None;
+                }
+                if old != entry && !relaxing {
+                    unsafe { self.set_entry(address, entry) };
+                }
+                if changed && run.is_none() {
+                    run = Some((address, permissions, relaxing));
                 }
             }
-            if changed && run.is_none() {
-                run = Some((address, permissions, relaxing));
-            }
-        }
-        if let Some((base, permissions, relaxing)) = run {
-            unsafe {
-                self.protect_tracking_run(
-                    &mut aliases,
-                    base,
-                    start + bytes - base,
-                    permissions,
-                    relaxing,
-                    update,
-                )?;
-            }
-        }
-        Ok(())
-    }
-    unsafe fn protect_tracking_run(
-        &self,
-        aliases: &mut fastmem::Residency,
-        start: u64,
-        bytes: u64,
-        permissions: MemoryPermissions,
-        relaxing: bool,
-        update: impl Fn(MappedPage) -> MappedPage,
-    ) -> Result<(), MemoryError> {
-        unsafe {
-            aliases.protect(&self.arena, start, bytes, permissions)?;
-        }
-        if relaxing {
-            for address in (start..start + bytes).step_by(PAGE_SIZE as usize) {
-                let entry = update(unsafe { self.entry(address) });
-                unsafe {
-                    self.publish_tracking(address, entry);
-                }
+            if let Some(active) = run {
+                protect(active, end)?;
             }
         }
         Ok(())

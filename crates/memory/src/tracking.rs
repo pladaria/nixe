@@ -468,7 +468,7 @@ impl Machine {
         if changed.is_empty() {
             return Ok(());
         }
-        let mut selected: Vec<(Arc<AddressSpace>, crate::RangeSet)> = Vec::new();
+        let mut selected = smallvec::SmallVec::<[(Arc<AddressSpace>, crate::RangeSet); 1]>::new();
         let aliases = self.aliases();
         for (physical, bytes) in changed.iter() {
             aliases
@@ -493,13 +493,7 @@ impl Machine {
         // Coalesce in CPU coordinates as well; physically fragmented backing
         // does not require one host-protection operation per page.
         for (space, ranges) in &selected {
-            for (address, bytes) in ranges.iter() {
-                space.publish_cached_region(
-                    crate::GuestVirtualAddress::new(address),
-                    bytes,
-                    device,
-                )?;
-            }
+            space.publish_cached_regions(ranges, device)?;
         }
         drop(aliases);
         drop(selected);
