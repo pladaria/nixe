@@ -194,7 +194,13 @@ impl CachedImage {
         }
         Some([level as u32, layer as u32])
     }
-    pub(super) fn base(&self, other: &ImageInfo) -> Option<[u32; 2]> {
+    /// Return the subresource and its actual width. Only a bounded 2D
+    /// transfer can use a narrower mip than the programmed surface.
+    pub(super) fn base(
+        &self,
+        other: &ImageInfo,
+        blit_width: Option<u32>,
+    ) -> Option<([u32; 2], u32)> {
         let existing = &self.info;
         let a = existing.description;
         let b = other.description;
@@ -210,7 +216,8 @@ impl CachedImage {
                 ImageStorage::Pitch { row_pitch: x, .. },
                 ImageStorage::Pitch { row_pitch: y, .. },
             ) => {
-                return (diff == 0 && x == y && a.extent() == b.extent()).then_some([0, 0]);
+                return (diff == 0 && x == y && a.extent() == b.extent())
+                    .then_some(([0, 0], a.extent().width));
             }
             (ImageStorage::BlockLinear { .. }, ImageStorage::BlockLinear { .. })
             | (ImageStorage::BlockLinearAmpere { .. }, ImageStorage::BlockLinearAmpere { .. }) => {}
@@ -238,8 +245,27 @@ impl CachedImage {
             (level, layer)
         };
         let size = a.mip_extent(level as u8)?;
-        if size.width != b.extent().width
-            || size.height != b.extent().height
+        if size.width != b.extent().width {
+            // Require the layout of the selected mip, not the parent image.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/util.cpp#L1819-L1827
+            let storage = existing.mip_layouts[level as usize].1.storage;
+            if blit_width != Some(size.width)
+                || a.format() != b.format()
+                || !storage.same_block_shape(other.layout.storage)
+            {
+                return None;
+            }
+            let bpp = u64::from(a.format().plane_bytes_per_texel(0)?);
+            if storage.gobs_per_row(u64::from(size.width) * bpp)
+                != other
+                    .layout
+                    .storage
+                    .gobs_per_row(u64::from(b.extent().width) * bpp)
+            {
+                return None;
+            }
+        }
+        if size.height != b.extent().height
             || level + u32::from(b.mip_levels()) > u32::from(a.mip_levels())
             || (a.dimension() != ImageDimension::Three
                 && layer + u64::from(b.array_layers()) > u64::from(a.array_layers()))
@@ -261,7 +287,7 @@ impl CachedImage {
         {
             return None;
         }
-        Some([level, layer as u32])
+        Some(([level, layer as u32], size.width))
     }
 }
 impl TextureCache {
@@ -914,6 +940,28 @@ impl Residency<'_> {
         if space.image_space_id() == crate::native::NVN_IMAGE_SPACE_ID {
             self.invalidate_device_mappings()?;
         }
+        let found = self.find_surface(info, space, None)?;
+        if let Some((id, _)) = found
+            && info.storage
+            && !self.texture_cache.images[id]
+                .cached
+                .as_ref()
+                .unwrap()
+                .storage_access()
+        {
+            self.use_original_image_grid(id)?;
+        }
+        Ok(found)
+    }
+
+    /// A native blit prefers an exact surface over a padded match. Resolve
+    /// both in one page walk, without constructing a second ImageInfo.
+    pub(crate) fn find_surface(
+        &mut self,
+        info: &ImageInfo,
+        space: &(impl ImageAddressSpace + ?Sized),
+        blit_width: Option<u32>,
+    ) -> Result<Option<(ImageId, [u32; 2])>, VulkanError> {
         let cpu = match space.image_device_address(info.address)? {
             Some(cpu) => cpu,
             None => {
@@ -929,6 +977,7 @@ impl Residency<'_> {
             .ok_or(VulkanError::InvalidResource("image DAddr range overflows"))?;
         let mut picked = smallvec::SmallVec::<[ImageId; 16]>::new();
         let mut found = None;
+        let mut padded = None;
         let mut tick = 0;
         let cache = &mut *self.texture_cache;
         'pages: for page in cpu >> PAGE_BITS..=(end - 1) >> PAGE_BITS {
@@ -953,7 +1002,7 @@ impl Residency<'_> {
                 if cached.address_space != space.image_space_id() || cached.remapped {
                     continue;
                 }
-                let Some(base) = cached.base(info) else {
+                let Some((base, width)) = cached.base(info, blit_width) else {
                     continue;
                 };
                 // A host view cannot reinterpret a different packed depth byte order.
@@ -962,14 +1011,16 @@ impl Residency<'_> {
                 {
                     continue;
                 }
-                let requested = super::format::view_compatible(
-                    entry.description.format,
-                    crate::native::images::format(info.description.format()),
-                );
+                if width != info.description.extent().width {
+                    padded.get_or_insert((id, base));
+                    continue;
+                }
                 let exact = cached.info.description.format() == info.description.format();
                 if !exact
-                    && (!requested
-                        || entry.decoded.is_some()
+                    && (!super::format::view_compatible(
+                        entry.description.format,
+                        crate::native::images::format(info.description.format()),
+                    ) || entry.decoded.is_some()
                         || !entry
                             .description
                             .flags
@@ -993,16 +1044,8 @@ impl Residency<'_> {
                 .unwrap()
                 .picked = false;
         }
+        let found = found.or(padded);
         if let Some((id, _)) = found {
-            if info.storage
-                && !self.texture_cache.images[id]
-                    .cached
-                    .as_ref()
-                    .unwrap()
-                    .storage_access()
-            {
-                self.use_original_image_grid(id)?;
-            }
             self.touch(Resource::Image(id));
             self.runtime.statistics.cache_hits += 1;
         }

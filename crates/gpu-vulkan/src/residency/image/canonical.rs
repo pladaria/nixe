@@ -87,7 +87,7 @@ impl Residency<'_> {
                     {
                         continue;
                     }
-                    let Some(base) = parent.base(&child.info) else {
+                    let Some((base, _)) = parent.base(&child.info, None) else {
                         continue;
                     };
                     let mut matched = SmallVec::new();

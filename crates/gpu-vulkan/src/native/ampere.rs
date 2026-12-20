@@ -473,39 +473,99 @@ fn compilation(e: impl std::fmt::Display) -> VulkanError {
 }
 
 impl NativeExecution<'_> {
+    fn prepare_ampere_surface(
+        &mut self,
+        memory: &mut impl RenderMemory,
+        info: &nixe_gpu::native::ImageInfo,
+    ) -> Result<(), VulkanError> {
+        let before = memory.mapping_generation();
+        memory
+            .prepare_image(info.address, info.size)
+            .map_err(|e| compilation(format!("native surface {info:?}: {e}")))?;
+        if before != memory.mapping_generation() {
+            self.residency.texture_cache.modify_gpu_memory(
+                memory.image_space_id(),
+                info.address,
+                info.size,
+            );
+        }
+        Ok(())
+    }
+
     fn blit_ampere(
         &mut self,
         operation: &model::blit::Blit,
         memory: &mut impl RenderMemory,
     ) -> Result<bool, VulkanError> {
-        let [source, destination] = &operation.images;
         let copy_rect = operation.copy_source_rect();
-        if copy_rect.is_some() {
-            // Raw uploads should update encoded storage directly. Retain native
-            // copies when a compatible surface already owns GPU-produced pixels.
-            // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/texture_cache/texture_cache.h
-            let mut native = false;
-            for info in &operation.images {
-                if let Some((image, _)) = self.residency.find_image(info, memory)? {
-                    native |= self.residency.texture_cache.get(image).gpu_modified();
-                }
-            }
-            if !native {
+        let widths = operation.padded_widths();
+        let [source, destination] = &operation.images;
+        let lookup = |this: &mut Self, memory: &_| {
+            Ok::<_, VulkanError>([
+                this.residency.find_surface(source, memory, widths[0])?,
+                this.residency
+                    .find_surface(destination, memory, widths[1])?,
+            ])
+        };
+        // Raw uploads stay in encoded storage unless a native image owns
+        // GPU-produced pixels. Do not commit memory for a rejected copy.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L5098-L5126
+        let admitted = if copy_rect.is_some() {
+            let pair = lookup(self, memory)?;
+            if !pair
+                .iter()
+                .flatten()
+                .any(|&(image, _)| self.residency.texture_cache.get(image).gpu_modified())
+            {
                 return Ok(false);
             }
+            Some(pair)
         } else {
             self.ensure_blit_pipeline(images::format(destination.description.format()))?;
-        }
+            None
+        };
         self.flush_ampere_work()?;
         self.residency.runtime.device.realize_deferred_clear()?;
         let retained = self.residency.runtime.constructing.len();
         let result = (|| {
-            let mut views = [ImageViewId::default(); 2];
-            for (index, info) in operation.images.iter().enumerate() {
-                memory
-                    .prepare_image(info.address, info.size)
-                    .map_err(compilation)?;
-                let (image, [mip, layer]) = self.find_or_insert_image(info, memory)?;
+            // Commit both ranges before allocating either image. Preserve raw
+            // copy selections across admission unless backing changed.
+            let generation = memory.mapping_generation();
+            for info in &operation.images {
+                self.prepare_ampere_surface(memory, info)?;
+            }
+            let selected = match admitted {
+                Some(pair) if generation == memory.mapping_generation() => pair,
+                _ => lookup(self, memory)?,
+            };
+            // Both selections must survive allocation of a missing peer.
+            for &(image, _) in selected.iter().flatten() {
+                self.residency
+                    .runtime
+                    .constructing
+                    .push(Resource::Image(image));
+            }
+            let mut plane_for = |index: usize| {
+                let info = &operation.images[index];
+                let (image, [mip, layer]) = match selected[index] {
+                    Some(found) => found,
+                    None => {
+                        // An in-place transfer can see the source we just inserted.
+                        let found = if index == 1
+                            && selected[0].is_none()
+                            && source.address == destination.address
+                        {
+                            self.find_or_insert_image(info, memory)?
+                        } else {
+                            (self.residency.insert_guest_image(info, memory)?, [0, 0])
+                        };
+                        self.residency
+                            .runtime
+                            .constructing
+                            .push(Resource::Image(found.0));
+                        found
+                    }
+                };
                 let plane = self
                     .residency
                     .texture_cache
@@ -518,24 +578,11 @@ impl NativeExecution<'_> {
                             && p.aspect == vk::ImageAspectFlags::COLOR
                     })
                     .ok_or_else(|| compilation("2D copy color slice is absent"))?;
-                // Both raster blits and raw copies select one 2D slice, even
-                // when its storage belongs to a resident 3D image.
-                let view = self.residency.attachment_view(image, plane)?;
-                self.residency
-                    .runtime
-                    .constructing
-                    .push(Resource::Image(image));
-                views[index] = view;
-            }
+                Ok::<_, VulkanError>((image, plane))
+            };
+            let (src, src_plane) = plane_for(0)?;
+            let (dst, dst_plane) = plane_for(1)?;
             if let Some(rect) = copy_rect {
-                let src = self.residency.texture_cache.views[views[0]].image;
-                let dst = self.residency.texture_cache.views[views[1]].image;
-                let src_plane = self
-                    .residency
-                    .image_view_plane(views[0], vk::ImageAspectFlags::COLOR)?;
-                let dst_plane = self
-                    .residency
-                    .image_view_plane(views[1], vk::ImageAspectFlags::COLOR)?;
                 self.residency.copy_image_regions(
                     src,
                     dst,
@@ -545,17 +592,17 @@ impl NativeExecution<'_> {
                 )?;
                 return Ok(true);
             }
-            if self.residency.texture_cache.views[views[0]].image
-                == self.residency.texture_cache.views[views[1]].image
-            {
+            if src == dst {
                 return Err(compilation(
                     "overlapping 2D blit requires a separate source snapshot",
                 ));
             }
-            let extent = source.description.extent();
+            let src_view = self.residency.attachment_view(src, src_plane)?;
+            let dst_view = self.residency.attachment_view(dst, dst_plane)?;
+            let extent = self.residency.image_view_description(src_view)?.size;
             self.blit_native(
-                views[0],
-                views[1],
+                src_view,
+                dst_view,
                 nixe_gpu::ScissorRect {
                     x: 0,
                     y: 0,
@@ -586,17 +633,7 @@ impl NativeExecution<'_> {
             |execution, slot| {
                 Ok(
                     if let Some(info) = model::targets::target(r, slot).map_err(compilation)? {
-                        let mapping = memory.mapping_generation();
-                        memory.prepare_image(info.address, info.size).map_err(|e| {
-                            compilation(format!("native attachment slot={slot} {info:?}: {e}"))
-                        })?;
-                        if mapping != memory.mapping_generation() {
-                            execution.residency.texture_cache.modify_gpu_memory(
-                                memory.image_space_id(),
-                                info.address,
-                                info.size,
-                            );
-                        }
+                        execution.prepare_ampere_surface(memory, &info)?;
                         Some(execution.image_target_view(&info, memory)?)
                     } else {
                         None

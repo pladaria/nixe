@@ -10,6 +10,23 @@ use nixe_gpu::{
     physical::ImageStorage,
 };
 
+/// A padded surface ends at the *first* 64-byte GOB boundary after the
+/// visible row. Keep the hardware stride for addressing layers and tiles.
+/// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/util.cpp#L1673-L1696
+pub(crate) fn padded_row(storage: ImageStorage, width: u32, used: u32, bpp: u64) -> bool {
+    used != 0
+        && used < width
+        && matches!(
+            storage,
+            ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 0,
+                block_depth_log2: 0,
+                ..
+            }
+        )
+        && storage.gobs_per_row(u64::from(used) * bpp) * 64 == u64::from(width) * bpp
+}
+
 /// The attachment format and active slot are pipeline state. Storage
 /// geometry and GPU addresses belong to the texture owner.
 pub fn target_format(r: &Registers, slot: usize) -> Result<Option<ImageFormat>> {
@@ -120,12 +137,37 @@ pub fn target(r: &Registers, slot: usize) -> Result<Option<ImageInfo>> {
             u16::try_from(third).map_err(|_| "target layer count overflow")?,
         )
     };
-    let extent = ImageExtent::new(
-        stored_width.div_ceil(sample_grid[0]),
-        height.div_ceil(sample_grid[1]),
-        depth,
-    )
-    .map_err(|e| e.to_string().into_boxed_str())?;
+    let storage = if linear {
+        ImageStorage::Pitch {
+            row_pitch: u64::from(width),
+        }
+    } else {
+        ImageStorage::BlockLinearAmpere {
+            row_alignment_log2: 0,
+            block_height_log2: bh,
+            block_depth_log2: bd,
+        }
+    };
+    // @SPECULATIVE A full-height surface clip starting at the origin can
+    // describe the logical width used by the TIC. Ordinary scissors and
+    // subrectangles do not change the image. A later wider clip resolves
+    // the full extent again and synchronizes the shared columns as aliases.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L5271-L5327
+    let x = r.get(0xff4);
+    let y = r.get(0xff8);
+    let visible = x >> 16;
+    let logical_width = if dimension == ImageDimension::Two
+        && sample_grid == [1, 1]
+        && (x | y) & 0xffff == 0
+        && y >> 16 == height
+        && padded_row(storage, stored_width, visible, bpp)
+    {
+        visible
+    } else {
+        stored_width.div_ceil(sample_grid[0])
+    };
+    let extent = ImageExtent::new(logical_width, height.div_ceil(sample_grid[1]), depth)
+        .map_err(|e| e.to_string().into_boxed_str())?;
     let description = ImageDescription::new(
         dimension,
         extent,
@@ -140,17 +182,6 @@ pub fn target(r: &Registers, slot: usize) -> Result<Option<ImageInfo>> {
         },
     )
     .map_err(|e| e.to_string().into_boxed_str())?;
-    let storage = if linear {
-        ImageStorage::Pitch {
-            row_pitch: u64::from(width),
-        }
-    } else {
-        ImageStorage::BlockLinearAmpere {
-            row_alignment_log2: 0,
-            block_height_log2: bh,
-            block_depth_log2: bd,
-        }
-    };
     target_image(
         address,
         description,
@@ -170,4 +201,47 @@ pub fn target(r: &Registers, slot: usize) -> Result<Option<ImageInfo>> {
 pub(crate) fn color_format(format: u32) -> Result<ImageFormat> {
     nixe_gpu::nvidia::render_target_format(format)
         .ok_or_else(|| format!("unsupported color-target format {format:#x}").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_clip_changes_logical_width_without_repacking_layers() {
+        let mut r = Registers::new(crate::Class::ThreeD);
+        for (reg, value) in [
+            (0x121c, 1),
+            (0x804, 0x10000),
+            (0x808, 2112),
+            (0x80c, 1179),
+            (0x810, 0xf2),
+            (0x814, 4 << 4),
+            (0x818, 2),
+            (0x81c, 5406720 / 4),
+            (0xff4, 2095 << 16),
+            (0xff8, 1179 << 16),
+        ] {
+            r.set(reg, value);
+        }
+        let read = |r: &Registers| target(r, 0).unwrap().unwrap();
+        let clipped = read(&r);
+        assert_eq!(clipped.description.extent().width, 2095);
+        assert_eq!(clipped.size, 2 * 5406720);
+        r.set(0xff4, 2112 << 16);
+        let full = read(&r);
+        assert_eq!(full.description.extent().width, 2112);
+        assert_eq!(full.mip_layouts, clipped.mip_layouts);
+        assert_eq!(full.layer_stride, clipped.layer_stride);
+        for (x, y) in [
+            (0, 1179 << 16),
+            (2080 << 16, 1179 << 16),
+            ((2094 << 16) | 1, 1179 << 16),
+            (2095 << 16, 1000 << 16),
+        ] {
+            r.set(0xff4, x);
+            r.set(0xff8, y);
+            assert_eq!(read(&r).description, full.description);
+        }
+    }
 }

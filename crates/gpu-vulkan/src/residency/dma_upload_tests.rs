@@ -318,6 +318,94 @@ fn info(address: u64, format: ImageFormat, w: u32, h: u32, layout: ImageMemoryLa
 }
 
 #[test]
+fn padded_blit_respects_mip_layout_and_preserves_unwritten_columns() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let surface = |width, block_height_log2| {
+        info(
+            address,
+            ImageFormat::R32Uint,
+            width,
+            16,
+            ImageMemoryLayout {
+                storage: ImageStorage::BlockLinearAmpere {
+                    row_alignment_log2: 0,
+                    block_height_log2,
+                    block_depth_log2: 0,
+                },
+                layer_stride: 4096,
+            },
+        )
+    };
+    let narrow = r.insert_guest_image(&surface(29, 0), &SPACE)?;
+    let full = surface(32, 0);
+    assert_eq!(r.find_image(&full, &SPACE)?, None);
+    assert_eq!(r.find_surface(&full, &SPACE, Some(30))?, None);
+    assert_eq!(r.find_surface(&surface(32, 1), &SPACE, Some(29))?, None);
+    assert_eq!(
+        r.find_surface(&full, &SPACE, Some(29))?,
+        Some((narrow, [0, 0]))
+    );
+    let wide = r.insert_guest_image(&full, &SPACE)?;
+    assert_eq!(
+        r.find_surface(&full, &SPACE, Some(29))?,
+        Some((wide, [0, 0]))
+    );
+
+    // Reopening the entire surface must recover its untouched right edge.
+    for (image, value) in [(wide, 1), (narrow, 2)] {
+        r.clear_color_image(
+            image,
+            0,
+            vk::ClearColorValue {
+                uint32: [value, 0, 0, 0],
+            },
+        )?;
+    }
+    r.prepare_image(wide, false, false)?;
+    r.download_image_memory(wide)?;
+    let layout = ImageFootprint::packed_rect(
+        [32, 16],
+        0,
+        4,
+        full.layout.storage,
+        ByteRect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 16,
+        },
+    );
+    for (x, expected) in [(0, 2), (28, 2), (29, 1), (31, 1)] {
+        let mut word = [0; 4];
+        memory
+            .reader()
+            .read_block_unsafe(address + layout.offset(x * 4, 15), &mut word)?;
+        assert_eq!(u32::from_le_bytes(word), expected, "column {x}");
+    }
+    drop(r);
+    validation.check()
+}
+
+#[test]
 fn nvn_image_reselects_after_mapping_a_hole() -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());

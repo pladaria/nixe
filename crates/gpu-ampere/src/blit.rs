@@ -18,6 +18,35 @@ pub struct Blit {
 }
 
 impl Blit {
+    /// Optional logical widths for a point blit. The last addressed texel
+    /// includes any fractional origin and scaling after destination clipping.
+    /// Linear filtering can read one texel beyond it.
+    pub fn padded_widths(&self) -> [Option<u32>; 2] {
+        let [src, dst] = &self.images;
+        let g = self.geometry;
+        if src.address == dst.address || g.linear || g.step[0] <= 0 || g.empty() {
+            return [None; 2];
+        }
+        let last =
+            i128::from(g.first[0]) + i128::from(g.step[0]) * i128::from(g.destination.width - 1);
+        // Geometry::validate has already bounded both coordinates.
+        let right = [
+            (last >> 32) as u32 + 1,
+            g.destination.x + g.destination.width,
+        ];
+        std::array::from_fn(|i| {
+            let image = &self.images[i];
+            let bpp = image.description.format().plane_bytes_per_texel(0)?;
+            crate::targets::padded_row(
+                image.layout.storage,
+                image.description.extent().width,
+                right[i],
+                bpp.into(),
+            )
+            .then_some(right[i])
+        })
+    }
+
     /// Same-format, unit-step copies preserve texel bits, including compressed
     /// blocks carried in a 128-bit surface. Sampling them as floating-point
     /// colors can change NaNs and loses their encoded-storage identity.
@@ -191,4 +220,43 @@ fn surface(surface: Surface) -> Result<ImageInfo> {
     )?
     .bytes;
     Ok(info)
+}
+
+#[test]
+fn point_blit_uses_the_last_sample_after_clipping() {
+    let make = |address| {
+        surface(Surface {
+            address,
+            width: 64,
+            height: 8,
+            format: 0xd5,
+            layout: ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 0,
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+        })
+        .unwrap()
+    };
+    let mut op = Blit {
+        images: [make(0x10000), make(0x20000)],
+        geometry: Geometry {
+            destination: ScissorRect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 8,
+            },
+            first: [30 * Geometry::UNIT + Geometry::HALF, Geometry::HALF],
+            step: [Geometry::HALF, Geometry::UNIT],
+            linear: false,
+        },
+    };
+    op.geometry.clip([2, 0], [56, 8]).unwrap();
+    assert_eq!(op.padded_widths(), [Some(60), Some(58)]);
+    op.geometry.linear = true;
+    assert_eq!(op.padded_widths(), [None; 2]);
+    op.geometry.linear = false;
+    op.images[1].address = op.images[0].address;
+    assert_eq!(op.padded_widths(), [None; 2]);
 }
