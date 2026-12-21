@@ -88,6 +88,8 @@ pub type ReportPublication =
 pub trait Rasterizer: nixe_gpu::GpuExecution {
     fn bind_report_publication(&mut self, observer: ReportPublication);
     fn command_memory(&self) -> std::sync::Arc<dyn nixe_gpu::command_memory::CommandMemory>;
+    /// Publish current contents of these physical command pages to RAM.
+    fn flush_command_pages(&mut self, pages: &[u64]) -> Result<()>;
     fn supports_indirect_grid(&self) -> bool;
     fn transfer_indirect(
         &mut self,

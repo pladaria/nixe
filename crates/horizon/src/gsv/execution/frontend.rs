@@ -283,7 +283,6 @@ pub(super) fn run(
             let channel = lane.channel.as_mut().unwrap();
             let mut host = Front {
                 writer: &mut writer,
-                wake,
                 memory: Memory {
                     machine: &machine,
                     space: &job.space,
@@ -306,7 +305,7 @@ pub(super) fn run(
                     continue;
                 }
                 if entry.sync_wait && !work.fetch.started() {
-                    host.finish_draws(true)?;
+                    host.finish_draws(Some(Control::GuestSync))?;
                     host.dependencies.sync(host.writer.position());
                 }
                 // Re-fetch only the unconsumed tail after an acquire:
@@ -345,7 +344,7 @@ pub(super) fn run(
                 let progress = channel.execute(source, input.bytes, &mut host)?;
                 work.offset += progress.words;
                 if let Some(acquire) = progress.acquire {
-                    host.finish_draws(true)?;
+                    host.finish_draws(Some(Control::GuestSync))?;
                     host.dependencies.sync(host.writer.position());
                     let mut pending_wait = semaphore::PendingWait::new(acquire, &host.memory)?;
                     let readiness = pending_wait
@@ -432,7 +431,7 @@ pub(super) fn run(
         resumed_active
     );
     log::info!(
-        "Ampere command waits (writer,host_sync,coherent_prefix,device_tick)={:?}",
+        "Ampere command waits (writer,host_sync,page_batches,device_tick)={:?}",
         dependencies.command_waits
     );
     log::info!(

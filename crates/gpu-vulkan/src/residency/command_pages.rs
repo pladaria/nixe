@@ -66,9 +66,8 @@ impl CommandPages {
         let Some(page) = page else {
             return Ok(CommandRead::Unknown);
         };
-        if page.drawn {
-            return Ok(CommandRead::Unknown);
-        }
+        // Past host sync, a compute or DMA copy newer than the last draw
+        // is usable under the same version and byte bounds as any other copy.
         let Some(copy) = &page.copy else {
             return Ok(CommandRead::Unknown);
         };
@@ -99,6 +98,63 @@ impl CommandCopyRequests {
 }
 
 impl Residency<'_> {
+    // One ordered command miss publishes the unsynchronized draw pages too.
+    // Never hold the list lock across a GPU wait or a cache operation.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L3747-L3773
+    pub(crate) fn flush_command_pages(&mut self, requested: &[u64]) -> Result<(), VulkanError> {
+        self.flush_inline_writes();
+        self.runtime.device.realize_deferred_clear()?;
+        let memory = &self.caches.device_memory;
+        let mut pages = Vec::new();
+        {
+            let tracked = self.caches.command_pages.pages.lock().unwrap();
+            pages.reserve(requested.len() + tracked.len());
+            for &physical in requested {
+                pages.push((physical, memory.command_version(physical)));
+            }
+            for (&physical, page) in tracked.iter() {
+                if page.drawn {
+                    let (version, synced) = memory.command_page_state(physical);
+                    if !synced && !requested.contains(&physical) {
+                        pages.push((physical, version));
+                    }
+                }
+            }
+        }
+        let mut ranges = RangeSet::default();
+        let scratch = std::cell::RefCell::new(Vec::new());
+        let mut aliases = smallvec::SmallVec::<[u64; 2]>::new();
+        for (index, (physical, version)) in pages.iter_mut().enumerate() {
+            aliases.clear();
+            let extent = nixe_memory::Extent {
+                start: nixe_memory::ArenaOffset::new(*physical),
+                bytes: PAGE,
+            };
+            memory.apply_on_physical(extent, &scratch, |address, _| aliases.push(address));
+            // Images and reports retain their publication order. Only
+            // resolve them on demand, never for a speculative neighbour.
+            if aliases.is_empty() || aliases.iter().any(|&at| self.has_nonbuffer_read(at, PAGE)) {
+                if index < requested.len() {
+                    for &at in &aliases {
+                        self.flush_region(at, PAGE)?;
+                    }
+                }
+                *version = 0;
+                continue;
+            }
+            for &at in &aliases {
+                ranges.insert(at, PAGE);
+            }
+        }
+        if !ranges.is_empty() {
+            self.read_buffer_spans(ranges)?;
+        }
+        for (physical, version) in pages {
+            memory.sync_command_version(physical, version);
+        }
+        Ok(())
+    }
+
     pub(super) fn copy_command_pages(
         &mut self,
         mut requests: CommandCopyRequests,
@@ -113,11 +169,6 @@ impl Residency<'_> {
                 .0
                 .get(i + 1)
                 .is_some_and(|&(_, page, _)| page == physical)
-                || pages
-                    .lock()
-                    .unwrap()
-                    .get(&physical)
-                    .is_some_and(|page| page.drawn)
             {
                 continue;
             }
@@ -132,13 +183,9 @@ impl Residency<'_> {
             let bytes = end - begin;
             self.ensure_buffer_range(buffer, offset, bytes)?;
             self.mark_buffer_usage(buffer, offset, bytes);
-            // Synchronizing the range can introduce a graphics writer.
-            if pages
-                .lock()
-                .unwrap()
-                .get(&physical)
-                .is_some_and(|page| page.drawn)
-            {
+            // A buffer snapshot cannot describe an outstanding texture,
+            // query or a newer producer through another mapping.
+            if self.has_ordered_nonbuffer_read(begin, bytes) {
                 continue;
             }
             let source = self.buffer_cache.buffers[buffer].native.clone();

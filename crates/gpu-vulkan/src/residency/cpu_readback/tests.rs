@@ -760,3 +760,106 @@ fn large_shader_input_checks_gpu_history_through_physical_aliases() -> Result<()
     drop(cache);
     validation.check()
 }
+
+#[test]
+fn command_batch_publishes_draw_pages_once_across_aliases() -> Result<(), VulkanError> {
+    use nixe_gpu::command_memory::{CommandMemory, CommandRead};
+    use nixe_memory::PAGE_SIZE;
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let len = 3 * PAGE_SIZE;
+    let allocation = machine.account(4 << 20)?.allocate(len)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let backing = AllocationRange::new(allocation.pin(), 0, len)?;
+    let base = 0x10000;
+    let alias = 0x30000;
+    let _original = memory.map(base, Arc::from([backing.clone()]), true)?;
+    let _alias = memory.map(alias, Arc::from([backing]), true)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let buf = r.device_buffer(base, len, vk::BufferUsageFlags::TRANSFER_DST, false, false)?;
+    let next = 2 * PAGE_SIZE;
+    memory.mark_gpu_written(base, len);
+    assert!(memory.register_command_pages(alias, len));
+    let physical = memory.physical_address(alias).unwrap().get();
+    let neighbor = memory.physical_address(alias + next).unwrap().get();
+    assert_eq!(
+        r.caches.read_command(base, &mut [0; 4], true)?,
+        CommandRead::Unknown
+    );
+    r.fill_buffer(buf.buffer, buf.offset, 4, 11)?;
+    r.fill_buffer(buf.buffer, buf.offset + next, 4, 17)?;
+    assert_eq!(
+        r.caches.read_command(alias, &mut [0; 4], false)?,
+        CommandRead::NeedsSync
+    );
+    let work = r.runtime.device.current_work();
+    r.flush_command_pages(&[physical])?;
+    assert_eq!(r.runtime.device.scheduled_tick(), work.tick());
+    assert_eq!(
+        r.caches.read_command(alias + next, &mut [0; 4], true)?,
+        CommandRead::Synced
+    );
+    let read = |at| -> Result<u32, VulkanError> {
+        let mut word = [0; 4];
+        memory.reader().read_block_unsafe(at, &mut word)?;
+        Ok(u32::from_le_bytes(word))
+    };
+    assert_eq!(read(alias)?, 11);
+    assert_eq!(read(alias + next)?, 17);
+    assert!(
+        !memory
+            .command_page_state(memory.physical_address(alias + PAGE_SIZE).unwrap().get())
+            .1
+    );
+    let old = memory.command_version(neighbor);
+    r.fill_buffer(buf.buffer, buf.offset + next, 4, 23)?;
+    memory.sync_command_version(neighbor, old);
+    assert!(!memory.command_page_state(neighbor).1);
+    assert!(memory.command_page_state(physical).1);
+    let prior = r.prepare_buffer_read(base + next, 4)?.unwrap();
+    r.fill_buffer(buf.buffer, buf.offset, 4, 29)?;
+    r.flush_command_pages(&[physical])?;
+    assert!(r.runtime.device.scheduled_tick() > prior.work().tick());
+    assert_eq!(read(alias + next)?, 23);
+    assert_eq!(read(base)?, 29);
+    assert!(r.buffer_cache.pending_read(alias + next, 4).is_none());
+
+    // A compute or DMA snapshot following a draw is usable after host
+    // synchronization. A newer write through either mapping invalidates it.
+    r.fill_buffer(buf.buffer, buf.offset + next, 4, 31)?;
+    let mut copies = CommandCopyRequests::default();
+    copies.note(&memory, buf.buffer, base + next, 4);
+    let work = r.runtime.device.current_work();
+    r.copy_command_pages(copies)?;
+    assert_eq!(r.runtime.device.scheduled_tick(), work.tick());
+    r.runtime
+        .device
+        .wait_for_work(work, std::time::Duration::MAX)?;
+    let mut word = [0; 4];
+    assert_eq!(
+        r.caches.read_command(alias + next, &mut word, false)?,
+        CommandRead::NeedsSync
+    );
+    assert_eq!(
+        r.caches.read_command(alias + next, &mut word, true)?,
+        CommandRead::Copied
+    );
+    assert_eq!(u32::from_le_bytes(word), 31);
+    memory.write_command_pages(alias + next, 4);
+    assert_eq!(
+        r.caches.read_command(base + next, &mut word, true)?,
+        CommandRead::Unknown
+    );
+    drop(r);
+    drop(cache);
+    validation.check()
+}

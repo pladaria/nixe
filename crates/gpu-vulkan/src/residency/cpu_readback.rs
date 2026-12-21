@@ -116,19 +116,8 @@ impl Residency<'_> {
         self.buffer_cache
             .gpu_modified_ranges
             .intersects(address, bytes)
-            || self
-                .buffer_cache
-                .nvn_sample_producer(address, bytes)
-                .is_some()
             || self.buffer_cache.pending_read(address, bytes).is_some()
-            || self.texture_cache.region_gpu_modified(address, bytes)
-            || (self.caches.query_pages.any(address, bytes)
-                && self
-                    .caches
-                    .query_cache
-                    .lock()
-                    .unwrap()
-                    .must_flush_region(address, bytes))
+            || self.has_nonbuffer_read(address, bytes)
     }
 
     pub(super) fn physical_read_is_clean(&self, address: u64, bytes: u64) -> bool {
@@ -185,9 +174,8 @@ impl Residency<'_> {
         self.read_buffer_spans(buffers)
     }
 
-    fn has_ordered_nonbuffer_read(&self, address: u64, bytes: u64) -> bool {
-        if self
-            .buffer_cache
+    pub(super) fn has_nonbuffer_read(&self, address: u64, bytes: u64) -> bool {
+        self.buffer_cache
             .nvn_sample_producer(address, bytes)
             .is_some()
             || self.texture_cache.region_gpu_modified(address, bytes)
@@ -198,7 +186,9 @@ impl Residency<'_> {
                     .lock()
                     .unwrap()
                     .must_flush_region(address, bytes))
-        {
+    }
+    pub(super) fn has_ordered_nonbuffer_read(&self, address: u64, bytes: u64) -> bool {
+        if self.has_nonbuffer_read(address, bytes) {
             return true;
         }
         // Keep the publication order of separate device mappings of the

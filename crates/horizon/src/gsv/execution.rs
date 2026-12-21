@@ -200,6 +200,7 @@ enum Control {
     // A guest publication is global and can precede activation of the next
     // submission (e.g. a sync-wait GPFIFO entry before its command fetch).
     GuestSync,
+    FlushCommandPages(smallvec::SmallVec<[u64; 2]>),
     ReleaseFences,
     Memory(MemoryJob, mpsc::SyncSender<Result<qmd::Invalidations>>),
     Retire(u64, Reply),
@@ -512,7 +513,6 @@ impl Memory<'_> {
 }
 struct Front<'a> {
     writer: &'a mut ampere::ordered::Writer<Control>,
-    wake: &'a Arc<nixe_gpu::ordered::ProducerWake>,
     memory: Memory<'a>,
     dependencies: &'a mut dependencies::Dependencies,
     pending_writes: smallvec::SmallVec<[(u64, u64, u64); 16]>,
@@ -543,9 +543,12 @@ impl Front<'_> {
             self.dependencies.note(&space, address, bytes, position);
         }
     }
-    fn finish_draws(&mut self, sync: bool) -> Result<()> {
-        if sync {
-            self.writer.append_control(Control::GuestSync)?;
+    fn finish_draws(&mut self, boundary: Option<Control>) -> Result<()> {
+        // An ordered control already settles the active channel on the back.
+        // Only a boundary without a control needs an explicit draw record.
+        let settle = boundary.is_some() || self.dependencies.pending_draw;
+        if let Some(control) = boundary {
+            self.writer.append_control(control)?;
         } else if self.dependencies.pending_draw {
             self.writer
                 .draw_boundary()
@@ -553,7 +556,7 @@ impl Front<'_> {
         } else {
             self.writer.flush_state()?;
         }
-        if self.dependencies.pending_draw || sync {
+        if settle {
             self.dependencies.cache(self.writer.position());
             self.dependencies.pending_draw = false;
         }
@@ -616,7 +619,7 @@ impl FrontendHost for Front<'_> {
         self.writer.hold_emission(held);
     }
     fn install_macro(&mut self, _source: Source, program: ampere::MacroProgram) -> Result<()> {
-        self.finish_draws(false)?;
+        self.finish_draws(None)?;
         self.writer.send(Control::InstallMacro(program))
     }
     fn run_macro(
@@ -633,7 +636,7 @@ impl FrontendHost for Front<'_> {
             self.writer.flush_state()?;
         } else {
             // Complete prior primitives before the macro's coherent reads.
-            self.finish_draws(false)?;
+            self.finish_draws(None)?;
         }
         let position = self.writer.run_macro(source, start, parameters)?;
         self.note_effect(writes, position);
@@ -699,7 +702,7 @@ impl FrontendHost for Front<'_> {
         self.keep_inline_upload(source, writes, address, bytes)
     }
     fn barrier(&mut self) -> Result<()> {
-        self.finish_draws(true)?;
+        self.finish_draws(Some(Control::GuestSync))?;
         self.writer
             .drain()
             .map_err(|_| "native preparation stopped before coherent dependency")?;
@@ -707,7 +710,7 @@ impl FrontendHost for Front<'_> {
         Ok(())
     }
     fn read(&mut self, address: u64, bytes: usize) -> Result<Vec<u8>> {
-        self.finish_draws(false)?;
+        self.finish_draws(None)?;
         let target =
             self.dependencies
                 .target(&self.memory.space.read().unwrap(), address, bytes as u64);
@@ -731,7 +734,7 @@ impl FrontendHost for Front<'_> {
         let capture = GpuMemory::new(self.memory.space)
             .capture_mapped(address, 12)
             .map_err(|e| e.to_string().into_boxed_str())?;
-        self.finish_draws(false)?;
+        self.finish_draws(None)?;
         self.writer.send(Control::CaptureIndirect(
             source,
             snapshot,
@@ -740,7 +743,7 @@ impl FrontendHost for Front<'_> {
         Ok(true)
     }
     fn read_indirect(&mut self, snapshot: Arc<ampere::IndirectSnapshot>) -> Result<[u32; 3]> {
-        self.finish_draws(false)?;
+        self.finish_draws(None)?;
         let (reply, receive) = mpsc::sync_channel(1);
         self.writer.send(Control::ReadIndirect(snapshot, reply))?;
         self.writer.flush()?;
@@ -755,7 +758,7 @@ impl FrontendHost for Front<'_> {
         word: ampere::IndirectWord,
         writes: ampere::MemoryWrites,
     ) -> Result<()> {
-        self.finish_draws(false)?;
+        self.finish_draws(None)?;
         self.writer.send(Control::DeferredMethod(source, word))?;
         self.note_effect(writes, self.writer.position());
         Ok(())
@@ -1052,6 +1055,9 @@ fn preparation<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
                 // The common ordered boundary above has already settled any
                 // active channel and published this global synchronization.
                 nixe_gpu::ordered::Read::Control(Control::GuestSync) => {}
+                nixe_gpu::ordered::Read::Control(Control::FlushCommandPages(pages)) => {
+                    renderer.gpu.flush_command_pages(&pages)?;
+                }
                 nixe_gpu::ordered::Read::Control(Control::ReleaseFences) => {
                     renderer
                         .gpu

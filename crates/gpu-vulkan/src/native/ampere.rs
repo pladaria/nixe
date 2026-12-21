@@ -86,6 +86,16 @@ impl model::Rasterizer for NativeGpuExecution {
     fn command_memory(&self) -> Arc<dyn nixe_gpu::command_memory::CommandMemory> {
         self.residency.caches.clone()
     }
+    fn flush_command_pages(&mut self, pages: &[u64]) -> model::Result<()> {
+        self.flush_ampere_writes()
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        self.residency
+            .access()
+            .flush_command_pages(pages)
+            .map_err(|e| e.to_string().into())
+    }
     fn supports_indirect_grid(&self) -> bool {
         let limits = self
             .residency

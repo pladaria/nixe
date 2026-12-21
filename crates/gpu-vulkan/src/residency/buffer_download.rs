@@ -371,6 +371,15 @@ impl BufferCache {
             work,
         }
     }
+    fn invalidate_download_reads(&self, download: &Download) {
+        // A clean proof may be reused through any device alias. Invalidate
+        // the captured publication destinations before adding the snapshot.
+        for publication in &download.publications {
+            for (_, input) in &publication.inputs {
+                self.device_memory.invalidate_owner_reads(input);
+            }
+        }
+    }
     fn enqueue_read_download(&mut self, download: Download) -> DownloadEnd {
         // A host snapshot may reuse a producer older than an outstanding
         // reactive read. The boundary must still cover the full read prefix.
@@ -383,13 +392,7 @@ impl BufferCache {
             }
         });
         let end = self.next_download_end(work);
-        // A clean proof may be reused through any device alias. Invalidate
-        // the captured publication destinations before adding the snapshot.
-        for publication in &download.publications {
-            for (_, input) in &publication.inputs {
-                self.device_memory.invalidate_owner_reads(input);
-            }
-        }
+        self.invalidate_download_reads(&download);
         self.read_download_ranges
             .extend(download.write_ranges.iter());
         #[cfg(feature = "performance-counters")]
@@ -415,7 +418,7 @@ impl BufferCache {
                 "missing DMA download publication",
             ))?;
         let (_, download) = self.dma_downloads.remove(index).unwrap();
-        self.publish_read_download(download)
+        self.publish_read_download(download.download, Some(download.clean_ranges))
     }
     /// Only reactive reads participate here. Ordinary fence publication retains
     /// its existing preemptive CPU-read policy.
@@ -464,7 +467,7 @@ impl BufferCache {
             #[cfg(not(feature = "performance-counters"))]
             let _ = end;
             // Retire the reader even if publication fails during cancellation.
-            let result = self.publish_read_download(download);
+            let result = self.publish_read_download(download.download, Some(download.clean_ranges));
             self.pending_read_count
                 .fetch_sub(1, std::sync::atomic::Ordering::Release);
             result?;
@@ -616,29 +619,36 @@ impl BufferCache {
         }
         Ok(())
     }
-    fn publish_read_download(&mut self, mut read: ReadDownload) -> Result<(), VulkanError> {
+    fn publish_read_download(
+        &mut self,
+        mut download: Download,
+        mut pending: Option<RangeSet>,
+    ) -> Result<(), VulkanError> {
         let memory = self.device_memory.machine().clone();
-        let (begin, end) = read.download.bounds();
+        let (begin, end) = download.bounds();
         let landing = memory.begin_gpu_download(begin, end);
         for (address, bytes) in memory.pending_gpu_dirty_memory().iter() {
             #[cfg(feature = "performance-counters")]
-            if read.download.write_ranges.intersects(address, bytes) {
+            if download.write_ranges.intersects(address, bytes) {
                 memory.note_download_write_overlap();
             }
-            read.download.write_ranges.subtract(address, bytes);
-            read.clean_ranges.subtract(address, bytes);
+            download.write_ranges.subtract(address, bytes);
+            if let Some(clean) = &mut pending {
+                clean.subtract(address, bytes);
+            }
             self.read_download_ranges.subtract(address, bytes);
         }
-        self.write_download(read.download)?;
+        let published = self.write_download(download)?;
+        let mut clean = pending.unwrap_or(published);
         drop(landing);
         // Keep ownership when an older report can still overwrite these bytes.
         for report in &self.pending_reports {
             if let Some((address, bytes)) = report.pending_overwrite() {
-                read.clean_ranges.subtract(address, bytes);
+                clean.subtract(address, bytes);
                 self.read_download_ranges.subtract(address, bytes);
             }
         }
-        for (address, bytes) in read.clean_ranges.iter() {
+        for (address, bytes) in clean.iter() {
             self.gpu_modified_ranges.subtract(address, bytes);
             self.read_download_ranges.subtract(address, bytes);
             self.release_clean_read_traps(address, bytes);
@@ -1056,17 +1066,50 @@ impl Residency<'_> {
         Ok(())
     }
 
+    /// Synchronous owner reads share one recording and one wait. The
+    /// owner cannot issue intervening writes, so this batch needs neither a
+    /// queued snapshot nor a second copy of its publication mask.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L495-L598
     pub(super) fn read_buffer_spans(&mut self, ranges: RangeSet) -> Result<(), VulkanError> {
         self.buffer_cache.publish_completed_reads()?;
-        // All ranges observe this owner boundary. Record them before any
-        // producer can advance, then publish the required prefix once.
-        self.submit_buffer_reads(&ranges)?;
-        let end = ranges
+        let download = self.record_buffer_downloads(ranges.iter(), DownloadKind::Read)?;
+        // Already recorded snapshots cover part or all of these ranges.
+        // Wait for the newest overlapping prefix once, including host stores
+        // whose producer can precede a still-pending GPU copy.
+        let prior = self
+            .buffer_cache
+            .read_downloads
             .iter()
-            .filter_map(|(address, bytes)| self.buffer_cache.pending_read(address, bytes))
-            .max_by_key(|end| end.serial);
-        if let Some(end) = end {
-            self.complete_buffer_read(end)?;
+            .rev()
+            .find_map(|(end, read)| {
+                read.download
+                    .write_ranges
+                    .iter()
+                    .any(|(at, bytes)| ranges.intersects(at, bytes))
+                    .then_some(*end)
+            });
+        if let Some(ref batch) = download {
+            self.buffer_cache.invalidate_download_reads(batch);
+        }
+        if let Some(work) = download
+            .as_ref()
+            .map(Download::work)
+            .into_iter()
+            .chain(prior.map(DownloadEnd::work))
+            .max_by_key(|work| work.tick())
+        {
+            if work.tick() > self.runtime.device.scheduled_tick() {
+                self.flush()?;
+            }
+            self.runtime
+                .device
+                .wait_for_work(work, std::time::Duration::MAX)?;
+        }
+        if let Some(end) = prior {
+            self.buffer_cache.publish_reads_through(end)?;
+        }
+        if let Some(batch) = download {
+            self.buffer_cache.publish_read_download(batch, None)?;
         }
         Ok(())
     }

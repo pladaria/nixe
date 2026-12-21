@@ -726,6 +726,21 @@ impl DeviceMemory {
                 .fetch_add(2, Ordering::Release);
         });
     }
+    /// A concurrent CPU write or a newer producer must not inherit the
+    /// synchronized state of the batch that just landed.
+    pub fn sync_command_version(&self, physical: u64, version: u64) {
+        let page = (physical / PAGE_SIZE) as usize;
+        if version != 0
+            && let Some(block) = self.0.command_versions[page / 64].get()
+        {
+            let _ = block.versions[page % 64].compare_exchange(
+                version << 1,
+                (version << 1) | 1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+    }
     /// Call only after publishing every byte of the covered physical pages.
     pub fn sync_command_pages(&self, address: u64, bytes: u64) {
         self.visit_command_pages(address, bytes, |_, physical| {
@@ -986,8 +1001,10 @@ impl DeviceMemory {
     /// ApplyOpOnPAddr directly consumes the compressed single destination.
     /// Only genuine aliases borrow scratch and enter InnerGatherDeviceAddresses.
     /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/core/device_memory_manager.h#L78-L97
+    /// Visit every live device mapping of an allocated physical RAM extent.
+    /// The caller can reuse scratch storage across a batch of aliased pages.
     #[inline]
-    pub(crate) fn apply_on_physical(
+    pub fn apply_on_physical(
         &self,
         extent: crate::Extent,
         scratch: &RefCell<Vec<u32>>,
