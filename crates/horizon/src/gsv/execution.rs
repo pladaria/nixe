@@ -272,16 +272,16 @@ impl Executor {
                 let result = command_receive
                     .recv()
                     .map_err(|_| "GPU initialization failed".into())
-                    .and_then(|(commands, indirect_grid)| {
+                    .and_then(|(ready, affinity)| {
                         frontend::run(
                             receive,
                             send,
                             front_machine,
                             &front_stop,
                             &front_waiters,
-                            commands,
+                            ready,
                             mme_jit,
-                            indirect_grid,
+                            affinity,
                         )
                     });
                 if let Err(e) = result
@@ -302,10 +302,15 @@ impl Executor {
                 let result = (|| {
                     let (mut renderer, ready) =
                         renderer::Renderer::new(initialize, back_endpoint.clone(), back_waiters)?;
+                    let affinity = weak
+                        .upgrade()
+                        .map(|process| process.bind_graphics_workers())
+                        .unwrap_or_default();
+                    let uuid = ready.uuid;
                     command_send
-                        .send((ready.commands, ready.indirect_grid))
+                        .send((ready, affinity))
                         .map_err(|_| "GPU command owner stopped")?;
-                    let _ = back_uuid.set(ready.uuid);
+                    let _ = back_uuid.set(uuid);
                     let result = preparation(
                         &mut recv,
                         machine,

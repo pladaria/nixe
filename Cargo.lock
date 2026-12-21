@@ -1637,6 +1637,7 @@ dependencies = [
  "nixe-memory",
  "nixe-nvn",
  "nixe-scheduler",
+ "rustix 1.1.4",
  "tempfile",
 ]
 

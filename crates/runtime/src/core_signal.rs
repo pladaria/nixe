@@ -19,12 +19,20 @@ pub(crate) struct CoreSignal {
 }
 #[derive(Default)]
 struct SignalState {
+    #[cfg(target_os = "linux")]
+    affinity: Option<Arc<rustix::thread::CpuSet>>,
     native: Option<CpuControl>,
     quiescent: u64,
     finished: bool,
     retire: VecDeque<nixe_scheduler::ProcessId>,
 }
 impl CoreSignal {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_host_affinity(&self, mask: Arc<rustix::thread::CpuSet>) {
+        self.state.lock().unwrap().affinity = Some(mask);
+        self.notify();
+    }
+
     // Only the owning physical core writes this counter.
     pub(crate) fn record_completion(&self, completed: u64) {
         self.completions.store(completed, Ordering::Relaxed);
@@ -34,6 +42,12 @@ impl CoreSignal {
     }
     pub(crate) fn take_control(&self) -> (u64, VecDeque<nixe_scheduler::ProcessId>) {
         let mut state = self.state.lock().unwrap();
+        // Apply placement on the owning thread, including on its first turn
+        // if the renderer became ready before this vCPU started.
+        #[cfg(target_os = "linux")]
+        if let Some(mask) = state.affinity.take() {
+            crate::machine::affinity::bind(&mask);
+        }
         (self.sequence(), std::mem::take(&mut state.retire))
     }
     pub(crate) fn retire_process(&self, process: nixe_scheduler::ProcessId) {

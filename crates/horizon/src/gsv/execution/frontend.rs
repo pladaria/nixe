@@ -91,10 +91,16 @@ pub(super) fn run(
     machine: Machine,
     stop: &AtomicBool,
     waiters: &semaphore::Waiters,
-    commands: Arc<dyn nixe_gpu::command_memory::CommandMemory>,
+    ready: renderer::Ready,
     mme_jit: bool,
-    indirect_grid: bool,
+    affinity: nixe_runtime::CommandAffinity,
 ) -> Result<()> {
+    affinity.bind_commands();
+    let renderer::Ready {
+        commands,
+        indirect_grid,
+        ..
+    } = ready;
     let mut writer = ampere::ordered::Writer::new(output);
     let mut schedule = Schedule::default();
     let mut copier = None;
@@ -169,7 +175,10 @@ pub(super) fn run(
                             break;
                         };
                         if copier.is_none() {
+                            // The lazily spawned worker inherits our current CPU set.
+                            affinity.restore();
                             copier = Some(snapshot::Copier::new(wake.clone())?);
+                            affinity.bind_commands();
                         }
                         copier
                             .as_ref()
