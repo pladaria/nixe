@@ -488,7 +488,11 @@ fn run_machine(
                     device,
                     cache_configuration,
                     u64::MAX,
-                    nixe_gpu_vulkan::BufferDownloadPolicy::OnRead,
+                    if hle {
+                        nixe_gpu_vulkan::BufferDownloadPolicy::OnRead
+                    } else {
+                        nixe_gpu_vulkan::BufferDownloadPolicy::ReadAhead
+                    },
                 )
                 .map_err(|e| nixe_gpu::BackendRuntimeError::Backend(e.to_string().into()))?;
                 if let Some(events) = nvn_events {

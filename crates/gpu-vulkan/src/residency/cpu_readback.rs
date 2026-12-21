@@ -536,6 +536,8 @@ impl Residency<'_> {
             // real dependency on overlapping read copies and resolves them
             // before publishing its value on this ordered owner boundary.
             self.download_texture_memory(area.start, area.end - area.start, true)?;
+            // Draws may have written learned pages since the last dispatch.
+            self.record_early_downloads()?;
             let end = self.prepare_buffer_read(area.start, area.end - area.start)?;
             if self
                 .caches

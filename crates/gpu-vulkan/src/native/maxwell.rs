@@ -498,11 +498,6 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
                     && source_description.samples() == SampleCount::One
                     && destination_description.samples() == SampleCount::One;
                 let sampling = color.then_some((geometry.first, geometry.step));
-                if sampling.is_some() {
-                    native.ensure_blit_pipeline(super::images::format(
-                        destination_description.format(),
-                    ))?;
-                }
                 native.residency.runtime.device.realize_deferred_clear()?;
                 let retained = native.residency.runtime.constructing.len();
                 let result =

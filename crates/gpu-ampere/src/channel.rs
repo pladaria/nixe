@@ -9,7 +9,6 @@ use crate::{
 use arrayvec::ArrayVec;
 
 pub trait FrontendHost {
-    fn hold_emission(&mut self, held: bool);
     fn install_macro(&mut self, source: Source, program: crate::MacroProgram) -> Result<()>;
     fn run_macro(
         &mut self,
@@ -36,7 +35,6 @@ pub trait FrontendHost {
         address: u64,
         sequential: bool,
     ) -> Result<()>;
-    fn primitive_words(&mut self, source: Source, words: &[u64]) -> Result<()>;
     fn transfer(&mut self, source: Source, transfer: crate::Transfer) -> Result<()>;
     fn method(&mut self, source: Source, writes: crate::MemoryWrites) -> Result<()>;
     fn inline_upload(
@@ -290,12 +288,12 @@ impl Channel {
             loop {
                 let method = callback.source.method;
                 if class == Class::ThreeD && (0x2390..=0x23cc).contains(&method) {
-                    let head = (method, callback.source.argument, None);
+                    let head = (method, callback.source.argument);
                     let rest = (i + 1..run.count.min(i + 32)).map_while(|j| {
                         let method = run.method(j);
                         (0x2390..=0x23cc)
                             .contains(&method)
-                            .then(|| (method, read_word(bytes, j), None))
+                            .then(|| (method, read_word(bytes, j)))
                     });
                     i += callback.constants(std::iter::once(head).chain(rest), true)?;
                 } else {
@@ -507,7 +505,7 @@ impl<H: FrontendHost> MacroHost<'_, H> {
     /// constant block. Resolve shadow/ownership before publishing it once.
     fn constants(
         &mut self,
-        words: impl Iterator<Item = (u32, u32, Option<u32>)>,
+        words: impl Iterator<Item = (u32, u32)>,
         sequential: bool,
     ) -> Result<usize> {
         let mode = self.regs.get(0x124);
@@ -517,7 +515,7 @@ impl<H: FrontendHost> MacroHost<'_, H> {
             .address(0x2384, 0x2388)
             .wrapping_add(u64::from(offset));
         let mut admitted = ArrayVec::<u64, 32>::new();
-        for (method, value, pc) in words {
+        for (method, value) in words {
             let value = self
                 .admit(method, value, mode)
                 .map_err(|e| {
@@ -528,11 +526,7 @@ impl<H: FrontendHost> MacroHost<'_, H> {
                             + if sequential { admitted.len() as u32 } else { 0 },
                         ..self.source
                     };
-                    if let Some(pc) = pc {
-                        source.error(format!("MME constant output pc={pc:#x}: {e}"))
-                    } else {
-                        source.error(e)
-                    }
+                    source.error(e)
                 })?
                 .0;
             admitted.push(u64::from(method) | (u64::from(value) << 32));
@@ -703,7 +697,10 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
     }
     #[cfg(target_arch = "x86_64")]
     fn ordinary_bank(&self) -> *const u32 {
-        self.regs.mme_frontend_batch()
+        // Admit state in the native block, but commit executable writes as
+        // they occur. Only pure assignments may wait in the JIT arena.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_3d.cpp#L1784-L1797
+        self.regs.mme_pure()
     }
     #[cfg(target_arch = "x86_64")]
     fn native_admission(&mut self) -> mme::Admission {
@@ -734,97 +731,10 @@ impl<H: FrontendHost> mme::Host for MacroHost<'_, H> {
     fn stopped(&self) -> bool {
         self.host.stopped()
     }
-    #[cfg(target_arch = "x86_64")]
-    fn emit_batch(&mut self, words: &[u64]) -> Result<()> {
-        self.host.hold_emission(true);
-        let result = (|| {
-            let source = self.source;
-            let mode = self.regs.get(0x124);
-            let mut cursor = 0;
-            while cursor < words.len() {
-                if self.regs.class == Class::ThreeD
-                    && matches!(
-                        words[cursor] as u16 as u32,
-                        0x1618 | 0x1614 | 0xd78 | 0x17e0
-                    )
-                {
-                    let mut primitives = ArrayVec::<u64, 32>::new();
-                    while cursor < words.len()
-                        && matches!(
-                            words[cursor] as u16 as u32,
-                            0x1618 | 0x1614 | 0xd78 | 0x17e0
-                        )
-                    {
-                        let word = words[cursor];
-                        let m = word as u16 as u32;
-                        let pc = (word as u32) >> 16;
-                        // Admission can wait for a retained backend shadow word.
-                        // Do not keep any earlier effects behind such a wait.
-                        if !primitives.is_empty()
-                            && self
-                                .ownership
-                                .as_ref()
-                                .is_some_and(|owner| owner.shadow_dependency(m, mode))
-                        {
-                            self.host.primitive_words(source, &primitives)?;
-                            primitives.clear();
-                        }
-                        let value = (word >> 32) as u32;
-                        let value = match self.admit(m, value, mode) {
-                            Ok((value, _, _)) => value,
-                            Err(error) => {
-                                if !primitives.is_empty() {
-                                    self.host.primitive_words(source, &primitives)?;
-                                }
-                                return Err(
-                                    format!("MME primitive output pc={pc:#x}: {error}").into()
-                                );
-                            }
-                        };
-                        primitives.push(u64::from(m) | (u64::from(value) << 32));
-                        cursor += 1;
-                    }
-                    self.host.primitive_words(source, &primitives)?;
-                    continue;
-                }
-                if self.regs.class == Class::ThreeD
-                    && matches!(words[cursor] as u16 as u32, 0x2390..=0x23cc)
-                {
-                    cursor += self.constants(
-                        words[cursor..].iter().map_while(|&word| {
-                            let method = word as u16 as u32;
-                            (0x2390..=0x23cc).contains(&method).then_some((
-                                method,
-                                (word >> 32) as u32,
-                                Some((word as u32) >> 16),
-                            ))
-                        }),
-                        false,
-                    )?;
-                    continue;
-                }
-                let word = words[cursor];
-                cursor += 1;
-                let m = word as u16 as u32;
-                let pc = (word as u32) >> 16;
-                let value = (word >> 32) as u32;
-                let info = self
-                    .regs
-                    .method(m)
-                    .filter(|info| info.ordinary())
-                    .ok_or("nonordinary output in admission block")?;
-                self.write_state(m, value, mode, info.dirty())
-                    .map_err(|error| format!("MME ordinary output pc={pc:#x}: {error}"))?;
-            }
-            Ok(())
-        })();
-        self.host.hold_emission(false);
-        result
-    }
     fn emit(&mut self, m: u32, value: u32) -> Result<mme::Emission> {
         let class = self.regs.class;
         if class == Class::ThreeD && m & 3 == 0 && (0x2390..=0x23cc).contains(&m) {
-            self.constants(std::iter::once((m, value, None)), false)?;
+            self.constants(std::iter::once((m, value)), false)?;
             return Ok(mme::Emission::Complete);
         }
         let info = self.regs.method(m).ok_or_else(|| {
@@ -887,7 +797,6 @@ mod packet_tests {
         constants: Vec<(Source, Vec<u64>, u64, bool)>,
     }
     impl FrontendHost for Host {
-        fn hold_emission(&mut self, _: bool) {}
         fn state(&mut self, _: Class, _: u32, _: u32, _: crate::DirtyFlags) -> Result<()> {
             Ok(())
         }
@@ -929,9 +838,6 @@ mod packet_tests {
             unreachable!()
         }
         fn wait_until(&mut self, _: u64) -> Result<()> {
-            unreachable!()
-        }
-        fn primitive_words(&mut self, _: Source, _: &[u64]) -> Result<()> {
             unreachable!()
         }
         fn transfer(&mut self, _: Source, _: crate::Transfer) -> Result<()> {

@@ -2,8 +2,7 @@
 //! https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/texture_cache/texture_cache.h#L365
 use super::*;
 use crate::cache::{
-    DescriptorCache, DescriptorResource, GraphicsState, NativePipeline, PipelineCompiler,
-    ShaderArtifact,
+    DescriptorCache, DescriptorResource, NativePipeline, PipelineCompiler, ShaderArtifact,
 };
 use crate::{AttachmentSource, Draw, GraphicsParameters, RenderAttachment, RenderingTargets};
 use nixe_gpu::{
@@ -568,19 +567,13 @@ impl Residency<'_> {
             crate::native::images::color_kind(d.format)
         };
         let multisample = d.samples != vk::SampleCountFlags::TYPE_1;
-        let mut state = GraphicsState::color(d.format);
+        let mut state = sampled_blit::blit_state(d.format, depth);
         state.samples = d.samples;
-        if depth {
-            state.colors = Arc::from([]);
-            state.depth_format = d.format;
-            state.depth_test = true;
-            state.depth_write = true;
-            if stencil {
-                state.stencil_format = d.format;
-                state.stencil_test = true;
-                state.front.pass = vk::StencilOp::REPLACE;
-                state.back.pass = vk::StencilOp::REPLACE;
-            }
+        if stencil {
+            state.stencil_format = d.format;
+            state.stencil_test = true;
+            state.front.pass = vk::StencilOp::REPLACE;
+            state.back.pass = vk::StencilOp::REPLACE;
         }
         let key = (d.format, d.samples, kind);
         let pipeline = if let Some(pipeline) = helpers.pipelines.get(&key) {

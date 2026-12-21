@@ -142,7 +142,7 @@ struct Compiler {
       a.inc(word(offsetof(State, native_skipped)));
       a.jmp(done);
       a.bind(changed);
-      // A pending primitive, engine change or full block requires the
+      // An engine change or full block requires the
       // writer's normal boundary handling before either bank is changed.
       a.mov(r11, pointer(offsetof(State, pending)));
       a.test(r11, r11);

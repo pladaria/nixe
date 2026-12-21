@@ -31,7 +31,7 @@ pub(super) struct Table {
     #[cfg(target_arch = "x86_64")]
     pub pure: [u32; WORDS / 32],
     #[cfg(target_arch = "x86_64")]
-    pub frontend_batch: [u32; WORDS / 32],
+    pub draw_batch: [u32; WORDS / 32],
 }
 impl Table {
     const fn new(class: Class) -> Self {
@@ -44,7 +44,7 @@ impl Table {
             #[cfg(target_arch = "x86_64")]
             pure: [0; WORDS / 32],
             #[cfg(target_arch = "x86_64")]
-            frontend_batch: [0; WORDS / 32],
+            draw_batch: [0; WORDS / 32],
         };
         let mut index = 0;
         while index < WORDS {
@@ -72,7 +72,7 @@ impl Table {
                         || (matches!(class, Class::ThreeD)
                             && matches!(method, 0x1618 | 0x1614 | 0xd78 | 0x17e0))
                     {
-                        table.frontend_batch[index / 32] |= 1 << (index % 32);
+                        table.draw_batch[index / 32] |= 1 << (index % 32);
                     }
                 }
             }
@@ -194,13 +194,13 @@ const fn graphics_dirty(m: u32) -> u128 {
 mod batch_tests {
     use super::*;
     #[test]
-    fn only_frontend_admits_direct_primitives_into_emission_batches() {
+    fn only_draw_macros_batch_primitives_locally() {
         let table = table(Class::ThreeD);
         for method in [0x1618, 0x1614, 0xd78, 0x17e0] {
             let index = method / 4;
             let bit = 1 << (index % 32);
             assert_eq!(table.ordinary[index / 32] & bit, 0);
-            assert_ne!(table.frontend_batch[index / 32] & bit, 0);
+            assert_ne!(table.draw_batch[index / 32] & bit, 0);
         }
     }
 }

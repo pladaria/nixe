@@ -104,6 +104,9 @@ impl Snapshot {
         self.mapped_from = first;
         self.spans.clear();
         self.starts[first].span = 0;
+        // Lists interleave command pages. Reuse translations under this guard
+        // while keeping the exact bytes and coherence ranges of each entry.
+        let mut pages = [None; 64];
         for index in first..job.entries.len() {
             let entry = job.entries[index];
             let begin = self.starts[index].byte as usize;
@@ -112,7 +115,7 @@ impl Snapshot {
             let saved = self.spans.len();
             // A missing or pending mapping must be fetched in command order.
             // Never commit native pages from IPC or from the copier.
-            if !Span::mapped(&view, entry.address, bytes.len(), |span| {
+            if !Span::mapped(&view, &mut pages, entry.address, bytes.len(), |span| {
                 // SAFETY: view pins the source mappings for the entire copy.
                 unsafe { span.read(bytes) };
                 self.spans.push(span);
@@ -263,8 +266,10 @@ mod tests {
                 .unwrap()
                 .at(base, 16)
                 .unwrap();
+            let mut bytes = [word; 16];
+            bytes[8..].fill(word + 10);
             view.memory
-                .write_contiguous(device, WriteSource::Bytes(&[word; 16]))
+                .write_contiguous(device, WriteSource::Bytes(&bytes))
                 .unwrap();
         };
         write(1);
@@ -272,6 +277,7 @@ mod tests {
         write(2);
         head.prepare(&job, 0, &wake).unwrap();
         assert_eq!(head.entry(0, 0).bytes, &[1; 8]);
+        assert_eq!(head.entry(1, 0).bytes, &[11; 8]);
         job.suspensions.store(1, Ordering::Release);
         let mut later = Snapshot::submitted(&job, 16, &wake).unwrap();
         assert!(later.spans.is_empty());
@@ -285,9 +291,10 @@ mod tests {
                 .spans(&GpuMemory::new(&job.space))
                 .is_empty()
         );
-        assert_eq!(head.entry(1, 0).bytes, &[3; 8]);
+        assert_eq!(head.entry(1, 0).bytes, &[13; 8]);
         later.prepare(&job, 0, &wake).unwrap();
         assert_eq!(later.entry(0, 0).bytes, &[3; 8]);
+        assert_eq!(later.entry(1, 0).bytes, &[13; 8]);
         assert_eq!(
             later.entry(1, 0).spans(&GpuMemory::new(&job.space)).len(),
             1

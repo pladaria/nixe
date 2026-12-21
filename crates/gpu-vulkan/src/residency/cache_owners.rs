@@ -203,14 +203,19 @@ impl CacheOwners {
         buffers
             .read_armed_ranges
             .subtract(area.start, area.end - area.start);
-        if !area.preemptive {
+        // A predicted copy may have landed between the trap and this lookup.
+        // That read still confirms a new version of an already learned page.
+        if !area.preemptive || buffers.download_policy == BufferDownloadPolicy::ReadAhead {
             buffers.note_read_back(address, bytes);
-            if buffers.download_policy == BufferDownloadPolicy::OnRead {
-                buffers
-                    .cpu_read_ranges
-                    .insert(area.start, area.end - area.start);
-                buffers.download_cpu_read_ranges = true;
-            }
+        }
+        if !area.preemptive
+            && buffers.download_policy != BufferDownloadPolicy::AtFence
+            && !buffers.reads_cover(area.start, area.end - area.start)
+        {
+            buffers
+                .cpu_read_ranges
+                .insert(area.start, area.end - area.start);
+            buffers.download_cpu_read_ranges = true;
         }
         Some(area)
     }
@@ -496,6 +501,8 @@ pub(crate) struct BufferCache {
     pub(super) pending_reports: Vec<Arc<query::Query>>,
     pub(super) read_back_pages: Vec<buffer_download::ReadBackPage>,
     pub(super) read_back_reads: u64,
+    pub(super) early_pages: smallvec::SmallVec<[u64; 8]>,
+    pub(super) early_bytes: u64,
     pub(super) timestamp_writes: std::collections::BTreeMap<u64, buffer_download::TimestampWrite>,
     pub(super) timestamp_mapping_generation: u64,
     pub(super) read_download_ranges: RangeSet,
@@ -581,6 +588,8 @@ impl BufferCache {
             pending_reports: Vec::new(),
             read_back_pages: Vec::new(),
             read_back_reads: 0,
+            early_pages: Default::default(),
+            early_bytes: 0,
             timestamp_writes: Default::default(),
             timestamp_mapping_generation: 0,
             read_download_ranges: Default::default(),

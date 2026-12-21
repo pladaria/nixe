@@ -324,77 +324,52 @@ impl Preparation {
         source: &mut Source,
         host: &mut impl PreparationHost,
     ) -> Result<()> {
-        use crate::ordered::{ConstantPacket, is_constant, read_source};
+        use crate::ordered::{
+            constant_offset_state, constant_store, is_constant, read_source, record_words,
+        };
         let engine = &mut self.engines[Class::ThreeD.index()];
         engine.flush(host)?;
         let regs = &mut engine.regs;
         let track = regs.get(0x124) <= 1;
         let size = self.constant_binding.select(regs);
         let mut write = host.constant_writer(&mut self.constant_binding);
-        let mut bytes = [0u8; 256];
-        let mut offset = regs.get(0x238c);
-        while let Some(mut header) = records.header() {
+        let mut registers = [0u16; 64];
+        let mut values = [[0u8; 4]; 64];
+        while let Some(header) = records.header() {
             let consumed = if is_constant(header) {
-                let mut used = 0;
-                let mut start = offset;
-                let mut first = *source;
-                let mut at = 0;
-                loop {
-                    // SAFETY: the first header and every succeeding constant
-                    // header name complete packets in this publication.
-                    let packet = unsafe { ConstantPacket::read(records, at, header, source) };
-                    if let Some(value) = packet.offset {
-                        offset = value;
-                        if track {
-                            self.shadow.set(0x238c / 4, offset);
-                        }
+                let start = regs.get(0x238c);
+                let available = size.saturating_sub(u64::from(start)) as usize / 4;
+                // SAFETY: header is the current admitted constant record.
+                let (first, count) = unsafe {
+                    constant_store(
+                        records,
+                        header,
+                        source,
+                        available,
+                        &mut registers,
+                        &mut values,
+                    )?
+                };
+                for i in 0..count {
+                    let register = usize::from(registers[i]);
+                    let value = u32::from_le_bytes(values[i]);
+                    if track {
+                        self.shadow.set(register, value);
                     }
-                    if used == 0 {
-                        start = offset;
-                        first = *source;
-                        let available = size.saturating_sub(u64::from(start));
-                        // SAFETY: this packet came from records above.
-                        if available < bytes.len() as u64
-                            && let Err(error) =
-                                unsafe { packet.validate(records, available as usize / 4, source) }
-                        {
-                            regs.set(0x238c, start);
-                            return Err(error);
-                        }
-                    }
-                    let mut tail = packet.tail.iter();
-                    loop {
-                        let register = source.method as usize / 4;
-                        if track {
-                            self.shadow.set(register, source.argument);
-                        }
-                        regs.words.set(register, source.argument);
-                        bytes[used..used + 4].copy_from_slice(&source.argument.to_le_bytes());
-                        used += 4;
-                        let Some(&next) = tail.next() else { break };
-                        source.offset += u32::from(packet.sequential);
-                        source.method = next as u32;
-                        source.argument = (next >> 32) as u32;
-                    }
-                    offset = start + used as u32;
-                    at = packet.consumed;
-                    if !packet.continues_store(used / 4) {
-                        // Each destination remains an independent store for
-                        // alias tracking and semaphore latching. Bound the
-                        // progress report interval even on long scatter runs.
-                        write(first, start, &bytes[..used]).map_err(|e| first.error(e))?;
-                        regs.words.set(0x238c / 4, offset);
-                        used = 0;
-                        if at >= 64 {
-                            break at;
-                        }
-                    }
-                    let Some(next) = packet.next else { break at };
-                    header = next;
+                    regs.words.set(register, value);
                 }
+                let bytes = values[..count].as_flattened();
+                write(first, start, bytes).map_err(|e| first.error(e))?;
+                regs.words.set(0x238c / 4, start + bytes.len() as u32);
+                count
             } else if matches!(header & 7, ORIGIN | LOCATION | ENGINE) {
                 // SAFETY: the current published record contains source metadata.
                 unsafe { read_source(header, records, source) }
+            // SAFETY: header is the current admitted record. The selected
+            // binding, shadow mode and graphics dirty flags cannot change.
+            } else if let Some(offset) = unsafe { constant_offset_state(header, records) } {
+                regs.store_state(offset, Some(&self.shadow));
+                record_words(header)
             } else {
                 break;
             };
@@ -439,7 +414,39 @@ impl Preparation {
         }
         Ok(())
     }
+    /// Dispatch known graphics effects without reclassifying the engine or
+    /// looking up register metadata. Their only dirty domains are the topology
+    /// on BEGIN and the binding slot selected by a bind.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_3d.cpp#L579-L614
+    #[inline]
     pub fn execute(&mut self, source: Source, host: &mut impl PreparationHost) -> Result<()> {
+        if source.class == Class::ThreeD as u32 {
+            match source.method {
+                0x1618 | 0x1614 | 0xd78 | 0x17e0 => return self.primitive_method(source, host),
+                0x2410 | 0x2430 | 0x2450 | 0x2470 | 0x2490 => {
+                    let value = source.argument;
+                    if value & !0x1f1 != 0 {
+                        return Err("invalid constant-buffer binding".into());
+                    }
+                    self.track(source.method, value);
+                    let engine = &mut self.engines[Class::ThreeD.index()];
+                    engine.flush(host)?;
+                    let regs = &engine.regs;
+                    regs.words.set(source.method as usize / 4, value);
+                    let group = ((source.method - 0x2410) / 32) as usize;
+                    let slot = ((value >> 4) & 31) as usize;
+                    let binding =
+                        (value & 1 != 0).then(|| (regs.address(0x2384, 0x2388), regs.get(0x2380)));
+                    let graphics = engine.graphics.as_mut().unwrap();
+                    if graphics.constants[group][slot] != binding {
+                        graphics.delta_binds[group] |= 1 << slot;
+                        graphics.constants[group][slot] = binding;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         self.execute_value(source, None, host)
     }
     pub fn deferred_method(
@@ -473,34 +480,30 @@ impl Preparation {
             },
         )
     }
-    /// The primitive state machine is shared by scalar methods and direct
-    /// runs. Consume effects in register order; no renderer state is guessed
-    /// on the frontend.
+    /// Execute primitive effects in register order, retaining the current
+    /// instance and any deferred draw across ring publications.
     fn primitive_method(&mut self, source: Source, host: &mut impl PreparationHost) -> Result<()> {
         let m = source.method;
         let value = source.argument;
         self.track(m, value);
         let engine = &mut self.engines[Class::ThreeD.index()];
-        let previous = engine.regs.get(m);
-        if m == 0x1618 && ((value >> 26) & 3 == 0 || (previous ^ value) & 0xffff != 0) {
-            engine.flush(host)?;
-        }
-        if engine.regs.set(m, value) {
-            let graphics = engine.graphics.as_mut().unwrap();
-            graphics.dirty(engine.regs.method(m).expect("primitive method").dirty());
-            if m == 0x1618 {
-                if (previous ^ value) & 0xffff != 0 {
-                    graphics.dirty.mark(
-                        D::PIPELINE_STATE
-                            | D::TOPOLOGY
-                            | D::DEPTH_BIAS_ENABLE
-                            | D::DEPTH_BIAS
-                            | D::LINE_WIDTH
-                            | D::PRIMITIVE_RESTART,
-                    );
-                }
+        if m == 0x1618 {
+            let topology_changed = (engine.regs.get(m) ^ value) & 0xffff != 0;
+            if (value >> 26) & 3 == 0 || topology_changed {
+                engine.flush(host)?;
+            }
+            if topology_changed {
+                engine.graphics.as_mut().unwrap().dirty.mark(
+                    D::PIPELINE_STATE
+                        | D::TOPOLOGY
+                        | D::DEPTH_BIAS_ENABLE
+                        | D::DEPTH_BIAS
+                        | D::LINE_WIDTH
+                        | D::PRIMITIVE_RESTART,
+                );
             }
         }
+        engine.regs.words.set(m as usize / 4, value);
         match m {
             0x1618 => {
                 if engine.primitive {
@@ -538,60 +541,6 @@ impl Preparation {
         Ok(())
     }
 
-    pub fn primitive_run(
-        &mut self,
-        run: crate::ordered::PrimitiveRun,
-        host: &mut impl PreparationHost,
-    ) -> Result<()> {
-        let begin = Source {
-            method: 0x1618,
-            argument: run.begin,
-            ..run.count
-        };
-        let end = Source {
-            method: 0x1614,
-            argument: run.end,
-            ..run.count
-        };
-        self.primitive_method(begin, host)
-            .map_err(|e| begin.error(e))?;
-        self.primitive_method(run.count, host)
-            .map_err(|e| run.count.error(e))?;
-        self.primitive_method(end, host).map_err(|e| end.error(e))?;
-        let extra = run.iterations - 1;
-        if extra == 0 {
-            return Ok(());
-        }
-        let engine = &mut self.engines[Class::ThreeD.index()];
-        if let Some(pending) = &mut engine.pending
-            && pending.instances.checked_add(extra).is_some()
-            && engine.instance.checked_add(extra).is_some()
-        {
-            // Every subsequent BEGIN uses NEXT_INSTANCE, the topology/count
-            // and END remain equal, and no intervening effects can observe the
-            // registers. The pending draw therefore grows as one range.
-            let value = run.following_begin();
-            engine.regs.set(0x1618, value);
-            engine.instance += extra;
-            pending.instances += extra;
-            self.track(0x1618, value);
-        } else {
-            // Wrapping the hardware instance counter splits the range exactly
-            // as individual primitives would.
-            for _ in 0..extra {
-                self.primitive_method(
-                    Source {
-                        argument: run.following_begin(),
-                        ..begin
-                    },
-                    host,
-                )?;
-                self.primitive_method(run.count, host)?;
-                self.primitive_method(end, host)?;
-            }
-        }
-        Ok(())
-    }
     fn execute_value(
         &mut self,
         source: Source,
@@ -621,9 +570,6 @@ impl Preparation {
             };
         }
 
-        if class == Class::ThreeD && matches!(m, 0x1618 | 0x1614 | 0xd78 | 0x17e0) {
-            return self.primitive_method(source, host);
-        }
         if class != Class::ThreeD {
             if matches!(m, 0x1b0 | 0x1b4) {
                 self.engines[Class::ThreeD.index()].flush(host)?;
@@ -647,12 +593,7 @@ impl Preparation {
         // the next real memory consumer sees the merged constant writes.
         // Reference: FlushCaching is deferred to a consuming draw or operation.
         // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_3d.cpp
-        if class == Class::ThreeD
-            && !matches!(
-                m,
-                0x100 | 0x1a2c | 0x1b0 | 0x1b4 | 0x2410 | 0x2430 | 0x2450 | 0x2470 | 0x2490
-            )
-        {
+        if class == Class::ThreeD && !matches!(m, 0x100 | 0x1a2c | 0x1b0 | 0x1b4) {
             host.flush_writes()?;
         }
         if class == Class::ThreeD {
@@ -791,20 +732,6 @@ impl Preparation {
                     // Version 4 is the Volta/Ampere shader program header.
                     if value >> 16 > 4 || value & 0xffff < 4 {
                         return Err("unsupported shader program header version range".into());
-                    }
-                    return Ok(());
-                }
-                0x2410..=0x2490 if (m - 0x2410).is_multiple_of(32) => {
-                    if value & !0x1f1 != 0 {
-                        return Err("invalid constant-buffer binding".into());
-                    }
-                    let group = ((m - 0x2410) / 32) as usize;
-                    let slot = ((value >> 4) & 31) as usize;
-                    let binding =
-                        (value & 1 != 0).then(|| (regs.address(0x2384, 0x2388), regs.get(0x2380)));
-                    if graphics.constants[group][slot] != binding {
-                        graphics.delta_binds[group] |= 1 << slot;
-                        graphics.constants[group][slot] = binding;
                     }
                     return Ok(());
                 }
@@ -1023,7 +950,16 @@ pub(crate) fn validate_firmware_write(address: u32) -> Result<()> {
 #[cfg(test)]
 mod primitive_tests {
     use super::*;
-    use crate::ordered::PrimitiveRun;
+    use crate::ordered::Writer;
+    use nixe_gpu::ordered::{self, Read};
+
+    enum Control {}
+    // SAFETY: all records come from the native writer.
+    unsafe impl ordered::WordEncoding for Control {
+        fn record_words(header: u64) -> usize {
+            crate::ordered::record_words(header)
+        }
+    }
 
     #[derive(Default)]
     struct Host {
@@ -1237,16 +1173,7 @@ mod primitive_tests {
 
     #[test]
     fn constant_blocks_set_offset_and_retain_exact_payload_locations() -> Result<()> {
-        use crate::ordered::Writer;
-        use nixe_gpu::ordered::{self, Read};
-        enum TestControl {}
-        // SAFETY: the test emits complete native records using the actual Writer.
-        unsafe impl ordered::WordEncoding for TestControl {
-            fn record_words(header: u64) -> usize {
-                crate::ordered::record_words(header)
-            }
-        }
-        let (send, mut recv) = ordered::channel::<TestControl>(256);
+        let (send, mut recv) = ordered::channel::<Control>(256);
         let mut writer = Writer::new(send);
         let source = Source {
             class: Class::ThreeD as u32,
@@ -1336,160 +1263,9 @@ mod primitive_tests {
     }
 
     #[test]
-    fn packed_constants_retain_disjoint_offsets_and_source_deltas() -> Result<()> {
-        use crate::ordered::Writer;
-        use nixe_gpu::ordered::{self, Read};
-        enum TestControl {}
-        // SAFETY: every record is emitted by the actual native Writer.
-        unsafe impl ordered::WordEncoding for TestControl {
-            fn record_words(header: u64) -> usize {
-                crate::ordered::record_words(header)
-            }
-        }
-        let (send, mut recv) = ordered::channel::<TestControl>(64);
-        let mut writer = Writer::new(send);
-        let source = Source {
-            class: Class::ThreeD as u32,
-            channel: 1,
-            submission: 2,
-            entry: 3,
-            pushbuffer: 0x8000,
-            offset: 12,
-            ..Source::default()
-        };
-        writer.state(Class::ThreeD, 0x2380, 0x10010, DirtyFlags::default())?;
-        let stores = [
-            (source, 4, 0x1234, None),
-            (source, 32, 0x4567, Some(1)),
-            (
-                Source {
-                    offset: 13,
-                    ..source
-                },
-                8,
-                0x9876,
-                Some(1),
-            ),
-            (
-                Source {
-                    offset: 16,
-                    ..source
-                },
-                20,
-                0xabc,
-                Some(1),
-            ),
-            (
-                Source {
-                    offset: 23,
-                    ..source
-                },
-                24,
-                0xcab,
-                Some(1),
-            ),
-            (
-                Source {
-                    offset: 900,
-                    ..source
-                },
-                40,
-                0x123,
-                Some(2),
-            ),
-            (
-                Source {
-                    offset: 900,
-                    ..source
-                },
-                0x10000,
-                0x9999,
-                Some(2),
-            ),
-            (
-                Source {
-                    entry: 4,
-                    pushbuffer: 0x9000,
-                    offset: 77,
-                    ..source
-                },
-                36,
-                0xfade,
-                Some(3),
-            ),
-            (
-                Source {
-                    entry: 4,
-                    pushbuffer: 0x9000,
-                    offset: 77,
-                    ..source
-                },
-                33,
-                0xbeef,
-                Some(2),
-            ),
-            (
-                Source {
-                    entry: 5,
-                    pushbuffer: 0xa000,
-                    offset: 1 << 30,
-                    ..source
-                },
-                40,
-                0xface,
-                Some(4),
-            ),
-        ];
-        for (at, offset, value, expected_words) in stores {
-            let position = writer.position();
-            writer.state(Class::ThreeD, 0x238c, offset, DirtyFlags::default())?;
-            writer.constant_words(at, &[0x2390 | ((value as u64) << 32)], false)?;
-            if let Some(expected) = expected_words {
-                assert_eq!(writer.position() - position, expected);
-            }
-        }
-        writer.flush()?;
-        let mut preparation = Preparation::new(BackState::new(false));
-        let mut host = Host::default();
-        let mut cursor = Source {
-            channel: 1,
-            submission: 2,
-            ..Source::default()
-        };
-        while let Some(Read::Words(mut records)) = recv.try_recv() {
-            preparation.consume(&mut records, &mut cursor, &mut host)?;
-        }
-        assert_eq!(host.constant_batches, 1);
-        assert_eq!(host.constant_uploads.len(), stores.len());
-        for ((at, offset, value, _), (actual, written, bytes)) in
-            stores.into_iter().zip(host.constant_uploads)
-        {
-            assert_eq!(
-                actual,
-                Source {
-                    method: 0x2390,
-                    argument: value,
-                    ..at
-                }
-            );
-            assert_eq!(written, offset);
-            assert_eq!(bytes, value.to_le_bytes());
-        }
-        Ok(())
-    }
-
-    #[test]
     fn rejected_constant_continuation_leaves_payload_and_shadow_untouched() -> Result<()> {
-        use nixe_gpu::ordered::{self, Read};
-        enum Control {}
-        // SAFETY: the writer emits complete native packets.
-        unsafe impl ordered::WordEncoding for Control {
-            fn record_words(header: u64) -> usize {
-                crate::ordered::record_words(header)
-            }
-        }
         let (send, mut recv) = ordered::channel::<Control>(128);
-        let mut writer = crate::ordered::Writer::new(send);
+        let mut writer = Writer::new(send);
         let mut source = Source {
             class: Class::ThreeD as u32,
             ..Default::default()
@@ -1520,16 +1296,8 @@ mod primitive_tests {
 
     #[test]
     fn scattered_constants_keep_order_shadow_and_final_cursor() -> Result<()> {
-        use nixe_gpu::ordered::{self, Read};
-        enum Control {}
-        // SAFETY: the writer emits complete native packets.
-        unsafe impl ordered::WordEncoding for Control {
-            fn record_words(header: u64) -> usize {
-                crate::ordered::record_words(header)
-            }
-        }
         let (send, mut recv) = ordered::channel::<Control>(128);
-        let mut writer = crate::ordered::Writer::new(send);
+        let mut writer = Writer::new(send);
         let mut source = Source {
             class: Class::ThreeD as u32,
             offset: 50,
@@ -1583,130 +1351,119 @@ mod primitive_tests {
     }
 
     #[test]
-    fn emission_publication_retains_exact_per_store_positions() -> Result<()> {
-        use crate::ordered::Writer;
-        use nixe_gpu::ordered::{self, Read};
-        enum TestControl {}
-        // SAFETY: the actual native Writer creates each complete record.
-        unsafe impl ordered::WordEncoding for TestControl {
-            fn record_words(header: u64) -> usize {
-                crate::ordered::record_words(header)
-            }
-        }
-        let (send, mut recv) = ordered::channel::<TestControl>(512);
+    fn published_primitive_methods_span_wraps_and_keep_instances() -> Result<()> {
+        let (send, mut recv) = ordered::channel::<Control>(64);
         let mut writer = Writer::new(send);
-        let source = Source {
-            class: Class::ThreeD as u32,
-            ..Source::default()
-        };
-        writer.hold_emission(true);
-        writer.state(Class::ThreeD, 0x2380, 4096, DirtyFlags::default())?;
-        for value in 0..260u32 {
-            let position = writer.position();
-            writer.state(Class::ThreeD, 0x238c, 4 * value, DirtyFlags::default())?;
-            writer.constant_words(source, &[0x2390 | (u64::from(value) << 32)], false)?;
-            if value != 0 {
-                assert_eq!(writer.position(), position + 1);
-            }
-        }
-        assert!(recv.try_recv().is_none());
-        writer.hold_emission(false);
-        let Some(Read::Words(mut records)) = recv.try_recv() else {
-            panic!("completed emission was not published");
-        };
-        let mut preparation = Preparation::new(BackState::new(false));
+        let mut prep = Preparation::new(BackState::new(false));
         let mut host = Host::default();
         let mut cursor = Source::default();
-        preparation.consume(&mut records, &mut cursor, &mut host)?;
-        assert_eq!(host.constant_batches, 1);
-        assert_eq!(host.constant_uploads.len(), 260);
-        assert_eq!(host.constant_uploads[259].1, 1036);
-        // A genuine coherent dependency can publish a partial emission.
-        writer.hold_emission(true);
-        writer.state(Class::ThreeD, 0x238c, 8, DirtyFlags::default())?;
-        writer.constant_words(source, &[0x1000000002390], false)?;
-        writer.flush()?;
-        let Some(Read::Words(mut records)) = recv.try_recv() else {
-            panic!("explicit flush was held");
-        };
-        preparation.consume(&mut records, &mut cursor, &mut host)?;
-        writer.hold_emission(false);
-        assert_eq!(host.constant_batches, 2);
-        assert_eq!(host.constant_uploads[260].1, 8);
+        for instance in 0..96 {
+            let begin = if instance == 0 { 3 } else { 3 | (1 << 26) };
+            for (method, argument) in [(0x1618, begin), (0xd78, 8), (0x1614, 0)] {
+                let source = Source {
+                    class: Class::ThreeD as u32,
+                    method,
+                    argument,
+                    offset: instance,
+                    ..Source::default()
+                };
+                let before = writer.position();
+                writer.method(source)?;
+                assert!(writer.position() > before);
+                writer.flush()?;
+                while let Some(Read::Words(mut records)) = recv.try_recv() {
+                    prep.consume(&mut records, &mut cursor, &mut host)?;
+                }
+                assert_eq!(cursor, source);
+            }
+        }
+        prep.flush(&mut host)?;
+        assert_eq!(host.draws.len(), 1);
+        assert_eq!((host.draws[0].1, host.draws[0].2), (0, 96));
         Ok(())
     }
 
     #[test]
-    fn compact_runs_match_scalar_draws_and_registers_even_at_wrap() -> Result<()> {
-        let base = Source {
+    fn scalar_and_direct_constants_share_a_bounded_store() -> Result<()> {
+        let (send, mut recv) = ordered::channel::<Control>(128);
+        let mut writer = Writer::new(send);
+        let mut cursor = Source {
             class: Class::ThreeD as u32,
-            offset: 12,
-            ..Source::default()
+            ..Default::default()
         };
-        let run = |begin, method, argument, iterations| PrimitiveRun {
-            count: Source {
-                method,
-                argument,
-                ..base
-            },
-            begin,
-            end: 0,
-            iterations,
-        };
-        let cases = [
-            run(3 | (1 << 26), 0xd78, 8, 4),
-            run(3, 0x17e0, 24, 4),
-            run(3 | (1 << 26), 0x17e0, 24, 3),
-            run(3 | (2 << 26), 0x17e0, 12, 2),
-            run(4, 0xd78, 12, 1),
-        ];
-        let mut scalar = Preparation::new(BackState::new(false));
-        let mut compact = Preparation::new(BackState::new(false));
-        let mut scalar_host = Host::default();
-        let mut compact_host = Host::default();
-        scalar.engines[0].instance = u32::MAX - 1;
-        compact.engines[0].instance = u32::MAX - 1;
-        for run in cases {
-            for i in 0..run.iterations {
-                scalar.execute(
-                    Source {
-                        method: 0x1618,
-                        argument: if i == 0 {
-                            run.begin
-                        } else {
-                            run.following_begin()
-                        },
-                        ..run.count
-                    },
-                    &mut scalar_host,
-                )?;
-                scalar.execute(run.count, &mut scalar_host)?;
-                scalar.execute(
-                    Source {
-                        method: 0x1614,
-                        argument: run.end,
-                        ..run.count
-                    },
-                    &mut scalar_host,
-                )?;
-            }
-            compact.primitive_run(run, &mut compact_host)?;
-            // Check every intermediate state, not merely the final output.
-            assert_eq!(scalar.engines[0].instance, compact.engines[0].instance);
-            for m in [0x1618, 0x1614, 0xd78, 0x17e0] {
-                assert_eq!(
-                    scalar.engines[0].regs.get(m),
-                    compact.engines[0].regs.get(m)
-                );
-                assert_eq!(
-                    scalar.shadow.get((m / 4) as usize),
-                    compact.shadow.get((m / 4) as usize)
-                );
-            }
+        writer.state(Class::ThreeD, 0x2380, 260, DirtyFlags::default())?;
+        let data = |i: u64| (i << 32) | (0x2390 + 4 * (i % 16));
+        for i in 0..32 {
+            writer.constant_words(cursor, &[data(i)], false)?;
         }
-        scalar.flush(&mut scalar_host)?;
-        compact.flush(&mut compact_host)?;
-        assert_eq!(scalar_host.draws, compact_host.draws);
+        let direct: [_; 32] = std::array::from_fn(|i| data(32 + i as u64));
+        writer.constant_words(cursor, &direct, true)?;
+        writer.constant_words(
+            Source {
+                offset: 32,
+                ..cursor
+            },
+            &[data(64)],
+            false,
+        )?;
+        writer.flush()?;
+        let mut prep = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        while let Some(Read::Words(mut records)) = recv.try_recv() {
+            prep.consume(&mut records, &mut cursor, &mut host)?;
+        }
+        assert_eq!(host.constant_uploads.len(), 2);
+        assert_eq!(
+            host.constant_uploads[0].2,
+            (0..64u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>()
+        );
+        assert_eq!(host.constant_uploads[1].1, 256);
+        assert_eq!(cursor.offset, 32);
+        assert_eq!(prep.engines[0].regs.get(0x238c), 260);
+        assert_eq!(prep.shadow.get(0x2390 / 4), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn binds_commit_draws_and_track_only_changed_slots() -> Result<()> {
+        let mut prep = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        let method = |method, argument| Source {
+            class: Class::ThreeD as u32,
+            method,
+            argument,
+            ..Default::default()
+        };
+        for m in [
+            0x1618, 0x1614, 0xd78, 0x17e0, 0x2410, 0x2430, 0x2450, 0x2470, 0x2490,
+        ] {
+            assert_eq!(prep.engines[0].regs.method(m).unwrap().dirty().0, 0);
+        }
+        prep.engines[0].regs.set(0x2380, 256);
+        prep.engines[0].regs.set(0x2388, 0x2000);
+        prep.engines[0]
+            .graphics
+            .as_mut()
+            .unwrap()
+            .delta_binds
+            .fill(0);
+        for effect in [method(0x1618, 3), method(0x17e0, 4), method(0x1614, 0)] {
+            prep.execute(effect, &mut host)?;
+        }
+        assert!(host.draws.is_empty());
+        prep.execute(method(0x2490, 0x1f1), &mut host)?;
+        assert_eq!(host.draws.len(), 1);
+        assert_eq!(prep.shadow.get(0x2490 / 4), 0x1f1);
+        let graphics = prep.engines[0].graphics.as_mut().unwrap();
+        assert_eq!(graphics.constants[4][31], Some((0x2000, 256)));
+        assert_eq!(graphics.delta_binds, [0, 0, 0, 0, 1 << 31]);
+        graphics.delta_binds.fill(0);
+        prep.execute(method(0x2490, 0x1f1), &mut host)?;
+        assert_eq!(
+            prep.engines[0].graphics.as_ref().unwrap().delta_binds,
+            [0; 5]
+        );
+        assert!(prep.execute(method(0x2490, 2), &mut host).is_err());
         Ok(())
     }
 }

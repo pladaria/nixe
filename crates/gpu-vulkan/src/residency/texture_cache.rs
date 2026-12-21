@@ -249,8 +249,9 @@ impl CachedImage {
             // Require the layout of the selected mip, not the parent image.
             // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/util.cpp#L1819-L1827
             let storage = existing.mip_layouts[level as usize].1.storage;
-            if blit_width != Some(size.width)
-                || a.format() != b.format()
+            // The final point sample gives a lower bound. Downsampling can
+            // skip several columns at the right edge of the logical image.
+            if blit_width.is_none_or(|right| right > size.width || size.width >= b.extent().width)
                 || !storage.same_block_shape(other.layout.storage)
             {
                 return None;
@@ -940,7 +941,7 @@ impl Residency<'_> {
         if space.image_space_id() == crate::native::NVN_IMAGE_SPACE_ID {
             self.invalidate_device_mappings()?;
         }
-        let found = self.find_surface(info, space, None)?;
+        let found = self.find_surface(info, space, None, None)?;
         if let Some((id, _)) = found
             && info.storage
             && !self.texture_cache.images[id]
@@ -961,6 +962,7 @@ impl Residency<'_> {
         info: &ImageInfo,
         space: &(impl ImageAddressSpace + ?Sized),
         blit_width: Option<u32>,
+        sampled_depth: Option<nixe_gpu::ImageFormat>,
     ) -> Result<Option<(ImageId, [u32; 2])>, VulkanError> {
         let cpu = match space.image_device_address(info.address)? {
             Some(cpu) => cpu,
@@ -1011,12 +1013,19 @@ impl Residency<'_> {
                 {
                     continue;
                 }
+                let format = cached.info.description.format();
+                let exact = format == info.description.format();
+                let depth = sampled_depth == Some(format);
                 if width != info.description.extent().width {
-                    padded.get_or_insert((id, base));
+                    if (exact || depth)
+                        && padded.is_none_or(|(_, _, last)| last < entry.modification_tick)
+                    {
+                        padded = Some((id, base, entry.modification_tick));
+                    }
                     continue;
                 }
-                let exact = cached.info.description.format() == info.description.format();
                 if !exact
+                    && !depth
                     && (!super::format::view_compatible(
                         entry.description.format,
                         crate::native::images::format(info.description.format()),
@@ -1032,7 +1041,7 @@ impl Residency<'_> {
                     found = Some((id, base));
                     tick = entry.modification_tick;
                 }
-                if exact {
+                if exact && sampled_depth.is_none() {
                     break 'pages;
                 }
             }
@@ -1044,7 +1053,7 @@ impl Residency<'_> {
                 .unwrap()
                 .picked = false;
         }
-        let found = found.or(padded);
+        let found = found.or_else(|| padded.map(|(id, base, _)| (id, base)));
         if let Some((id, _)) = found {
             self.touch(Resource::Image(id));
             self.runtime.statistics.cache_hits += 1;

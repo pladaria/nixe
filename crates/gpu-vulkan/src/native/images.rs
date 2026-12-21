@@ -1,5 +1,27 @@
 use super::*;
 use nixe_gpu::{ComponentSwizzle, ImageDimension, ImageFormat as F, SampleCount};
+pub(super) fn depth_alias(
+    description: nixe_gpu::ImageDescription,
+) -> Option<nixe_gpu::ImageDescription> {
+    let depth = match description.format() {
+        F::R32Float => F::Depth32Float,
+        F::R16Unorm => F::Depth16Unorm,
+        _ => return None,
+    };
+    Some(
+        nixe_gpu::ImageDescription::new(
+            description.dimension(),
+            description.extent(),
+            depth,
+            nixe_gpu::ImageKind::DepthStencil,
+            description.mip_levels(),
+            description.array_layers(),
+            description.samples(),
+        )
+        .expect("scalar and depth aliases have identical geometry"),
+    )
+}
+
 pub(crate) fn format(value: F) -> vk::Format {
     match value {
         F::R8Uint => vk::Format::R8_UINT,
@@ -243,25 +265,15 @@ impl NativeExecution<'_> {
         // The guest can compare single-channel color texels. Vulkan needs
         // a comparison-capable format, so synchronize an equal-bit depth alias.
         // https://github.com/Lucas-blip-png/dkb-pc-recomp/blob/fac48bcdc5ec0edd6296bc3672bdebb540d5958d/runtime/vk_exec_draw.c#L1993
-        let depth = match description.format() {
-            F::R32Float => F::Depth32Float,
-            F::R16Unorm => F::Depth16Unorm,
-            other => {
-                return Err(VulkanError::Compilation(
-                    format!("unsupported comparison image format {other:?}").into(),
-                ));
-            }
-        };
-        nixe_gpu::ImageDescription::new(
-            description.dimension(),
-            description.extent(),
-            depth,
-            nixe_gpu::ImageKind::DepthStencil,
-            description.mip_levels(),
-            description.array_layers(),
-            description.samples(),
-        )
-        .map_err(|error| VulkanError::Compilation(error.to_string().into()))
+        depth_alias(description).ok_or_else(|| {
+            VulkanError::Compilation(
+                format!(
+                    "unsupported comparison image format {:?}",
+                    description.format()
+                )
+                .into(),
+            )
+        })
     }
 
     pub(in crate::native) fn guest_sampler(
@@ -402,16 +414,12 @@ impl NativeExecution<'_> {
                 & !vk::ImageAspectFlags::STENCIL,
         )?;
         let retained = self.residency.runtime.constructing.len();
+        self.residency
+            .runtime
+            .constructing
+            .extend([Resource::Image(source), Resource::Image(destination)]);
         let result = (|| {
             if resolve {
-                self.residency
-                    .runtime
-                    .constructing
-                    .push(Resource::Image(source));
-                self.residency
-                    .runtime
-                    .constructing
-                    .push(Resource::Image(destination));
                 if src.width != dst.width || src.height != dst.height || mirror != [false; 2] {
                     return Err(VulkanError::InvalidResource(
                         "multisample resolve cannot scale or mirror rectangles",
@@ -428,24 +436,26 @@ impl NativeExecution<'_> {
                 return Ok(());
             }
             if let Some((first, step)) = sampling {
-                let view = source_view;
-                self.residency.runtime.constructing.push(Resource::Image(
-                    self.residency.texture_cache.views[view].image,
-                ));
-                self.residency
-                    .runtime
-                    .constructing
-                    .push(Resource::Image(destination));
-                let pipeline = (self.state.blit_pipelines[&self
+                let format = self
                     .residency
                     .image_view_description(destination_view)?
-                    .format])
-                    .clone();
-                self.residency.blit_color(
+                    .format;
+                let pipeline = match self.state.blit_pipelines.entry(format) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let pipeline =
+                            crate::residency::sampled_blit_pipeline(self.compiler, format)
+                                .map_err(|error| {
+                                    VulkanError::Compilation(error.to_string().into())
+                                })?;
+                        e.insert(pipeline)
+                    }
+                };
+                self.residency.sampled_blit(
                     pipeline,
-                    view,
+                    source_view,
                     destination_view,
-                    destination_plane,
+                    [source_plane, destination_plane],
                     rect(src),
                     rect(dst),
                     first,
@@ -454,14 +464,6 @@ impl NativeExecution<'_> {
                 )?;
                 return Ok(());
             }
-            self.residency
-                .runtime
-                .constructing
-                .push(Resource::Image(source));
-            self.residency
-                .runtime
-                .constructing
-                .push(Resource::Image(destination));
             let source_planes = Arc::clone(&self.residency.texture_cache.get(source).planes);
             let destination_planes =
                 Arc::clone(&self.residency.texture_cache.get(destination).planes);

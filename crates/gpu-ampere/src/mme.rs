@@ -101,8 +101,8 @@ pub(crate) trait Host {
     fn dma(&mut self, method: u32, dram: &mut [u32], fifo: &mut Fifo<'_>) -> Result<()>;
     /// The host's admission bitmap selects effects that can share the native
     /// emission arena. Replay in source order before a register read, DMA,
-    /// a non-batchable effect or invocation completion. The frontend admits
-    /// direct primitive effects; backend macros retain ordinary writes only.
+    /// a non-batchable effect or invocation completion. Backend draw macros
+    /// may batch primitives locally. Frontend effects go directly to the ring.
     #[cfg(target_arch = "x86_64")]
     fn emit_batch(&mut self, words: &[u64]) -> Result<()> {
         for &word in words {

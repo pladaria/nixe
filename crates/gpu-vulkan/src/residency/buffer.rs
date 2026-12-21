@@ -315,7 +315,12 @@ impl Residency<'_> {
     /// Match the cache/stream preference over recent guest frames, independently
     /// of host presentation frequency. Alignment copies remain mandatory.
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/buffer_cache/buffer_cache.h
-    pub(crate) fn tick_frame(&mut self) {
+    pub(crate) fn tick_frame(&mut self) -> Result<(), VulkanError> {
+        if self.buffer_cache.download_policy == BufferDownloadPolicy::ReadAhead {
+            self.record_early_downloads()?;
+            self.buffer_cache.early_bytes = 0;
+            self.poll_early_downloads()?;
+        }
         self.texture_cache.frame_tick += 1;
         self.runtime.descriptor_queue.tick_frame();
         self.runtime.compute_pass_descriptor_queue.tick_frame();
@@ -359,6 +364,7 @@ impl Residency<'_> {
             .copy_within(..17, 1);
         self.runtime.buffer_bindings.channel.uniform_cache_hits[0] = 0;
         self.runtime.buffer_bindings.channel.uniform_cache_shots[0] = 0;
+        Ok(())
     }
 }
 impl Residency<'_> {

@@ -540,12 +540,14 @@ impl Front<'_> {
             .is_some_and(|(device, _)| memory.memory.may_be_gpu_written(device, 12)))
     }
     fn finish_writes(&mut self) {
-        if self.pending_writes.is_empty() {
-            return;
+        if !self.pending_writes.is_empty() {
+            let space = self.memory.space.read().unwrap();
+            self.place_writes(&space);
         }
-        let space = self.memory.space.read().unwrap();
+    }
+    fn place_writes(&mut self, space: &GpuAddressSpace) {
         for (address, bytes, position) in self.pending_writes.drain(..) {
-            self.dependencies.note(&space, address, bytes, position);
+            self.dependencies.note(space, address, bytes, position);
         }
     }
     fn finish_draws(&mut self, boundary: Option<Control>) -> Result<()> {
@@ -620,9 +622,6 @@ impl Front<'_> {
     }
 }
 impl FrontendHost for Front<'_> {
-    fn hold_emission(&mut self, held: bool) {
-        self.writer.hold_emission(held);
-    }
     fn install_macro(&mut self, _source: Source, program: ampere::MacroProgram) -> Result<()> {
         self.finish_draws(None)?;
         self.writer.send(Control::InstallMacro(program))
@@ -675,13 +674,6 @@ impl FrontendHost for Front<'_> {
     ) -> Result<()> {
         self.writer.constant_words(source, words, sequential)?;
         self.note_write_range(address, words.len() as u64 * 4, self.writer.position());
-        Ok(())
-    }
-    fn primitive_words(&mut self, source: Source, words: &[u64]) -> Result<()> {
-        self.writer.primitive_words(source, words)?;
-        if words.iter().any(|word| *word as u32 != 0x1618) {
-            self.note_effect(ampere::MemoryWrites::Draw, self.writer.position());
-        }
         Ok(())
     }
     fn transfer(&mut self, source: Source, transfer: ampere::Transfer) -> Result<()> {

@@ -260,7 +260,6 @@ pub(super) fn run(
                 last_progress = Instant::now();
                 continue;
             };
-            last_progress = Instant::now();
             let lane = schedule.channels.get_mut(&id).unwrap();
             if matches!(lane.requests.front(), Some(Request::Retire(_))) {
                 let Request::Retire(reply) = schedule.complete() else {
@@ -273,6 +272,7 @@ pub(super) fn run(
                 }
                 writer.send(Control::Retire(id, reply))?;
                 writer.flush()?;
+                last_progress = Instant::now();
                 continue;
             }
             let Some(Request::Submit(work)) = lane.requests.front_mut() else {
@@ -424,6 +424,9 @@ pub(super) fn run(
                 }
                 schedule.complete();
             }
+            // Parsing and draining a list can outlast the entire polling budget.
+            // Start the budget after publishing, never on a failed resume.
+            last_progress = Instant::now();
         }
         Ok(())
     })();

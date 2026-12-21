@@ -5,6 +5,8 @@
 use super::{frontend::Readiness, *};
 use ampere::RenderMemory;
 use nixe_gpu::command_memory::{CommandMemory, CommandRead};
+use nixe_gpu::native::ReadSpan;
+use nixe_memory::PAGE_SIZE;
 
 #[derive(Clone, Copy)]
 pub(super) struct Span {
@@ -25,8 +27,10 @@ impl Span {
         }
     }
 
-    pub(super) fn mapped(
+    /// Keep the translations local to one uninterrupted mapping guard.
+    pub(super) fn mapped<const N: usize>(
         view: &GpuMemory<'_>,
+        recent: &mut [Option<ReadSpan>; N],
         address: u64,
         size: usize,
         mut push: impl FnMut(Self),
@@ -35,16 +39,21 @@ impl Span {
         while offset < size {
             let at = address + offset as u64;
             let mut bytes = size - offset;
-            let mut span = view.mapped_read_span(at, bytes as u64)?;
-            if span.is_none() {
-                let page = (4096 - (at & 4095)) as usize;
-                if bytes <= page {
-                    return Ok(false);
+            let slot = &mut recent[(at / PAGE_SIZE) as usize % N];
+            let mut resolved = slot.and_then(|span| span.at(at, bytes as u64));
+            if resolved.is_none() {
+                *slot = view.mapped_read_span(at, bytes as u64)?;
+                if slot.is_none() {
+                    let page = (PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize;
+                    if bytes <= page {
+                        return Ok(false);
+                    }
+                    bytes = page;
+                    *slot = view.mapped_read_span(at, bytes as u64)?;
                 }
-                bytes = page;
-                span = view.mapped_read_span(at, bytes as u64)?;
+                resolved = slot.and_then(|span| span.at(at, bytes as u64));
             }
-            let Some((device, host)) = span.and_then(|s| s.at(at, bytes as u64)) else {
+            let Some((device, host)) = resolved else {
                 return Ok(false);
             };
             push(Self {
@@ -92,11 +101,15 @@ impl Fetch {
         }
         self.copied = 0;
         self.spans.clear();
-        if !Span::mapped(view, address, size, |span| self.spans.push(span))? {
+        if !Span::mapped(view, &mut [None], address, size, |span| {
+            self.spans.push(span)
+        })? {
             view.commit(address, size as u64)
                 .map_err(|e| e.to_string().into_boxed_str())?;
             self.spans.clear();
-            if !Span::mapped(view, address, size, |span| self.spans.push(span))? {
+            if !Span::mapped(view, &mut [None], address, size, |span| {
+                self.spans.push(span)
+            })? {
                 return Ok(false);
             }
         }
@@ -151,12 +164,12 @@ impl Front<'_> {
         let size = input.bytes.len();
         fetch.tick = None;
         loop {
-            if matches!(fetch.phase, Phase::Start) {
-                self.finish_writes();
-            }
-            // Keep one live mapping for admission and copy. A suspended channel
-            // keeps only the resolved spans, checked against both generations.
+            // Place prior writes and resolve the fetch under the same mapping.
+            // A suspended channel rechecks both generations before resuming.
             let mut view = GpuMemory::new(self.memory.space);
+            if matches!(fetch.phase, Phase::Start) && !self.pending_writes.is_empty() {
+                self.place_writes(&view);
+            }
             let saved = input.spans(&view);
             if saved.is_empty() {
                 if !fetch.resolve(&mut view, address, size)? {
@@ -177,17 +190,20 @@ impl Front<'_> {
             } else {
                 saved
             };
+            // Most lists occupy one span. Reuse its translation, but read
+            // producer history only after observing the consumer position.
+            let mut ranges = spans
+                .iter()
+                .map(|span| view.memory.host_extent(span.host, span.bytes as u64));
+            let mut ranges = ranges.next().into_iter().chain(ranges);
             let (sync, writer, mut target) = match fetch.phase {
                 Phase::Start => {
                     let sync = Some(self.dependencies.synced);
                     let writer = self.dependencies.command_writer();
-                    let ranges = spans
-                        .iter()
-                        .map(|span| view.memory.host_extent(span.host, span.bytes as u64));
                     let captured = (!saved.is_empty()).then_some(input.consumed);
                     let (target, overwritten) =
                         self.dependencies
-                            .command_target(size as u64, ranges, captured);
+                            .command_target(size as u64, ranges.clone(), captured);
                     fetch.live = overwritten;
                     (sync, writer, target)
                 }
@@ -198,9 +214,8 @@ impl Front<'_> {
             let mut pending = !self.writer.admitted(target);
             let check_writer = writer > target && !self.writer.admitted(writer);
             let gpu_written = ((!saved.is_empty() && !fetch.live) || check_writer)
-                && spans.iter().any(|span| {
-                    view.memory
-                        .host_may_be_gpu_written(span.host, span.bytes as u64)
+                && ranges.any(|range| {
+                    range.is_none_or(|extent| view.memory.physical_may_be_gpu_written(extent))
                 });
             if check_writer && gpu_written {
                 target = writer;
@@ -394,6 +409,19 @@ mod tests {
         assert_eq!(fetch.copied, 0);
         let host = fetch.spans[0].host;
         assert!(!view.memory.host_may_be_gpu_written(host, 4));
+        // Force collisions between pages that now have different backing.
+        let mut page = [None];
+        for at in [base + 32, base + 8, alias + 8, base + 8] {
+            let expected = view.mapped_read_span(at, 4).unwrap().unwrap().at(at, 4);
+            let mut actual = None;
+            assert!(
+                Span::mapped(&view, &mut page, at, 4, |span| {
+                    actual = Some((span.device, span.host));
+                })
+                .unwrap()
+            );
+            assert_eq!(actual, expected);
+        }
         assert_eq!(
             deps.command_target(
                 4,

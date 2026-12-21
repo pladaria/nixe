@@ -14,6 +14,9 @@ struct WriteSet {
     positions: [u64; 4],
     granules: [u32; 4],
     evicted: u64,
+    // In the coarse table this bounds all stores to the bucket, including
+    // fine stores. A collision can only force a more precise lookup.
+    latest: u64,
 }
 impl Default for WriteSet {
     fn default() -> Self {
@@ -21,6 +24,7 @@ impl Default for WriteSet {
             positions: [0; 4],
             granules: [u32::MAX; 4],
             evicted: 0,
+            latest: 0,
         }
     }
 }
@@ -138,21 +142,27 @@ impl Dependencies {
             return;
         }
         self.placed = self.placed.max(position);
-        if bytes > COARSE_LIMIT {
+        let Some(pages) = granules(address, bytes, COARSE_SHIFT).filter(|_| bytes <= COARSE_LIMIT)
+        else {
             self.untracked_placed = self.untracked_placed.max(position);
             return;
-        }
-        let (table, shift) = if bytes <= FINE_LIMIT {
-            (&mut self.fine, FINE_SHIFT)
-        } else {
-            (&mut self.coarse, COARSE_SHIFT)
         };
-        if let Some(range) = granules(address, bytes, shift) {
-            for granule in range {
-                table.note(granule, position);
+        for page in pages {
+            let slot = self.coarse.slot(page);
+            let set = &mut self.coarse.sets[slot];
+            set.latest = set.latest.max(position);
+            if bytes > FINE_LIMIT {
+                set.note(page, position);
             }
-        } else {
-            self.untracked_placed = self.untracked_placed.max(position);
+        }
+        if bytes <= FINE_LIMIT {
+            let Some(range) = granules(address, bytes, FINE_SHIFT) else {
+                self.untracked_placed = self.untracked_placed.max(position);
+                return;
+            };
+            for granule in range {
+                self.fine.note(granule, position);
+            }
         }
     }
     pub fn note(&mut self, space: &GpuAddressSpace, address: u64, bytes: u64, position: u64) {
@@ -245,13 +255,21 @@ impl Dependencies {
         if self.placed <= captured && (bytes > FINE_LIMIT || self.synced_commands >= self.placed) {
             return bounds(self.placed);
         }
-        let mut placed = 0;
+        // A store covered by both prefixes can neither delay admission nor
+        // invalidate the snapshot. Unknown destinations still apply globally.
+        let prefix = self.synced_commands.min(captured);
+        let mut placed = self.untracked_placed;
         let mut covered = 0;
         for range in ranges {
             let Some(range) = range else {
                 return bounds(self.placed);
             };
-            placed = placed.max(self.physical_target(range.start.get(), range.bytes));
+            let Some(mut pages) = granules(range.start.get(), range.bytes, COARSE_SHIFT) else {
+                return bounds(self.placed);
+            };
+            if pages.any(|p| self.coarse.sets[self.coarse.slot(p)].latest > prefix) {
+                placed = placed.max(self.physical_target(range.start.get(), range.bytes));
+            }
             covered += range.bytes;
         }
         bounds(if covered == bytes {
@@ -350,6 +368,30 @@ mod tests {
             (100, true)
         );
         assert_eq!(d.command_writer(), 90);
+    }
+
+    #[test]
+    fn command_pages_cover_crossing_stores_and_both_ordering_limits() {
+        assert_eq!(size_of::<WriteSet>(), 64);
+        let mut d = Dependencies::default();
+        let read = |d: &Dependencies, start, captured| {
+            let range = nixe_memory::Extent {
+                start: nixe_memory::ArenaOffset::new(start),
+                bytes: 8,
+            };
+            d.command_target(8, [Some(range)].into_iter(), Some(captured))
+        };
+        d.note_physical(0xfffc, 8, 30);
+        d.note_physical(0x10000, 4, 10);
+        assert_eq!(read(&d, 0x10000, 30), (30, false));
+        d.unplaced(40);
+        d.sync(40);
+        assert_eq!(read(&d, 0x10000, 29), (40, true));
+        d.note_physical(0x20000, FINE_LIMIT + 1, 50);
+        assert_eq!(read(&d, 0x1fffc, 40), (50, true));
+        assert_eq!(read(&d, 0x18000, 40), (40, false));
+        d.note_physical(0, COARSE_LIMIT + 1, 60);
+        assert_eq!(read(&d, 0x4000000, 40), (60, true));
     }
 
     #[test]

@@ -102,7 +102,7 @@ impl<H: PreparationHost> mme::Host for Host<'_, H> {
     fn ordinary_bank(&self) -> *const u32 {
         let regs = &self.preparation.engines[0].regs;
         if self.proof.draw_program {
-            regs.mme_frontend_batch()
+            regs.mme_draw_batch()
         } else {
             regs.mme_ordinary()
         }

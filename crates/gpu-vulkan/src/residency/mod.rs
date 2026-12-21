@@ -1,6 +1,6 @@
 //! Buffer and texture caches own DAddr coherence and native resource lifetimes.
-mod color_blit;
-pub use color_blit::color_blit_pipeline;
+mod sampled_blit;
+pub(crate) use sampled_blit::sampled_blit_pipeline;
 mod buffer;
 pub(crate) mod draw_bindings;
 pub use buffer::BufferRange;
@@ -398,6 +398,8 @@ pub struct VulkanResidency {
 pub enum BufferDownloadPolicy {
     AtFence,
     OnRead,
+    /// Ampere LLE can copy recurrent CPU inputs just after their producers.
+    ReadAhead,
 }
 
 /// Resource access scoped to a native operation. The buffer cache is locked

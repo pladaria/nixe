@@ -27,7 +27,6 @@ mod state;
 mod targets;
 mod texels;
 mod vertex_format;
-use crate::residency::color_blit_pipeline;
 pub(crate) use nvn::{NVN_IMAGE_SPACE_ID, PoolSpace};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,7 +76,7 @@ struct NativeState {
     dynamic: maxwell::dynamic_state::DynamicState,
     vertex_inputs: vertex_input::VertexInputs,
     current_context: Option<u64>,
-    blit_pipelines: HashMap<vk::Format, NativePipeline>,
+    blit_pipelines: HashMap<vk::Format, (NativePipeline, Arc<GraphicsState>)>,
     masked_clear_pipelines: crate::residency::execution::MaskedClearPipelines,
     blit_samplers: [Sampler; 2],
     video_pipelines: HashMap<vk::Format, NativePipeline>,
@@ -319,16 +318,6 @@ impl NativeExecution<'_> {
         }
         Ok(())
     }
-    fn ensure_blit_pipeline(&mut self, format: vk::Format) -> Result<(), VulkanError> {
-        if !self.state.blit_pipelines.contains_key(&format) {
-            let pending = match color_blit_pipeline(self.compiler, format) {
-                Ok(p) => p,
-                Err(e) => return Err(VulkanError::Compilation(e.to_string().into())),
-            };
-            self.state.blit_pipelines.insert(format, pending);
-        }
-        Ok(())
-    }
     fn record_conversion(&mut self, conversion: &NativeNv12Conversion) -> Result<(), VulkanError> {
         self.residency.runtime.device.realize_deferred_clear()?;
         let NativeNv12Conversion {
@@ -476,7 +465,12 @@ impl NativeGpuExecution {
         self.residency.caches.sync_guest_memory();
         let mut residency = self.residency.access();
         let (flushes, work) = residency.commit_fence_downloads()?;
-        if work.is_some_and(|work| work.tick() > residency.device().scheduled_tick()) {
+        // Seal deferred readbacks at the signal without making the fence
+        // worker wait for speculative work.
+        let scheduled = residency.device().scheduled_tick();
+        if work.is_some_and(|work| work.tick() > scheduled)
+            || residency.buffer_cache.reads_after(scheduled)
+        {
             residency.flush()?;
         }
         let ready = residency.runtime.fences.commit(work, flushes, signal)?;
@@ -1213,7 +1207,7 @@ impl NativeGpuExecution {
             .wait_worker()
             .map_err(runtime)?;
         let mut residency = self.residency.access();
-        residency.tick_frame();
+        residency.tick_frame().map_err(runtime)?;
         self.state.shader_wait_budget = pending_shaders::FRAME_BUDGET;
         if residency.device().async_shaders && residency.render_scale_frame().is_multiple_of(300) {
             let s = &self.state.statistics;

@@ -121,8 +121,8 @@ impl Registers {
         self.metadata.pure.as_ptr()
     }
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn mme_frontend_batch(&self) -> *const u32 {
-        self.metadata.frontend_batch.as_ptr()
+    pub(crate) fn mme_draw_batch(&self) -> *const u32 {
+        self.metadata.draw_batch.as_ptr()
     }
     #[inline]
     pub(crate) fn method(&self, method: u32) -> Option<metadata::Method> {

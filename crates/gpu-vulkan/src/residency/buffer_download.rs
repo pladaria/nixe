@@ -131,11 +131,18 @@ impl ReadDownload {
 }
 // Bounded, sorted pages learned from CPU reads of GPU-written data. Reports
 // outside these pages need no extra buffer-cache bookkeeping.
-// https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/buffer_cache/buffer_cache.h#L876-L917
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache_base.h#L1265-L1295
+const EARLY_AFTER_READS: u8 = 2;
+// @SPECULATIVE After four consecutive unread versions, require two new
+// write/read pairs before predicting again. Demand reads remain authoritative.
+const MAX_UNREAD_VERSIONS: u8 = 4;
+const EARLY_BYTES_PER_FRAME: u64 = 8 << 20;
+const MAX_PENDING_DOWNLOADS: usize = 512;
 pub(super) struct ReadBackPage {
     address: u64,
     last_read: u64,
-    written: bool,
+    unread_versions: u8,
+    reads: u8,
 }
 impl BufferCache {
     fn forget_timestamp_writes(&mut self, address: u64, bytes: u64) {
@@ -149,9 +156,22 @@ impl BufferCache {
     }
 
     pub(super) fn read_needs_download(&self, address: u64, bytes: u64) -> bool {
-        (self.download_policy == BufferDownloadPolicy::OnRead
+        (self.download_policy != BufferDownloadPolicy::AtFence
             && self.gpu_modified_ranges.intersects(address, bytes))
             || self.pending_read(address, bytes).is_some()
+    }
+    pub(super) fn reads_cover(&self, address: u64, bytes: u64) -> bool {
+        self.download_policy == BufferDownloadPolicy::ReadAhead
+            && !self.read_download_ranges.is_empty()
+            && self
+                .gpu_modified_ranges
+                .intersections(address, bytes)
+                .all(|(at, size)| self.read_download_ranges.contains(at, size))
+    }
+    pub(crate) fn reads_after(&self, scheduled: u64) -> bool {
+        self.read_downloads
+            .back()
+            .is_some_and(|(end, _)| end.work.tick() > scheduled)
     }
     /// GPU ownership does not imply CPU consumption. Cached pages already trap
     /// native reads; a separate reference also protects partially CPU-dirty pages.
@@ -218,23 +238,20 @@ impl BufferCache {
         }
     }
     pub(super) fn note_read_back(&mut self, address: u64, bytes: u64) {
-        const MAX_PAGES: usize = 64;
+        let predictive = self.download_policy == BufferDownloadPolicy::ReadAhead;
+        let max_pages = if predictive { 512 } else { 64 };
         let page_size = nixe_memory::PAGE_SIZE;
         let begin = address / page_size * page_size;
         let end = (address + bytes).div_ceil(page_size) * page_size;
-        let modified = self.gpu_modified_ranges.intersects(begin, end - begin);
-        if !modified && self.read_back_pages.is_empty() {
-            return;
-        }
         for page in (begin..end).step_by(page_size as usize) {
             let index = match self
                 .read_back_pages
                 .binary_search_by_key(&page, |entry| entry.address)
             {
                 Ok(index) => index,
-                Err(_) if !modified => continue,
+                Err(_) if !self.gpu_modified_ranges.intersects(page, page_size) => continue,
                 Err(mut index) => {
-                    if self.read_back_pages.len() == MAX_PAGES {
+                    if self.read_back_pages.len() == max_pages {
                         let oldest = self
                             .read_back_pages
                             .iter()
@@ -252,15 +269,17 @@ impl BufferCache {
                         ReadBackPage {
                             address: page,
                             last_read: 0,
-                            written: true,
+                            unread_versions: 1,
+                            reads: 0,
                         },
                     );
                     index
                 }
             };
             let entry = &mut self.read_back_pages[index];
-            if entry.written {
-                entry.written = false;
+            if entry.unread_versions != 0 {
+                entry.unread_versions = 0;
+                entry.reads = (entry.reads + 1).min(EARLY_AFTER_READS);
                 self.read_back_reads += 1;
                 entry.last_read = self.read_back_reads;
             }
@@ -330,8 +349,18 @@ impl BufferCache {
         for report in &self.pending_reports {
             report.outdate(address, bytes);
         }
+        if self
+            .read_back_pages
+            .first()
+            .is_none_or(|first| first.address >= address + bytes)
+        {
+            return;
+        }
         let page_size = nixe_memory::PAGE_SIZE;
         let begin = address / page_size * page_size;
+        if self.read_back_pages.last().unwrap().address < begin {
+            return;
+        }
         let first = self
             .read_back_pages
             .partition_point(|entry| entry.address < begin);
@@ -339,7 +368,22 @@ impl BufferCache {
             .iter_mut()
             .take_while(|entry| entry.address < address + bytes)
         {
-            entry.written = true;
+            if entry.reads < EARLY_AFTER_READS
+                || self.download_policy != BufferDownloadPolicy::ReadAhead
+            {
+                entry.unread_versions = 1;
+                continue;
+            }
+            // All writes to a page before the next recording boundary share
+            // one snapshot. Only a new candidate can supersede a prediction.
+            match self.early_pages.binary_search(&entry.address) {
+                Ok(_) => entry.unread_versions = entry.unread_versions.max(1),
+                Err(_) if entry.unread_versions == MAX_UNREAD_VERSIONS => entry.reads = 0,
+                Err(i) => {
+                    entry.unread_versions += 1;
+                    self.early_pages.insert(i, entry.address);
+                }
+            }
         }
     }
     fn clear_fence_downloads(&mut self, address: u64, bytes: u64) {
@@ -659,6 +703,7 @@ enum PublicationKind {
 enum DownloadKind {
     Fence,
     Read,
+    Early,
     Current,
 }
 
@@ -943,6 +988,13 @@ impl Residency<'_> {
         if publications.is_empty() {
             return Ok(None);
         }
+        if matches!(kind, DownloadKind::Early) {
+            if self.buffer_cache.early_bytes + total > EARLY_BYTES_PER_FRAME {
+                return Ok(None);
+            }
+            self.runtime.device.end_rendering()?;
+            self.buffer_cache.early_bytes += total;
+        }
         if groups.is_empty() {
             return Ok(Some(Download::new(
                 DownloadSource::Host(
@@ -1014,6 +1066,54 @@ impl Residency<'_> {
             publications,
         )))
     }
+    // Record after compute, or at the end of the frame for pages written by
+    // draws. The same ordered snapshots serve subsequent reads through aliases.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L999-L1012
+    pub(crate) fn record_early_downloads(&mut self) -> Result<(), VulkanError> {
+        if self.buffer_cache.early_pages.is_empty() {
+            return Ok(());
+        }
+        let mut pages = std::mem::take(&mut self.buffer_cache.early_pages);
+        if self.buffer_cache.early_bytes < EARLY_BYTES_PER_FRAME
+            && self.buffer_cache.read_downloads.len() < MAX_PENDING_DOWNLOADS
+        {
+            // A texture-owned DMA store has its own publication order. Leave
+            // overlapping pages to the actual reader, which resolves that order.
+            if !self.buffer_cache.dma_downloads.is_empty() {
+                pages.retain(|page| {
+                    !self.buffer_cache.dma_downloads.iter().any(|(_, dma)| {
+                        dma.download
+                            .write_ranges
+                            .intersects(*page, nixe_memory::PAGE_SIZE)
+                    })
+                });
+            }
+            let ranges = pages.iter().map(|&page| (page, nixe_memory::PAGE_SIZE));
+            if let Some(download) = self.record_buffer_downloads(ranges, DownloadKind::Early)? {
+                self.buffer_cache.enqueue_read_download(download);
+                if !self.runtime.device.submission.defer_flush() {
+                    self.flush()?;
+                }
+            }
+        }
+        if pages.spilled() && self.buffer_cache.early_pages.is_empty() {
+            pages.clear();
+            self.buffer_cache.early_pages = pages;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn poll_early_downloads(&mut self) -> Result<(), VulkanError> {
+        if let Some((end, _)) = self.buffer_cache.read_downloads.front()
+            && self
+                .caches
+                .timeline
+                .is_done(&self.caches.progress, end.work.tick())?
+        {
+            self.buffer_cache.publish_completed_reads()?;
+        }
+        Ok(())
+    }
     /// Copy only gaps in current reactive snapshots. Fence downloads retain a
     /// separate publication order and never become dependencies of this reader.
     pub(super) fn prepare_buffer_read(
@@ -1030,19 +1130,22 @@ impl Residency<'_> {
         let page = nixe_memory::PAGE_SIZE;
         let begin = address / page * page;
         let end = (address + bytes).div_ceil(page) * page;
-        if !self.buffer_cache.download_cpu_read_ranges
-            && !self
+        if self.buffer_cache.download_cpu_read_ranges
+            || (self
                 .buffer_cache
                 .gpu_modified_ranges
                 .intersects(begin, end - begin)
+                && !self.buffer_cache.reads_cover(begin, end - begin))
         {
-            // Physical-page read marks are conservative and survive publication.
-            // Clean pages need no temporary interval set, buffer lookup or staging scan.
-            // An older reader can still own an ordered snapshot of these bytes.
-            return Ok(self.buffer_cache.pending_read(address, bytes));
+            self.submit_buffer_reads(&RangeSet::from_range(address, bytes))?;
         }
-        self.submit_buffer_reads(&RangeSet::from_range(address, bytes))?;
-        Ok(self.buffer_cache.pending_read(address, bytes))
+        let pending = self.buffer_cache.pending_read(address, bytes);
+        // A hit can precede the next fence. Submit before handing the ticket
+        // to the CPU, which cannot flush a still-recording command buffer.
+        if let Some(end) = pending {
+            self.submit_read_through(end)?;
+        }
+        Ok(pending)
     }
 
     fn submit_buffer_reads(&mut self, ranges: &RangeSet) -> Result<(), VulkanError> {
@@ -1062,14 +1165,15 @@ impl Residency<'_> {
             ranges
         };
         if let Some(download) = self.record_buffer_downloads(ranges.iter(), DownloadKind::Read)? {
-            let flush = matches!(download.source, DownloadSource::Vulkan(_))
-                || download.work().tick() > self.runtime.device.scheduled_tick();
-            self.buffer_cache.enqueue_read_download(download);
-            // Submit before handing the wait to the CPU; an idle owner must not
-            // strand a reader whose producer needs no further guest commands.
-            if flush {
-                self.flush()?;
-            }
+            let end = self.buffer_cache.enqueue_read_download(download);
+            self.submit_read_through(end)?;
+        }
+        Ok(())
+    }
+
+    fn submit_read_through(&mut self, end: DownloadEnd) -> Result<(), VulkanError> {
+        if end.work.tick() > self.runtime.device.scheduled_tick() {
+            self.flush()?;
         }
         Ok(())
     }
@@ -1140,6 +1244,7 @@ impl Residency<'_> {
         Ok(())
     }
     fn complete_buffer_read(&mut self, end: DownloadEnd) -> Result<(), VulkanError> {
+        self.submit_read_through(end)?;
         self.runtime
             .device
             .wait_for_work(end.work(), std::time::Duration::MAX)?;

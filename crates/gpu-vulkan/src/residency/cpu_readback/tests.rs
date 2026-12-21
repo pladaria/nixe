@@ -269,6 +269,138 @@ fn known_timestamp_readbacks_keep_producer_order_and_handle_overwrites() -> Resu
 }
 
 #[test]
+fn read_ahead_learns_versions_and_preserves_partial_overwrites() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let page = nixe_memory::PAGE_SIZE;
+    let allocation = machine.account(4 << 20)?.allocate(page)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, page)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::ReadAhead,
+    )?;
+    let mut r = cache.access();
+    let b = r.device_buffer(
+        address,
+        page,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+        false,
+    )?;
+    for value in [1, 2] {
+        r.fill_buffer(b.buffer, b.offset, 8, value)?;
+        r.record_early_downloads()?;
+        assert!(r.buffer_cache.read_downloads.is_empty());
+        // Two CPU reads of the same version count only once.
+        r.buffer_cache.note_read_back(address, 4);
+        r.buffer_cache.note_read_back(address + 4, 4);
+        r.read_buffer_memory(address, 8)?;
+    }
+    let before = r.buffer_cache.native_readback_bytes;
+    r.fill_buffer(b.buffer, b.offset, 8, 3)?;
+    r.record_early_downloads()?;
+    assert!(r.buffer_cache.reads_cover(address, 8));
+    let pending = r.prepare_buffer_read(address, 8)?.unwrap();
+    assert!(pending.work().tick() <= r.device().scheduled_tick());
+    r.fill_buffer(b.buffer, b.offset + 4, 4, 4)?;
+    assert!(!r.buffer_cache.reads_cover(address, 8));
+    r.record_early_downloads()?;
+    r.read_buffer_memory(address, 8)?;
+    let mut bytes = [0; 8];
+    memory.reader().read_block_unsafe(address, &mut bytes)?;
+    assert_eq!(bytemuck::cast::<_, [u32; 2]>(bytes), [3, 4]);
+    assert_eq!(r.buffer_cache.native_readback_bytes - before, 12);
+    assert!(r.buffer_cache.read_downloads.is_empty());
+
+    r.fill_buffer(b.buffer, b.offset, 8, 5)?;
+    r.buffer_cache.early_bytes = 8 << 20;
+    r.record_early_downloads()?;
+    assert!(r.buffer_cache.read_downloads.is_empty());
+    r.read_buffer_memory(address, 8)?;
+    memory.reader().read_block_unsafe(address, &mut bytes)?;
+    assert_eq!(bytemuck::cast::<_, [u32; 2]>(bytes), [5, 5]);
+
+    r.tick_frame()?;
+    r.fill_buffer(b.buffer, b.offset, 8, 6)?;
+    r.record_early_downloads()?;
+    assert!(r.buffer_cache.reads_cover(address, 8));
+    // The CPU retains the old value in the second word. The pending copy
+    // may only publish the first, even though it captured both together.
+    r.buffer_cache.claim_cpu_write(address + 4, 4);
+    r.finish_buffer_reads(address, 4)?;
+    memory.reader().read_block_unsafe(address, &mut bytes)?;
+    assert_eq!(bytemuck::cast::<_, [u32; 2]>(bytes), [6, 5]);
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
+fn read_ahead_pauses_until_two_fresh_versions_are_read() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let page = nixe_memory::PAGE_SIZE;
+    let allocation = machine.account(4 << 20)?.allocate(page)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, page)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::ReadAhead,
+    )?;
+    let mut r = cache.access();
+    let b = r.device_buffer(
+        address,
+        page,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+        false,
+    )?;
+    for version in 1..=9 {
+        // Several writes before recording count as one prediction.
+        for i in 0..6 {
+            r.fill_buffer(b.buffer, b.offset + i * 4, 4, version)?;
+        }
+        let predicted = matches!(version, 3..=6 | 9);
+        assert_eq!(r.buffer_cache.early_pages.len(), usize::from(predicted));
+        r.record_early_downloads()?;
+        if matches!(version, 3..=6) {
+            continue;
+        }
+        // A second read of the same version must not re-enable prediction.
+        r.buffer_cache.note_read_back(address, 4);
+        r.buffer_cache.note_read_back(address, 4);
+        r.read_buffer_memory(address, 4)?;
+        let mut word = [0; 4];
+        memory.reader().read_block_unsafe(address, &mut word)?;
+        assert_eq!(u32::from_le_bytes(word), version);
+    }
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
 fn owner_reads_batch_disjoint_dirty_pages_and_publish_each_version() -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());

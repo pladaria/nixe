@@ -350,6 +350,8 @@ impl model::Rasterizer for NativeGpuExecution {
                         registers,
                         memory,
                     )?;
+                    native.residency.record_early_downloads()?;
+                    native.residency.poll_early_downloads()?;
                 }
                 // Preserve publication of earlier query values at the QMD
                 // boundary without issuing a device-wide WFI.
@@ -403,7 +405,13 @@ impl model::Rasterizer for NativeGpuExecution {
             .execution(&self.compiler, &mut self.residency)
             .record(
                 FrontendSubmissionId::new(draw.source.submission),
-                |native| native.draw_ampere(&mut self.ampere, draw, registers, state, memory),
+                |native| {
+                    native.draw_ampere(&mut self.ampere, draw, registers, state, memory)?;
+                    if native.state.statistics.draws.is_multiple_of(32) {
+                        native.residency.poll_early_downloads()?;
+                    }
+                    Ok(())
+                },
             )
             .map_err(|e| e.to_string().into())
     }
@@ -510,18 +518,76 @@ impl NativeExecution<'_> {
         let copy_rect = operation.copy_source_rect();
         let widths = operation.padded_widths();
         let [source, destination] = &operation.images;
+        // A point-filtered copy may name a depth target by its scalar
+        // color encoding. Only accept an equivalent sampled representation.
+        // Raw copies preserve the declared texel bits without sampling.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L5081-L5155
+        let depth = if copy_rect.is_none()
+            && !operation.geometry.linear
+            && source.description.format() == destination.description.format()
+            && source.address != destination.address
+        {
+            images::depth_alias(destination.description)
+        } else {
+            None
+        };
         let lookup = |this: &mut Self, memory: &_| {
-            Ok::<_, VulkanError>([
-                this.residency.find_surface(source, memory, widths[0])?,
-                this.residency
-                    .find_surface(destination, memory, widths[1])?,
-            ])
+            let src = this.residency.find_surface(
+                source,
+                memory,
+                widths[0],
+                depth.map(|d| d.format()),
+            )?;
+            let mut target = depth
+                .filter(|d| {
+                    src.is_some_and(|(id, _)| {
+                        this.residency.texture_cache.get(id).description.format
+                            == images::format(d.format())
+                    })
+                })
+                .map(|description| nixe_gpu::native::ImageInfo {
+                    description,
+                    ..destination.clone()
+                });
+            let dst = this.residency.find_surface(
+                target.as_ref().unwrap_or(destination),
+                memory,
+                widths[1],
+                None,
+            )?;
+            // A new full-height scaled target can use the written width from
+            // the start. Keep its GOB pitch, physical size and layer stride.
+            let rect = operation.geometry.destination;
+            if dst.is_none()
+                && copy_rect.is_none()
+                && widths[1].is_some()
+                && rect.x == 0
+                && rect.y == 0
+                && rect.height == destination.description.extent().height
+            {
+                let info = target.get_or_insert_with(|| destination.clone());
+                let d = info.description;
+                info.description = nixe_gpu::ImageDescription::new(
+                    d.dimension(),
+                    nixe_gpu::ImageExtent {
+                        width: rect.width,
+                        ..d.extent()
+                    },
+                    d.format(),
+                    d.kind(),
+                    d.mip_levels(),
+                    d.array_layers(),
+                    d.samples(),
+                )
+                .map_err(|error| compilation(error.to_string()))?;
+            }
+            Ok::<_, VulkanError>(([src, dst], target))
         };
         // Raw uploads stay in encoded storage unless a native image owns
         // GPU-produced pixels. Do not commit memory for a rejected copy.
         // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L5098-L5126
         let admitted = if copy_rect.is_some() {
-            let pair = lookup(self, memory)?;
+            let (pair, _) = lookup(self, memory)?;
             if !pair
                 .iter()
                 .flatten()
@@ -531,7 +597,6 @@ impl NativeExecution<'_> {
             }
             Some(pair)
         } else {
-            self.ensure_blit_pipeline(images::format(destination.description.format()))?;
             None
         };
         self.flush_ampere_work()?;
@@ -544,8 +609,8 @@ impl NativeExecution<'_> {
             for info in &operation.images {
                 self.prepare_ampere_surface(memory, info)?;
             }
-            let selected = match admitted {
-                Some(pair) if generation == memory.mapping_generation() => pair,
+            let (selected, target) = match admitted {
+                Some(pair) if generation == memory.mapping_generation() => (pair, None),
                 _ => lookup(self, memory)?,
             };
             // Both selections must survive allocation of a missing peer.
@@ -555,8 +620,15 @@ impl NativeExecution<'_> {
                     .constructing
                     .push(Resource::Image(image));
             }
+            let destination = target.as_ref().unwrap_or(destination);
+            let aspect = if destination.description.format().is_depth_stencil() {
+                vk::ImageAspectFlags::DEPTH
+            } else {
+                vk::ImageAspectFlags::COLOR
+            };
+            let surfaces = [source, destination];
             let mut plane_for = |index: usize| {
-                let info = &operation.images[index];
+                let info = surfaces[index];
                 let (image, [mip, layer]) = match selected[index] {
                     Some(found) => found,
                     None => {
@@ -585,9 +657,9 @@ impl NativeExecution<'_> {
                     .position(|p| {
                         p.mip_level == mip
                             && p.array_layer + p.depth_slice == layer
-                            && p.aspect == vk::ImageAspectFlags::COLOR
+                            && p.aspect == aspect
                     })
-                    .ok_or_else(|| compilation("2D copy color slice is absent"))?;
+                    .ok_or_else(|| compilation("2D copy slice is absent"))?;
                 Ok::<_, VulkanError>((image, plane))
             };
             let (src, src_plane) = plane_for(0)?;

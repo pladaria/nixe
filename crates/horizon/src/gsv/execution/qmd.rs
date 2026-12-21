@@ -428,9 +428,9 @@ impl Front<'_> {
         address: u64,
         bytes: &[u8],
     ) -> Result<()> {
-        self.finish_writes();
         let (prior, physical) = {
             let space = self.memory.space.read().unwrap();
+            self.place_writes(&space);
             (
                 self.dependencies
                     .ram_target(&space, address, bytes.len() as u64),

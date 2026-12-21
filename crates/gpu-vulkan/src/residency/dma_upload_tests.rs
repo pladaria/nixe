@@ -358,15 +358,18 @@ fn padded_blit_respects_mip_layout_and_preserves_unwritten_columns() -> Result<(
     let narrow = r.insert_guest_image(&surface(29, 0), &SPACE)?;
     let full = surface(32, 0);
     assert_eq!(r.find_image(&full, &SPACE)?, None);
-    assert_eq!(r.find_surface(&full, &SPACE, Some(30))?, None);
-    assert_eq!(r.find_surface(&surface(32, 1), &SPACE, Some(29))?, None);
+    assert_eq!(r.find_surface(&full, &SPACE, Some(30), None)?, None);
     assert_eq!(
-        r.find_surface(&full, &SPACE, Some(29))?,
+        r.find_surface(&surface(32, 1), &SPACE, Some(29), None)?,
+        None
+    );
+    assert_eq!(
+        r.find_surface(&full, &SPACE, Some(29), None)?,
         Some((narrow, [0, 0]))
     );
     let wide = r.insert_guest_image(&full, &SPACE)?;
     assert_eq!(
-        r.find_surface(&full, &SPACE, Some(29))?,
+        r.find_surface(&full, &SPACE, Some(29), None)?,
         Some((wide, [0, 0]))
     );
 
@@ -400,6 +403,99 @@ fn padded_blit_respects_mip_layout_and_preserves_unwritten_columns() -> Result<(
             .reader()
             .read_block_unsafe(address + layout.offset(x * 4, 15), &mut word)?;
         assert_eq!(u32::from_le_bytes(word), expected, "column {x}");
+    }
+    drop(r);
+    validation.check()
+}
+
+#[test]
+fn sampled_depth_blit_reads_only_addressed_columns() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let compiler = crate::cache::PipelineCompiler::new(&device, &Default::default())?;
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(8192)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 8192)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::BlockLinearAmpere {
+            row_alignment_log2: 0,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        },
+        layer_stride: 4096,
+    };
+    let depth = ImageFormat::Depth32Float;
+    let src = r.insert_guest_image(&info(address, depth, 29, 16, layout), &SPACE)?;
+    let dst = r.insert_guest_image(&info(address + 4096, depth, 16, 8, layout), &SPACE)?;
+    r.clear_depth_stencil(src, 0, 0.375, 0)?;
+    r.clear_depth_stencil(dst, 0, 0.75, 0)?;
+    let color = info(address, ImageFormat::R32Float, 32, 16, layout);
+    assert_eq!(r.find_image(&color, &SPACE)?, None);
+    assert_eq!(r.find_surface(&color, &SPACE, Some(28), None)?, None);
+    assert_eq!(r.find_surface(&color, &SPACE, Some(30), Some(depth))?, None);
+    assert_eq!(
+        r.find_surface(&color, &SPACE, Some(28), Some(depth))?,
+        Some((src, [0, 0]))
+    );
+    let source = r.attachment_view(src, 0)?;
+    let destination = r.attachment_view(dst, 0)?;
+    let sampler = r
+        .texture_cache
+        .samplers
+        .get(
+            &vk::SamplerCreateInfo::default()
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .unnormalized_coordinates(true),
+        )?
+        .clone();
+    let pipeline = sampled_blit_pipeline(&compiler, vk::Format::D32_SFLOAT).unwrap();
+    let rect = |width, height| vk::Rect2D::default().extent(vk::Extent2D { width, height });
+    r.sampled_blit(
+        &pipeline,
+        source,
+        destination,
+        [0, 0],
+        rect(29, 16),
+        rect(14, 8),
+        [1 << 32; 2],
+        [2 << 32; 2],
+        sampler,
+    )?;
+    r.download_image_memory(dst)?;
+    let mut bytes = [0; 4];
+    let surface = ImageFootprint::packed_rect(
+        [16, 8],
+        0,
+        4,
+        layout.storage,
+        ByteRect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 8,
+        },
+    );
+    for (x, expected) in [(0, 0.375), (13, 0.375), (14, 0.75), (15, 0.75)] {
+        memory
+            .reader()
+            .read_block_unsafe(address + 4096 + surface.offset(x * 4, 7), &mut bytes)?;
+        assert_eq!(f32::from_le_bytes(bytes), expected);
     }
     drop(r);
     validation.check()
