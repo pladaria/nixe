@@ -418,22 +418,22 @@ impl ExternalWrites {
         self.writes.clear();
         self.reset = true;
     }
+    fn record(&mut self, start: u64, size: u64) {
+        if !self.reset && !append_write(&mut self.writes, 0, start, start + size) {
+            self.invalidate();
+        }
+    }
     fn note(&mut self, device: &nixe_memory::device_memory::DeviceMemory, address: u64, size: u64) {
         if self.reset || size == 0 {
             return;
         }
-        let lost = if size <= nixe_memory::PAGE_SIZE - address % nixe_memory::PAGE_SIZE {
-            device.physical_address(address).is_none_or(|physical| {
-                !append_write(&mut self.writes, 0, physical.get(), physical.get() + size)
-            })
-        } else {
-            let mut covered = 0;
-            device.any_physical_run(address, size, |start, size| {
-                covered += size;
-                !append_write(&mut self.writes, 0, start, start + size)
-            }) || covered != size
-        };
-        if lost {
+        let mut covered = 0;
+        device.any_physical_run(address, size, |start, count| {
+            covered += count;
+            self.record(start, count);
+            self.reset
+        });
+        if covered != size {
             self.invalidate();
         }
     }
@@ -483,6 +483,21 @@ impl DrawWrites<'_> {
 impl BufferCache {
     pub(super) fn note_uniform_write(&mut self, address: u64, size: u64) {
         self.uniform_writes.note(&self.device_memory, address, size);
+    }
+    pub(super) fn mark_buffer_producer(&mut self, address: u64, size: u64) {
+        self.mark_gpu_producer(address, size);
+        self.memory_tracker.mark_gpu(address, size);
+    }
+    /// A physical write invalidates uniform reads through any device alias.
+    /// Buffer writes additionally dirty the buffer tracker's device pages.
+    pub(super) fn mark_gpu_producer(&mut self, address: u64, size: u64) {
+        let writes = &mut self.uniform_writes;
+        if !self
+            .device_memory
+            .mark_gpu_written_with(address, size, |start, count| writes.record(start, count))
+        {
+            writes.invalidate();
+        }
     }
 }
 

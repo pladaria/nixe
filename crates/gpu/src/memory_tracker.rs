@@ -225,8 +225,8 @@ impl MemoryTracker {
             ranges,
         })
     }
-    pub fn gpu_write(&mut self, address: u64, size: u64) {
-        self.device.mark_gpu_written(address, size);
+    /// Mark device pages after the owner has published the physical write.
+    pub fn mark_gpu(&mut self, address: u64, size: u64) {
         self.change_gpu(true, address, size);
     }
     pub fn clear_gpu(&mut self, address: u64, size: u64) {

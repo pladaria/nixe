@@ -230,7 +230,7 @@ impl Residency<'_> {
             cache.buffers[id].has_indirect_grid = true;
         }
         cache.pending_grids.insert(address, snapshot.clone());
-        cache.memory_tracker.gpu_write(address, 12);
+        cache.mark_buffer_producer(address, 12);
         cache
             .command_pages
             .draw_write(&cache.device_memory, address, 12, false);

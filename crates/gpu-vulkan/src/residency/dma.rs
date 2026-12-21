@@ -243,10 +243,6 @@ impl Residency<'_> {
         destination_address: u64,
         bytes: u64,
     ) -> Result<(), VulkanError> {
-        if MIRROR {
-            self.buffer_cache
-                .note_uniform_write(destination_address, bytes);
-        }
         let (source, destination) = loop {
             let src = self.device_buffer(
                 source_address,
@@ -292,8 +288,10 @@ impl Residency<'_> {
                 // traps. Clean CPU reads can reject the buffer cache without
                 // waiting for this owner to finish recording the copy.
                 self.buffer_cache
-                    .memory_tracker
-                    .gpu_write(destination_address, bytes);
+                    .mark_buffer_producer(destination_address, bytes);
+            } else {
+                self.buffer_cache
+                    .note_uniform_write(destination_address, bytes);
             }
             for (address, size) in ranges {
                 self.buffer_cache.outdate_downloads(address, size);

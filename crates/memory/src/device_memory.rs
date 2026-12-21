@@ -358,7 +358,7 @@ impl Drop for DeviceMapping {
                     self.memory
                         .change_physical_watch(physical, -1, &mut refresh);
                 }
-                self.memory.0.tracked.entry(at).set_physical(0);
+                self.memory.0.tracked.unmap_page(at);
                 state.remove_reverse(&self.memory.0.reverse, physical, at);
                 state.changed.insert(at, PAGE_SIZE);
             }
@@ -485,20 +485,44 @@ impl DeviceMemory {
     /// turn a written page into a false clean result. History is never cleared.
     #[inline]
     pub fn mark_gpu_written(&self, address: u64, bytes: u64) {
+        self.mark_gpu_written_with(address, bytes, |_, _| {});
+    }
+
+    /// Share the physical translation with consumers of the exact written
+    /// bytes. Report incomplete coverage even if mapped pages follow a hole.
+    pub fn mark_gpu_written_with(
+        &self,
+        address: u64,
+        bytes: u64,
+        mut observe: impl FnMut(u64, u64),
+    ) -> bool {
         let mut first_writes = crate::RangeSet::default();
-        self.visit_physical_pages(address, bytes, |page| {
-            self.mark_owner_page_written(page, &mut first_writes);
-            if let Some(versions) = self.0.command_versions[page / 64].get() {
-                let version = &versions.versions[page % 64];
-                if version.load(Ordering::Relaxed) != 0 {
-                    let _ = version.fetch_update(Ordering::Release, Ordering::Relaxed, |state| {
-                        Some((state.wrapping_add(2)) & !1)
-                    });
+        let mut covered = 0;
+        self.any_physical_run(address, bytes, |start, count| {
+            covered += count;
+            observe(start, count);
+            let first = (start / PAGE_SIZE) as usize;
+            let end = (start + count).div_ceil(PAGE_SIZE) as usize;
+            self.mark_owner_pages_written(first, end, &mut first_writes);
+            for block in first / 64..end.div_ceil(64) {
+                let Some(versions) = self.0.command_versions[block].get() else {
+                    continue;
+                };
+                let lo = first.saturating_sub(block * 64);
+                let hi = (end - block * 64).min(64);
+                for version in &versions.versions[lo..hi] {
+                    if version.load(Ordering::Relaxed) != 0 {
+                        let _ =
+                            version.fetch_update(Ordering::Release, Ordering::Relaxed, |state| {
+                                Some((state.wrapping_add(2)) & !1)
+                            });
+                    }
                 }
             }
             false
         });
         self.publish_first_producers(&first_writes);
+        covered == bytes
     }
     /// A pending readback may publish to these pinned pages. Revoke their
     /// clean-read proofs even when the copy represents an older GPU write.
@@ -506,27 +530,46 @@ impl DeviceMemory {
         let mut first_writes = crate::RangeSet::default();
         for extent in destination.physical_extents() {
             let start = extent.start.get();
-            for page in start / PAGE_SIZE..(start + extent.bytes).div_ceil(PAGE_SIZE) {
-                self.mark_owner_page_written(page as usize, &mut first_writes);
-            }
+            self.mark_owner_pages_written(
+                (start / PAGE_SIZE) as usize,
+                (start + extent.bytes).div_ceil(PAGE_SIZE) as usize,
+                &mut first_writes,
+            );
         }
         self.publish_first_producers(&first_writes);
     }
     #[inline]
-    fn mark_owner_page_written(&self, page: usize, first_writes: &mut crate::RangeSet) {
-        let word = &self.0.gpu_written[page / 32];
-        let mask = 3 << ((page % 32) * 2);
-        let state = word.load(Ordering::Relaxed) & mask;
-        if state != mask {
-            #[cfg(feature = "performance-counters")]
-            if state != 0 {
-                self.0
-                    .owner_read_invalidations
-                    .fetch_add(1, Ordering::Relaxed);
+    fn mark_owner_pages_written(
+        &self,
+        first: usize,
+        end: usize,
+        first_writes: &mut crate::RangeSet,
+    ) {
+        // Skip a whole word of already dirty pages. Each page has two bits,
+        // so the producer history and read invalidation advance together.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/nx2.h#L54-L71
+        const HISTORY: u64 = 0x5555_5555_5555_5555;
+        for index in first / 32..end.div_ceil(32) {
+            let word = &self.0.gpu_written[index];
+            let lo = first.saturating_sub(index * 32) * 2;
+            let hi = (end - index * 32).min(32) * 2;
+            let mask = (u64::MAX << lo) & (u64::MAX >> (64 - hi));
+            if word.load(Ordering::Relaxed) & mask == mask {
+                continue;
             }
             let previous = word.fetch_or(mask, Ordering::AcqRel);
-            if previous & (1 << ((page % 32) * 2)) == 0 {
+            #[cfg(feature = "performance-counters")]
+            {
+                let invalidated = previous & !(previous >> 1) & mask & HISTORY;
+                self.0
+                    .owner_read_invalidations
+                    .fetch_add(u64::from(invalidated.count_ones()), Ordering::Relaxed);
+            }
+            let mut fresh = !previous & mask & HISTORY;
+            while fresh != 0 {
+                let page = index * 32 + fresh.trailing_zeros() as usize / 2;
                 first_writes.insert(page as u64 * PAGE_SIZE, PAGE_SIZE);
+                fresh &= fresh - 1;
             }
         }
     }
@@ -844,9 +887,9 @@ impl DeviceMemory {
         let mut at = address;
         let mut run: Option<(u64, u64)> = None;
         while at < end {
-            let count = (PAGE_SIZE - (at & (PAGE_SIZE - 1))).min(end - at);
-            if let Some(physical) = self.physical_address(at) {
-                let physical = physical.get();
+            let (page, count) = self.0.tracked.mapped_run(at, end - at);
+            if page != 0 {
+                let physical = u64::from(page - 1) * PAGE_SIZE + at % PAGE_SIZE;
                 if let Some((start, bytes)) = &mut run
                     && *start + *bytes == physical
                 {
@@ -1122,6 +1165,7 @@ impl DeviceMemory {
                     at += PAGE_SIZE;
                     offset += PAGE_SIZE;
                 }
+                self.0.tracked.map_blocks(at - extent.bytes, extent);
             }
         }
         // HeapMapper changes the device table only for newly covered pages.
@@ -1658,6 +1702,82 @@ mod tests {
         assert!(!memory.physical_may_be_gpu_written(range(last.get(), 0)));
         memory.remember_owner_read(last.get());
         assert!(memory.physical_may_be_gpu_written(range(last.get(), PAGE_SIZE)));
+    }
+
+    #[test]
+    fn gpu_write_spans_follow_live_pages_after_a_block_is_split() {
+        let bytes = 64 * PAGE_SIZE;
+        let machine = Machine::new(4 << 20).unwrap();
+        let allocation = machine.account(1 << 20).unwrap().allocate(1 << 20).unwrap();
+        let ram = AllocationRange::new(allocation.pin(), 0, bytes * 2).unwrap();
+        let memory = DeviceMemory::new(machine, 34);
+        let base = bytes;
+        let map = |at, offset, size| {
+            memory
+                .map(at, Arc::from([ram.slice(offset, size).unwrap()]), false)
+                .unwrap()
+        };
+        let block = map(base, 0, bytes);
+        let _alias = map(3 * bytes, 0, bytes);
+        let physical = memory.physical_address(base).unwrap().get();
+        assert_eq!(memory.0.tracked.mapped_run(base, bytes).1, bytes);
+        let gap = 32 * PAGE_SIZE;
+        let _left = map(base, 0, gap);
+        let _right = map(
+            base + gap + PAGE_SIZE,
+            gap + PAGE_SIZE,
+            bytes - gap - PAGE_SIZE,
+        );
+        drop(block);
+
+        let mut spans = Vec::new();
+        let complete =
+            memory.mark_gpu_written_with(base + gap - 1, PAGE_SIZE + 2, |p, n| spans.push((p, n)));
+        assert!(!complete);
+        assert_eq!(
+            spans,
+            [(physical + gap - 1, 1), (physical + gap + PAGE_SIZE, 1)]
+        );
+        assert!(!memory.may_be_gpu_written(3 * bytes + gap, PAGE_SIZE));
+        let _replacement = map(base + gap, bytes, PAGE_SIZE);
+        memory.mark_gpu_written(base + gap, PAGE_SIZE);
+        assert!(memory.may_be_gpu_written(base + gap, PAGE_SIZE));
+        assert!(!memory.may_be_gpu_written(3 * bytes + gap, PAGE_SIZE));
+    }
+
+    #[test]
+    fn gpu_write_word_masks_revoke_only_overlapping_reads_and_commands() {
+        let bytes = 128 * PAGE_SIZE;
+        let machine = Machine::new(4 << 20).unwrap();
+        let allocation = machine.account(1 << 20).unwrap().allocate(1 << 20).unwrap();
+        let memory = DeviceMemory::new(machine, 34);
+        let ram = Arc::from([AllocationRange::new(allocation.pin(), 0, bytes).unwrap()]);
+        let _block = memory.map(bytes, Arc::clone(&ram), true).unwrap();
+        let alias = 3 * bytes;
+        let _alias = memory.map(alias, ram, true).unwrap();
+        let start = 31 * PAGE_SIZE + 1;
+        let size = 33 * PAGE_SIZE;
+        memory.mark_gpu_written(bytes + start, size);
+        let physical = memory.physical_address(alias).unwrap().get();
+        let page = (physical / PAGE_SIZE) as usize;
+        for i in 0..128 {
+            assert_eq!(
+                memory.gpu_page_state(page + i),
+                if (31..=64).contains(&i) { 3 } else { 0 }
+            );
+        }
+        let last = physical + 64 * PAGE_SIZE;
+        memory.remember_owner_read(last);
+        assert!(memory.register_command_pages(alias + 64 * PAGE_SIZE, 4));
+        memory.sync_command_pages(alias + 64 * PAGE_SIZE, 4);
+        let (version, synced) = memory.command_page_state(last);
+        assert!(synced);
+        memory.mark_gpu_written(bytes + start, size - 1);
+        assert_eq!(memory.gpu_page_state(page + 64), 1);
+        assert_eq!(memory.command_page_state(last), (version, true));
+        memory.mark_gpu_written(bytes + start, size);
+        assert_eq!(memory.gpu_page_state(page + 64), 3);
+        assert_eq!(memory.command_page_state(last), (version + 1, false));
     }
 
     #[test]

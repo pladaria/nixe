@@ -298,8 +298,7 @@ impl BufferCache {
             bytes,
             self.buffers[id].write_tick,
         );
-        self.note_uniform_write(address, bytes);
-        self.memory_tracker.gpu_write(address, bytes);
+        self.mark_buffer_producer(address, bytes);
         self.note_command_write(id, address, bytes, copies);
         self.publish_gpu_bytes(address, bytes)
     }
