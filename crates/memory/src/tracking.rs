@@ -983,51 +983,48 @@ impl Machine {
             .captured_bytes
             .fetch_add(destination.len() as u64, Ordering::Relaxed);
     }
-    /// Select completed download intervals under the actual buffer-cache owner.
-    /// Physical pins retain the destination; only selected bytes are published.
+    /// Publish an ordered, disjoint selection while the caller owns the download
+    /// landing. The pin can span multiple physical extents. Walk both lists once.
     pub fn write_download(
         &self,
         range: &AllocationRange,
         source: &[u8],
-        select: impl FnOnce() -> Result<Vec<std::ops::Range<usize>>, MemoryError>,
+        selected: impl Iterator<Item = std::ops::Range<usize>>,
     ) -> Result<(), MemoryError> {
         if range.bytes() != source.len() as u64 {
             return Err(MemoryError::Invalid("download payload size mismatch"));
         }
         self.validate_ranges(std::slice::from_ref(range))?;
-        let extents: Vec<_> = range.physical_extents().collect();
-        let apply = || {
-            let selected = select()?;
-            if selected
-                .iter()
-                .any(|part| part.start > part.end || part.end > source.len())
-            {
-                return Err(MemoryError::Invalid(
-                    "download selection exceeds its destination",
-                ));
+        let mut extents = range.physical_extents();
+        let mut extent = extents.next();
+        let mut base = 0;
+        let mut previous = 0;
+        for part in selected {
+            if part.start < previous || part.start > part.end || part.end > source.len() {
+                return Err(MemoryError::Invalid("invalid download selection"));
             }
-            let mut base = 0usize;
-            for extent in &extents {
-                let end = base + extent.bytes as usize;
-                for part in &selected {
-                    let begin = base.max(part.start);
+            previous = part.end;
+            let mut begin = part.start;
+            while begin < part.end {
+                let current = extent.ok_or(MemoryError::Invalid("missing download destination"))?;
+                let end = base + current.bytes as usize;
+                if begin < end {
                     let stop = end.min(part.end);
-                    if begin < stop {
-                        let target = Extent {
-                            start: ArenaOffset::new(extent.start.get() + (begin - base) as u64),
-                            bytes: (stop - begin) as u64,
-                        };
-                        // The input retains this exact physical destination.
-                        unsafe {
-                            self.write_admitted(target, &source[begin..stop]);
-                        }
-                    }
+                    let target = Extent {
+                        start: ArenaOffset::new(current.start.get() + (begin - base) as u64),
+                        bytes: (stop - begin) as u64,
+                    };
+                    // SAFETY: the pin retains this exact physical destination.
+                    unsafe { self.write_admitted(target, &source[begin..stop]) };
+                    begin = stop;
                 }
-                base = end;
+                if begin >= end {
+                    base = end;
+                    extent = extents.next();
+                }
             }
-            Ok(())
-        };
-        apply()
+        }
+        Ok(())
     }
     /// The graphics owner has already resolved exact authority/dependencies.
     /// Apply the owned write before releasing its interval dependency. This

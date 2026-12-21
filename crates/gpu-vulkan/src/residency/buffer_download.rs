@@ -418,7 +418,10 @@ impl BufferCache {
                 "missing DMA download publication",
             ))?;
         let (_, download) = self.dma_downloads.remove(index).unwrap();
-        self.publish_read_download(download.download, Some(download.clean_ranges))
+        self.publish_download(
+            download.download,
+            PublicationKind::Deferred(download.clean_ranges),
+        )
     }
     /// Only reactive reads participate here. Ordinary fence publication retains
     /// its existing preemptive CPU-read policy.
@@ -467,7 +470,10 @@ impl BufferCache {
             #[cfg(not(feature = "performance-counters"))]
             let _ = end;
             // Retire the reader even if publication fails during cancellation.
-            let result = self.publish_read_download(download.download, Some(download.clean_ranges));
+            let result = self.publish_download(
+                download.download,
+                PublicationKind::Deferred(download.clean_ranges),
+            );
             self.pending_read_count
                 .fetch_sub(1, std::sync::atomic::Ordering::Release);
             result?;
@@ -530,7 +536,7 @@ impl BufferCache {
                     source: PublicationSource::Timestamp(timestamp.bytes, 0),
                 }],
             );
-            self.publish_fence_download(download)?;
+            self.publish_download(download, PublicationKind::Fence)?;
             nixe_gpu::trace::event("nvn_timestamp_publish", address, timestamp.work.tick(), 16);
         }
         Ok(())
@@ -539,13 +545,33 @@ impl BufferCache {
     pub(crate) fn pop_async_flush(&mut self) -> Result<(), VulkanError> {
         self.publish_completed_reads()?;
         if let Some(download) = self.buffer_downloads.pop_front() {
-            self.publish_fence_download(download)?;
+            self.publish_download(download, PublicationKind::Fence)?;
         }
         Ok(())
     }
-    // The caller holds the landing guard through publication and ownership
-    // updates. Staging remains pinned until all of its borrowed bytes are used.
-    fn write_download(&mut self, download: Download) -> Result<RangeSet, VulkanError> {
+    // Deferred reads must still land the original snapshot after a newer GPU
+    // write. An ordered owner read, in contrast, holds the cache until landing.
+    fn publish_download(
+        &mut self,
+        mut download: Download,
+        mut kind: PublicationKind,
+    ) -> Result<(), VulkanError> {
+        let memory = self.device_memory.machine().clone();
+        let (begin, end) = download.bounds();
+        let landing = memory.begin_gpu_download(begin, end);
+        for (address, bytes) in memory.pending_gpu_dirty_memory().iter() {
+            #[cfg(feature = "performance-counters")]
+            if download.write_ranges.intersects(address, bytes) {
+                memory.note_download_write_overlap();
+            }
+            download.write_ranges.subtract(address, bytes);
+            if let PublicationKind::Deferred(clean) = &mut kind {
+                clean.subtract(address, bytes);
+            }
+            if !matches!(kind, PublicationKind::Fence) {
+                self.read_download_ranges.subtract(address, bytes);
+            }
+        }
         for (address, bytes) in download.write_ranges.iter() {
             self.note_uniform_write(address, bytes);
         }
@@ -563,7 +589,6 @@ impl BufferCache {
                 None
             }
         };
-        let memory = self.device_memory.machine();
         for publication in download.publications {
             let bytes = match &publication.source {
                 PublicationSource::Staging(offset) => {
@@ -578,89 +603,63 @@ impl BufferCache {
                 let offset = offset as usize;
                 let length = input.bytes() as usize;
                 let address = publication.address + offset as u64;
-                if !download.write_ranges.intersects(address, length as u64) {
-                    continue;
+                let selected = download.write_ranges.intersections(address, length as u64);
+                let mut write = |(start, size): (u64, u64)| {
+                    #[cfg(feature = "performance-counters")]
+                    nixe_gpu::trace::detail_event("readback_published", start, size, 0);
+                    self.canonical_readback_bytes += size;
+                    (start - address) as usize..(start - address + size) as usize
+                };
+                let source = &bytes[offset..offset + length];
+                if matches!(kind, PublicationKind::Current) {
+                    // Transfer windows may include gaps. Only the exact GPU-owned
+                    // bytes can land, even on a page also written by the CPU.
+                    let dirty = &self.gpu_modified_ranges;
+                    let exact = selected.flat_map(|(at, n)| dirty.intersections(at, n));
+                    memory.write_download(input, source, exact.map(&mut write))?;
+                } else {
+                    memory.write_download(input, source, selected.map(&mut write))?;
                 }
-                memory.write_download(input, &bytes[offset..offset + length], || {
-                    Ok(download
-                        .write_ranges
-                        .intersections(address, length as u64)
-                        .map(|(start, size)| {
-                            #[cfg(feature = "performance-counters")]
-                            nixe_gpu::trace::detail_event("readback_published", start, size, 0);
-                            self.canonical_readback_bytes += size;
-                            (start - address) as usize..(start - address + size) as usize
-                        })
-                        .collect())
-                })?;
             }
         }
-        Ok(download.write_ranges)
-    }
-    fn publish_fence_download(&mut self, mut download: Download) -> Result<(), VulkanError> {
-        let memory = self.device_memory.machine().clone();
-        let (begin, end) = download.bounds();
-        let landing = memory.begin_gpu_download(begin, end);
-        for (address, bytes) in memory.pending_gpu_dirty_memory().iter() {
-            #[cfg(feature = "performance-counters")]
-            if download.write_ranges.intersects(address, bytes) {
-                memory.note_download_write_overlap();
-            }
-            download.write_ranges.subtract(address, bytes);
-        }
-        let published = self.write_download(download)?;
-        // A mapping transition can hold the alias lock while waiting for a
-        // native store that overlaps this landing. Release the stores before
-        // changing page protections, with the completed bytes already visible.
+        // A mapping transition may hold the alias lock while waiting for
+        // stores. Release those stores before changing page protections.
         drop(landing);
-        for (address, bytes) in published.iter() {
-            self.gpu_modified_ranges.subtract(address, bytes);
-            self.release_clean_read_traps(address, bytes);
-        }
-        Ok(())
-    }
-    fn publish_read_download(
-        &mut self,
-        mut download: Download,
-        mut pending: Option<RangeSet>,
-    ) -> Result<(), VulkanError> {
-        let memory = self.device_memory.machine().clone();
-        let (begin, end) = download.bounds();
-        let landing = memory.begin_gpu_download(begin, end);
-        for (address, bytes) in memory.pending_gpu_dirty_memory().iter() {
-            #[cfg(feature = "performance-counters")]
-            if download.write_ranges.intersects(address, bytes) {
-                memory.note_download_write_overlap();
-            }
-            download.write_ranges.subtract(address, bytes);
-            if let Some(clean) = &mut pending {
-                clean.subtract(address, bytes);
-            }
-            self.read_download_ranges.subtract(address, bytes);
-        }
-        let published = self.write_download(download)?;
-        let mut clean = pending.unwrap_or(published);
-        drop(landing);
-        // Keep ownership when an older report can still overwrite these bytes.
-        for report in &self.pending_reports {
-            if let Some((address, bytes)) = report.pending_overwrite() {
-                clean.subtract(address, bytes);
-                self.read_download_ranges.subtract(address, bytes);
+        let read = !matches!(kind, PublicationKind::Fence);
+        let mut clean = match kind {
+            PublicationKind::Deferred(clean) => clean,
+            _ => download.write_ranges,
+        };
+        if read {
+            for report in &self.pending_reports {
+                if let Some((address, bytes)) = report.pending_overwrite() {
+                    clean.subtract(address, bytes);
+                    self.read_download_ranges.subtract(address, bytes);
+                }
             }
         }
         for (address, bytes) in clean.iter() {
             self.gpu_modified_ranges.subtract(address, bytes);
-            self.read_download_ranges.subtract(address, bytes);
+            if read {
+                self.read_download_ranges.subtract(address, bytes);
+            }
             self.release_clean_read_traps(address, bytes);
         }
         Ok(())
     }
 }
 
+enum PublicationKind {
+    Fence,
+    Deferred(RangeSet),
+    Current,
+}
+
 #[derive(Clone, Copy)]
 enum DownloadKind {
     Fence,
     Read,
+    Current,
 }
 
 impl Residency<'_> {
@@ -725,8 +724,8 @@ impl Residency<'_> {
         Ok(())
     }
 
-    /// Record exact dirty intervals in one staging reservation, grouped by
-    /// source buffer. Completion is consumed separately, directly from staging.
+    /// Group copies by source buffer in one staging reservation. Ordered reads
+    /// can span gaps and select the exact dirty bytes at publication.
     fn record_buffer_downloads(
         &mut self,
         ranges: impl Iterator<Item = (u64, u64)> + Clone,
@@ -800,16 +799,13 @@ impl Residency<'_> {
                     {
                         nixe_gpu::trace::detail_event("readback_covered", at, count, kind as u64);
                     }
-                    match kind {
-                        DownloadKind::Fence => {}
-                        DownloadKind::Read => {
-                            self.buffer_cache.clear_fence_downloads(start, size);
-                            // Texture-owned DMA stores must not restore older
-                            // bytes after this read's snapshot has landed.
-                            for (_, download) in &mut self.buffer_cache.dma_downloads {
-                                download.download.write_ranges.subtract(start, size);
-                                download.clean_ranges.subtract(start, size);
-                            }
+                    if matches!(kind, DownloadKind::Read | DownloadKind::Current) {
+                        self.buffer_cache.clear_fence_downloads(start, size);
+                        // Texture-owned DMA stores must not restore older
+                        // bytes after this read's snapshot has landed.
+                        for (_, download) in &mut self.buffer_cache.dma_downloads {
+                            download.download.write_ranges.subtract(start, size);
+                            download.clean_ranges.subtract(start, size);
                         }
                     }
                     let mut add_copy = |publications: &mut Vec<Publication>,
@@ -904,28 +900,40 @@ impl Residency<'_> {
                         }
                         Ok(())
                     };
-                    for (start, size) in self
+                    // Current reads hold the buffer owner through publication.
+                    // Within one dirty page, stage a single span instead of pinning
+                    // and downloading each word. Never bridge a clean page, a
+                    // prior snapshot or a buffer boundary. Deferred copies must
+                    // capture exact ownership now because it can change later.
+                    let mut dirty = self
                         .buffer_cache
                         .gpu_modified_ranges
                         .intersections(start, size)
-                    {
-                        if matches!(kind, DownloadKind::Read) {
-                            let mut next = start;
+                        .peekable();
+                    while let Some((start, size)) = dirty.next() {
+                        let mut end = start + size;
+                        if matches!(kind, DownloadKind::Current) {
+                            while let Some((at, len)) =
+                                dirty.next_if(|&(at, _)| at / page == (end - 1) / page)
+                            {
+                                end = at + len;
+                            }
+                        }
+                        let mut next = start;
+                        if !matches!(kind, DownloadKind::Fence) {
                             for (covered, count) in self
                                 .buffer_cache
                                 .read_download_ranges
-                                .intersections(start, size)
+                                .intersections(start, end - start)
                             {
                                 if next < covered {
                                     add_range(next, covered - next)?;
                                 }
-                                next = next.max(covered + count);
+                                next = covered + count;
                             }
-                            if next < start + size {
-                                add_range(next, start + size - next)?;
-                            }
-                        } else {
-                            add_range(start, size)?;
+                        }
+                        if next < end {
+                            add_range(next, end - next)?;
                         }
                     }
                 }
@@ -1072,7 +1080,7 @@ impl Residency<'_> {
     // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L495-L598
     pub(super) fn read_buffer_spans(&mut self, ranges: RangeSet) -> Result<(), VulkanError> {
         self.buffer_cache.publish_completed_reads()?;
-        let download = self.record_buffer_downloads(ranges.iter(), DownloadKind::Read)?;
+        let download = self.record_buffer_downloads(ranges.iter(), DownloadKind::Current)?;
         // Already recorded snapshots cover part or all of these ranges.
         // Wait for the newest overlapping prefix once, including host stores
         // whose producer can precede a still-pending GPU copy.
@@ -1109,7 +1117,8 @@ impl Residency<'_> {
             self.buffer_cache.publish_reads_through(end)?;
         }
         if let Some(batch) = download {
-            self.buffer_cache.publish_read_download(batch, None)?;
+            self.buffer_cache
+                .publish_download(batch, PublicationKind::Current)?;
         }
         Ok(())
     }

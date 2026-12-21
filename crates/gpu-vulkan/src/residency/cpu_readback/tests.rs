@@ -316,6 +316,25 @@ fn owner_reads_batch_disjoint_dirty_pages_and_publish_each_version() -> Result<(
         assert_eq!(read_ram(last)?, value + 1);
         assert_eq!(read_ram(address + page)?, 0);
     }
+    // The CPU owns the holes between GPU results. The stale buffer bytes
+    // there must never land in RAM, even when the copy spans the whole run.
+    r.fill_buffer(buffer.buffer, buffer.offset, 3 * 64, 42)?;
+    for offset in [0, 64, 128] {
+        r.buffer_cache.claim_cpu_write(address + offset + 20, 44);
+    }
+    let before = r.buffer_cache.native_readback_bytes;
+    let published = r.buffer_cache.canonical_readback_bytes;
+    r.flush_read_spans([(address, 4), (address + 128, 4)].into_iter())?;
+    assert_eq!(r.buffer_cache.native_readback_bytes - before, 148);
+    assert_eq!(r.buffer_cache.canonical_readback_bytes - published, 60);
+    for offset in (0..192).step_by(4) {
+        assert_eq!(
+            read_ram(address + offset)?,
+            if offset % 64 < 20 { 42 } else { 0 }
+        );
+    }
+    assert!(!r.buffer_cache.gpu_modified_ranges.intersects(address, page));
+    assert!(!r.buffer_cache.read_trap_pages.intersects(address, page));
     drop(r);
     drop(cache);
     validation.check()
