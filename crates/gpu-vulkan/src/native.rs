@@ -591,14 +591,6 @@ impl NativeExecution<'_> {
         }
         Ok(())
     }
-    fn submit(&mut self, action: Option<nixe_gpu::FenceAction>) -> Result<(), BackendRuntimeError> {
-        let work = self.flush()?;
-        self.residency
-            .runtime
-            .fences
-            .queue(Some(work), None, action)
-            .map_err(runtime)
-    }
     fn flush_region(&mut self, address: u64, bytes: u64) -> Result<(), BackendRuntimeError> {
         self.residency
             .invalidate_device_mappings()
@@ -961,9 +953,6 @@ impl GpuExecution for NativeGpuExecution {
                 Ok(())
             })
             .map(|_| ())
-    }
-    fn submit(&mut self, action: Option<nixe_gpu::FenceAction>) -> Result<(), BackendRuntimeError> {
-        self.execution().submit(action)
     }
     fn signal_fence(
         &mut self,

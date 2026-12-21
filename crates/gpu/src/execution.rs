@@ -145,9 +145,6 @@ pub trait GpuExecution: OwnerMemory + 'static {
         frontend: crate::FrontendSubmissionId,
         operation: crate::CacheMaintenanceOperation,
     ) -> Result<(), BackendRuntimeError>;
-    /// Submit the current prefix and run its action after native completion.
-    /// Used when the consumer requires the actual device result.
-    fn submit(&mut self, action: Option<FenceAction>) -> Result<(), BackendRuntimeError>;
     /// Fence the CPU-visible effects recorded before this point in the stream.
     /// GPU-only work and native object retirement retain their physical ticks;
     /// they do not delay a fence with no outstanding CPU publication.
@@ -222,11 +219,9 @@ pub trait GpuPresentation: GpuExecution {
     }
     fn nvn_flush(
         &mut self,
-        _flush_for_cpu: bool,
+        flush_for_cpu: bool,
         action: Option<FenceAction>,
-    ) -> Result<(), BackendRuntimeError> {
-        self.submit(action)
-    }
+    ) -> Result<(), BackendRuntimeError>;
     fn nvn_acquire_fence(&mut self, _action: FenceAction) -> Result<(), BackendRuntimeError> {
         Err(BackendRuntimeError::Backend(
             "NVN presentation unavailable".into(),

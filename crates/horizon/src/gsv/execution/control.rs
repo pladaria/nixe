@@ -125,7 +125,7 @@ impl Endpoint {
             match request {
                 Request::Access(request) => renderer.queue_device_access(request),
                 Request::Present(present) => {
-                    let frame = &present.frame;
+                    let Presentation { frame, reply, .. } = *present;
                     let image = ampere::Rasterizer::composite(
                         renderer,
                         frame.image.clone(),
@@ -137,15 +137,12 @@ impl Endpoint {
                             image, sequence,
                         )));
                     }
-                    // Composition retains its source through submission. The
-                    // published host image owns independent native storage.
-                    renderer.submit(Some(Box::new(move |result| {
-                        result?;
-                        let Presentation { frame, reply, .. } = *present;
-                        frame.submitted();
-                        reply.finish();
-                        Ok(())
-                    })))
+                    // Composite submitted the copy and retained both images on
+                    // its own ticket. Display release must not gate guest fences.
+                    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/due_composites.h#L42-L54
+                    frame.submitted();
+                    reply.finish();
+                    Ok(())
                 }
                 Request::Nvn(request) => request.run(renderer),
                 Request::Released(machine, allocation) => {

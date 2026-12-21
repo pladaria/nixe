@@ -95,18 +95,9 @@ pub(super) async fn dispatch(
                     "invalid native display layer registration",
                 ));
             }
-            display.layers.insert(
-                token,
-                crate::gsv::display::DisplayLayer {
-                    buffer_count,
-                    attached: false,
-                    available: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
-                        (1 << buffer_count) - 1,
-                    )),
-                    next_present_ns: 0,
-                    previous: None,
-                },
-            );
+            display
+                .layers
+                .insert(token, crate::gsv::display::DisplayLayer::new(buffer_count));
         }
         (202, 8) => {
             if display
@@ -120,10 +111,11 @@ pub(super) async fn dispatch(
         (212, 8) => {
             let layer = display
                 .layers
-                .get(&request_u64(data, 0).unwrap())
+                .get_mut(&request_u64(data, 0).unwrap())
                 .ok_or(IpcWireError::Malformed("unknown native display layer"))?;
             output.extend_from_slice(
-                &u64::from(layer.available.load(Ordering::Acquire)).to_le_bytes(),
+                &u64::from(layer.available_at(process.kernel().clock().scheduler_time_ns()))
+                    .to_le_bytes(),
             );
         }
         (228, 76) => {
@@ -134,10 +126,10 @@ pub(super) async fn dispatch(
             // it; only the token and low slot byte identify the returned buffer.
             let layer = display
                 .layers
-                .get(&request_u64(data, 0).unwrap())
+                .get_mut(&request_u64(data, 0).unwrap())
                 .ok_or(IpcWireError::Malformed("unknown native display layer"))?;
             let slot = client_slot(data);
-            let available = layer.available.load(Ordering::Acquire);
+            let available = layer.available_at(process.kernel().clock().scheduler_time_ns());
             if slot >= layer.buffer_count || available & (1 << slot) == 0 {
                 return Err(IpcWireError::Malformed(
                     "cannot cancel an in-flight native display buffer",
@@ -386,6 +378,20 @@ async fn recorded_timestamps(
     Ok(encode_tipc_response(0, &data, &[], &[])?)
 }
 
+// A layer can be destroyed and its token reused while the IPC is suspended.
+fn presenting_layer<'a>(
+    state: &'a mut crate::gsv::GsvState,
+    token: u64,
+    composited: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+) -> Result<&'a mut crate::gsv::display::DisplayLayer, IpcWireError> {
+    state
+        .display
+        .as_mut()
+        .and_then(|d| d.layers.get_mut(&token))
+        .filter(|layer| std::sync::Arc::ptr_eq(&layer.composited, composited))
+        .ok_or(IpcWireError::Cancelled)
+}
+
 async fn present(
     process: &mut Request,
     session: &crate::GsvSession,
@@ -481,20 +487,13 @@ async fn present(
             .ok_or(IpcWireError::Malformed(
                 "invalid native presentation layer/slot",
             ))?;
-        let bit = 1 << slot;
-        layer
-            .available
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| {
-                (free & bit != 0).then_some(free & !bit)
-            })
-            .map_err(|_| IpcWireError::Malformed("native presentation slot is still in flight"))?;
         let now = process.kernel().clock().scheduler_time_ns();
         let duration = u64::from(interval) * 1_000_000_000 / u64::from(refresh);
-        layer.next_present_ns = if layer.next_present_ns == 0 {
-            now + duration
-        } else {
-            layer.next_present_ns.saturating_add(duration).max(now)
-        };
+        let deadline = layer
+            .reserve(slot, now, duration)
+            .ok_or(IpcWireError::Malformed(
+                "native presentation slot is still in flight",
+            ))?;
         let recorder = recorder_index.checked_sub(1).map(|index| {
             let timestamp = &mut display.timestamp_recorders[index as usize];
             // Reusing a recorder while its old frame is outstanding must
@@ -507,13 +506,13 @@ async fn present(
             crate::gsv::display::Recorder {
                 timestamp_ns: timestamp.clone(),
                 clock: process.kernel().clock().clone(),
-                deadline: layer.next_present_ns,
+                deadline,
             }
         });
         let frame = crate::gsv::display::Frame {
             image,
             _pool: pool,
-            available: layer.available.clone(),
+            available: layer.composited.clone(),
             slot,
             interval,
             recorder,
@@ -522,12 +521,12 @@ async fn present(
             frame,
             counter,
             executor,
-            layer.next_present_ns,
+            deadline,
             layer.previous.take(),
             layer.buffer_count > 1,
         )
     };
-    let available = frame.available.clone();
+    let composited = frame.available.clone();
     let producer = if let Some(counter) = counter {
         let wait = CounterWait::new(counter, threshold);
         wait_for_producer(process, &executor, wait, can_advance).await?
@@ -545,13 +544,7 @@ async fn present(
         .map_err(IpcWireError::GraphicsService)?;
     if ahead {
         let mut state = session.state.lock().unwrap();
-        let layer = state
-            .display
-            .as_mut()
-            .and_then(|d| d.layers.get_mut(&token))
-            .filter(|layer| std::sync::Arc::ptr_eq(&layer.available, &available))
-            .ok_or(IpcWireError::Cancelled)?;
-        layer.previous = Some(completion);
+        presenting_layer(&mut state, token, &composited)?.previous = Some(completion);
     } else {
         completion
             .wait()
@@ -567,7 +560,9 @@ async fn present(
             .map(|result| result.map_err(|_| IpcWireError::Cancelled))
     })
     .await?;
-    let mut output = u64::from(available.load(Ordering::Acquire))
+    let mut state = session.state.lock().unwrap();
+    let layer = presenting_layer(&mut state, token, &composited)?;
+    let mut output = u64::from(layer.available_at(process.kernel().clock().scheduler_time_ns()))
         .to_le_bytes()
         .to_vec();
     output.resize(24, 0);
