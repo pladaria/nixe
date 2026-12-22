@@ -11,7 +11,12 @@
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <memory>
+#include <type_traits>
 
+#include <boost/smart_ptr/make_shared_array.hpp>
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #include <mcl/assert.hpp>
@@ -151,29 +156,175 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
 
 A64EmitX64::~A64EmitX64() = default;
 
-A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
-    if (conf.very_verbose_debugging_output) {
-        std::puts(IR::DumpBlock(block).c_str());
+// A body ends before the terminal. All links, return sites, fastmem recovery
+// and fault maps belong to the receiving core and are generated locally.
+struct A64EmitX64::Body {
+    IR::LocationDescriptor end;
+    IR::Terminal terminal;
+    std::optional<IR::LocationDescriptor> call;
+    bool flags_live;
+    bool check_bit;
+    std::span<const u32> words;
+    std::span<const u8> bytes;
+    std::span<const FastmemSite> sites;
+
+    // The header, fault sites, ARM words and x86 bytes have one lifetime.
+    // Copy in descending alignment order into a single shared allocation.
+    boost::shared_ptr<const Body> Pack() const {
+        static_assert(std::is_trivially_destructible_v<Body>);
+        static_assert(alignof(Body) >= alignof(FastmemSite) && alignof(FastmemSite) >= alignof(u32));
+        const size_t size = sizeof(Body) + sites.size_bytes() + words.size_bytes() + bytes.size();
+        size_t space = size + alignof(Body) - 1;
+        auto storage = boost::make_shared_noinit<std::byte[]>(space);
+        void* start = storage.get();
+        std::align(alignof(Body), size, start, space);
+        auto* body = std::construct_at(static_cast<Body*>(start), *this);
+        auto* cursor = static_cast<std::byte*>(start) + sizeof(Body);
+        const auto copy = [&]<class T>(std::span<const T>& items) {
+            static_assert(std::is_trivially_copyable_v<T>);
+            if (items.empty()) {
+                items = {};
+                return;
+            }
+            const auto* data = static_cast<const T*>(std::memcpy(cursor, items.data(), items.size_bytes()));
+            cursor += items.size_bytes();
+            items = {data, items.size()};
+        };
+        copy(body->sites);
+        copy(body->words);
+        copy(body->bytes);
+        return {std::move(storage), body};
+    }
+};
+
+}  // namespace Dynarmic::Backend::X64
+
+namespace Dynarmic::A64 {
+
+class BlockCache {
+    using Body = Backend::X64::A64EmitX64::Body;
+    using Source = Backend::X64::A64EmitX64::Source;
+    struct Slot {
+        u64 tag{};
+        boost::shared_ptr<const Body> body;
+    };
+    struct Set {
+        std::atomic_flag busy{};
+        unsigned next{};
+        std::array<Slot, 4> ways;
+    };
+    std::array<Set, 32768> sets;
+
+public:
+    // The same descriptor must select distinct sets for the two stack ABIs.
+    // Spill slots and call continuations depend on the receiving core's mode.
+    boost::shared_ptr<const Body> Find(IR::LocationDescriptor key, bool host_stack, Source& source) {
+        const size_t index = (Backend::CodeCacheHash{}(key) % sets.size()) ^ size_t(host_stack);
+        auto& set = sets[index];
+        if (set.busy.test_and_set(std::memory_order_acquire))
+            return {};
+        SCOPE_EXIT { set.busy.clear(std::memory_order_release); };
+        source.set = index;
+        for (const auto& entry : set.ways) {
+            if (entry.tag == key.Value())
+                return entry.body;
+        }
+        return {};
     }
 
-    code.EnableWriting();
-    SCOPE_EXIT {
-        labels.clear();
-        code.DisableWriting();
-    };
+    void Publish(IR::LocationDescriptor key, const Source& source, const Body& body) {
+        auto& set = sets[*source.set];
+        // Claim only these four slots. Contending cores skip this set rather
+        // than waiting. Never allocate on contention or a redundant publish.
+        boost::shared_ptr<const Body> retired;
+        if (set.busy.test_and_set(std::memory_order_acquire))
+            return;
+        SCOPE_EXIT { set.busy.clear(std::memory_order_release); };
+        auto* slot = &set.ways[set.next % set.ways.size()];
+        if (source.observed) {
+            // Keep the original template alive through compilation to prevent
+            // address reuse. A later replacement or eviction wins the race.
+            for (auto& entry : set.ways) {
+                if (entry.body == source.observed) {
+                    entry.body = body.Pack();
+                    break;
+                }
+            }
+            return;
+        }
+        for (const auto& entry : set.ways) {
+            if (entry.tag == key.Value() && entry.body)
+                return;
+        }
+        auto packed = body.Pack();
+        ++set.next;
+        retired = std::move(slot->body);
+        slot->tag = key.Value();
+        slot->body = std::move(packed);
+    }
+};
 
-    A64EmitContext ctx{conf, reg_alloc, block, labels, deferred_emits, cold_emits};
-    // Fault resolution and emission are serialized by the owning JIT, so
-    // address folding and code emission can borrow the same list of sites.
+std::shared_ptr<BlockCache> CreateBlockCache() {
+    return std::make_shared<BlockCache>();
+}
+
+}  // namespace Dynarmic::A64
+
+namespace Dynarmic::Backend::X64 {
+
+std::optional<A64EmitX64::BlockDescriptor> A64EmitX64::Reuse(IR::Block& block, IR::LocationDescriptor location, Source& source) {
+    // A core's fault history is stable throughout translation and emission.
     if (!fastmem_faults.empty()) {
-        const auto found = fastmem_faults.find(block.Location());
+        const auto found = fastmem_faults.find(location);
         if (found != fastmem_faults.end()) {
-            ctx.fastmem_fault_sites = {found->second.data(), found->second.size()};
+            source.faults = {found->second.data(), found->second.size()};
+            return {};
         }
     }
+    if (!conf.block_cache || conf.enable_cycle_counting || conf.very_verbose_debugging_output ||
+        !conf.fastmem_pointer || conf.fastmem_address_space_bits != 64 || !code.HasFarCode() ||
+        !exception_handler.SupportsFastmem() || A64::LocationDescriptor{location}.SingleStepping())
+        return {};
+    auto body = conf.block_cache->Find(location, code.UsesHostCallStack(), source);
+    if (!body)
+        return {};
+    // Read through this core's instruction cache. Only a mismatch needs to
+    // save the verified prefix for the translator, including a failed fetch.
+    auto pc = A64::LocationDescriptor{location}.PC();
+    for (size_t i = 0; i < body->words.size(); ++i, pc += 4) {
+        const auto word = conf.callbacks->MemoryReadCode(pc);
+        if (word != body->words[i]) {
+            std::copy_n(body->words.data(), i, source.words.data());
+            source.count = i;
+            source.observed = std::move(body);
+            if (word)
+                source.words[source.count++] = *word;
+            else
+                source.missing = true;
+            return {};
+        }
+    }
+    block.Reset(location);
+    block.SetEndLocation(body->end);
+    block.SetTerminal(body->terminal);
+    return Emit(block, source, body.get());
+}
 
-    emitting_block = true;
+// Restrict byte copies to position-independent arithmetic, register accesses
+// and plain fastmem. System registers, callbacks and exclusives stay local.
+static bool PortableOpcode(IR::Opcode op) {
+    using enum IR::Opcode;
+    return op == Void || op == Identity ||
+           (op >= A64SetCheckBit && op <= A64GetFPCR) ||
+           (op >= A64SetW && op <= A64SetSP) || op == A64SetPC ||
+           (op >= PushRSB && op <= MinUnsigned64) ||
+           (op >= A64ReadMemory8 && op <= A64ReadMemory128) ||
+           (op >= A64WriteMemory8 && op <= A64WriteMemory128);
+}
 
+bool A64EmitX64::EmitInstructions(A64EmitContext& ctx) {
+    auto& block = ctx.block;
+    bool portable = true;
     if (conf.fold_address_offsets && conf.fastmem_address_space_bits == 64) {
         for (auto& inst : block) {
             inst.SetAddressFolded(false);
@@ -207,19 +358,12 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         }
     }
 
-    // Start emitting.
-    code.align();
-    const u8* const entrypoint = code.getCurr();
-    code.nzcv_flags_pos = nullptr;
-    code.nzcv_live_pos = nullptr;
-    check_bit_in_zf = false;
-    host_call_return_target.reset();
-
     ASSERT(block.GetCondition() == IR::Cond::AL);
 
     for (auto iter = block.begin(); iter != block.end(); ++iter) {
         IR::Inst* inst = &*iter;
 
+        portable &= PortableOpcode(inst->GetOpcode());
         // Call the relevant Emit* member function.
         switch (inst->GetOpcode()) {
 #define OPCODE(name, type, ...)            \
@@ -248,6 +392,59 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
         }
     }
 
+    return portable && !body_has_link;
+}
+
+A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, const Source& source, const Body* cached) {
+    if (conf.very_verbose_debugging_output) {
+        std::puts(IR::DumpBlock(block).c_str());
+    }
+
+    code.EnableWriting();
+    SCOPE_EXIT {
+        labels.clear();
+        code.DisableWriting();
+    };
+
+    A64EmitContext ctx{conf, reg_alloc, block, labels, deferred_emits, cold_emits};
+    ctx.fastmem_fault_sites = source.faults;
+
+    emitting_block = true;
+
+    // Start emitting.
+    code.align();
+    const u8* const entrypoint = code.getCurr();
+    code.nzcv_flags_pos = nullptr;
+    code.nzcv_live_pos = nullptr;
+    check_bit_in_zf = false;
+    host_call_return_target.reset();
+
+    hot_begin = entrypoint;
+    fastmem_sites.clear();
+    body_has_link = false;
+    code.used_constant_pool = false;
+    if (cached) {
+        auto* const dst = code.getCurr<u8*>();
+        code.setSize(code.getSize() + cached->bytes.size());
+        std::memcpy(dst, cached->bytes.data(), cached->bytes.size());
+        check_bit_in_zf = cached->check_bit;
+        code.nzcv_live_pos = cached->flags_live ? code.getCurr() : nullptr;
+        host_call_return_target = cached->call;
+    } else {
+        const bool portable = EmitInstructions(ctx);
+        const auto size = code.getCurr() - entrypoint;
+        // A64 translation counts one cycle per fetch. Merged interpret tails
+        // can consume additional instructions outside the recorded fetches.
+        if (source.set && portable && size > 0 && size <= 4096 && !source.missing &&
+            source.count == block.CycleCount() && !code.used_constant_pool &&
+            ctx.cold_emits.empty() && ctx.deferred_emits.empty()) {
+            conf.block_cache->Publish(block.Location(), source, Body{
+                block.EndLocation(), block.GetTerminal(), host_call_return_target,
+                code.nzcv_live_pos == code.getCurr(), check_bit_in_zf,
+                {source.words.data(), source.count}, {entrypoint, code.getCurr()}, fastmem_sites});
+        }
+    }
+
     if (conf.enable_cycle_counting) {
         EmitAddCycles(block.CycleCount());
         code.nzcv_live_pos = nullptr;
@@ -266,6 +463,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) {
     const auto cold_begin = code.getCurr<const u8*>();
     FlushPendingExitStubs();
     emitting_block = false;
+    for (const auto& access : cached ? cached->sites : fastmem_sites)
+        EmitFastmemSite(block.Location(), access);
     for (auto& emit : ctx.cold_emits)
         emit();
     const size_t cold_size = code.getCurr<const u8*>() - cold_begin;
@@ -297,8 +496,8 @@ void A64EmitX64::ClearCache() {
     EmitX64::ClearCache();
     block_ranges.ClearCache();
     ClearFastDispatchTable();
-    fastmem_patch_info.clear();
-    exit_stubs.clear();
+    for (auto& table : exit_stubs)
+        table.clear();
     ASSERT(pending_exit_stubs.empty() && !emitting_block);
 }
 
@@ -446,6 +645,8 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
             return;
         }
     }
+    // A software RSB push embeds a patchable link into this core's code.
+    body_has_link = true;
     EmitX64::EmitPushRSB(ctx, inst);
 }
 
@@ -467,12 +668,7 @@ void A64EmitX64::EmitHostCall(IR::LocationDescriptor return_target) {
 
     // RET lands here with the caller's rsp restored. Patch this link just as
     // any other block exit so invalidation removes stale targets.
-    patch_information[return_target].jmp.push_back(code.getCurr());
-    if (const auto next = GetBasicBlock(return_target)) {
-        EmitPatchJmp(return_target, next->entrypoint);
-    } else {
-        EmitPatchJmp(return_target);
-    }
+    Link(return_target, PatchKind::Jmp);
 
     code.L(frame);
     code.lea(rsp, ptr[rsp - (HostCallFrameSize - 8)]);
@@ -945,21 +1141,11 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlock terminal, IR::LocationDesc
         code.jne(stopped, code.T_NEAR);
         code.cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
 
-        patch_information[terminal.next].jg.push_back(code.getCurr());
-        if (const auto next_bb = GetBasicBlock(terminal.next)) {
-            EmitPatchJg(terminal.next, next_bb->entrypoint);
-        } else {
-            EmitPatchJg(terminal.next);
-        }
+        Link(terminal.next, PatchKind::Jg);
     } else {
         code.cmp(dword[r15 + offsetof(A64JitState, halt_reason)], 0);
 
-        patch_information[terminal.next].jz.push_back(code.getCurr());
-        if (const auto next_bb = GetBasicBlock(terminal.next)) {
-            EmitPatchJz(terminal.next, next_bb->entrypoint);
-        } else {
-            EmitPatchJz(terminal.next);
-        }
+        Link(terminal.next, PatchKind::Jz);
     }
 
     code.L(stopped);
@@ -978,12 +1164,7 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::LinkBlockFast terminal, IR::Location
         return;
     }
 
-    patch_information[terminal.next].jmp.push_back(code.getCurr());
-    if (auto next_bb = GetBasicBlock(terminal.next)) {
-        EmitPatchJmp(terminal.next, next_bb->entrypoint);
-    } else {
-        EmitPatchJmp(terminal.next);
-    }
+    Link(terminal.next, PatchKind::Jmp);
 }
 
 void A64EmitX64::EmitTerminalImpl(IR::Term::PopRSBHint, IR::LocationDescriptor initial_location, bool is_single_step) {
@@ -1070,20 +1251,20 @@ void A64EmitX64::EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDesc
 }
 
 Xbyak::Label* A64EmitX64::PendingExitStub(const IR::LocationDescriptor& target) {
-    for (const auto& [value, label] : pending_exit_stubs) {
-        if (value == target.Value())
+    for (const auto& [location, label] : pending_exit_stubs) {
+        if (location == target)
             return label;
     }
     auto* label = &labels.emplace_back();
-    pending_exit_stubs.emplace_back(target.Value(), label);
+    pending_exit_stubs.emplace_back(target, label);
     return label;
 }
 
 void A64EmitX64::FlushPendingExitStubs() {
-    for (const auto& [value, label] : pending_exit_stubs) {
+    for (const auto& [target, label] : pending_exit_stubs) {
         code.L(*label);
-        exit_stubs.emplace(value, code.getCurr<CodePtr>());
-        code.mov(rax, A64::LocationDescriptor{IR::LocationDescriptor{value}}.PC());
+        exit_stubs[BlockShard(target)].emplace(target, code.getCurr<CodePtr>());
+        code.mov(rax, A64::LocationDescriptor{target}.PC());
         code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);
         code.ReturnFromRunCode();
     }
@@ -1092,12 +1273,7 @@ void A64EmitX64::FlushPendingExitStubs() {
 
 void A64EmitX64::EmitUnlinkedExit(const IR::LocationDescriptor& target) {
     if (conf.compact_block_exits) {
-        if (const auto it = exit_stubs.find(target.Value()); it != exit_stubs.end()) {
-            code.jmp(it->second, code.T_NEAR);
-        } else {
-            ASSERT(emitting_block);
-            code.jmp(*PendingExitStub(target), code.T_NEAR);
-        }
+        EmitCompactPatch(target, nullptr, 0);
     } else {
         code.mov(rax, A64::LocationDescriptor{target}.PC());
         code.mov(qword[r15 + offsetof(A64JitState, pc)], rax);
@@ -1109,13 +1285,15 @@ void A64EmitX64::EmitUnlinkedExit(const IR::LocationDescriptor& target) {
 // can always retarget every fixed-size site without allocating executable code.
 void A64EmitX64::EmitCompactPatch(const IR::LocationDescriptor& target, CodePtr target_code_ptr, int condition) {
     const CodePtr patch_location = code.getCurr();
-    const auto it = exit_stubs.find(target.Value());
+    const auto& table = exit_stubs[BlockShard(target)];
+    const auto it = table.find(target);
+    const CodePtr stub = it == table.end() ? nullptr : it->second;
     Xbyak::Label* pending = nullptr;
-    if (it == exit_stubs.end()) {
+    if (!stub) {
         ASSERT(emitting_block);
         pending = PendingExitStub(target);
     }
-    const auto destination = target_code_ptr ? target_code_ptr : (it == exit_stubs.end() ? nullptr : it->second);
+    const auto destination = target_code_ptr ? target_code_ptr : stub;
     if (condition == 0) {
         if (destination)
             code.jmp(destination, code.T_NEAR);
@@ -1192,8 +1370,7 @@ void A64EmitX64::EmitPatchMovRcx(CodePtr target_code_ptr) {
     code.EnsurePatchLocationSize(patch_location, 10);
 }
 
-void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
-    EmitX64::Unpatch(location);
+void A64EmitX64::InvalidateFastDispatch(const IR::LocationDescriptor& location) {
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
         code.DisableWriting();
         auto* set = &(*fast_dispatch_table_lookup)(location.Value());

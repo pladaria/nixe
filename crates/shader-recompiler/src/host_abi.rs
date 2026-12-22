@@ -12,5 +12,7 @@ pub const RENDER_AREA_BYTES: u32 = 16;
 // The generated passthrough tessellation-control shader has its own fixed
 // level range, independent of the guest rescaling/render-area ABI.
 pub const TESSELLATION_LEVELS_OFFSET: u32 = 32;
+/// Mesh pipelines do not have tessellation stages.
+pub const MESH_FIRST_WORKGROUP_OFFSET: u32 = TESSELLATION_LEVELS_OFFSET;
 pub const TESSELLATION_LEVELS_BYTES: u32 = 24;
 pub const PUSH_CONSTANT_BYTES: u32 = TESSELLATION_LEVELS_OFFSET + TESSELLATION_LEVELS_BYTES;

@@ -772,6 +772,9 @@ impl Swapchains {
             unsafe { device.owner.device.device_wait_idle() }
                 .or_else(|error| {
                     if error == vk::Result::ERROR_DEVICE_LOST {
+                        device
+                            .progress
+                            .report_device_loss("presentation device drain", None);
                         Ok(())
                     } else {
                         Err(error)
@@ -904,6 +907,13 @@ impl Presenter {
                     Ok(())
                 })();
                 if let Err(error) = result {
+                    if let VulkanError::Vulkan {
+                        operation,
+                        result: vk::Result::ERROR_DEVICE_LOST,
+                    } = &error
+                    {
+                        context.progress.report_device_loss(operation, None);
+                    }
                     client.fail(error.to_string());
                     let _ = events.send(Event::Failed(error));
                 }

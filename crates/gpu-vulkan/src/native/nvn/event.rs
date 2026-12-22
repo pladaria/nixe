@@ -14,7 +14,7 @@ impl NativeExecution<'_> {
         mode: u32,
         expected: u32,
     ) -> Result<Option<EventWait>, VulkanError> {
-        self.residency.flush_read_span(address, 4)?;
+        self.residency.flush_read_span(address, 4, None)?;
         let word = EventWord::capture(self.residency.device_memory(), address).map_err(error)?;
         let wait = self
             .state
@@ -35,18 +35,18 @@ impl NativeExecution<'_> {
         value: u32,
         location: u32,
         flags: u32,
-    ) -> Result<(), VulkanError> {
+    ) -> Result<bool, VulkanError> {
         if location > 2 || flags & !1 != 0 {
             return Err(error(format!(
                 "unsupported NVN event signal location {location} / flags {flags:#x}"
             )));
         }
         let signal = Signal::decode(mode).map_err(error)?;
-        self.residency.flush_read_span(address, 4)?;
+        self.residency.flush_read_span(address, 4, None)?;
         let word = EventWord::capture(self.residency.device_memory(), address).map_err(error)?;
         let events = self.state.nvn.events.clone();
         let uniform_sync = self.residency.uniform_sync();
-        let serial = events.record(&word, signal, value);
+        let (serial, can_resume) = events.record(&word, signal, value);
         // @SIMPLIFICATION Publish all locations at the end of the native
         // prefix, retaining execution ordering and atomic CPU visibility.
         let device = self.residency.device();
@@ -56,15 +56,16 @@ impl NativeExecution<'_> {
             let submission = &device.submission;
             submission.ticket(submission.scheduled)
         };
-        self.state.fences.queue(
+        self.residency.runtime.fences.queue(
             Some(work),
-            false,
+            None,
             Some(Box::new(move |result| {
                 result?;
                 events.publish(word, signal, value, Some(serial));
                 uniform_sync.fetch_add(1, std::sync::atomic::Ordering::Release);
                 Ok(())
             })),
-        )
+        )?;
+        Ok(can_resume)
     }
 }

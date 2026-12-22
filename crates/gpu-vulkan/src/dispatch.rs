@@ -13,6 +13,12 @@ pub(crate) use slot::CommandSlot;
 use worker::Recorder;
 pub(crate) use worker::{QueueSubmission, RecordingHandle};
 
+/// Which dependencies a direct compute dispatch still needs at recording time.
+pub(crate) enum DispatchInputs {
+    PriorWrites,
+    AlreadyVisible,
+}
+
 #[derive(Clone, Copy)]
 struct Functions {
     submit: vk::PFN_vkQueueSubmit2,
@@ -25,6 +31,8 @@ struct Functions {
     feedback: Option<vk::PFN_vkCmdSetAttachmentFeedbackLoopEnableEXT>,
     vertex_input: Option<vk::PFN_vkCmdSetVertexInputEXT>,
     vertex_buffers2: Option<vk::PFN_vkCmdBindVertexBuffers2>,
+    mesh_tasks: Option<vk::PFN_vkCmdDrawMeshTasksEXT>,
+    shading_rate: Option<ShadingRateDispatch>,
     blending: Option<BlendingDispatch>,
     push_descriptor: Option<vk::PFN_vkCmdPushDescriptorSetWithTemplateKHR>,
 }
@@ -34,6 +42,11 @@ struct BlendingDispatch {
     enable: vk::PFN_vkCmdSetColorBlendEnableEXT,
     equation: vk::PFN_vkCmdSetColorBlendEquationEXT,
     mask: vk::PFN_vkCmdSetColorWriteMaskEXT,
+}
+#[derive(Clone, Copy)]
+struct ShadingRateDispatch {
+    bind_image: vk::PFN_vkCmdBindShadingRateImageNV,
+    set_palette: vk::PFN_vkCmdSetViewportShadingRatePaletteNV,
 }
 
 pub(crate) struct Dispatch {
@@ -163,6 +176,18 @@ impl Dispatch {
                 state2,
                 depth_clamp,
                 feedback,
+                mesh_tasks: profile.mesh.map(|_| {
+                    ash::ext::mesh_shader::Device::new(instance, device)
+                        .fp()
+                        .cmd_draw_mesh_tasks_ext
+                }),
+                shading_rate: profile.shading_rate_image.then(|| {
+                    let extension = ash::nv::shading_rate_image::Device::new(instance, device);
+                    ShadingRateDispatch {
+                        bind_image: extension.fp().cmd_bind_shading_rate_image_nv,
+                        set_palette: extension.fp().cmd_set_viewport_shading_rate_palette_nv,
+                    }
+                }),
                 vertex_buffers2: dynamic.then(|| match path {
                     ApiPath::Core13 => device.fp_v1_3().cmd_bind_vertex_buffers2,
                     ApiPath::Khr12 => {
@@ -205,6 +230,33 @@ impl Dispatch {
     }
     pub(crate) fn record_serial(&self) -> u64 {
         self.recorder.record_serial
+    }
+    pub(crate) fn bind_shading_rate(&mut self, view: Option<vk::ImageView>, packed: &[u64]) {
+        unsafe {
+            self.recorder.record_array(packed, move |ctx, packed| {
+                let rate = ctx.functions.shading_rate.as_ref().unwrap();
+                if let Some(view) = view {
+                    (rate.bind_image)(ctx.command, view, vk::ImageLayout::GENERAL);
+                }
+                if !packed.is_empty() {
+                    let mut entries =
+                        [[vk::ShadingRatePaletteEntryNV::TYPE_1_INVOCATION_PER_PIXEL; 16]; 16];
+                    for (&bits, entries) in packed.iter().zip(&mut entries) {
+                        for (i, entry) in entries.iter_mut().enumerate() {
+                            *entry = vk::ShadingRatePaletteEntryNV::from_raw(
+                                ((bits >> (i * 4)) & 15) as i32,
+                            );
+                        }
+                    }
+                    let palettes: [_; 16] = std::array::from_fn(|i| {
+                        vk::ShadingRatePaletteNV::default()
+                            .shading_rate_palette_entries(&entries[i])
+                    });
+                    (rate.set_palette)(ctx.command, 0, packed.len() as u32, palettes.as_ptr());
+                }
+                Ok(())
+            });
+        }
     }
     pub fn dispatch_work(&mut self) -> Result<(), VulkanError> {
         self.recorder.flush_chunks()
@@ -410,9 +462,13 @@ impl Dispatch {
             Ok(())
         });
     }
-    pub unsafe fn dynamic_state(&mut self, state: &crate::cache::GraphicsState) -> u16 {
+    pub(crate) unsafe fn record_dynamic_state(
+        &mut self,
+        state: &crate::cache::GraphicsState,
+        dirty: u16,
+    ) -> u16 {
         let s = DynamicState::from(state);
-        let changed = self.dynamic_mask;
+        let changed = self.dynamic_mask & dirty;
         if changed == 0 {
             return 0;
         }
@@ -475,7 +531,9 @@ impl Dispatch {
                         (state.bias)(command, u32::from(s.depth_bias));
                     }
                 }
-                if let Some(depth_clamp) = ctx.functions.depth_clamp {
+                if changed & (1 << 13) != 0
+                    && let Some(depth_clamp) = ctx.functions.depth_clamp
+                {
                     (depth_clamp)(command, u32::from(s.depth_clamp));
                 }
             }

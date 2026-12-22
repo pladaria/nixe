@@ -194,16 +194,27 @@ template<>
     return page + tmp;
 }
 
+// Ordinary unchecked A64 accesses record recovery offsets directly. Only
+// paths which actually branch to a slow path need assembler labels.
+template<typename Context>
+std::pair<Xbyak::Label*, Xbyak::Label*> MemoryLabels(BlockOfCode& code, Context& ctx, bool fastmem) {
+    if constexpr (std::is_same_v<Context, A64EmitContext>) {
+        if (fastmem && ctx.conf.fastmem_address_space_bits == 64 && code.HasFarCode())
+            return {};
+    }
+    return {ctx.GenLabel(), ctx.GenLabel()};
+}
+
 template<typename EmitContext>
-Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt, IR::Value address = {});
+Xbyak::RegExp EmitFastmemVAddr(BlockOfCode& code, EmitContext& ctx, Xbyak::Label* abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp = std::nullopt, IR::Value address = {});
 
 template<>
-[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A32EmitContext>(BlockOfCode&, A32EmitContext&, Xbyak::Label&, Xbyak::Reg64 vaddr, bool&, std::optional<Xbyak::Reg64>, IR::Value) {
+[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A32EmitContext>(BlockOfCode&, A32EmitContext&, Xbyak::Label*, Xbyak::Reg64 vaddr, bool&, std::optional<Xbyak::Reg64>, IR::Value) {
     return r13 + vaddr;
 }
 
 template<>
-[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, Xbyak::Label& abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp, IR::Value address) {
+[[maybe_unused]] Xbyak::RegExp EmitFastmemVAddr<A64EmitContext>(BlockOfCode& code, A64EmitContext& ctx, Xbyak::Label* abort, Xbyak::Reg64 vaddr, bool& require_abort_handling, std::optional<Xbyak::Reg64> tmp, IR::Value address) {
     const size_t unused_top_bits = 64 - ctx.conf.fastmem_address_space_bits;
 
     if (unused_top_bits == 0 || (!ctx.conf.silently_mirror_fastmem && ctx.CanOmitFastmemBoundsCheck(address))) {
@@ -226,7 +237,7 @@ template<>
     } else {
         if (ctx.conf.fastmem_address_space_bits < 32) {
             code.test(vaddr, u32(-(1 << ctx.conf.fastmem_address_space_bits)));
-            code.jnz(abort, code.T_NEAR);
+            code.jnz(*abort, code.T_NEAR);
             require_abort_handling = true;
         } else {
             // TODO: Consider having TEST as above but coalesce 64-bit constant in register allocator
@@ -235,7 +246,7 @@ template<>
             }
             code.mov(*tmp, vaddr);
             code.shr(*tmp, int(ctx.conf.fastmem_address_space_bits));
-            code.jnz(abort, code.T_NEAR);
+            code.jnz(*abort, code.T_NEAR);
             require_abort_handling = true;
         }
         return r13 + vaddr;

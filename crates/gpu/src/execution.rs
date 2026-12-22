@@ -42,6 +42,24 @@ pub trait OwnerMemory {
     ) -> Result<AccessResult, Arc<nixe_memory::MemoryError>>;
 }
 
+/// An accepted report destination. Engines retain the device address resolved
+/// by their live mapping; a physical-only service capture is resolved by the
+/// cache owner. The optional sharing lease lasts through fence publication.
+pub struct ReportTarget {
+    pub device_address: Option<u64>,
+    pub ranges: Vec<AllocationRange>,
+    pub retention: Option<Box<dyn Send>>,
+}
+impl ReportTarget {
+    pub fn physical(ranges: Vec<AllocationRange>) -> Self {
+        Self {
+            device_address: None,
+            ranges,
+            retention: None,
+        }
+    }
+}
+
 /// CPU action owned by the native fence until publication succeeds or fails.
 pub type FenceAction = Box<
     dyn FnOnce(
@@ -114,7 +132,7 @@ pub trait GpuExecution: OwnerMemory + 'static {
     fn report_memory(
         &mut self,
         frontend: crate::FrontendSubmissionId,
-        target: Vec<AllocationRange>,
+        target: ReportTarget,
         bytes: Arc<[u8]>,
         fence: bool,
     ) -> Result<(), BackendRuntimeError>;
@@ -127,13 +145,12 @@ pub trait GpuExecution: OwnerMemory + 'static {
         frontend: crate::FrontendSubmissionId,
         operation: crate::CacheMaintenanceOperation,
     ) -> Result<(), BackendRuntimeError>;
-    /// Submit the current prefix and run its action after native completion.
-    /// Used when the consumer requires the actual device result.
-    fn submit(&mut self, action: Option<FenceAction>) -> Result<(), BackendRuntimeError>;
     /// Fence the CPU-visible effects recorded before this point in the stream.
     /// GPU-only work and native object retirement retain their physical ticks;
     /// they do not delay a fence with no outstanding CPU publication.
     fn signal_fence(&mut self, action: Option<FenceAction>) -> Result<(), BackendRuntimeError>;
+    /// Commit outstanding guest-visible effects and wait for their publication.
+    fn release_fences(&mut self) -> Result<(), BackendRuntimeError>;
     /// External operations own their exact inputs and their sole completion.
     fn queue_device_access(
         &mut self,
@@ -202,11 +219,9 @@ pub trait GpuPresentation: GpuExecution {
     }
     fn nvn_flush(
         &mut self,
-        _flush_for_cpu: bool,
+        flush_for_cpu: bool,
         action: Option<FenceAction>,
-    ) -> Result<(), BackendRuntimeError> {
-        self.submit(action)
-    }
+    ) -> Result<(), BackendRuntimeError>;
     fn nvn_acquire_fence(&mut self, _action: FenceAction) -> Result<(), BackendRuntimeError> {
         Err(BackendRuntimeError::Backend(
             "NVN presentation unavailable".into(),

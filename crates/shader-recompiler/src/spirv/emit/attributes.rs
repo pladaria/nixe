@@ -75,6 +75,22 @@ impl EmitContext<'_> {
     }
     fn integer_attribute_unadjusted(&mut self, attr: A) -> Result<Id> {
         let object = match attr {
+            A::FragmentShadingRate => {
+                if self.objects.fragment_size == Id::NONE {
+                    return self.const_u32(0x010100);
+                }
+                // SM86 SR_VARIABLE_RATE packs the width and height in bytes 1 and 2.
+                // https://github.khronos.org/SPIRV-Registry/extensions/NV/SPV_NV_shading_rate.html
+                let u = self.types.u32[0];
+                let size = self.op(Op::Load, self.types.u32[1], &[self.objects.fragment_size])?;
+                let width = self.extract(u, size, 0)?;
+                let height = self.extract(u, size, 1)?;
+                let eight = self.const_u32(8)?;
+                let sixteen = self.const_u32(16)?;
+                let width = self.op(Op::ShiftLeftLogical, u, &[width, eight])?;
+                let height = self.op(Op::ShiftLeftLogical, u, &[height, sixteen])?;
+                return self.op(Op::BitwiseOr, u, &[width, height]);
+            }
             A::PrimitiveId => self.objects.primitive_id,
             A::Layer => self.objects.layer,
             A::InstanceId if self.profile.support_vertex_instance_id => self.objects.instance_id,
@@ -104,7 +120,7 @@ impl EmitContext<'_> {
         };
         self.op(Op::Load, self.types.u32[0], &[object])
     }
-    fn get_attribute(&mut self, attr: A, vertex: Id, integer: bool) -> Result<Id> {
+    fn get_attribute(&mut self, attr: A, vertex: Id, integer: bool, centroid: bool) -> Result<Id> {
         let f = self.types.f32[0];
         if integer {
             if attr == A::Layer {
@@ -121,7 +137,14 @@ impl EmitContext<'_> {
             let element = self.const_u32(element)?;
             let pointer =
                 self.input_attr_pointer(generic.pointer, generic.id, vertex, &[element])?;
-            let value = self.op(Op::Load, generic.component, &[pointer])?;
+            let value = if centroid && generic.component == f && self.stage == Stage::Fragment {
+                self.builder
+                    .capability(spirv::Capability::InterpolationFunction)?;
+                self.builder
+                    .glsl(f, spirv::GlslStd450Op::InterpolateAtCentroid, &[pointer])?
+            } else {
+                self.op(Op::Load, generic.component, &[pointer])?
+            };
             return match generic.load {
                 InputLoad::None => Ok(value),
                 InputLoad::Bitcast => self.op(Op::Bitcast, f, &[value]),
@@ -130,6 +153,19 @@ impl EmitContext<'_> {
             };
         }
         match attr {
+            A::ShadingRateTableIndex => {
+                if self.objects.shading_rate_table_input == Id::NONE {
+                    return Ok(self.constants.f32_zero);
+                }
+                let pointer = self.input_attr_pointer(
+                    self.types.input_u32,
+                    self.objects.shading_rate_table_input,
+                    vertex,
+                    &[],
+                )?;
+                let value = self.op(Op::Load, self.types.u32[0], &[pointer])?;
+                self.op(Op::Bitcast, f, &[value])
+            }
             A::PositionX | A::PositionY | A::PositionZ | A::PositionW => {
                 let element = self.const_u32(element)?;
                 let indices = [self.constants.u32_zero, element];
@@ -194,6 +230,22 @@ impl EmitContext<'_> {
             self.output_attr_pointer(self.objects.clip_distances, index)?
         } else {
             match attr {
+                A::ShadingRateTableIndex => {
+                    let u = self.types.u32[0];
+                    if self.runtime.primitive_shading_rate_palette {
+                        let value = self.op(Op::Bitcast, u, &[value])?;
+                        let mask = self.const_u32(15)?;
+                        let index = self.op(Op::BitwiseAnd, u, &[value, mask])?;
+                        let output = self.objects.viewport_index;
+                        self.builder.instruction(Op::Store, &[output.0, index.0])?;
+                    } else if self.objects.shading_rate_table_output != Id::NONE {
+                        let value = self.op(Op::Bitcast, u, &[value])?;
+                        let output = self.objects.shading_rate_table_output;
+                        self.builder.instruction(Op::Store, &[output.0, value.0])?;
+                    }
+                    return Ok(());
+                }
+                A::ViewportIndex if self.runtime.primitive_shading_rate_palette => return Ok(()),
                 A::PointSize => self.objects.output_point_size,
                 A::PositionX | A::PositionY | A::PositionZ | A::PositionW => {
                     let index = self.const_u32(attr.index() as u32 % 4)?;
@@ -278,7 +330,12 @@ impl EmitContext<'_> {
                     self.set_attribute(attr, value)?;
                     Id::NONE
                 } else {
-                    self.get_attribute(attr, value, inst.opcode() == O::GetAttributeU32)?
+                    self.get_attribute(
+                        attr,
+                        value,
+                        inst.opcode() == O::GetAttributeU32,
+                        inst.flags == 1,
+                    )?
                 }
             }
             O::GetAttributeIndexed => {

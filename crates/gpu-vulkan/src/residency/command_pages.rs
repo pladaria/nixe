@@ -66,9 +66,8 @@ impl CommandPages {
         let Some(page) = page else {
             return Ok(CommandRead::Unknown);
         };
-        if page.drawn {
-            return Ok(CommandRead::Unknown);
-        }
+        // Past host sync, a compute or DMA copy newer than the last draw
+        // is usable under the same version and byte bounds as any other copy.
         let Some(copy) = &page.copy else {
             return Ok(CommandRead::Unknown);
         };
@@ -82,15 +81,93 @@ impl CommandPages {
         Ok(CommandRead::Copied)
     }
 }
+#[derive(Default)]
+pub(crate) struct CommandCopyRequests(Vec<(BufferId, u64, u64)>);
+impl CommandCopyRequests {
+    pub(super) fn note(
+        &mut self,
+        memory: &nixe_memory::device_memory::DeviceMemory,
+        buffer: BufferId,
+        address: u64,
+        bytes: u64,
+    ) {
+        memory.visit_command_pages(address, bytes, |at, physical| {
+            self.0.push((buffer, physical, at));
+        });
+    }
+}
+
 impl Residency<'_> {
-    pub(super) fn copy_command_pages(&mut self) -> Result<(), VulkanError> {
-        let mut requests = std::mem::take(&mut self.buffer_cache.command_copy_requests);
-        requests.sort_by_key(|&(_, page, _)| page);
+    // One ordered command miss publishes the unsynchronized draw pages too.
+    // Never hold the list lock across a GPU wait or a cache operation.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L3747-L3773
+    pub(crate) fn flush_command_pages(&mut self, requested: &[u64]) -> Result<(), VulkanError> {
+        self.flush_inline_writes();
+        self.runtime.device.realize_deferred_clear()?;
+        let memory = &self.caches.device_memory;
+        let mut pages = Vec::new();
+        {
+            let tracked = self.caches.command_pages.pages.lock().unwrap();
+            pages.reserve(requested.len() + tracked.len());
+            for &physical in requested {
+                pages.push((physical, memory.command_version(physical)));
+            }
+            for (&physical, page) in tracked.iter() {
+                if page.drawn {
+                    let (version, synced) = memory.command_page_state(physical);
+                    if !synced && !requested.contains(&physical) {
+                        pages.push((physical, version));
+                    }
+                }
+            }
+        }
+        let mut ranges = RangeSet::default();
+        let scratch = std::cell::RefCell::new(Vec::new());
+        let mut aliases = smallvec::SmallVec::<[u64; 2]>::new();
+        for (index, (physical, version)) in pages.iter_mut().enumerate() {
+            aliases.clear();
+            let extent = nixe_memory::Extent {
+                start: nixe_memory::ArenaOffset::new(*physical),
+                bytes: PAGE,
+            };
+            memory.apply_on_physical(extent, &scratch, |address, _| aliases.push(address));
+            // Images and reports retain their publication order. Only
+            // resolve them on demand, never for a speculative neighbour.
+            if aliases.is_empty() || aliases.iter().any(|&at| self.has_nonbuffer_read(at, PAGE)) {
+                if index < requested.len() {
+                    for &at in &aliases {
+                        self.flush_region(at, PAGE)?;
+                    }
+                }
+                *version = 0;
+                continue;
+            }
+            for &at in &aliases {
+                ranges.insert(at, PAGE);
+            }
+        }
+        if !ranges.is_empty() {
+            self.read_buffer_spans(ranges)?;
+        }
+        for (physical, version) in pages {
+            memory.sync_command_version(physical, version);
+        }
+        Ok(())
+    }
+
+    pub(super) fn copy_command_pages(
+        &mut self,
+        mut requests: CommandCopyRequests,
+    ) -> Result<(), VulkanError> {
+        requests.0.sort_by_key(|&(_, physical, _)| physical);
         let mut copied = false;
-        for index in 0..requests.len() {
-            let (buffer, physical, address) = requests[index];
+        let pages = &self.caches.command_pages.pages;
+        for (i, &(buffer, physical, address)) in requests.0.iter().enumerate() {
+            // Multiple outputs may touch the same physical page. Copy the
+            // final selected alias, after all writes have been recorded.
             if requests
-                .get(index + 1)
+                .0
+                .get(i + 1)
                 .is_some_and(|&(_, page, _)| page == physical)
             {
                 continue;
@@ -102,78 +179,70 @@ impl Residency<'_> {
             if begin >= end {
                 continue;
             }
-            if self
-                .caches
-                .command_pages
-                .pages
-                .lock()
-                .unwrap()
-                .get(&physical)
-                .is_some_and(|p| p.drawn)
-            {
+            let offset = begin - base;
+            let bytes = end - begin;
+            self.ensure_buffer_range(buffer, offset, bytes)?;
+            self.mark_buffer_usage(buffer, offset, bytes);
+            // A buffer snapshot cannot describe an outstanding texture,
+            // query or a newer producer through another mapping.
+            if self.has_ordered_nonbuffer_read(begin, bytes) {
                 continue;
             }
+            let source = self.buffer_cache.buffers[buffer].native.clone();
+            let source_offset = begin - address;
             let version = self.runtime.device_memory.command_version(physical);
-            self.ensure_buffer_range(buffer, begin - base, end - begin)?;
-            let source = self.use_buffer(buffer, begin - base, end - begin)?;
             let (slice, ticket) = self
                 .runtime
                 .device
                 .submission
                 .reserve_readback_aligned(PAGE, 64)?;
-            let destination = self.runtime.device.submission.staging_buffer(&slice).handle;
-            self.runtime.barriers.emit(&mut self.runtime.device)?;
+            let device = &mut self.runtime.device;
+            let destination = device.submission.staging_buffer(&slice).handle;
+            device.submission.retain_buffer(&source);
+            self.runtime.barriers.emit(device)?;
             unsafe {
-                self.runtime.device.dispatch.cmd_copy_buffer(
-                    source,
+                device.dispatch.cmd_copy_buffer(
+                    source.handle,
                     destination,
                     &[vk::BufferCopy::default()
-                        .src_offset(begin - base)
-                        .dst_offset(slice.offset + begin - address)
-                        .size(end - begin)],
+                        .src_offset(offset)
+                        .dst_offset(slice.offset + source_offset)
+                        .size(bytes)],
                     true,
                 );
             }
-            crate::transfer::host_read_barrier(
-                &mut self.runtime.device,
-                destination,
-                slice.offset,
-                PAGE,
-            );
-            self.caches
-                .command_pages
-                .pages
-                .lock()
-                .unwrap()
-                .entry(physical)
-                .or_default()
-                .copy = Some(Copy {
+            crate::transfer::host_read_barrier(device, destination, slice.offset, PAGE);
+            pages.lock().unwrap().entry(physical).or_default().copy = Some(Copy {
                 version,
-                begin: (begin - address) as usize,
-                end: (end - address) as usize,
+                begin: source_offset as usize,
+                end: (source_offset + bytes) as usize,
                 ticket,
             });
-            self.buffer_cache.native_readback_bytes += end - begin;
+            self.runtime.statistics.native_readback_bytes += bytes;
             copied = true;
         }
-        requests.clear();
-        self.buffer_cache.command_copy_requests = requests;
         if copied {
+            // This seals the copy, not a guest semaphore publication.
+            // The waiting frontend refreshes the same native timeline.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L3963
             self.flush()?;
         }
         Ok(())
     }
 }
 impl BufferCache {
-    pub(super) fn note_command_write(&mut self, buffer: BufferId, address: u64, bytes: u64) {
-        if !self.collect_command_copies {
+    pub(super) fn note_command_write(
+        &mut self,
+        buffer: BufferId,
+        address: u64,
+        bytes: u64,
+        copies: Option<&mut CommandCopyRequests>,
+    ) {
+        if let Some(requests) = copies {
+            requests.note(&self.device_memory, buffer, address, bytes);
+        } else {
             self.command_pages
                 .draw_write(&self.device_memory, address, bytes, false);
-            return;
         }
-        self.device_memory
-            .visit_command_pages(address, bytes, |at, physical| {
-                self.command_copy_requests.push((buffer, physical, at));
-            });
     }
 }

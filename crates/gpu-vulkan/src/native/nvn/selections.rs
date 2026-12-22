@@ -166,7 +166,7 @@ pub(super) struct Program {
     sampled: Option<Arc<nixe_nvn::SampledBindings>>,
     handles: Option<Arc<nixe_nvn::TextureHandles>>,
     driver_revision: Option<u64>,
-    driver_args: ([u32; 3], Option<u32>, u32),
+    driver_args: (Option<[u32; 3]>, Option<u32>, u32),
     epoch: Epoch,
 }
 
@@ -194,7 +194,7 @@ impl Program {
 }
 
 enum Binding {
-    Texture([u32; 2], bool),
+    Texture([u32; 2], resources::SampledMode),
     Image(u32, bool, nixe_shader_recompiler::types::ImageFormat, bool),
     Buffer(Range),
     Driver(Arc<[u8]>, bool),
@@ -237,8 +237,8 @@ impl NativeExecution<'_> {
         selected: &mut Program,
         pipeline: &shader::Program,
         bindings: &Bindings,
-        descriptors: &shader::Descriptors,
-        args: ([u32; 3], Option<u32>, u32),
+        descriptors: &mut shader::Descriptors,
+        args: (Option<[u32; 3]>, Option<u32>, u32),
     ) -> Result<(), VulkanError> {
         let epoch = (
             self.residency.device_memory().generation(),
@@ -340,7 +340,8 @@ impl NativeExecution<'_> {
                     if matches!(previous, Some(Binding::Texel(old)) if *old == id) {
                         continue;
                     }
-                    let descriptor = bindings.bindless.unwrap().resolve([id, 0]);
+                    let descriptor = descriptors
+                        .resolve(pipeline.descriptors.bindings[i], bindings.bindless.unwrap());
                     let binding = if let Some(descriptor) = descriptor {
                         resources::texel_binding(self, descriptor.texture, storage)?
                     } else {
@@ -367,7 +368,7 @@ impl NativeExecution<'_> {
                 shader::Input::Driver(stage, bank, size) => {
                     let compute = if stage == 5 && bank == 0 {
                         let shader = pipeline.usage.stages[0].shader;
-                        (shader.isa == 1).then_some(shader.compute)
+                        (shader.isa == 1).then(|| shader.compute_layout())
                     } else {
                         None
                     };
@@ -375,20 +376,39 @@ impl NativeExecution<'_> {
                         (stage, bank, selected.owner, compute),
                         size,
                         bindings,
-                        groups,
+                        groups.unwrap_or_default(),
                         first_instance.unwrap_or_default(),
                         samples,
                     );
-                    let offset = shader::DRIVER_BASE_INSTANCE_OFFSET;
-                    let indirect =
-                        first_instance.is_none() && bank == 0 && size >= offset + size_of::<u32>();
+                    use crate::residency::execution::IndirectUniform;
+                    let patch = if bank != 0 {
+                        None
+                    } else if stage == 5 && groups.is_none() {
+                        Some((
+                            shader::dispatch_group_offset(compute.is_some()),
+                            IndirectUniform::Groups,
+                        ))
+                    } else if first_instance.is_none() {
+                        Some((
+                            shader::DRIVER_BASE_INSTANCE_OFFSET,
+                            IndirectUniform::Instance,
+                        ))
+                    } else {
+                        None
+                    }
+                    .filter(|(offset, _)| size >= offset + size_of::<u32>());
+                    let indirect = patch.is_some();
                     if matches!(previous, Some(Binding::Driver(old, was_indirect)) if *was_indirect == indirect && Arc::ptr_eq(old, &bytes))
                     {
                         continue;
                     }
                     let key = Binding::Driver(bytes.clone(), indirect);
-                    let binding = if indirect {
-                        HostBinding::UniformBytesWithIndirectInstance { bytes, offset }
+                    let binding = if let Some((offset, field)) = patch {
+                        HostBinding::UniformBytesWithIndirect {
+                            bytes,
+                            offset,
+                            field,
+                        }
                     } else {
                         HostBinding::UniformBytes(bytes)
                     };
@@ -406,54 +426,61 @@ impl NativeExecution<'_> {
                     let arrayed =
                         matches!(ty, T::ColorArray1D | T::ColorArray2D | T::ColorArrayCube);
                     let writable = pipeline.native.resources[i].writes();
-                    let dynamic;
                     let input = if bindless.is_some() {
                         let ids = descriptors.get(pipeline.descriptors.bindings[i]);
-                        if matches!(previous, Some(Binding::Image(old, a, f, w)) if (*old, *a, *f, *w) == (ids[0], arrayed, format, writable)) {
+                        if matches!(previous, Some(Binding::Image(old, a, f, w)) if (*old, *a, *f, *w) == (ids[0], arrayed, format, writable))
+                        {
                             continue;
                         }
-                        dynamic = bindings.bindless.unwrap().resolve(ids);
-                        dynamic.as_ref()
+                        descriptors
+                            .resolve(pipeline.descriptors.bindings[i], bindings.bindless.unwrap())
                     } else {
                         bindings.sampled.get(stage, slot)
-                    }.ok_or_else(|| {
-                        error(format!(
-                            "unbound NVN storage image at stage {stage}, row {slot}"
-                        ))
-                    })?;
-                    let id = input.descriptor_ids()[0];
+                    };
+                    let id = input.map_or(0, |input| input.descriptor_ids()[0]);
                     if matches!(previous, Some(Binding::Image(old, a, f, w)) if (*old, *a, *f, *w) == (id, arrayed, format, writable))
                     {
                         continue;
                     }
-                    let view = resources::descriptor_view(self, input, arrayed, writable)?;
-                    let view = self.residency.storage_image_view(view, format)?;
-                    (
-                        Binding::Image(id, arrayed, format, writable),
-                        HostBinding::Image(self.residency.host_image(view)?),
-                    )
+                    let binding = if let Some(input) = input {
+                        let mode = resources::SampledMode {
+                            arrayed,
+                            depth: false,
+                        };
+                        let view = resources::descriptor_view(self, input, mode, writable)?;
+                        let view = self.residency.storage_image_view(view, format)?;
+                        HostBinding::Image(self.residency.host_image(view)?)
+                    } else {
+                        HostBinding::NullImage
+                    };
+                    (Binding::Image(id, arrayed, format, writable), binding)
                 }
                 shader::Input::Texture {
                     stage,
                     slot,
                     ty,
                     bindless,
+                    depth,
                     ..
                 } => {
                     use nixe_shader_recompiler::types::TextureType as T;
-                    let arrayed =
-                        matches!(ty, T::ColorArray1D | T::ColorArray2D | T::ColorArrayCube);
+                    let mode = resources::SampledMode {
+                        arrayed: matches!(
+                            ty,
+                            T::ColorArray1D | T::ColorArray2D | T::ColorArrayCube
+                        ),
+                        depth,
+                    };
                     // Each texture instruction selects a view of its declared dimension.
                     // An unrelated handle may still occupy an unused conditional slot.
-                    let dynamic;
                     let input = if bindless.is_some() {
                         let ids = descriptors.get(pipeline.descriptors.bindings[i]);
-                        if matches!(previous, Some(Binding::Texture(old, a)) if *old == ids && *a == arrayed)
+                        if matches!(previous, Some(Binding::Texture(old, m)) if *old == ids && *m == mode)
                         {
                             continue;
                         }
-                        dynamic = bindings.bindless.unwrap().resolve(ids);
-                        dynamic.as_ref()
+                        descriptors
+                            .resolve(pipeline.descriptors.bindings[i], bindings.bindless.unwrap())
                     } else {
                         bindings.sampled.get(stage, slot)
                     };
@@ -474,14 +501,14 @@ impl NativeExecution<'_> {
                         return Err(error("NVN2 bindless texture target changed pipeline type"));
                     }
                     let ids = typed.map_or([0; 2], |t| t.descriptor_ids());
-                    if matches!(previous, Some(Binding::Texture(old, a)) if *old == ids && *a == arrayed)
+                    if matches!(previous, Some(Binding::Texture(old, m)) if *old == ids && *m == mode)
                     {
                         continue;
                     }
                     (
-                        Binding::Texture(ids, arrayed),
+                        Binding::Texture(ids, mode),
                         match typed {
-                            Some(t) => resources::binding(self, t, arrayed)?,
+                            Some(t) => resources::binding(self, t, mode)?,
                             None => resources::null_binding(self)?,
                         },
                     )
@@ -502,11 +529,14 @@ impl NativeExecution<'_> {
                 }
                 shader::Input::Uniform(..)
                 | shader::Input::Storage(..)
+                | shader::Input::StorageField(..)
                 | shader::Input::StoragePointer(..)
                 | shader::Input::Constants(..) => {
                     let storage = matches!(
                         input,
-                        shader::Input::Storage(..) | shader::Input::StoragePointer(..)
+                        shader::Input::Storage(..)
+                            | shader::Input::StoragePointer(..)
+                            | shader::Input::StorageField(..)
                     );
                     let range = match *input {
                         shader::Input::Uniform(stage, slot, size) => {
@@ -528,6 +558,17 @@ impl NativeExecution<'_> {
                                 stage,
                                 key,
                             )?);
+                            Range { address, size: 0 }
+                        }
+                        shader::Input::StorageField(stage, key, offset) => {
+                            let address = shader::read_storage_field(
+                                &mut self.residency,
+                                bindings,
+                                pipeline,
+                                stage,
+                                key,
+                                offset,
+                            )?;
                             Range { address, size: 0 }
                         }
                         shader::Input::Constants(stage, size) => {
@@ -616,7 +657,9 @@ impl NativeExecution<'_> {
         input: &shader::Input,
     ) -> Result<HostBinding, VulkanError> {
         let stage = match *input {
-            shader::Input::Storage(stage, _) | shader::Input::StoragePointer(stage, _) => stage,
+            shader::Input::Storage(stage, _)
+            | shader::Input::StoragePointer(stage, _)
+            | shader::Input::StorageField(stage, ..) => stage,
             _ => unreachable!(),
         };
         let shader = &pipeline

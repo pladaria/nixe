@@ -3,8 +3,8 @@
 mod abi;
 use abi::*;
 pub use abi::{
-    ComputeLayout, CopyStrides, IMAGE_HANDLE_BASE_SLOT, IMAGE_HANDLE_SLOTS, Range, Sampler, Shader,
-    Texture, VertexStream,
+    ComputeLayout, CopyStrides, IMAGE_HANDLE_BASE_SLOT, IMAGE_HANDLE_SLOTS, MeshLayout, Range,
+    Sampler, Shader, Texture, VertexStream,
 };
 pub use guest_image::{GUEST_CODE, GUEST_ERROR_PC, QUERY_VERSIONS_OFFSET, guest_offset};
 mod bindings;
@@ -13,6 +13,7 @@ mod device;
 pub mod display;
 pub mod event;
 mod guest_image;
+pub mod native_image;
 
 mod layout;
 mod view;
@@ -48,7 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub type Result<T> = std::result::Result<T, Box<str>>;
 pub trait Backend: Send + Sync {
     fn submit(&self, queue: u64, commands: Submission) -> Result<()>;
-    fn drain(&self) -> Result<()>;
+    /// Wait for earlier lists to resolve their resources, returning a receipt if pending.
+    fn drain(&self) -> Result<Option<Arc<Fence>>>;
     fn finalize_queue(&self, queue: u64) -> Result<()>;
     fn acquire_fence(&self, fence: Arc<Fence>) -> Result<()>;
     fn fence(&self, queue: u64, fence: Arc<Fence>, flush_for_cpu: bool) -> Result<()>;
@@ -108,6 +110,7 @@ pub struct Session {
     graphics: OnceLock<Graphics>,
     sdk_api_major: OnceLock<u32>,
     pools: Mutex<pool::Mappings>,
+    native_images: Mutex<std::collections::BTreeMap<u32, native_image::Image>>,
     queues: Mutex<queue::Queues>,
     descriptors: Arc<DescriptorRegistry>,
     events: Arc<event::EventSignals>,
@@ -127,6 +130,7 @@ impl Session {
             graphics: OnceLock::new(),
             sdk_api_major: OnceLock::new(),
             pools: Default::default(),
+            native_images: Default::default(),
             queues: Default::default(),
             descriptors: Default::default(),
             events: Default::default(),

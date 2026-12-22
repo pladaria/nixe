@@ -3,48 +3,10 @@
 use std::fmt::{Display, Formatter};
 
 use super::{
-    MaxwellComputeAddress, MaxwellComputeState,
+    MaxwellComputeState,
     qmd::{MaxwellComputeQmd, QMD_SIZE},
 };
 use crate::{MaxwellGpuAccessError, MaxwellGpuMemory, MaxwellMethodSource};
-
-/// One scheduled QMD at its `SEND_SIGNALING_PCAS_B` trigger.
-/// Recording a launch never publishes completion or runs host work.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MaxwellComputeLaunch {
-    address: MaxwellComputeAddress,
-    invalidate: bool,
-    source: MaxwellMethodSource,
-}
-
-impl MaxwellComputeLaunch {
-    pub(super) const fn new(
-        address: MaxwellComputeAddress,
-        invalidate: bool,
-        source: MaxwellMethodSource,
-    ) -> Self {
-        Self {
-            address,
-            invalidate,
-            source,
-        }
-    }
-
-    #[must_use]
-    pub const fn address(&self) -> MaxwellComputeAddress {
-        self.address
-    }
-
-    #[must_use]
-    pub const fn invalidate(&self) -> bool {
-        self.invalidate
-    }
-
-    #[must_use]
-    pub const fn source(&self) -> MaxwellMethodSource {
-        self.source
-    }
-}
 
 /// Failure while consuming a scheduled QMD. No completion is emitted on failure.
 #[derive(Clone, Debug)]
@@ -155,18 +117,17 @@ impl MaxwellResolvedComputeLaunch {
 }
 
 pub fn resolve_compute_launch(
-    launch: &MaxwellComputeLaunch,
+    source: MaxwellMethodSource,
+    address: u64,
     state: &MaxwellComputeState,
     address_space: &MaxwellGpuMemory,
 ) -> Result<MaxwellResolvedComputeLaunch, MaxwellComputeLaunchError> {
-    let source = launch.source();
-    if state.shader_exceptions_enable().value() == Some(&true) {
+    if state.word(0x1528) == Some(1) {
         return Err(MaxwellComputeLaunchError::Execution {
             source: Box::new(source),
             reason: "compute shader exceptions are not implemented",
         });
     }
-    let address = launch.address().get();
     let memory_error = |error| MaxwellComputeLaunchError::Address {
         source: Box::new(source),
         address,
@@ -188,13 +149,11 @@ pub fn resolve_compute_launch(
             minor,
         }
     })?;
-    let base = state
-        .program()
-        .region_address()
-        .ok_or_else(|| MaxwellComputeLaunchError::MissingProgramRegion {
+    let base = state.address(0x1608, 0x160c).ok_or_else(|| {
+        MaxwellComputeLaunchError::MissingProgramRegion {
             source: Box::new(source),
-        })?
-        .get();
+        }
+    })?;
     let offset = qmd.program_offset();
     let program_address = base
         .checked_add(u64::from(offset))
@@ -207,29 +166,23 @@ pub fn resolve_compute_launch(
     Ok(MaxwellResolvedComputeLaunch {
         source,
         program_address,
-        texture_pool: state
-            .texture_headers()
-            .address()
-            .zip(state.texture_headers().maximum_index().value().copied())
-            .map(|(address, maximum_index)| crate::recompiler::TexturePool {
-                address: address.get(),
+        texture_pool: state.address(0x1574, 0x1578).zip(state.word(0x157c)).map(
+            |(address, maximum_index)| crate::recompiler::TexturePool {
+                address,
                 maximum_index,
                 via_header_index: qmd.linked_samplers(),
-            }),
-        texture_cbuf: state
-            .bindless_texture_constant_buffer_slot()
-            .value()
-            .map_or(0, |slot| u32::from(slot.get())),
+            },
+        ),
+        texture_cbuf: state.word(0x2608).unwrap_or(0),
         sampler_pool: state
-            .samplers()
-            .address()
-            .zip(if qmd.linked_samplers() {
-                state.texture_headers().maximum_index().value().copied()
+            .address(0x155c, 0x1560)
+            .zip(state.word(if qmd.linked_samplers() {
+                0x157c
             } else {
-                state.samplers().maximum_index().value().copied()
-            })
+                0x1564
+            }))
             .map(|(address, maximum_index)| crate::recompiler::TexturePool {
-                address: address.get(),
+                address,
                 maximum_index,
                 via_header_index: qmd.linked_samplers(),
             }),

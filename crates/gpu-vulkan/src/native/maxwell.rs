@@ -7,21 +7,17 @@ use nixe_gpu_maxwell as model;
 use std::{cell::RefCell, fmt::Display, rc::Rc, sync::Arc};
 pub(in crate::native) mod blending;
 mod compute;
-mod dma;
 pub(crate) mod dynamic_state;
 pub(in crate::native) mod fixed_state;
 mod geometry;
 mod graphics;
 mod handles;
-pub(in crate::native) mod identity;
-pub(crate) mod image;
 pub(in crate::native) mod registers;
-pub(super) mod reuse;
+pub(super) mod sampled;
 mod targets;
 pub(in crate::native) mod textures;
 pub(in crate::native) mod vertex_input;
 use super::pipeline_cache::PipelineCache;
-use identity::ImageKey;
 use model::MaxwellGpuMemory;
 use model::{MaxwellFrontend, MaxwellSubmissionExecutionError as Error};
 use nixe_gpu::native::*;
@@ -49,19 +45,11 @@ pub struct MaxwellVulkanRasterizer {
     shaders: Option<GraphicsShaders>,
     pipelines: PipelineCache,
     profile: Arc<crate::DeviceProfile>,
-    next: u64,
     pub statistics: NativeFrontendStatistics,
-    image_views: nixe_gpu::WorkingSet<ImageKey, GuestImage>,
 
     render_enabled: bool,
     current_channel: Option<model::MaxwellChannelId>,
     channels: std::collections::BTreeMap<model::MaxwellChannelId, Option<bool>>,
-}
-fn rendered_description(
-    info: AttachmentInfo,
-    role: MaxwellThreeDResourceRole,
-) -> Result<ImageDescription, Error> {
-    model::engines::threed::attachment_description(info, role).map_err(Error::ThreeDResource)
 }
 fn compilation(error: impl Display) -> Error {
     Error::Native(error.to_string().into())
@@ -89,47 +77,21 @@ impl MaxwellVulkanRasterizer {
             shaders: None,
             pipelines,
             profile,
-            next: 1,
             statistics: Default::default(),
-            image_views: nixe_gpu::WorkingSet::new(4096, IMAGE_VIEW_BYTES),
 
             render_enabled: true,
             current_channel: None,
             channels: Default::default(),
         }
     }
-    pub fn load_disk_resources(
-        &mut self,
-        directory: &std::path::Path,
-        stop: &Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        self.pipelines
-            .load_disk_resources(directory, &self.profile, stop, || {
-                if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
-                    renderer.service_warmup_ui();
-                }
-            });
-    }
-    fn conversion_image(
-        &mut self,
-        source: nixe_gpu::ConversionImage,
-    ) -> Result<GuestImage, MaxwellLoweringError> {
-        let key = ImageKey {
-            encoding: model::engines::threed::MaxwellThreeDGuestImageFormat::Canonical(
-                source.description.format(),
-            ),
-            description: source.description,
-
-            view: source.view.clone(),
-        };
-        if let Some(image) = self.image_views.get(&key) {
-            return Ok(image.clone());
-        }
-        let image = image::conversion(&source)
-            .map_err(|error| MaxwellLoweringError::ImageBacking(error.to_string()))?;
-        Self::remember_image(&mut self.image_views, key, &image)
-            .map_err(|error| MaxwellLoweringError::ImageBacking(error.to_string()))?;
-        Ok(image)
+    pub fn load_disk_resources(&mut self, stop: &Arc<std::sync::atomic::AtomicBool>) {
+        self.pipelines.load_disk_resources(&self.profile, stop, || {
+            if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
+                renderer
+                    .state
+                    .service_warmup_ui(&renderer.compiler, &mut renderer.residency);
+            }
+        });
     }
     fn refresh_shaders(
         &mut self,
@@ -143,9 +105,7 @@ impl MaxwellVulkanRasterizer {
         }
         let mut shaders = GraphicsShaders::default();
         for index in 0..model::MAXWELL_PIPELINE_SHADER_COUNT {
-            let binding = state.shader_bindings();
-            let pipeline = binding.pipeline(index);
-            if pipeline.enabled().value() != Some(&true) {
+            if state.program_stage(index).is_none() {
                 continue;
             }
             if index == 5 && state.register_words()[0x037c / 4] == 0 {
@@ -189,36 +149,6 @@ impl MaxwellVulkanRasterizer {
         self.shaders = Some(shaders);
         Ok(())
     }
-    fn remember_image(
-        image_views: &mut nixe_gpu::WorkingSet<ImageKey, GuestImage>,
-        key: ImageKey,
-        image: &GuestImage,
-    ) -> Result<(), Error> {
-        let size = plane_metadata_bytes(image)
-            + std::mem::size_of::<ImageKey>()
-            + std::mem::size_of_val(key.view.bindings());
-        if size > IMAGE_VIEW_BYTES {
-            return Err(compilation(
-                "native image address metadata exceeds the 512 MiB frontend cache budget",
-            ));
-        }
-        image_views.insert(key, image.clone(), size);
-        Ok(())
-    }
-}
-
-const IMAGE_VIEW_BYTES: usize = 512 * 1024 * 1024;
-
-fn plane_metadata_bytes(image: &GuestImage) -> usize {
-    image
-        .planes
-        .iter()
-        .map(|p| {
-            std::mem::size_of::<GuestImagePlane>()
-                + std::mem::size_of::<nixe_gpu::physical::Footprint>()
-                + p.footprint.mapping().metadata_bytes()
-        })
-        .sum()
 }
 
 impl MaxwellFrontend for MaxwellVulkanRasterizer {
@@ -234,42 +164,9 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
     fn service_host_requests(&mut self) -> Result<(), Error> {
         let mut renderer = self.renderer.borrow_mut();
         let renderer = renderer.as_mut().expect("installed renderer");
-        let Some(host) = &renderer.state.host else {
-            return Ok(());
-        };
-        let (steps, anti_aliasing_steps) = host.client.take_setting_steps();
-        if anti_aliasing_steps != 0 {
-            renderer
-                .state
-                .frames
-                .cycle_anti_aliasing(anti_aliasing_steps);
+        if let Some(resolution) = renderer.service_video_settings().map_err(compilation)? {
+            self.pipelines.change_resolution(resolution);
         }
-        if steps == 0 {
-            return Ok(());
-        }
-        let current = renderer.residency.device().resolution_scale;
-        let scales = crate::RESOLUTION_SCALES;
-        let index = scales
-            .iter()
-            .position(|scale| {
-                scale.up_scale == current.up_scale && scale.down_shift == current.down_shift
-            })
-            .ok_or_else(|| {
-                compilation("render resolution is outside the supported hotkey cycle")
-            })?;
-        let resolution = scales[(index + usize::from(steps)) % scales.len()];
-        renderer
-            .residency
-            .access()
-            .change_resolution(resolution)
-            .map_err(compilation)?;
-        self.pipelines.change_resolution(resolution);
-        renderer.state.nvn.change_resolution();
-        host.client.set_resolution_scale(resolution);
-        log::info!(
-            "render resolution scale changed to {}x",
-            resolution.up_factor
-        );
         Ok(())
     }
     fn report_samples_passed(
@@ -363,9 +260,7 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
     ) -> Result<(), Error> {
         let source = binding
             .map(|binding| {
-                let address = space
-                    .address(binding.address().get())
-                    .map_err(compilation)?;
+                let address = space.address(binding.address()).map_err(compilation)?;
                 let address = space.device_address(address).map_err(compilation)?;
                 Ok::<_, Error>(GuestBufferRange {
                     address,
@@ -379,7 +274,7 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
             .residency
             .runtime
             .buffer_bindings
-            .bind_graphics_uniform(group, slot, source);
+            .bind_uniform(Some(group), slot as usize, source);
         Ok(())
     }
     fn close_channel(&mut self, channel: model::MaxwellChannelId) {
@@ -507,15 +402,11 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
         frontend: FrontendSubmissionId,
     ) -> Result<(), Error> {
         let info = solid_image_info(request, space).map_err(Error::ThreeDResource)?;
-        let role = if request.zeta {
-            MaxwellThreeDResourceRole::DepthStencilTarget
-        } else {
-            MaxwellThreeDResourceRole::BlitDestination
-        };
         let value = lowering(resolve::solid_clear_value(
             request.color,
-            request.destination.format,
-            info.guest_format,
+            request.destination.format as u8,
+            info.description.format(),
+            info.packing,
         ))?;
         let [x, y, x1, y1] = request.rectangle;
         self.renderer
@@ -525,7 +416,7 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
             .execution()
             .record(frontend, |native| {
                 native.flush_work()?;
-                let image = native.render_target_view(info, role, space)?;
+                let image = native.image_target_view(&info, space)?;
                 native.clear_native(
                     image,
                     nixe_gpu::ScissorRect {
@@ -553,11 +444,11 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
             .execution()
             .record(frontend, |native| {
                 native.residency.runtime.device.realize_deferred_clear()?;
-                let Some(copy) = dma::memory_copy(operation) else {
+                if operation.has_remap() {
                     native.residency.dma_cpu_fallback();
                     return Ok(false);
-                };
-                native.residency.accelerate_dma(&copy, space)
+                }
+                native.residency.accelerate_dma(&operation.copy, space)
             })
             .map_err(compilation)
     }
@@ -567,60 +458,31 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
         space: &MaxwellGpuMemory,
         frontend: FrontendSubmissionId,
     ) -> Result<(), Error> {
-        use model::engines::twod::blit::BlitKind;
         let infos = blit_image_infos(request, space).map_err(Error::ThreeDResource)?;
-        let source_description =
-            rendered_description(infos[0], MaxwellThreeDResourceRole::BlitSource)?;
-        let destination_description =
-            rendered_description(infos[1], MaxwellThreeDResourceRole::BlitDestination)?;
-        let rect = |x, y, width, height| nixe_gpu::ScissorRect {
-            x,
-            y,
-            width,
-            height,
-        };
-        let (source_rectangle, destination_rectangle, linear, resolve) = match request.kind {
-            BlitKind::Copy { origins, extent } | BlitKind::Convert { origins, extent } => (
-                rect(origins[0].x, origins[0].y, extent.width, extent.height),
-                rect(origins[1].x, origins[1].y, extent.width, extent.height),
-                false,
-                source_description.samples() != nixe_gpu::SampleCount::One,
-            ),
-            BlitKind::Downsample2x { filter } => {
-                let destination_extent = destination_description.extent();
-                let resolve = source_description.samples() != nixe_gpu::SampleCount::One;
-                let source_extent = if resolve {
-                    destination_extent
-                } else {
-                    source_description.extent()
-                };
-                (
-                    rect(0, 0, source_extent.width, source_extent.height),
-                    rect(0, 0, destination_extent.width, destination_extent.height),
-                    filter == nixe_gpu::BlitFilter::Linear,
-                    resolve,
-                )
-            }
-            BlitKind::Scale {
-                filter,
-                destination_origin,
-                extent,
-                ..
-            } => {
-                let extent_source = source_description.extent();
-                (
-                    rect(0, 0, extent_source.width, extent_source.height),
-                    rect(
-                        destination_origin.x,
-                        destination_origin.y,
-                        extent.width,
-                        extent.height,
-                    ),
-                    filter == nixe_gpu::BlitFilter::Linear,
-                    false,
-                )
+        let source_description = infos[0].description;
+        let destination_description = infos[1].description;
+        let geometry = request.geometry;
+        let downsample = geometry.downsample(request.images[0], request.images[1]);
+        let point =
+            !geometry.linear && geometry.step == [nixe_gpu::nvidia::twod::Geometry::UNIT; 2];
+        let resolve = (point || downsample) && source_description.samples() != SampleCount::One;
+        let source_rectangle = if point {
+            geometry.copy_source_rect().unwrap()
+        } else {
+            let extent = if resolve {
+                destination_description.extent()
+            } else {
+                source_description.extent()
+            };
+            nixe_gpu::ScissorRect {
+                x: 0,
+                y: 0,
+                width: extent.width,
+                height: extent.height,
             }
         };
+        let destination_rectangle = geometry.destination;
+        let linear = geometry.linear;
         self.renderer
             .borrow_mut()
             .as_mut()
@@ -635,56 +497,18 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
                     && destination_description.kind() == ImageKind::Color
                     && source_description.samples() == SampleCount::One
                     && destination_description.samples() == SampleCount::One;
-                let sampling = if color {
-                    Some(match request.kind {
-                        BlitKind::Scale { first, step, .. } => (first, step),
-                        _ => {
-                            let step = [
-                                (i64::from(source_rectangle.width) << 32)
-                                    .checked_div(i64::from(destination_rectangle.width))
-                                    .ok_or(crate::VulkanError::InvalidResource(
-                                        "color blit destination width is zero",
-                                    ))?,
-                                (i64::from(source_rectangle.height) << 32)
-                                    .checked_div(i64::from(destination_rectangle.height))
-                                    .ok_or(crate::VulkanError::InvalidResource(
-                                        "color blit destination height is zero",
-                                    ))?,
-                            ];
-                            let first = [
-                                (i64::from(source_rectangle.x) << 32) + step[0] / 2,
-                                (i64::from(source_rectangle.y) << 32) + step[1] / 2,
-                            ];
-                            (first, step)
-                        }
-                    })
-                } else {
-                    None
-                };
-                if sampling.is_some() {
-                    native.ensure_blit_pipeline(super::images::format(
-                        destination_description.format(),
-                    ))?;
-                }
+                let sampling = color.then_some((geometry.first, geometry.step));
                 native.residency.runtime.device.realize_deferred_clear()?;
                 let retained = native.residency.runtime.constructing.len();
                 let result =
                     (|| {
-                        let source = native.render_target_view(
-                            infos[0],
-                            MaxwellThreeDResourceRole::BlitSource,
-                            space,
-                        )?;
+                        let source = native.image_target_view(&infos[0], space)?;
                         native.residency.runtime.constructing.push(
                             crate::residency::Resource::Image(
                                 native.residency.texture_cache.views[source].image,
                             ),
                         );
-                        let destination = native.render_target_view(
-                            infos[1],
-                            MaxwellThreeDResourceRole::BlitDestination,
-                            space,
-                        )?;
+                        let destination = native.image_target_view(&infos[1], space)?;
                         native.residency.runtime.constructing.push(
                             crate::residency::Resource::Image(
                                 native.residency.texture_cache.views[destination].image,
@@ -716,27 +540,32 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
         space: &MaxwellGpuMemory,
         access: &mut nixe_gpu::MemoryAccess<'_>,
     ) -> Result<(), Error> {
-        use MaxwellThreeDRenderEnableMode as Mode;
-        let condition = state.render_enable();
-        let mode = condition
-            .execution_mode()
-            .ok_or_else(|| compilation("invalid render condition mode or override"))?;
+        let r = state.register_words();
+        let mode = match r[0x1944 / 4] {
+            0 => r[0x1558 / 4],
+            1 => 1,
+            2 => 0,
+            _ => return Err(compilation("invalid render condition override")),
+        };
+        if mode > 4 {
+            return Err(compilation("invalid render condition mode"));
+        }
         // Evaluate in command order when SET_RENDER_ENABLE_C executes,
         // and retain the result until the next condition command. An unchanged
         // mode is still an evaluation; override writes and ordinary draws do
         // not reevaluate it or reread query RAM.
         // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/engines/maxwell_3d.cpp
         self.render_enabled = match mode {
-            Mode::Enabled => true,
-            Mode::Disabled => false,
+            1 => true,
+            0 => false,
             _ => {
-                let address = condition
-                    .address()
+                let address = state
+                    .register_address(0x1550)
                     .ok_or_else(|| compilation("render condition address is incomplete"))?;
                 let mut bytes = [0; 24];
                 space
                     .read_into(
-                        space.address(address.get()).map_err(compilation)?,
+                        space.address(address).map_err(compilation)?,
                         &mut bytes,
                         access,
                     )
@@ -745,31 +574,14 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
                     u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
                 });
                 match mode {
-                    Mode::Conditional => words[0] != 0 && words[1] != 0,
-                    Mode::RenderIfEqual => words[0] == words[4] && words[1] == words[5],
-                    Mode::RenderIfNotEqual => words[0] != words[4] || words[1] != words[5],
+                    2 => words[0] != 0 && words[1] != 0,
+                    3 => words[0] == words[4] && words[1] == words[5],
+                    4 => words[0] != words[4] || words[1] != words[5],
                     _ => unreachable!(),
                 }
             }
         };
         Ok(())
-    }
-    fn lower_nv12_conversion(
-        &mut self,
-        destination: nixe_gpu::ConversionImage,
-        source: nixe_gpu::Nv12Planes,
-        transform: nixe_gpu::Nv12ColorTransform,
-    ) -> Result<NativeNv12Conversion, MaxwellLoweringError> {
-        let submission = self.next;
-        self.next = submission
-            .checked_add(1)
-            .expect("native submission counter exhausted");
-        Ok(NativeNv12Conversion {
-            frontend: FrontendSubmissionId::new(u64::MAX - submission),
-            destination: Box::new(self.conversion_image(destination)?),
-            source,
-            transform,
-        })
     }
 }
 

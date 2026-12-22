@@ -151,13 +151,8 @@ impl EmitContext<'_> {
         let instance_offset = self.runtime.instance_offset
             && (info.loads.get(crate::ir::Attribute::InstanceId)
                 || info.loads.get(crate::ir::Attribute::BaseInstance));
-        if instance_offset && !self.profile.unified_descriptor_binding {
-            return Err(crate::CompileError::new(
-                crate::diagnostics::FailureCategory::Unsupported,
-                "Instance offset requires the Vulkan push-constant ABI",
-            ));
-        }
-        if info.uses_rescaling_uniform || instance_offset {
+        let mesh = self.stage.uses_mesh_pipeline();
+        if info.uses_rescaling_uniform || instance_offset || mesh {
             if self.profile.unified_descriptor_binding {
                 let four = self.const_u32(4)?;
                 let two = self.const_u32(2)?;
@@ -185,6 +180,12 @@ impl EmitContext<'_> {
                     members.push(self.types.u32[0]);
                     offsets.push(crate::host_abi::INSTANCE_OFFSET);
                 }
+                if mesh {
+                    self.objects.mesh_first_workgroup_member =
+                        self.const_u32(members.len() as u32)?;
+                    members.push(self.types.u32[0]);
+                    offsets.push(crate::host_abi::MESH_FIRST_WORKGROUP_OFFSET);
+                }
                 let structure = self.builder.type_struct(&members)?;
                 self.builder.decorate(structure, D::Block, &[])?;
                 for (i, offset) in offsets.into_iter().enumerate() {
@@ -198,13 +199,6 @@ impl EmitContext<'_> {
                     self.objects.instance_offset_push_constants = id;
                 }
                 self.global_interface(id);
-                self.push_constant_bytes = if instance_offset {
-                    crate::host_abi::INSTANCE_OFFSET + 4
-                } else if self.stage == Stage::Compute {
-                    crate::host_abi::RESCALING_COMPUTE_BYTES
-                } else {
-                    crate::host_abi::RESCALING_GRAPHICS_BYTES
-                };
             } else {
                 let pointer = self
                     .builder
@@ -224,9 +218,6 @@ impl EmitContext<'_> {
             let id = self.builder.variable(pointer, S::PushConstant, None)?;
             self.objects.render_area_push_constant = id;
             self.global_interface(id);
-            self.push_constant_bytes = self
-                .push_constant_bytes
-                .max(crate::host_abi::RENDER_AREA_BYTES);
         }
         Ok(())
     }

@@ -87,24 +87,14 @@ fn decode_surface(
             },
             slice,
             ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 0,
                 block_height_log2: ((block >> 4) & 15) as u8,
                 block_depth_log2: ((block >> 8) & 15) as u8,
             },
         )
     };
-    let layout = ImageFootprint {
-        depth_slice: slice,
-        base: 0,
-        columns,
-        rows,
-        packed_bytes: 1,
-        aspect_offset: 0,
-        aspect_bytes: 1,
-        storage,
-        native_base: 0,
-        native_element_bytes: 1,
-        native_row_pitch: u64::from(columns),
-        rect,
-    };
-    surface(address, layout)
+    surface(
+        address,
+        ImageFootprint::packed_rect([columns, rows], slice, 1, storage, rect),
+    )
 }

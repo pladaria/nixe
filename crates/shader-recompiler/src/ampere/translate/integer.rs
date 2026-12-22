@@ -439,6 +439,11 @@ impl Visitor<'_> {
     }
     pub(super) fn lea(&mut self) -> Result<()> {
         let i = self.instruction;
+        // ULEA has separate register operands and uses uniform predicates.
+        // https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L350-L383
+        let uniform = matches!(i.opcode(), 0x291 | 0x891);
+        let immediate = matches!(i.opcode(), 0x811 | 0x891);
+        let zero = if uniform { 63 } else { 255 };
         let high = i.bits(80, 1) != 0;
         let extended = i.bits(74, 1) != 0;
         let signed = i.bits(73, 1) != 0;
@@ -446,18 +451,19 @@ impl Visitor<'_> {
         let carry_out = i.bits(81, 3);
         if i.bits(72, 1) != 0
             || i.bits(84, 3) != 0
-            || i.bits(91, 1) != u32::from(i.opcode() == 0xc11)
+            || i.bits(91, 1) != u32::from(uniform || i.opcode() == 0xc11)
             || (i.opcode() == 0x211 && i.bits(32, 32) & !0x800000ff != 0)
+            || (i.opcode() == 0x291 && i.bits(32, 32) & !0x8000003f != 0)
             || (i.opcode() == 0xa11 && (i.bits(62, 1) != 0 || (high && i.bits(63, 1) != 0)))
             || (i.opcode() == 0xc11 && i.bits(32, 32) & !if high { 0x3f } else { 0x8000003f } != 0)
-            || (high && (carry_out != 7 || (signed && i.bits(64, 8) != 255)))
-            || (!high && (extended || i.bits(64, 8) != 255))
+            || (high && (carry_out != 7 || (signed && i.bits(64, 8) != zero)))
+            || (!high && (extended || i.bits(64, 8) != zero))
             || (!extended && i.bits(87, 3) != 7)
-            || ((extended || carry_out != 7) && i.opcode() != 0x811 && i.bits(63, 1) != 0)
+            || ((extended || carry_out != 7) && !immediate && i.bits(63, 1) != 0)
         {
             return Err(unsupported("Native LEA high/extended/sign mode"));
         }
-        let a = self.reg(i.bits(24, 8))?;
+        let a = self.register(i.bits(24, 8), uniform)?;
         let shifted = if high {
             if signed {
                 // A zero shift still reads the sign-extended high word; avoid
@@ -467,7 +473,7 @@ impl Visitor<'_> {
                     Value::U32(if shift == 0 { 31 } else { 32 - shift }),
                 )?
             } else {
-                let upper = self.reg(i.bits(64, 8))?;
+                let upper = self.register(i.bits(64, 8), uniform)?;
                 if shift == 0 {
                     upper
                 } else {
@@ -479,22 +485,27 @@ impl Visitor<'_> {
         } else {
             self.emit.shift_left_logical(a, Value::U32(shift))?
         };
-        let mut b = self.raw_b()?;
-        if i.opcode() != 0x811 && i.bits(63, 1) != 0 {
+        let mut b = if i.opcode() == 0x291 {
+            self.ureg(i.bits(32, 6))?
+        } else {
+            self.raw_b()?
+        };
+        if !immediate && i.bits(63, 1) != 0 {
             b = self.emit.i_neg(b)?;
         }
         let mut sum = self.emit.i_add(shifted, b)?;
         if extended {
             let carry = self
                 .emit
-                .get_pred(Pred::new(i.bits(87, 3) as u8)?, i.bits(90, 1) != 0)?;
+                .get_pred(Self::predicate(i.bits(87, 3), uniform)?, i.bits(90, 1) != 0)?;
             let carry = self.emit.select(carry, Value::U32(1), Value::U32(0))?;
             sum = self.emit.i_add(sum, carry)?;
         }
-        self.write(sum)?;
+        self.write_register(sum, uniform)?;
         if carry_out != 7 {
             let carry = self.emit.i_less_than(sum, b, false)?;
-            self.emit.set_pred(Pred::new(carry_out as u8)?, carry)?;
+            self.emit
+                .set_pred(Self::predicate(carry_out, uniform)?, carry)?;
         }
         Ok(())
     }
@@ -559,23 +570,29 @@ impl Visitor<'_> {
     }
     pub(super) fn p2r(&mut self) -> Result<()> {
         let i = self.instruction;
+        let uniform = i.opcode() == 0x883;
         let mask = i.bits(32, 32);
-        if mask > 0x7f || i.bits(64, 32) & !0x3000 != 0 {
+        let valid = if uniform {
+            i.bits(24, 8) == 63 && i.bits(64, 32) == 0x0800_0000 && mask <= 0xff
+        } else {
+            i.bits(64, 32) & !0x3000 == 0 && mask <= 0x7f
+        };
+        if !valid {
             return Err(unsupported("Native predicate-to-register mode"));
         }
         let offset = i.bits(76, 2) * 8;
-        let base = self.reg(i.bits(24, 8))?;
+        let base = self.register(i.bits(24, 8), uniform)?;
         let mut value = self.emit.bitwise_and(base, Value::U32(!(mask << offset)))?;
-        for bit in 0..7 {
+        for bit in 0..8 {
             if mask & (1 << bit) != 0 {
-                let condition = self.emit.get_pred(Pred::new(bit as u8)?, false)?;
+                let condition = self.emit.get_pred(Self::predicate(bit, uniform)?, false)?;
                 let selected =
                     self.emit
                         .select(condition, Value::U32(1 << (offset + bit)), Value::U32(0))?;
                 value = self.emit.bitwise_or(value, selected)?;
             }
         }
-        self.write(value)
+        self.write_register(value, uniform)
     }
 
     pub(super) fn r2p(&mut self) -> Result<()> {

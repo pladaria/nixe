@@ -18,6 +18,7 @@ pub struct UiFrame {
     pub primitives: Vec<egui::ClippedPrimitive>,
     pub textures: egui::TexturesDelta,
     pub pixels_per_point: f32,
+    pub menu_bar_only: bool,
 }
 pub struct Screenshot {
     pub width: u32,
@@ -27,6 +28,8 @@ pub struct Screenshot {
 pub struct HostFrame {
     pub frame: Option<Arc<nixe_video::PresentationFrame>>,
     pub size: [u32; 2],
+    pub top_inset: u32,
+    /// Keep the previous meshes when there is no UI update.
     pub ui: Option<UiFrame>,
     pub screenshot: Option<mpsc::Sender<Result<Screenshot, String>>>,
 }
@@ -39,15 +42,30 @@ impl Drop for HostFrame {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VideoSettings {
+    pub resolution_scale: ResolutionScaling,
+    pub scaling_filter: nixe_video::ScalingFilter,
+    pub anti_aliasing: nixe_video::AntiAliasing,
+}
+
+#[derive(Clone, Copy)]
+pub enum VideoSetting {
+    ResolutionScale(ResolutionScaling),
+    ScalingFilter(nixe_video::ScalingFilter),
+    AntiAliasing(nixe_video::AntiAliasing),
+}
+
 #[derive(Default)]
 struct Control {
     pending: Option<HostFrame>,
     size: [u32; 2],
+    top_inset: u32,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     stopped: bool,
-    resolution_scale: ResolutionScaling,
-    resolution_steps: u8,
-    anti_aliasing_steps: u8,
+    settings: VideoSettings,
+    settings_pending: bool,
+    switch2: bool,
     failure: Option<String>,
     presented: std::collections::VecDeque<std::time::Instant>,
     presentations: u64,
@@ -55,60 +73,92 @@ struct Control {
     counted_game_frames: u64,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
 }
+impl Control {
+    fn resolution_scales(&self) -> &'static [ResolutionScaling] {
+        if self.switch2 {
+            SWITCH2_RESOLUTION_SCALES
+        } else {
+            &RESOLUTION_SCALES
+        }
+    }
+}
 /// One pending host packet. Font deltas are never overwritten or lost: the
 /// main thread waits for admission before advancing egui's texture stream.
 #[derive(Clone, Default)]
 pub struct PresentationClient(Arc<Mutex<Control>>);
 impl PresentationClient {
-    pub fn new(resolution_scale: ResolutionScaling) -> Self {
+    pub fn new(settings: VideoSettings, switch2: bool) -> Self {
         Self(Arc::new(Mutex::new(Control {
-            resolution_scale,
+            settings,
+            switch2,
             ..Control::default()
         })))
     }
 
     pub fn resolution_scale(&self) -> ResolutionScaling {
-        self.0.lock().unwrap().resolution_scale
+        self.video_settings().resolution_scale
     }
 
-    pub(crate) fn set_resolution_scale(&self, resolution_scale: ResolutionScaling) {
-        self.0.lock().unwrap().resolution_scale = resolution_scale;
+    pub fn video_settings(&self) -> VideoSettings {
+        self.0.lock().unwrap().settings
     }
 
-    pub fn cycle_resolution(&self) {
+    pub fn resolution_scales(&self) -> &'static [ResolutionScaling] {
+        self.0.lock().unwrap().resolution_scales()
+    }
+
+    pub fn set_video_setting(&self, setting: VideoSetting) {
+        self.update_settings(|state| match setting {
+            VideoSetting::ResolutionScale(scale) if state.resolution_scales().contains(&scale) => {
+                state.settings.resolution_scale = scale;
+            }
+            VideoSetting::ResolutionScale(_) => {}
+            VideoSetting::ScalingFilter(filter) => state.settings.scaling_filter = filter,
+            VideoSetting::AntiAliasing(mode) => state.settings.anti_aliasing = mode,
+        });
+    }
+
+    fn update_settings(&self, update: impl FnOnce(&mut Control)) {
         let wake = {
             let mut state = self.0.lock().unwrap();
             if state.stopped {
                 return;
             }
-            state.resolution_steps =
-                (state.resolution_steps + 1) % crate::RESOLUTION_SCALES.len() as u8;
+            let previous = state.settings;
+            update(&mut state);
+            if state.settings == previous {
+                return;
+            }
+            state.settings_pending = true;
             state.wake.clone()
         };
         if let Some(wake) = wake {
             wake();
         }
+    }
+    pub fn cycle_resolution(&self) {
+        self.update_settings(|state| {
+            let scales = state.resolution_scales();
+            let next = scales
+                .iter()
+                .position(|scale| *scale == state.settings.resolution_scale)
+                .map_or(0, |index| (index + 1) % scales.len());
+            state.settings.resolution_scale = scales[next];
+        });
     }
     pub fn cycle_anti_aliasing(&self) {
-        let wake = {
-            let mut state = self.0.lock().unwrap();
-            if state.stopped {
-                return;
-            }
-            state.anti_aliasing_steps =
-                (state.anti_aliasing_steps + 1) % nixe_video::AntiAliasing::MODES.len() as u8;
-            state.wake.clone()
-        };
-        if let Some(wake) = wake {
-            wake();
-        }
+        self.update_settings(|state| {
+            state.settings.anti_aliasing = state.settings.anti_aliasing.cycled(1);
+        });
     }
-    pub(crate) fn take_setting_steps(&self) -> (u8, u8) {
+    pub fn cycle_scaling_filter(&self) {
+        self.update_settings(|state| {
+            state.settings.scaling_filter = state.settings.scaling_filter.next();
+        });
+    }
+    pub(crate) fn take_video_settings(&self) -> Option<VideoSettings> {
         let mut state = self.0.lock().unwrap();
-        (
-            std::mem::take(&mut state.resolution_steps),
-            std::mem::take(&mut state.anti_aliasing_steps),
-        )
+        std::mem::take(&mut state.settings_pending).then_some(state.settings)
     }
     pub fn set_notifier(&self, notify: Arc<dyn Fn() + Send + Sync>) {
         self.0.lock().unwrap().notify = Some(notify);
@@ -166,6 +216,7 @@ impl PresentationClient {
                 return Err("host packet submitted without admission".into());
             }
             state.size = packet.size;
+            state.top_inset = packet.top_inset;
             state.pending = Some(packet);
             state.wake.clone()
         };
@@ -194,8 +245,9 @@ impl PresentationClient {
             wake();
         }
     }
-    pub(crate) fn output_size(&self) -> [u32; 2] {
-        self.0.lock().unwrap().size
+    pub(crate) fn output_layout(&self) -> ([u32; 2], u32) {
+        let state = self.0.lock().unwrap();
+        (state.size, state.top_inset)
     }
     pub(crate) fn take(&self) -> Option<HostFrame> {
         self.0.lock().unwrap().pending.take()

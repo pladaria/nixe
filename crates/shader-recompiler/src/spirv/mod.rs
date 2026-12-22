@@ -10,6 +10,7 @@ pub use context::{
     StoragePointers,
 };
 mod memory;
+mod mesh;
 
 mod buffers;
 
@@ -27,3 +28,4 @@ pub use emit::{EmissionRoute, emission_route};
 mod capabilities;
 mod program;
 pub use program::emit_spirv;
+pub(crate) use program::{emit_planned, emit_planned_words};

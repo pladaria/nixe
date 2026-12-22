@@ -1,23 +1,5 @@
 //! Immutable backend-independent GPU operations and submission ordering.
 
-use std::fmt::{Display, Formatter};
-
-/// Origin of an image operation in texels.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ImageOrigin {
-    pub x: u32,
-    pub y: u32,
-    pub z: u32,
-}
-
-/// Color conversion/scaling between texel rectangles. Coordinates map the
-/// destination pixel centers to the source box; clamping occurs at its edges.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum BlitFilter {
-    Point,
-    Linear,
-}
-
 /// Neutral clear payload retaining the exact requested value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClearValue {
@@ -27,8 +9,6 @@ pub enum ClearValue {
     Stencil(u8),
     DepthStencil { depth: f32, stencil: u8 },
 }
-
-impl ClearValue {}
 
 /// Primitive assembly mode expected by a graphics draw.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -43,26 +23,6 @@ pub enum PrimitiveTopology {
     Quads,
     QuadStrip,
     Patches,
-}
-
-/// Comparison applied by the legacy fixed-function alpha test.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum AlphaCompareOperation {
-    Never,
-    Less,
-    Equal,
-    LessEqual,
-    Greater,
-    NotEqual,
-    GreaterEqual,
-    Always,
-}
-
-/// Optional fixed-function alpha test performed after fragment evaluation.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct AlphaTest {
-    pub comparison: AlphaCompareOperation,
-    pub reference_bits: u32,
 }
 
 /// Window-space fragment bounds. Empty rectangles still execute vertex shaders.
@@ -91,45 +51,6 @@ impl ScissorRect {
     }
 }
 
-/// Affine conversion of the final shader X/Y output into clip coordinates.
-/// It does not change shader-visible output reads or the Z/W components.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct VertexPositionTransform {
-    scale: [u32; 2],
-    offset: [u32; 2],
-}
-
-impl VertexPositionTransform {
-    /// Converts framebuffer pixel coordinates to clip X/Y for a positive-axis viewport.
-    pub fn framebuffer(width: u32, height: u32) -> Result<Self, CommandDescriptionError> {
-        if width == 0 || height == 0 {
-            return Err(CommandDescriptionError::EmptyViewport);
-        }
-        Ok(Self {
-            scale: [2.0 / width as f32, 2.0 / height as f32].map(f32::to_bits),
-            offset: [-1.0_f32; 2].map(f32::to_bits),
-        })
-    }
-
-    #[must_use]
-    pub fn scale(self) -> [f32; 2] {
-        self.scale.map(f32::from_bits)
-    }
-
-    #[must_use]
-    pub fn offset(self) -> [f32; 2] {
-        self.offset.map(f32::from_bits)
-    }
-}
-
-/// One fully specified direct draw dependency set.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum VertexStepMode {
-    Vertex,
-    Instance,
-}
-
-/// Physical width of one component in a scaled vertex attribute.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum VertexComponentWidth {
     Bits8,
@@ -300,13 +221,6 @@ impl VertexFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct VertexAttribute {
-    pub format: VertexFormat,
-    pub offset: u64,
-    pub shader_location: u32,
-}
-
 /// Host-independent depth comparison selected for a graphics draw.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DepthCompareOperation {
@@ -357,88 +271,3 @@ pub enum AttachmentStore {
     Store,
     Discard,
 }
-
-/// Failure to construct an immutable neutral operation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CommandDescriptionError {
-    InvalidImageResolve,
-    InvalidImageBlit,
-    TessellationTopologyMismatch,
-    CopySizeMismatch,
-    ClearValueMismatch,
-    NonFiniteClearValue,
-    EmptyViewport,
-    EmptyDraw,
-    IndexBufferMismatch,
-    EmptyVertexStride,
-    EmptyVertexAttributes,
-    VertexAttributeOverflow,
-    VertexAttributeExceedsStride,
-    DuplicateVertexShaderLocation,
-    EmptyDispatch,
-    AttachmentKindMismatch,
-    AttachmentCountMismatch,
-    AttachmentDescriptionMismatch,
-    DuplicateAttachment,
-    EmptySubmission,
-    TooManySubmissionSegments,
-    SelfDependency,
-    DuplicateSubmissionDependency,
-}
-
-impl Display for CommandDescriptionError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidImageBlit => formatter.write_str("color blit requires distinct single-layer 2D texel rectangles"),
-            Self::InvalidImageResolve => formatter.write_str("color resolve requires distinct images, matching regions and a multisampled source"),
-            Self::TessellationTopologyMismatch => formatter.write_str("patch draw requires tessellation state and nonzero input control points; other topologies forbid it"),
-            Self::CopySizeMismatch => {
-                formatter.write_str("buffer copy source and destination sizes differ")
-            }
-            Self::ClearValueMismatch => {
-                formatter.write_str("clear value does not match its resource kind")
-            }
-            Self::NonFiniteClearValue => formatter.write_str("clear value is not finite"),
-
-            Self::EmptyViewport => formatter.write_str("viewport transform has an empty axis"),
-            Self::EmptyDraw => formatter.write_str("draw has no vertices, indices, or instances"),
-            Self::IndexBufferMismatch => {
-                formatter.write_str("draw arguments and index-buffer presence disagree")
-            }
-            Self::EmptyVertexStride => formatter.write_str("vertex buffer stride is zero"),
-            Self::EmptyVertexAttributes => {
-                formatter.write_str("vertex buffer layout has no attributes")
-            }
-            Self::VertexAttributeOverflow => {
-                formatter.write_str("vertex attribute byte range overflows")
-            }
-            Self::VertexAttributeExceedsStride => {
-                formatter.write_str("vertex attribute exceeds its buffer stride")
-            }
-            Self::DuplicateVertexShaderLocation => {
-                formatter.write_str("draw has duplicate vertex shader locations")
-            }
-            Self::EmptyDispatch => formatter.write_str("dispatch has a zero workgroup dimension"),
-            Self::AttachmentKindMismatch => {
-                formatter.write_str("render attachment kind and format disagree")
-            }
-            Self::AttachmentCountMismatch => formatter
-                .write_str("render attachment count does not match the render-pass description"),
-            Self::AttachmentDescriptionMismatch => formatter
-                .write_str("render attachment shape does not match the render-pass description"),
-            Self::DuplicateAttachment => {
-                formatter.write_str("render pass names one image subresource more than once")
-            }
-            Self::EmptySubmission => formatter.write_str("operation submission is empty"),
-            Self::TooManySubmissionSegments => {
-                formatter.write_str("submission contains too many ordered backend segments")
-            }
-            Self::SelfDependency => formatter.write_str("submission depends on itself"),
-            Self::DuplicateSubmissionDependency => {
-                formatter.write_str("submission contains a duplicate ordering dependency")
-            }
-        }
-    }
-}
-
-impl std::error::Error for CommandDescriptionError {}

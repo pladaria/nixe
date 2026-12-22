@@ -69,7 +69,7 @@ fn nvn_sample_publication_preserves_strided_records_and_exact_read_ranges()
         let residency = &mut native.residency;
         let work = residency.flush()?;
         residency.write_nvn_sample_report(address + 512, 94)?;
-        residency.flush_read_span(address, 16)?;
+        residency.flush_read_span(address, 16, None)?;
         assert_eq!(residency.device().scheduled_tick(), work.tick());
         let report = residency.device_buffer(
             alias + 512,
@@ -145,7 +145,7 @@ fn nvn2_sample_reports_keep_the_native_buffer_batch() -> Result<(), Box<dyn std:
             )?;
             assert!(native.residency.device().submission.has_sample_reports());
         }
-        native.residency.flush_read_span(address, 48)?;
+        native.residency.flush_read_span(address, 48, None)?;
     }
     let mut bytes = [0; 48];
     memory.reader().read_block_unsafe(address, &mut bytes)?;
@@ -237,7 +237,7 @@ fn nvn2_compute_spills_respect_private_memory_size() -> Result<(), Box<dyn std::
         native
             .residency
             .dispatch_bound(&program, crate::Dispatch::Direct([1; 3]), &[], false)?;
-        native.residency.flush_read_span(output, 4)?;
+        native.residency.flush_read_span(output, 4, None)?;
         let mut result = [0xff; 4];
         memory.reader().read_block_unsafe(output, &mut result)?;
         assert_eq!(
@@ -344,7 +344,7 @@ fn nvn2_unsized_storage_uses_null_for_an_unmapped_base() -> Result<(), Box<dyn s
     native
         .residency
         .dispatch_bound(&program, dispatch, &[], false)?;
-    native.residency.flush_read_span(output, 4)?;
+    native.residency.flush_read_span(output, 4, None)?;
     let mut result = [0xff; 4];
     memory.reader().read_block_unsafe(output, &mut result)?;
     assert_eq!(u32::from_le_bytes(result), 0);
@@ -373,7 +373,7 @@ fn nvn2_unsized_storage_uses_null_for_an_unmapped_base() -> Result<(), Box<dyn s
     native
         .residency
         .dispatch_bound(&program, dispatch, &[], false)?;
-    native.residency.flush_read_span(output, 4)?;
+    native.residency.flush_read_span(output, 4, None)?;
     memory.reader().read_block_unsafe(output, &mut result)?;
     assert_eq!(u32::from_le_bytes(result), 7);
     drop(program);
@@ -549,7 +549,9 @@ fn counter_comparison_snapshots_device_writes_in_queue_order()
     for i in 0..2 {
         assert_eq!(done.recv_timeout(Duration::from_secs(5))?, i);
     }
-    gpu.residency.access().flush_read_span(framebuffer, 128)?;
+    gpu.residency
+        .access()
+        .flush_read_span(framebuffer, 128, None)?;
     let mut pixels = [0; 128];
     memory
         .reader()
@@ -566,6 +568,83 @@ fn counter_comparison_snapshots_device_writes_in_queue_order()
             );
         }
     }
+    drop(gpu);
+    validation.check()?;
+    Ok(())
+}
+
+#[test]
+fn fragment_barrier_defers_attachment_publication_until_pass_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(device) = support::device_for_test(ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+        true,
+    )?;
+    let mut gpu = NativeGpuExecution::new(
+        memory.clone(),
+        device,
+        CacheConfiguration::default(),
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let target = Texture {
+        address,
+        width: 8,
+        height: 4,
+        depth: 1,
+        stride: 32,
+        flags: 0x10,
+        format: 0x25,
+        levels: 1,
+        target: 1,
+        samples: 1,
+        swizzle: [2, 3, 4, 5],
+        ..Default::default()
+    };
+    {
+        let mut native = gpu.execution();
+        native.issue_nvn(
+            1,
+            Operation::Clear {
+                target,
+                color: [1., 0., 0., 1.],
+                scissor: [0, 0, 8, 4],
+                mask: 15,
+            },
+            &mut selections::Queue::default(),
+        )?;
+        native.residency.order_fragments(false)?;
+        let submission = &native.residency.device().submission;
+        let pass = submission.slots[submission.recording.unwrap()]
+            .active_render_pass
+            .as_ref()
+            .expect("attachment-only pass remains open");
+        assert!(pass.deferred_fragment_barrier);
+        native.residency.order_device()?;
+        let submission = &native.residency.device().submission;
+        assert!(
+            submission.slots[submission.recording.unwrap()]
+                .active_render_pass
+                .is_none()
+        );
+        native.residency.flush_read_span(address, 128, None)?;
+    }
+    let mut pixels = [0; 128];
+    memory.reader().read_block_unsafe(address, &mut pixels)?;
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .all(|pixel| pixel == [255, 0, 0, 255])
+    );
     drop(gpu);
     validation.check()?;
     Ok(())
@@ -645,9 +724,9 @@ fn early_nvn_prefix_keeps_pending_publication_on_its_original_batch()
 
     let pending = record_pass(&mut gpu, [1., 0., 0., 1.])?;
     let (send, done) = std::sync::mpsc::channel();
-    gpu.state.fences.queue(
+    gpu.residency.runtime.fences.queue(
         Some(pending),
-        false,
+        None,
         Some(Box::new(move |result| {
             let _ = send.send(result.is_ok());
             result

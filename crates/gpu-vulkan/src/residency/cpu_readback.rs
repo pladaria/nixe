@@ -15,85 +15,109 @@ pub(super) struct CleanRead {
     generation: u64,
 }
 
-impl Residency<'_> {
-    pub(crate) fn write_constant_span(
-        &mut self,
-        address: u64,
-        bytes: &[u8],
-    ) -> Result<(), VulkanError> {
-        let memory = self.runtime.device_memory.clone();
-        if memory.may_be_gpu_written(address, bytes.len() as u64) {
-            let mut ranges = RangeSet::from_range(address, bytes.len() as u64);
-            memory.apply_device_aliases(address, bytes.len() as u64, |a, b| ranges.insert(a, b));
-            for (a, b) in ranges.iter() {
-                self.resolve_nvn_sample_access(a, b)?;
-                self.finish_buffer_reads(a, b)?;
-            }
-            self.preserve_texture_writes(&ranges, || {
-                Ok(memory
-                    .read_mapping(address, bytes.len() as u64)?
-                    .spans()
-                    .iter()
-                    .map(|span| (span.start.get(), span.bytes))
-                    .collect())
-            })?;
-            {
-                // Fence callbacks publish query values independently of the owner.
-                // Cancel older reports before exposing the replacement RAM bytes.
-                let mut queries = self.caches.query_cache.lock().unwrap();
-                for (a, b) in ranges.iter() {
-                    queries.invalidate_region(a, b);
-                }
-            }
-            // Retire old pending publications before the RAM store can be seen.
-            // Invalidating the native bindings remains deferred to consumption.
-            for (a, b) in ranges.iter() {
-                self.buffer_cache.claim_cpu_write(a, b);
-            }
-        }
-        memory.write_contiguous(address, nixe_memory::WriteSource::Bytes(bytes))?;
-        Ok(())
-    }
+impl VulkanResidency {
     pub(crate) fn write_constant_regions(
         &mut self,
-        writes: &[(u64, u64)],
+        writes: &[nixe_memory::Extent],
     ) -> Result<(), VulkanError> {
-        let mut ranges = smallvec::SmallVec::<[(u64, u64); 16]>::new();
-        for &(address, bytes) in writes {
-            ranges.push((address, bytes));
-            self.runtime
-                .device_memory
-                .apply_device_aliases(address, bytes, |a, b| {
-                    ranges.push((a, b));
-                });
+        if writes.is_empty() && self.runtime.inline_writes.is_empty() {
+            return Ok(());
         }
-        // Claim the complete batch, including physical aliases, before deciding
-        // whether a partially overwritten native page still needs an upload.
-        self.invalidate_cpu_ranges(ranges.iter().copied(), RamWrite::Constant)
+        let mut ranges = RangeSet::default();
+        let memory = &self.runtime.device_memory;
+        // Constant data that is only streamed is not a native cache write.
+        // The producer already knows its physical location; do not acquire
+        // the buffer owner or walk SMMU aliases for the streaming journal.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4554-L4597
+        for &extent in writes {
+            self.runtime
+                .uniform_streams
+                .note_physical(extent.start.get(), extent.bytes);
+            if memory.physical_write_reaches_cache(extent) {
+                for (address, bytes) in memory.device_ranges(extent) {
+                    ranges.insert(address, bytes);
+                }
+            }
+        }
+        if ranges.is_empty() {
+            if !writes.is_empty() {
+                self.runtime.statistics.ampere_constant_stream_publications += 1;
+            }
+            if self.runtime.inline_writes.is_empty() {
+                return Ok(());
+            }
+        } else {
+            self.runtime.statistics.ampere_constant_cache_publications += 1;
+        }
+        let mut r = self.access();
+        r.flush_inline_writes();
+        r.invalidate_cpu_ranges(ranges.iter(), RamWrite::BoundConstant)
+    }
+}
+
+impl Residency<'_> {
+    /// The RAM store retires older producers immediately. Cache consumers only
+    /// need the union of adjacent stores, even when several QMDs share a page.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L5950-L5972
+    pub(crate) fn flush_inline_writes(&mut self) {
+        for (address, bytes) in self.runtime.inline_writes.drain(..) {
+            self.buffer_cache.note_uniform_write(address, bytes);
+            self.texture_cache.write_memory(address, bytes);
+            self.shader_cache.invalidate_region(address, bytes);
+        }
+    }
+
+    fn claim_engine_store(
+        &mut self,
+        ranges: &[(u64, u64)],
+        physical: impl FnOnce() -> Result<RangeSet, VulkanError>,
+    ) -> Result<(), VulkanError> {
+        self.runtime.device.realize_deferred_clear()?;
+        for &(at, size) in ranges {
+            self.resolve_nvn_sample_access(at, size)?;
+            self.finish_buffer_reads(at, size)?;
+        }
+        if ranges
+            .iter()
+            .any(|&(a, b)| self.caches.texture_pages.any(a, b))
+        {
+            // Complete invalidations of earlier stores before preserving a
+            // partially replaced image. Plain command pages need no tree.
+            self.flush_inline_writes();
+            self.preserve_texture_writes(&ranges.iter().copied().collect(), physical)?;
+        }
+        for &(at, size) in ranges {
+            self.caches.invalidate_queries([(at, size)]);
+            // Only the store itself advances the physical command version.
+            self.buffer_cache.discard_gpu_writes(at, size);
+            // synchronize_device_buffer excludes exact GPU-owned bytes from
+            // page uploads. A neighbouring GPU write needs no staging copy.
+            if self.buffer_cache.memory_tracker.ever_synchronized(at, size) {
+                self.buffer_cache.memory_tracker.engine_write(at, size);
+            }
+            let pending = &mut self.runtime.inline_writes;
+            if let Some((start, len)) = pending.last_mut()
+                && at <= *start + *len
+                && *start <= at + size
+            {
+                let end = (*start + *len).max(at + size);
+                *start = (*start).min(at);
+                *len = end - *start;
+            } else {
+                pending.push((at, size));
+            }
+        }
+        Ok(())
     }
 
     fn has_read_producer(&self, address: u64, bytes: u64) -> bool {
-        // Reactive buffer downloads collect every dirty interval on the input
-        // pages. A clean word beside a dirty buffer must still trigger that batch.
-        let page = nixe_memory::PAGE_SIZE;
-        let start = address & !(page - 1);
-        let end = (address + bytes).div_ceil(page) * page;
+        // A live pointer beside a GPU-written QMD grid is still readable.
+        // Page batching belongs to the download after a real dependency.
         self.buffer_cache
             .gpu_modified_ranges
-            .intersects(start, end - start)
-            || self
-                .buffer_cache
-                .nvn_sample_producer(address, bytes)
-                .is_some()
+            .intersects(address, bytes)
             || self.buffer_cache.pending_read(address, bytes).is_some()
-            || self.texture_cache.region_gpu_modified(address, bytes)
-            || (self.caches.query_pages.any(address, bytes)
-                && self
-                    .caches
-                    .query_cache
-                    .lock()
-                    .unwrap()
-                    .must_flush_region(address, bytes))
+            || self.has_nonbuffer_read(address, bytes)
     }
 
     pub(super) fn physical_read_is_clean(&self, address: u64, bytes: u64) -> bool {
@@ -110,8 +134,13 @@ impl Residency<'_> {
     }
 
     #[cfg_attr(feature = "performance-counters", track_caller)]
-    pub(crate) fn flush_read_span(&mut self, address: u64, bytes: u64) -> Result<(), VulkanError> {
-        if self.owner_read_is_clean(address, bytes) {
+    pub(crate) fn flush_read_span(
+        &mut self,
+        address: u64,
+        bytes: u64,
+        host: Option<nixe_memory::HostAddress>,
+    ) -> Result<(), VulkanError> {
+        if self.owner_read_is_clean(address, bytes, host) {
             return Ok(());
         }
         self.flush_owner_read(address, bytes)
@@ -122,7 +151,7 @@ impl Residency<'_> {
         ranges: impl Iterator<Item = (u64, u64)>,
     ) -> Result<(), VulkanError> {
         let pending: smallvec::SmallVec<[_; 4]> = ranges
-            .filter(|&(address, bytes)| !self.owner_read_is_clean(address, bytes))
+            .filter(|&(address, bytes)| !self.owner_read_is_clean(address, bytes, None))
             .collect();
         match pending.as_slice() {
             [] => return Ok(()),
@@ -145,9 +174,8 @@ impl Residency<'_> {
         self.read_buffer_spans(buffers)
     }
 
-    fn has_ordered_nonbuffer_read(&self, address: u64, bytes: u64) -> bool {
-        if self
-            .buffer_cache
+    pub(super) fn has_nonbuffer_read(&self, address: u64, bytes: u64) -> bool {
+        self.buffer_cache
             .nvn_sample_producer(address, bytes)
             .is_some()
             || self.texture_cache.region_gpu_modified(address, bytes)
@@ -158,7 +186,9 @@ impl Residency<'_> {
                     .lock()
                     .unwrap()
                     .must_flush_region(address, bytes))
-        {
+    }
+    pub(super) fn has_ordered_nonbuffer_read(&self, address: u64, bytes: u64) -> bool {
+        if self.has_nonbuffer_read(address, bytes) {
             return true;
         }
         // Keep the publication order of separate device mappings of the
@@ -172,9 +202,17 @@ impl Residency<'_> {
         aliased
     }
 
-    fn owner_read_is_clean(&mut self, address: u64, bytes: u64) -> bool {
+    pub(crate) fn owner_read_is_clean(
+        &mut self,
+        address: u64,
+        bytes: u64,
+        host: Option<nixe_memory::HostAddress>,
+    ) -> bool {
         use nixe_memory::device_memory::OwnerReadSpan;
-        let span = self.runtime.device_memory.owner_read_span(address, bytes);
+        let span = self
+            .runtime
+            .device_memory
+            .owner_read_span(address, bytes, host);
         if matches!(span, OwnerReadSpan::Unwritten) {
             return true;
         }
@@ -270,6 +308,30 @@ impl Residency<'_> {
         });
         result
     }
+    /// A contiguous destination is kept mapped by the consuming address
+    /// space. Reuse the ordered RAM-store path without allocating physical pins.
+    pub(crate) fn write_direct_memory(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+    ) -> Result<(), VulkanError> {
+        let memory = self.runtime.device_memory.clone();
+        let size = bytes.len() as u64;
+        let mut ranges = smallvec::SmallVec::<[(u64, u64); 2]>::new();
+        ranges.push((address, size));
+        memory.apply_device_aliases(address, size, |a, b| ranges.push((a, b)));
+        self.claim_engine_store(&ranges, || {
+            Ok(memory
+                .read_mapping(address, size)?
+                .spans()
+                .iter()
+                .map(|span| (span.start.get(), span.bytes))
+                .collect())
+        })?;
+        memory.write_contiguous(address, nixe_memory::WriteSource::Bytes(bytes))?;
+        Ok(())
+    }
+
     /// Synchronous owner writes borrow the upload and its physical leases.
     pub(crate) fn write_captured_memory(
         &mut self,
@@ -281,29 +343,22 @@ impl Residency<'_> {
                 "owner write size differs from capture",
             ));
         }
-        self.runtime.device.realize_deferred_clear()?;
-        let mut ranges = RangeSet::default();
+        let mut ranges = smallvec::SmallVec::<[(u64, u64); 4]>::new();
         for i in 0..capture.len() {
             for extent in capture[i].physical_extents() {
-                for (address, bytes) in self.runtime.device_memory.device_ranges(extent) {
-                    ranges.insert(address, bytes);
-                }
+                ranges.extend(self.runtime.device_memory.device_ranges(extent));
             }
         }
-        for (address, bytes) in ranges.iter() {
-            self.resolve_nvn_sample_access(address, bytes)?;
-        }
-        self.preserve_texture_writes(&ranges, || {
+        self.claim_engine_store(&ranges, || {
             Ok((0..capture.len())
                 .flat_map(|i| capture[i].physical_extents())
                 .map(|extent| (extent.start.get(), extent.bytes))
                 .collect())
         })?;
-        {
-            let mut queries = self.caches.query_cache.lock().unwrap();
-            for (address, bytes) in ranges.iter() {
-                queries.invalidate_region(address, bytes);
-            }
+        for (address, size) in ranges {
+            self.runtime
+                .device_memory
+                .write_command_pages(address, size);
         }
         let mut offset = 0;
         for i in 0..capture.len() {
@@ -313,7 +368,63 @@ impl Residency<'_> {
                 .write_resolved(std::slice::from_ref(&capture[i]), &bytes[offset..end])?;
             offset = end;
         }
-        self.write_cpu_ranges(ranges.iter())
+        Ok(())
+    }
+    pub(super) fn flush_captured_read(
+        &mut self,
+        extents: impl Iterator<Item = nixe_memory::Extent>,
+    ) -> Result<(), VulkanError> {
+        // device_ranges already returns every alias. Preserve their publication
+        // order without a second reverse lookup for each mapped device span.
+        for extent in extents {
+            for (address, bytes) in self.runtime.device_memory.device_ranges(extent) {
+                if self.buffer_cache.download_cpu_read_ranges
+                    || self.has_read_producer(address, bytes)
+                {
+                    self.flush_producers(address, bytes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shader_input(
+        &self,
+        capture: nixe_memory::CapturedMemory,
+    ) -> nixe_gpu::shader_compilation::CoherentInput {
+        nixe_gpu::shader_compilation::CoherentInput::new(self.runtime.memory.clone(), capture)
+    }
+
+    /// The caller retains the virtual mapping owner until all stage jobs join.
+    /// Only the owner can flush producers. Return false to observe operands on
+    /// that thread when speculative reconciliation would exceed the budget.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/shader_stage_translation.h#L54-L62
+    pub(crate) fn prepare_shader_inputs<'a>(
+        &mut self,
+        inputs: impl IntoIterator<Item = &'a nixe_gpu::shader_compilation::CoherentInput>,
+    ) -> Result<bool, VulkanError> {
+        self.runtime.device.realize_deferred_clear()?;
+        for input in inputs {
+            let capture = input.capture();
+            if capture.bytes() <= 4 << 20 {
+                self.flush_captured_read(capture.physical_extents(0, capture.bytes())?)?;
+                continue;
+            }
+            // Larger tables need no reverse mapping or writeback if no GPU
+            // producer has ever touched their physical pages, through any alias.
+            if self.buffer_cache.download_cpu_read_ranges
+                || (0..capture.len())
+                    .flat_map(|i| capture[i].physical_extents())
+                    .any(|extent| {
+                        self.runtime
+                            .device_memory
+                            .physical_may_be_gpu_written(extent)
+                    })
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     /// Read directly into owner-provided storage after resolving GPU authority.
     /// The capture retains every physical span for the complete access.
@@ -332,13 +443,7 @@ impl Residency<'_> {
             ));
         }
         self.runtime.device.realize_deferred_clear()?;
-        for index in 0..capture.len() {
-            for extent in capture[index].physical_extents() {
-                for (address, bytes) in self.runtime.device_memory.device_ranges(extent) {
-                    self.flush_region(address, bytes)?;
-                }
-            }
-        }
+        self.flush_captured_read(capture.physical_extents(0, capture.bytes())?)?;
         let mut offset = 0;
         for index in 0..capture.len() {
             let range = &capture[index];
@@ -352,6 +457,9 @@ impl Residency<'_> {
     }
     pub(crate) fn flush_region(&mut self, address: u64, bytes: u64) -> Result<(), VulkanError> {
         self.runtime.device.realize_deferred_clear()?;
+        self.flush_producers(address, bytes)
+    }
+    fn flush_producers(&mut self, address: u64, bytes: u64) -> Result<(), VulkanError> {
         self.resolve_nvn_sample_access(address, bytes)?;
         self.download_texture_memory(address, bytes, false)?;
         self.read_buffer_memory(address, bytes)?;
@@ -365,6 +473,14 @@ impl Residency<'_> {
     pub(crate) fn progress_native_work(&mut self) -> Result<(), VulkanError> {
         let completed = self.runtime.device.poll_progress()?;
         self.buffer_cache.publish_nvn_samples(completed)?;
+        if self
+            .caches
+            .nvn_report_work
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.buffer_cache
+                .publish_nvn_timestamps(&self.caches.progress)?;
+        }
         self.buffer_cache.publish_completed_reads()
     }
 
@@ -420,6 +536,8 @@ impl Residency<'_> {
             // real dependency on overlapping read copies and resolves them
             // before publishing its value on this ordered owner boundary.
             self.download_texture_memory(area.start, area.end - area.start, true)?;
+            // Draws may have written learned pages since the last dispatch.
+            self.record_early_downloads()?;
             let end = self.prepare_buffer_read(area.start, area.end - area.start)?;
             if self
                 .caches
@@ -520,11 +638,7 @@ impl nixe_memory::PreparedRead for ReadCompletion {
                 self.caches
                     .timeline
                     .wait(&self.caches.progress, end.work().tick())?;
-                self.caches
-                    .buffer_cache
-                    .lock()
-                    .unwrap()
-                    .publish_reads_through(end)?;
+                self.caches.buffer_cache.lock().publish_reads_through(end)?;
             }
             Ok(())
         };

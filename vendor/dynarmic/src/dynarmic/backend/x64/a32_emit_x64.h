@@ -95,13 +95,6 @@ protected:
     std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const override;
 
     // Fastmem information
-    struct FastmemPatchInfo {
-        u64 resume_rip;
-        u64 callback;
-        DoNotFastmemMarker marker;
-        bool recompile;
-    };
-    tsl::robin_map<u64, FastmemPatchInfo> fastmem_patch_info;
     // Eden uses a hash set for faulted instruction sites; no ordering is consumed.
     // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/dynarmic/src/dynarmic/backend/x64/a64_emit_x64.h
     tsl::robin_set<DoNotFastmemMarker, FastmemMarkerHash> do_not_fastmem;
@@ -117,6 +110,8 @@ protected:
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+    void DeferFastmem(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* abort, Xbyak::Label* end,
+                      CodePtr site, FastmemOperand operand);
     template<std::size_t bitsize, auto callback>
     void EmitMemoryRead(A32EmitContext& ctx, IR::Inst* inst, const std::optional<DoNotFastmemMarker>& fastmem_marker);
     template<std::size_t bitsize, auto callback>
@@ -143,7 +138,7 @@ protected:
     void EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
 
     // Patching
-    void Unpatch(const IR::LocationDescriptor& target_desc) override;
+    void InvalidateFastDispatch(const IR::LocationDescriptor& target_desc) override;
     void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;

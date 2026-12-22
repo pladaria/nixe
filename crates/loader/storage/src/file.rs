@@ -1,14 +1,17 @@
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::Mutex;
 
 use crate::{Storage, StorageError};
 
 /// Random-access storage backed by a local file.
 #[derive(Debug)]
 pub struct FileStorage {
-    file: Mutex<File>,
+    #[cfg(unix)]
+    file: File,
+    #[cfg(not(unix))]
+    file: std::sync::Mutex<File>,
     len: u64,
 }
 
@@ -18,10 +21,9 @@ impl FileStorage {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
 
-        Ok(Self {
-            file: Mutex::new(file),
-            len,
-        })
+        #[cfg(not(unix))]
+        let file = std::sync::Mutex::new(file);
+        Ok(Self { file, len })
     }
 }
 
@@ -39,11 +41,18 @@ impl Storage for FileStorage {
             return Err(StorageError::OutOfBounds);
         }
 
-        let mut file = self.file.lock().map_err(|_| {
-            StorageError::Io(std::io::Error::other("file storage lock is poisoned"))
-        })?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(buffer)?;
+        // Independent extents of the same archive can be read concurrently.
+        #[cfg(unix)]
+        self.file.read_exact_at(buffer, offset)?;
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = self.file.lock().map_err(|_| {
+                StorageError::Io(std::io::Error::other("file storage lock is poisoned"))
+            })?;
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(buffer)?;
+        }
         Ok(())
     }
 }

@@ -20,3 +20,6 @@ pub use modifiers::{FmzMode, FpControl, FpRounding, TextureInstInfo};
 pub use opcode::{Opcode, Signature};
 pub use types::Type;
 pub use value::*;
+
+/// Memory policy for global loads and stores, consumed before SSBO rebasing.
+pub(crate) const GLOBAL_COHERENT: u32 = 1;

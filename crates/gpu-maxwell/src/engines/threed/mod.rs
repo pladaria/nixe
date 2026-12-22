@@ -1,156 +1,50 @@
 //! GM20B `MAXWELL_B` 3D class methods and register transitions.
 
 mod bindings;
-mod color_reduction;
-mod coverage;
 pub(crate) mod draw;
 pub(crate) mod front;
 pub use draw::{MaxwellThreeDDrawIndexBuffer, MaxwellThreeDDrawState};
 mod inline_to_memory;
-mod line;
 mod mme;
 mod operations;
-mod output;
 pub(in crate::engines) mod registers;
-mod render_enable;
 mod render_targets;
 mod resource;
 
-mod shader_execution;
 pub mod state;
 pub(super) use registers::embedded_words;
 pub mod tessellation;
-mod vertex;
 pub use tessellation::{MaxwellTessellationModeError, MaxwellThreeDTessellationMode};
 
 pub use super::lowering::MaxwellLoweringError;
 pub use bindings::{
     MAXWELL_BIND_GROUP_COUNT, MAXWELL_CONSTANT_BUFFER_SLOT_COUNT, MAXWELL_PIPELINE_SHADER_COUNT,
-    MAXWELL_TESSELLATION_LOD_COUNT, MaxwellShaderStage, MaxwellThreeDBindGroupState,
-    MaxwellThreeDConstantBufferBinding, MaxwellThreeDConstantBufferSelectorState,
-    MaxwellThreeDDescriptorPoolState, MaxwellThreeDPipelineBindingState,
-    MaxwellThreeDProgramRegionState, MaxwellThreeDSamplerBindingMode,
-    MaxwellThreeDShaderBindingState, MaxwellThreeDTessellationLod,
-};
-pub use color_reduction::{
-    MaxwellThreeDColorReductionFp16Threshold, MaxwellThreeDColorReductionSrgb8Threshold,
-    MaxwellThreeDColorReductionState, MaxwellThreeDColorReductionThresholdsEnable,
-    MaxwellThreeDColorReductionThresholdsFp16, MaxwellThreeDColorReductionThresholdsSrgb8,
-    MaxwellThreeDColorReductionThresholdsUnorm8, MaxwellThreeDColorReductionThresholdsUnorm10,
-    MaxwellThreeDColorReductionThresholdsUnorm16, MaxwellThreeDUnorm8,
-};
-pub use coverage::{
-    MAXWELL_SAMPLE_LOCATION_GROUP_COUNT, MAXWELL_SAMPLE_LOCATIONS_PER_GROUP,
-    MaxwellThreeDAlphaToCoverageDither, MaxwellThreeDAlphaToCoverageOverride,
-    MaxwellThreeDCoverageState, MaxwellThreeDCoverageToColor, MaxwellThreeDCsaaEnable,
-    MaxwellThreeDHybridAntiAliasCentroid, MaxwellThreeDHybridAntiAliasControl,
-    MaxwellThreeDPostZPixelShaderImask, MaxwellThreeDPsOutputSampleMaskUsage,
-    MaxwellThreeDSampleLocation, MaxwellThreeDSampleLocationGroup, MaxwellThreeDTirControl,
-    MaxwellThreeDTirMode, MaxwellThreeDTirModulationComponentSelect,
-    MaxwellThreeDTirModulationFunction,
-};
-pub use inline_to_memory::{
-    MaxwellThreeDInlineToMemoryCompletion, MaxwellThreeDInlineToMemoryLaunch,
-    MaxwellThreeDInlineToMemoryLayout, MaxwellThreeDInlineToMemoryState,
-    MaxwellThreeDInlineToMemoryStateWrite,
-};
-pub use line::{
-    MaxwellThreeDAliasedLineWidthEnable, MaxwellThreeDAntiAliasedLineEnable,
-    MaxwellThreeDLineState, MaxwellThreeDLineStippleParameters,
-    MaxwellThreeDPolygonClipGeneratedEdge,
+    MAXWELL_TESSELLATION_LOD_COUNT, MaxwellShaderStage, MaxwellThreeDConstantBufferBinding,
 };
 pub use mme::{
     MAXWELL_THREE_D_MME_EMITTED_METHOD_LIMIT, MAXWELL_THREE_D_MME_EXECUTION_INSTRUCTION_LIMIT,
     MAXWELL_THREE_D_MME_SHADOW_SCRATCH_COUNT, MaxwellThreeDMmeExecutionError,
     MaxwellThreeDMmeInstruction, MaxwellThreeDMmeLoadError, MaxwellThreeDMmeRam,
     MaxwellThreeDMmeRamAddress, MaxwellThreeDMmeShadowRamControl, MaxwellThreeDMmeState,
-    MaxwellThreeDMmeStateWrite, MaxwellThreeDMutableMethodControl,
 };
 pub use operations::{
     MaxwellThreeDDecompressSurface, MaxwellThreeDFlushPendingWrites,
     MaxwellThreeDReportSemaphoreControl, MaxwellThreeDReportSemaphoreOperation,
-    MaxwellThreeDReportSemaphorePipelineLocation, MaxwellThreeDReportSemaphoreState,
-    MaxwellThreeDReportSemaphoreStructureSize, MaxwellThreeDReportSemaphoreWrite,
+    MaxwellThreeDReportSemaphorePipelineLocation, MaxwellThreeDReportSemaphoreStructureSize,
     MaxwellThreeDShaderCacheInvalidation, MaxwellThreeDSynchronizationError,
-    MaxwellThreeDSynchronizationPlan, MaxwellThreeDSynchronizationTrigger,
-    MaxwellThreeDSyncpointCondition, MaxwellThreeDSyncpointIncrement,
-    MaxwellThreeDTextureCacheInvalidation, MaxwellThreeDTextureCacheLines,
-    MaxwellThreeDTextureCacheTarget, MaxwellThreeDTiledCacheFlushMode,
-    lower_maxwell_three_d_synchronization,
+    MaxwellThreeDSynchronizationTrigger, MaxwellThreeDSyncpointCondition,
+    MaxwellThreeDSyncpointIncrement, MaxwellThreeDTextureCacheInvalidation,
+    MaxwellThreeDTextureCacheLines, MaxwellThreeDTextureCacheTarget,
+    MaxwellThreeDTiledCacheFlushMode,
 };
 
-pub use output::{
-    MAXWELL_SCISSOR_COUNT, MAXWELL_VIEWPORT_COUNT, MAXWELL_WINDOW_CLIP_COUNT,
-    MaxwellThreeDBlendControlState, MaxwellThreeDBlendFloatPixelKillEnable,
-    MaxwellThreeDBlendPerFormatEnable, MaxwellThreeDBlendZeroTimesAnythingIsZero,
-    MaxwellThreeDClipAxis, MaxwellThreeDClipIdTestEnable, MaxwellThreeDCompareOp,
-    MaxwellThreeDCullFace, MaxwellThreeDFixedFunctionRegister, MaxwellThreeDFixedFunctionState,
-    MaxwellThreeDFixedFunctionValue, MaxwellThreeDFrontFace, MaxwellThreeDIteratedBlend,
-    MaxwellThreeDIteratedBlendPassCount, MaxwellThreeDLogicOp, MaxwellThreeDPixelShaderClampRange,
-    MaxwellThreeDPixelShaderSaturate, MaxwellThreeDPolygonMode, MaxwellThreeDProvokingVertex,
-    MaxwellThreeDSampleMode, MaxwellThreeDScissorState, MaxwellThreeDShadeMode,
-    MaxwellThreeDStencilOp, MaxwellThreeDViewportClipControl,
-    MaxwellThreeDViewportCoordinateSwizzle, MaxwellThreeDViewportScaleOffsetEnable,
-    MaxwellThreeDViewportSwizzleComponent, MaxwellThreeDViewportTransformState,
-    MaxwellThreeDWindowClipState, MaxwellThreeDWindowClipType,
-};
-pub use render_enable::{
-    MaxwellThreeDConditionalLoadConstantBuffer, MaxwellThreeDRenderEnableMode,
-    MaxwellThreeDRenderEnableOverride, MaxwellThreeDRenderEnableState,
-};
-pub use render_targets::{
-    MAXWELL_COLOR_TARGET_COUNT, MaxwellThreeDAttachmentReadiness, MaxwellThreeDClearState,
-    MaxwellThreeDClearSurface, MaxwellThreeDColorCompressionMode, MaxwellThreeDColorTargetFormat,
-    MaxwellThreeDColorTargetState, MaxwellThreeDCompressionThreshold,
-    MaxwellThreeDDepthArrayControl, MaxwellThreeDDepthStencilFormat,
-    MaxwellThreeDDepthStencilTargetState, MaxwellThreeDDepthTargetCount, MaxwellThreeDImageKind,
-    MaxwellThreeDImageLayout, MaxwellThreeDRawValue, MaxwellThreeDRectangle,
-    MaxwellThreeDRenderTargetIndexOffset, MaxwellThreeDRenderTargetLayer,
-    MaxwellThreeDRenderTargetLayerControl, MaxwellThreeDRenderTargetState,
-    MaxwellThreeDSeparateFragmentData, MaxwellThreeDZCompressionMode,
-};
+pub use render_targets::{MAXWELL_COLOR_TARGET_COUNT, MaxwellThreeDClearSurface};
 
-pub use resource::{
-    AttachmentInfo, attachment_description, blit_image_infos, render_target_info, solid_image_info,
-};
-pub use resource::{
-    MaxwellThreeDGuestImageFormat, MaxwellThreeDResourceError, MaxwellThreeDResourceRole,
-};
-pub use shader_execution::{
-    MAXWELL_THREE_D_SHADER_LOCAL_MEMORY_PER_WARP_SIZE_MAX,
-    MAXWELL_THREE_D_SM_TIMEOUT_COUNTER_BIT_MAX, MaxwellThreeDApiMandatedEarlyZ,
-    MaxwellThreeDDirectlyAddressableMemory, MaxwellThreeDPixelShaderInterlockControl,
-    MaxwellThreeDPixelShaderInterlockFragmentOrder, MaxwellThreeDPixelShaderInterlockMode,
-    MaxwellThreeDPixelShaderInterlockTileSize, MaxwellThreeDShaderExceptionsEnable,
-    MaxwellThreeDShaderExecutionState, MaxwellThreeDShaderLocalMemoryPerWarpSize,
-    MaxwellThreeDShaderLocalMemoryState, MaxwellThreeDShaderWatermarkRange,
-    MaxwellThreeDShaderWatermarkTarget, MaxwellThreeDSmTimeoutCounterBit,
-    MaxwellThreeDSubtilingPerfKnobA, MaxwellThreeDSubtilingPerfKnobB,
-    MaxwellThreeDVisibleCallLimit,
-};
+pub use resource::{MaxwellThreeDResourceError, MaxwellThreeDResourceRole};
+pub use resource::{blit_image_infos, render_target_info, solid_image_info};
 pub use state::MaxwellThreeDEngineState;
-pub use state::{
-    MAXWELL_POLYGON_STIPPLE_PATTERN_WORD_COUNT, MaxwellThreeDAlphaFraction,
-    MaxwellThreeDAttributePointSize, MaxwellThreeDConservativeRasterEnable, MaxwellThreeDEdgeFlag,
-    MaxwellThreeDFillViaTriangleMode, MaxwellThreeDPointCenterMode, MaxwellThreeDPointSize,
-    MaxwellThreeDPointSpriteOrigin, MaxwellThreeDPointSpriteRMode, MaxwellThreeDPointSpriteSelect,
-    MaxwellThreeDRasterBoundingBox, MaxwellThreeDRasterBoundingBoxMode, MaxwellThreeDRasterState,
-    MaxwellThreeDRegister, MaxwellThreeDState, MaxwellThreeDViewportPixelCenter,
-    MaxwellThreeDViewportState, MaxwellThreeDViewportZClipRange,
-};
-pub use vertex::{
-    MAXWELL_THREE_D_PRIMITIVE_AREA_MAX, MAXWELL_VERTEX_ATTRIBUTE_COUNT,
-    MAXWELL_VERTEX_STREAM_COUNT, MaxwellThreeDAttributeDefaultVector,
-    MaxwellThreeDAttributeDefaults, MaxwellThreeDBalancedPrimitiveWorkload, MaxwellThreeDBegin,
-    MaxwellThreeDBeginInstance, MaxwellThreeDPatchSize,
-    MaxwellThreeDPrimitiveCircularBufferThrottle, MaxwellThreeDPrimitiveState,
-    MaxwellThreeDPrimitiveTopology, MaxwellThreeDUnresolvedAddress,
-    MaxwellThreeDVertexArrayPrimitiveRestartEnable, MaxwellThreeDVertexAssemblyState,
-    MaxwellThreeDVertexAttributeFormat, MaxwellThreeDVertexComponentWidths,
-    MaxwellThreeDVertexIdUsesArrayStart, MaxwellThreeDVertexInputState,
-    MaxwellThreeDVertexNumericalType, MaxwellThreeDVertexStreamFormat,
-    MaxwellThreeDVertexStreamState, MaxwellThreeDVertexStreamSubstituteState,
-};
+pub use state::MaxwellThreeDState;
+pub const MAXWELL_VERTEX_STREAM_COUNT: usize = 32;
 
 use nixe_gpu::{GpuClassId, GpuMethodId};
 
@@ -168,11 +62,12 @@ const CLASS_NAME: &str = "MAXWELL_B";
 
 #[derive(Clone, Copy)]
 enum MethodAction {
-    NotifyAddress,
+    /// Raw register write; no separate execution effect.
+    Passive,
+    /// Raw register write also invalidating fixed-function raster parameters.
+    RasterState,
     Notify,
     NoOperation,
-    Delay,
-    VpcPerfKnob,
     DecompressSurface,
     WaitForIdle,
     PixelShaderBarrier,
@@ -181,100 +76,19 @@ enum MethodAction {
     MmeShadowRamControl,
     MutableMethodControl,
     FalconFirmwareCall4,
-    InstrumentationHeader,
-    InstrumentationData,
-    IteratedBlend,
-    IteratedBlendPassCount,
-    SubtilingPerfKnobA,
-    SubtilingPerfKnobB,
-    TiledCacheEnable,
-    TiledCacheTileSize,
-    TiledCacheUnknownConfig,
     TiledCacheFlush,
-    ShaderWatermarks,
-    L1Configuration,
-    ColorReductionThresholdsEnable,
-    ColorReductionThresholdsUnorm8,
-    ColorReductionThresholdsUnorm10,
-    ColorReductionThresholdsUnorm16,
-    ColorReductionThresholdsFp16,
-    ColorReductionThresholdsSrgb8,
-    OpportunisticEarlyZHysteresis,
-    ApiMandatedEarlyZ,
-    PostPsInitialCoverage,
-    PostZPixelShaderImask,
-    PixelShaderInterlockControl,
-    ConstantColorRenderingEnable,
-    ConstantColorRenderingComponent,
-    AlphaFraction,
-    TirMode,
-    TirControl,
-    TirModulation,
-    TirModulationFunction,
-    CoverageToColor,
-    AlphaToCoverageOverride,
-    AlphaToCoverageDither,
-    HybridAntiAliasControl,
-    SampleLocations,
-    RasterBoundingBox,
     CheckSphVersion,
     CheckAamVersion,
-    VafL2CacheControl,
-    RopL2CacheControl,
-    ReportSemaphoreAddressUpper,
-    ReportSemaphoreAddressLower,
-    ReportSemaphorePayload,
     ReportSemaphoreTrigger,
-    PointSize,
-    PointSpriteSelect,
-    PointCenterMode,
-    EdgeFlag,
     InvalidateShaderCaches,
     InvalidateShaderCachesNoWfi,
     InvalidateTextureCacheNoWfi(MaxwellThreeDTextureCacheTarget),
     InvalidateTextureCache(MaxwellThreeDTextureCacheTarget),
     FlushPendingWrites,
     IncrementSyncpoint,
-    ViewportZClip,
-    RenderEnableControl,
-    RenderEnableAddressUpper,
-    RenderEnableAddressLower,
     RenderEnableMode,
-    RenderEnableOverride,
-    PsOutputSampleMaskUsage,
-    VisibleCallLimit,
-    SmTimeoutCounterBit,
-    ShaderExceptionsEnable,
-    ShaderLocalMemoryWindowBaseAddress,
-    ShaderLocalMemoryAddressUpper,
-    ShaderLocalMemoryAddressLower,
-    ShaderLocalMemorySizeUpper,
-    ShaderLocalMemorySizeLower,
-    ShaderLocalMemoryDefaultSizePerWarp,
-    CsaaEnable,
-    AliasedLineWidthEnable,
-    ActiveZCullRegion,
-    ZCullStorage,
-    ZCullSubregionAllocation,
-    ZCullSubregionAlgorithm,
-    ZCullReportSelection,
-    ZCullReportType,
-    ZCullRegionLocation,
-    ZCullRegionAliquots,
-    ZCullRegionFormat,
-    ZCullRegionSize,
-    ZCullRegionPixelOffset,
-    ZCullSubregion,
-    ZCullDirectionFormat,
     ZCullMaintenance,
     ClearReportValue,
-    ZCullStatsEnable,
-    ZPassPixelCountEnable,
-    StatisticsCounterEnable,
-    StreamOutputEnable,
-    ZCullCriterion,
-    ZCullEnable,
-    ZCullBounds,
     VertexCount,
     IndexCount,
     Missing(MaxwellEngineCapability),
@@ -287,461 +101,361 @@ struct MethodDeclaration {
     action: MethodAction,
 }
 
-macro_rules! methods {
-    ($($identifier:ident => ($method:literal, $name:literal, $mask:expr, $action:expr)),+ $(,)?) => {
-        $(const $identifier: MaxwellEngineMethodMetadata = MaxwellEngineMethodMetadata::new(
-            CLASS,
-            CLASS_NAME,
-            GpuMethodId($method),
-            $name,
-        );)+
-        const METHODS: &[MethodDeclaration] = &[
-            $(MethodDeclaration {
-                metadata: &$identifier,
-                defined_mask: $mask,
-                action: $action,
-            }),+
-        ];
-        static METHODS_BY_DWORD: [Option<MethodDeclaration>; 4096] = {
-            let mut table = [None; 4096];
-            let mut index = 0;
-            while index < METHODS.len() {
-                let declaration = METHODS[index];
-                let method = declaration.metadata.method().0 as usize;
-                assert!(method % 4 == 0 && method / 4 < table.len());
-                assert!(table[method / 4].is_none());
-                table[method / 4] = Some(declaration);
-                index += 1;
-            }
-            table
-        };
-    };
-}
-
 // Class, method, field, and enum values are pinned to NVIDIA's generated
 // public MAXWELL_B header. Register-bank initialization is defined in state.rs.
 // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h
-methods!(
-    NO_OPERATION => (0x0100, "NO_OPERATION", u32::MAX, MethodAction::NoOperation),
+crate::engines::declare_methods!(4096;
+    NO_OPERATION => (shared, u32::MAX, MethodAction::NoOperation),
     DECOMPRESS_SURFACE => (
-        0x02e0,
-        "DECOMPRESS_SURFACE",
+        shared,
         0x000f_fff7,
         MethodAction::DecompressSurface
     ),
-    PIPE_NOP => (0x1a2c, "PIPE_NOP", u32::MAX, MethodAction::NoOperation),
-    DELAY => (0x1a24, "DELAY", u32::MAX, MethodAction::Delay),
-    SET_VPC_PERF_KNOB => (0x0f14, "SET_VPC_PERF_KNOB", u32::MAX, MethodAction::VpcPerfKnob),
+    PIPE_NOP => (shared, u32::MAX, MethodAction::NoOperation),
+    DELAY => (0x1a24, u32::MAX, MethodAction::Passive),
+    SET_VPC_PERF_KNOB => (shared, u32::MAX, MethodAction::Passive),
     SET_INSTRUMENTATION_METHOD_HEADER => (
-        0x0150,
-        "SET_INSTRUMENTATION_METHOD_HEADER",
+        shared,
         u32::MAX,
-        MethodAction::InstrumentationHeader
+        MethodAction::Passive
     ),
     SET_INSTRUMENTATION_METHOD_DATA => (
-        0x0154,
-        "SET_INSTRUMENTATION_METHOD_DATA",
+        shared,
         u32::MAX,
-        MethodAction::InstrumentationData
+        MethodAction::Passive
     ),
     SET_SUBTILING_PERF_KNOB_A => (
-        0x0360,
-        "SET_SUBTILING_PERF_KNOB_A",
+        shared,
         u32::MAX,
-        MethodAction::SubtilingPerfKnobA
+        MethodAction::RasterState
     ),
     SET_SUBTILING_PERF_KNOB_B => (
-        0x0364,
-        "SET_SUBTILING_PERF_KNOB_B",
+        shared,
         0x0000_00ff,
-        MethodAction::SubtilingPerfKnobB
+        MethodAction::RasterState
     ),
     SET_CONSTANT_COLOR_RENDERING => (
-        0x0f40,
-        "SET_CONSTANT_COLOR_RENDERING",
+        shared,
         0x0000_0001,
-        MethodAction::ConstantColorRenderingEnable
+        MethodAction::Passive
     ),
     SET_CONSTANT_COLOR_RENDERING_RED => (
-        0x0f44,
-        "SET_CONSTANT_COLOR_RENDERING_RED",
+        shared,
         u32::MAX,
-        MethodAction::ConstantColorRenderingComponent
+        MethodAction::Passive
     ),
     SET_CONSTANT_COLOR_RENDERING_GREEN => (
-        0x0f48,
-        "SET_CONSTANT_COLOR_RENDERING_GREEN",
+        shared,
         u32::MAX,
-        MethodAction::ConstantColorRenderingComponent
+        MethodAction::Passive
     ),
     SET_CONSTANT_COLOR_RENDERING_BLUE => (
-        0x0f4c,
-        "SET_CONSTANT_COLOR_RENDERING_BLUE",
+        shared,
         u32::MAX,
-        MethodAction::ConstantColorRenderingComponent
+        MethodAction::Passive
     ),
     SET_CONSTANT_COLOR_RENDERING_ALPHA => (
-        0x0f50,
-        "SET_CONSTANT_COLOR_RENDERING_ALPHA",
+        shared,
         u32::MAX,
-        MethodAction::ConstantColorRenderingComponent
+        MethodAction::Passive
     ),
-    SET_OPPORTUNISTIC_EARLY_Z_HYSTERESIS => (0x0204, "SET_OPPORTUNISTIC_EARLY_Z_HYSTERESIS", 0x1f, MethodAction::OpportunisticEarlyZHysteresis),
+    SET_OPPORTUNISTIC_EARLY_Z_HYSTERESIS => (shared, 0x1f, MethodAction::Passive),
     SET_API_MANDATED_EARLY_Z => (
-        0x0210,
-        "SET_API_MANDATED_EARLY_Z",
+        shared,
         0x0000_0001,
-        MethodAction::ApiMandatedEarlyZ
+        MethodAction::RasterState
     ),
-    SET_POST_PS_INITIAL_COVERAGE => (0x1138, "SET_POST_PS_INITIAL_COVERAGE", 1, MethodAction::PostPsInitialCoverage),
+    SET_POST_PS_INITIAL_COVERAGE => (shared, 1, MethodAction::RasterState),
     SET_POST_Z_PS_IMASK => (
-        0x0f1c,
-        "SET_POST_Z_PS_IMASK",
+        shared,
         0x0000_0001,
-        MethodAction::PostZPixelShaderImask
+        MethodAction::RasterState
     ),
     SET_PIXEL_SHADER_INTERLOCK_CONTROL => (
-        0x1224,
-        "SET_PIXEL_SHADER_INTERLOCK_CONTROL",
+        shared,
         0x0000_000f,
-        MethodAction::PixelShaderInterlockControl
+        MethodAction::RasterState
     ),
     SET_TILED_CACHE_ENABLE => (
         0x0f60,
-        "SET_TILED_CACHE_ENABLE",
         0x0000_0001,
-        MethodAction::TiledCacheEnable
+        MethodAction::Passive
     ),
     SET_TILED_CACHE_TILE_SIZE => (
         0x0f64,
-        "SET_TILED_CACHE_TILE_SIZE",
         u32::MAX,
-        MethodAction::TiledCacheTileSize
+        MethodAction::Passive
     ),
     SET_TILED_CACHE_UNKNOWN_CONFIG_0 => (
         0x0f68,
-        "SET_TILED_CACHE_UNKNOWN_CONFIG_0",
         u32::MAX,
-        MethodAction::TiledCacheUnknownConfig
+        MethodAction::Passive
     ),
     SET_TILED_CACHE_UNKNOWN_CONFIG_1 => (
         0x0f6c,
-        "SET_TILED_CACHE_UNKNOWN_CONFIG_1",
         u32::MAX,
-        MethodAction::TiledCacheUnknownConfig
+        MethodAction::Passive
     ),
     SET_TILED_CACHE_UNKNOWN_CONFIG_2 => (
         0x1108,
-        "SET_TILED_CACHE_UNKNOWN_CONFIG_2",
         u32::MAX,
-        MethodAction::TiledCacheUnknownConfig
+        MethodAction::Passive
     ),
     SET_TILED_CACHE_UNKNOWN_CONFIG_3 => (
         0x0f70,
-        "SET_TILED_CACHE_UNKNOWN_CONFIG_3",
         u32::MAX,
-        MethodAction::TiledCacheUnknownConfig
+        MethodAction::Passive
     ),
     // NVIDIA's public class header omits this trigger; the pinned deko3d
     // definition documents method 0x0f80 and both allocated values.
     // https://github.com/devkitPro/deko3d/blob/350f2b00a3e76ecd4f00191f8c5d6544ffbcb9db/source/maxwell/engine_3d.def#L255-L258
     TILED_CACHE_FLUSH => (
         0x0f80,
-        "TILED_CACHE_FLUSH",
         0x0000_0001,
         MethodAction::TiledCacheFlush
     ),
     SET_MUTABLE_METHOD_CONTROL => (
-        0x1134,
-        "SET_MUTABLE_METHOD_CONTROL",
+        shared,
         0x0000_0001,
         MethodAction::MutableMethodControl
     ),
     SET_VTG_WARP_WATERMARKS => (
-        0x0f98,
-        "SET_VTG_WARP_WATERMARKS",
+        shared,
         u32::MAX,
-        MethodAction::ShaderWatermarks
+        MethodAction::RasterState
     ),
     SET_PS_WARP_WATERMARKS => (
-        0x1450,
-        "SET_PS_WARP_WATERMARKS",
+        shared,
         u32::MAX,
-        MethodAction::ShaderWatermarks
+        MethodAction::RasterState
     ),
     SET_PS_REGISTER_WATERMARKS => (
-        0x1454,
-        "SET_PS_REGISTER_WATERMARKS",
+        shared,
         u32::MAX,
-        MethodAction::ShaderWatermarks
+        MethodAction::RasterState
     ),
     SET_L2_CACHE_CONTROL_FOR_VAF_REQUESTS => (
-        0x1000,
-        "SET_L2_CACHE_CONTROL_FOR_VAF_REQUESTS",
+        shared,
         0x0000_0031,
-        MethodAction::VafL2CacheControl
+        MethodAction::Passive
     ),
     INCREMENT_SYNC_POINT => (
-        0x02c8,
-        "INCREMENT_SYNC_POINT",
+        shared,
         0x0011_0fff,
         MethodAction::IncrementSyncpoint
     ),
     SET_L1_CONFIGURATION => (
-        0x0308,
-        "SET_L1_CONFIGURATION",
+        shared,
         0x0000_0007,
-        MethodAction::L1Configuration
+        MethodAction::RasterState
     ),
     SET_RENDER_ENABLE_CONTROL => (
-        0x030c,
-        "SET_RENDER_ENABLE_CONTROL",
+        shared,
         0x0000_0001,
-        MethodAction::RenderEnableControl
+        MethodAction::RasterState
     ),
     SET_PS_OUTPUT_SAMPLE_MASK_USAGE => (
-        0x0300,
-        "SET_PS_OUTPUT_SAMPLE_MASK_USAGE",
+        shared,
         0x0000_0003,
-        MethodAction::PsOutputSampleMaskUsage
+        MethodAction::RasterState
     ),
     SET_REDUCE_COLOR_THRESHOLDS_ENABLE => (
-        0x0d9c,
-        "SET_REDUCE_COLOR_THRESHOLDS_ENABLE",
+        shared,
         0x0000_0001,
-        MethodAction::ColorReductionThresholdsEnable
+        MethodAction::RasterState
     ),
     INVALIDATE_SHADER_CACHES_NO_WFI => (
-        0x0da4,
-        "INVALIDATE_SHADER_CACHES_NO_WFI",
+        shared,
         0x0000_1011,
         MethodAction::InvalidateShaderCachesNoWfi
     ),
     INVALIDATE_SHADER_CACHES => (
-        0x021c,
-        "INVALIDATE_SHADER_CACHES",
+        shared,
         0x0000_1017,
         MethodAction::InvalidateShaderCaches
     ),
     SET_REDUCE_COLOR_THRESHOLDS_UNORM8 => (
-        0x10cc,
-        "SET_REDUCE_COLOR_THRESHOLDS_UNORM8",
+        shared,
         0x00ff_00ff,
-        MethodAction::ColorReductionThresholdsUnorm8
+        MethodAction::RasterState
     ),
     SET_REDUCE_COLOR_THRESHOLDS_UNORM10 => (
-        0x10e0,
-        "SET_REDUCE_COLOR_THRESHOLDS_UNORM10",
+        shared,
         0x00ff_00ff,
-        MethodAction::ColorReductionThresholdsUnorm10
+        MethodAction::RasterState
     ),
     SET_REDUCE_COLOR_THRESHOLDS_UNORM16 => (
-        0x10e4,
-        "SET_REDUCE_COLOR_THRESHOLDS_UNORM16",
+        shared,
         0x00ff_00ff,
-        MethodAction::ColorReductionThresholdsUnorm16
+        MethodAction::RasterState
     ),
     SET_REDUCE_COLOR_THRESHOLDS_FP16 => (
-        0x10ec,
-        "SET_REDUCE_COLOR_THRESHOLDS_FP16",
+        shared,
         0x00ff_00ff,
-        MethodAction::ColorReductionThresholdsFp16
+        MethodAction::RasterState
     ),
     SET_REDUCE_COLOR_THRESHOLDS_SRGB8 => (
-        0x10f0,
-        "SET_REDUCE_COLOR_THRESHOLDS_SRGB8",
+        shared,
         0x00ff_00ff,
-        MethodAction::ColorReductionThresholdsSrgb8
+        MethodAction::RasterState
     ),
     SET_ALPHA_FRACTION => (
         0x074c,
-        "SET_ALPHA_FRACTION",
         0x0000_00ff,
-        MethodAction::AlphaFraction
+        MethodAction::RasterState
     ),
     SET_HYBRID_ANTI_ALIAS_CONTROL => (
-        0x0754,
-        "SET_HYBRID_ANTI_ALIAS_CONTROL",
+        shared,
         0x0000_003f,
-        MethodAction::HybridAntiAliasControl
+        MethodAction::RasterState
     ),
     SET_TIR => (
-        0x0fb4,
-        "SET_TIR",
+        shared,
         0x0000_0003,
-        MethodAction::TirMode
+        MethodAction::RasterState
     ),
     SET_TIR_MODULATION => (
-        0x0fd4,
-        "SET_TIR_MODULATION",
+        shared,
         0x0000_0003,
-        MethodAction::TirModulation
+        MethodAction::RasterState
     ),
     SET_TIR_MODULATION_FUNCTION => (
-        0x0fd8,
-        "SET_TIR_MODULATION_FUNCTION",
+        shared,
         0x0000_0001,
-        MethodAction::TirModulationFunction
+        MethodAction::RasterState
     ),
     SET_COVERAGE_TO_COLOR => (
-        0x11f8,
-        "SET_COVERAGE_TO_COLOR",
+        shared,
         0x0000_0071,
-        MethodAction::CoverageToColor
+        MethodAction::RasterState
     ),
     SET_ALPHA_TO_COVERAGE_OVERRIDE => (
-        0x16b4,
-        "SET_ALPHA_TO_COVERAGE_OVERRIDE",
+        shared,
         0x0000_0003,
-        MethodAction::AlphaToCoverageOverride
+        MethodAction::RasterState
     ),
     SET_ALPHA_TO_COVERAGE_DITHER_CONTROL => (
-        0x12e0,
-        "SET_ALPHA_TO_COVERAGE_DITHER_CONTROL",
+        shared,
         0x0000_000f,
-        MethodAction::AlphaToCoverageDither
+        MethodAction::RasterState
     ),
     SET_TIR_CONTROL => (
-        0x1130,
-        "SET_TIR_CONTROL",
+        shared,
         0x0000_0013,
-        MethodAction::TirControl
+        MethodAction::RasterState
     ),
     SAMPLE_LOCATIONS_0 => (
-        0x11e0,
-        "SAMPLE_LOCATIONS(0)",
+        0x11e0 as "SAMPLE_LOCATIONS(0)",
         u32::MAX,
-        MethodAction::SampleLocations
+        MethodAction::RasterState
     ),
     SAMPLE_LOCATIONS_1 => (
-        0x11e4,
-        "SAMPLE_LOCATIONS(1)",
+        0x11e4 as "SAMPLE_LOCATIONS(1)",
         u32::MAX,
-        MethodAction::SampleLocations
+        MethodAction::RasterState
     ),
     SAMPLE_LOCATIONS_2 => (
-        0x11e8,
-        "SAMPLE_LOCATIONS(2)",
+        0x11e8 as "SAMPLE_LOCATIONS(2)",
         u32::MAX,
-        MethodAction::SampleLocations
+        MethodAction::RasterState
     ),
     SAMPLE_LOCATIONS_3 => (
-        0x11ec,
-        "SAMPLE_LOCATIONS(3)",
+        0x11ec as "SAMPLE_LOCATIONS(3)",
         u32::MAX,
-        MethodAction::SampleLocations
+        MethodAction::RasterState
     ),
     SET_RASTER_BOUNDING_BOX => (
-        0x02ec,
-        "SET_RASTER_BOUNDING_BOX",
+        shared,
         0x0000_0ff1,
-        MethodAction::RasterBoundingBox
+        MethodAction::RasterState
     ),
     SET_SHADER_LOCAL_MEMORY_WINDOW => (
-        0x077c,
-        "SET_SHADER_LOCAL_MEMORY_WINDOW",
+        shared,
         u32::MAX,
-        MethodAction::ShaderLocalMemoryWindowBaseAddress
+        MethodAction::RasterState
     ),
     SET_SHADER_LOCAL_MEMORY_A => (
-        0x0790,
-        "SET_SHADER_LOCAL_MEMORY_A",
+        shared,
         0x0000_00ff,
-        MethodAction::ShaderLocalMemoryAddressUpper
+        MethodAction::RasterState
     ),
     SET_SHADER_LOCAL_MEMORY_B => (
-        0x0794,
-        "SET_SHADER_LOCAL_MEMORY_B",
+        shared,
         u32::MAX,
-        MethodAction::ShaderLocalMemoryAddressLower
+        MethodAction::RasterState
     ),
     SET_SHADER_LOCAL_MEMORY_C => (
-        0x0798,
-        "SET_SHADER_LOCAL_MEMORY_C",
+        shared,
         0x0000_003f,
-        MethodAction::ShaderLocalMemorySizeUpper
+        MethodAction::RasterState
     ),
     SET_SHADER_LOCAL_MEMORY_D => (
-        0x079c,
-        "SET_SHADER_LOCAL_MEMORY_D",
+        shared,
         u32::MAX,
-        MethodAction::ShaderLocalMemorySizeLower
+        MethodAction::RasterState
     ),
     SET_SHADER_LOCAL_MEMORY_E => (
-        0x07a0,
-        "SET_SHADER_LOCAL_MEMORY_E",
-        MAXWELL_THREE_D_SHADER_LOCAL_MEMORY_PER_WARP_SIZE_MAX,
-        MethodAction::ShaderLocalMemoryDefaultSizePerWarp
+        shared,
+        0x03ff_ffff,
+        MethodAction::RasterState
     ),
     SET_SHADER_EXCEPTIONS => (
-        0x1528,
-        "SET_SHADER_EXCEPTIONS",
+        shared,
         0x0000_0001,
-        MethodAction::ShaderExceptionsEnable
+        MethodAction::RasterState
     ),
     CHECK_SPH_VERSION => (
-        0x16a8,
-        "CHECK_SPH_VERSION",
+        shared,
         u32::MAX,
         MethodAction::CheckSphVersion
     ),
     CHECK_AAM_VERSION => (
-        0x1794,
-        "CHECK_AAM_VERSION",
+        shared,
         u32::MAX,
         MethodAction::CheckAamVersion
     ),
     SET_L2_CACHE_CONTROL_FOR_ROP_PREFETCH_READ_REQUESTS => (
-        0x0218,
-        "SET_L2_CACHE_CONTROL_FOR_ROP_PREFETCH_READ_REQUESTS",
+        shared,
         0x0000_0030,
-        MethodAction::RopL2CacheControl
+        MethodAction::Passive
     ),
     SET_L2_CACHE_CONTROL_FOR_ROP_NONINTERLOCKED_READ_REQUESTS => (
         0x10fc,
-        "SET_L2_CACHE_CONTROL_FOR_ROP_NONINTERLOCKED_READ_REQUESTS",
         0x0000_0030,
-        MethodAction::RopL2CacheControl
+        MethodAction::Passive
     ),
     SET_L2_CACHE_CONTROL_FOR_ROP_INTERLOCKED_READ_REQUESTS => (
         0x1290,
-        "SET_L2_CACHE_CONTROL_FOR_ROP_INTERLOCKED_READ_REQUESTS",
         0x0000_0030,
-        MethodAction::RopL2CacheControl
+        MethodAction::Passive
     ),
     INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI => (
-        0x1288,
-        "INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI",
+        shared,
         0x03ff_fff1,
         MethodAction::InvalidateTextureCacheNoWfi(MaxwellThreeDTextureCacheTarget::Data)
     ),
     INVALIDATE_SAMPLER_CACHE_NO_WFI => (
-        0x1424,
-        "INVALIDATE_SAMPLER_CACHE_NO_WFI",
+        shared,
         0x03ff_fff1,
         MethodAction::InvalidateTextureCacheNoWfi(MaxwellThreeDTextureCacheTarget::Sampler)
     ),
     INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI => (
-        0x1428,
-        "INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI",
+        shared,
         0x03ff_fff1,
         MethodAction::InvalidateTextureCacheNoWfi(MaxwellThreeDTextureCacheTarget::Header)
     ),
     INVALIDATE_SAMPLER_CACHE => (
-        0x1330,
-        "INVALIDATE_SAMPLER_CACHE",
+        shared,
         0x03ff_fff1,
         MethodAction::InvalidateTextureCache(MaxwellThreeDTextureCacheTarget::Sampler)
     ),
     INVALIDATE_TEXTURE_HEADER_CACHE => (
-        0x1334,
-        "INVALIDATE_TEXTURE_HEADER_CACHE",
+        shared,
         0x03ff_fff1,
         MethodAction::InvalidateTextureCache(MaxwellThreeDTextureCacheTarget::Header)
     ),
     INVALIDATE_TEXTURE_DATA_CACHE => (
-        0x1338,
-        "INVALIDATE_TEXTURE_DATA_CACHE",
+        shared,
         0x03ff_fff1,
         MethodAction::InvalidateTextureCache(MaxwellThreeDTextureCacheTarget::Data)
     ),
@@ -749,69 +463,58 @@ methods!(
     // https://github.com/devkitPro/deko3d/blob/350f2b00a3e76ecd4f00191f8c5d6544ffbcb9db/source/maxwell/engine_3d.def#L242-L249
     INVALIDATE_TEXTURE_DATA_CACHE_TILED => (
         0x0f74,
-        "INVALIDATE_TEXTURE_DATA_CACHE_TILED",
         0x03ff_fff1,
         MethodAction::InvalidateTextureCache(MaxwellThreeDTextureCacheTarget::Data)
     ),
     SET_L2_CACHE_CONTROL_FOR_ROP_NONINTERLOCKED_WRITE_REQUESTS => (
         0x12d8,
-        "SET_L2_CACHE_CONTROL_FOR_ROP_NONINTERLOCKED_WRITE_REQUESTS",
         0x0000_0030,
-        MethodAction::RopL2CacheControl
+        MethodAction::Passive
     ),
     SET_L2_CACHE_CONTROL_FOR_ROP_INTERLOCKED_WRITE_REQUESTS => (
         0x12dc,
-        "SET_L2_CACHE_CONTROL_FOR_ROP_INTERLOCKED_WRITE_REQUESTS",
         0x0000_0030,
-        MethodAction::RopL2CacheControl
+        MethodAction::Passive
     ),
     SET_REPORT_SEMAPHORE_A => (
-        0x1b00,
-        "SET_REPORT_SEMAPHORE_A",
+        shared,
         0x0000_00ff,
-        MethodAction::ReportSemaphoreAddressUpper
+        MethodAction::Passive
     ),
     SET_REPORT_SEMAPHORE_B => (
-        0x1b04,
-        "SET_REPORT_SEMAPHORE_B",
+        shared,
         u32::MAX,
-        MethodAction::ReportSemaphoreAddressLower
+        MethodAction::Passive
     ),
     SET_REPORT_SEMAPHORE_C => (
-        0x1b08,
-        "SET_REPORT_SEMAPHORE_C",
+        shared,
         u32::MAX,
-        MethodAction::ReportSemaphorePayload
+        MethodAction::Passive
     ),
     SET_REPORT_SEMAPHORE_D => (
-        0x1b0c,
-        "SET_REPORT_SEMAPHORE_D",
+        shared,
         0x1fb7_ffff,
         MethodAction::ReportSemaphoreTrigger
     ),
     SET_ALIASED_LINE_WIDTH_ENABLE => (
-        0x020c,
-        "SET_ALIASED_LINE_WIDTH_ENABLE",
+        shared,
         0x0000_0001,
-        MethodAction::AliasedLineWidthEnable
+        MethodAction::RasterState
     ),
     SET_NOTIFY_A => (
-        0x0104,
-        "SET_NOTIFY_A",
+        shared,
         0x0000_00ff,
-        MethodAction::NotifyAddress
+        MethodAction::Passive
     ),
-    SET_NOTIFY_B => (0x0108, "SET_NOTIFY_B", u32::MAX, MethodAction::NotifyAddress),
-    NOTIFY => (0x010c, "NOTIFY", u32::MAX, MethodAction::Notify),
+    SET_NOTIFY_B => (shared, u32::MAX, MethodAction::Passive),
+    NOTIFY => (shared, u32::MAX, MethodAction::Notify),
     WAIT_FOR_IDLE => (
-        0x0110,
-        "WAIT_FOR_IDLE",
+        shared,
         u32::MAX,
         MethodAction::WaitForIdle
     ),
     PIXEL_SHADER_BARRIER => (
-        0x0de0,
-        "PIXEL_SHADER_BARRIER",
+        shared,
         0x0000_0001,
         MethodAction::PixelShaderBarrier
     ),
@@ -819,7 +522,6 @@ methods!(
     // https://github.com/devkitPro/deko3d/blob/350f2b00a3e76ecd4f00191f8c5d6544ffbcb9db/source/maxwell/gpu_base.cpp#L49-L85
     TILED_CACHE_BARRIER => (
         0x0f7c,
-        "TILED_CACHE_BARRIER",
         0,
         MethodAction::TiledCacheBarrier
     ),
@@ -827,149 +529,122 @@ methods!(
     // https://github.com/devkitPro/deko3d/blob/350f2b00a3e76ecd4f00191f8c5d6544ffbcb9db/source/maxwell/engine_3d.def#L250-L253
     DISCARD_RENDER_TARGET => (
         0x0f78,
-        "DISCARD_RENDER_TARGET",
         0x0000_0071,
         MethodAction::DiscardRenderTarget
     ),
     SET_FALCON04 => (
-        0x2310,
-        "SET_FALCON04",
+        shared,
         u32::MAX,
         MethodAction::FalconFirmwareCall4
     ),
     SET_MME_SHADOW_RAM_CONTROL => (
-        0x0124,
-        "SET_MME_SHADOW_RAM_CONTROL",
+        shared,
         0x0000_0003,
         MethodAction::MmeShadowRamControl
     ),
     DRAW_ZERO_INDEX => (
-        0x0304,
-        "DRAW_ZERO_INDEX",
+        shared,
         u32::MAX,
         MethodAction::Missing(MaxwellEngineCapability::HostBackend)
     ),
     DRAW_VERTEX_ARRAY => (
-        0x0d78,
-        "DRAW_VERTEX_ARRAY",
+        shared,
         u32::MAX,
         MethodAction::VertexCount
     ),
     // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L2830-L2831
     DRAW_INDEX_BUFFER => (
-        0x17e0,
-        "DRAW_INDEX_BUFFER",
+        shared,
         u32::MAX,
         MethodAction::IndexCount
     ),
     SET_API_VISIBLE_CALL_LIMIT => (
-        0x0d64,
-        "SET_API_VISIBLE_CALL_LIMIT",
+        shared,
         0x0000_000f,
-        MethodAction::VisibleCallLimit
+        MethodAction::RasterState
     ),
     SET_SM_TIMEOUT_INTERVAL => (
-        0x0de4,
-        "SET_SM_TIMEOUT_INTERVAL",
-        MAXWELL_THREE_D_SM_TIMEOUT_COUNTER_BIT_MAX,
-        MethodAction::SmTimeoutCounterBit
+        shared,
+        0x3f,
+        MethodAction::RasterState
     ),
     SET_VIEWPORT_Z_CLIP => (
-        0x0d7c,
-        "SET_VIEWPORT_Z_CLIP",
+        shared,
         0x0000_0001,
-        MethodAction::ViewportZClip
+        MethodAction::RasterState
     ),
     SET_POINT_SIZE => (
-        0x1518,
-        "SET_POINT_SIZE",
+        shared,
         u32::MAX,
-        MethodAction::PointSize
+        MethodAction::RasterState
     ),
     SET_POINT_SPRITE_SELECT => (
-        0x1604,
-        "SET_POINT_SPRITE_SELECT",
+        shared,
         0x0000_1fff,
-        MethodAction::PointSpriteSelect
+        MethodAction::RasterState
     ),
     SET_POINT_CENTER_MODE => (
-        0x165c,
-        "SET_POINT_CENTER_MODE",
+        shared,
         0x0000_0001,
-        MethodAction::PointCenterMode
+        MethodAction::RasterState
     ),
     SET_EDGE_FLAG => (
-        0x15e4,
-        "SET_EDGE_FLAG",
+        shared,
         0x0000_0001,
-        MethodAction::EdgeFlag
+        MethodAction::RasterState
     ),
     FLUSH_PENDING_WRITES => (
-        0x1144,
-        "FLUSH_PENDING_WRITES",
+        shared,
         0x0000_0001,
         MethodAction::FlushPendingWrites
     ),
     SET_ZCULL_STATS => (
-        0x151c,
-        "SET_ZCULL_STATS",
+        shared,
         0x0000_0001,
-        MethodAction::ZCullStatsEnable
+        MethodAction::Passive
     ),
-    SET_ZCULL_REGION_LOCATION => (
-        0x07e0, "SET_ZCULL_REGION_LOCATION", u32::MAX, MethodAction::ZCullRegionLocation
+    SET_ZCULL_REGION_LOCATION => (shared, u32::MAX, MethodAction::Passive
     ),
     // Hierarchical depth cache backing, separate from the depth attachment.
     // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L639-L649
-    SET_ZCULL_STORAGE_A => (0x07e8, "SET_ZCULL_STORAGE_A", 0xff, MethodAction::ZCullStorage),
-    SET_ZCULL_STORAGE_B => (0x07ec, "SET_ZCULL_STORAGE_B", u32::MAX, MethodAction::ZCullStorage),
-    SET_ZCULL_STORAGE_C => (0x07f0, "SET_ZCULL_STORAGE_C", 0xff, MethodAction::ZCullStorage),
-    SET_ZCULL_STORAGE_D => (0x07f4, "SET_ZCULL_STORAGE_D", u32::MAX, MethodAction::ZCullStorage),
-    SET_ZCULL_REGION_ALIQUOTS => (
-        0x07e4, "SET_ZCULL_REGION_ALIQUOTS", 0xffff, MethodAction::ZCullRegionAliquots
+    SET_ZCULL_STORAGE_A => (shared, 0xff, MethodAction::Passive),
+    SET_ZCULL_STORAGE_B => (shared, u32::MAX, MethodAction::Passive),
+    SET_ZCULL_STORAGE_C => (shared, 0xff, MethodAction::Passive),
+    SET_ZCULL_STORAGE_D => (shared, u32::MAX, MethodAction::Passive),
+    SET_ZCULL_REGION_ALIQUOTS => (shared, 0xffff, MethodAction::Passive
     ),
-    SET_ZCULL_REGION_FORMAT => (
-        0x15c8, "SET_ZCULL_REGION_FORMAT", 0xf, MethodAction::ZCullRegionFormat
+    SET_ZCULL_REGION_FORMAT => (shared, 0xf, MethodAction::Passive
     ),
-    SET_ZCULL_REGION_SIZE_A => (
-        0x07c0, "SET_ZCULL_REGION_SIZE_A", 0xffff,
-        MethodAction::ZCullRegionSize
+    SET_ZCULL_REGION_SIZE_A => (shared, 0xffff,
+        MethodAction::Passive
     ),
-    SET_ZCULL_REGION_SIZE_B => (
-        0x07c4, "SET_ZCULL_REGION_SIZE_B", 0xffff,
-        MethodAction::ZCullRegionSize
+    SET_ZCULL_REGION_SIZE_B => (shared, 0xffff,
+        MethodAction::Passive
     ),
-    SET_ZCULL_REGION_SIZE_C => (
-        0x07c8, "SET_ZCULL_REGION_SIZE_C", 0xffff,
-        MethodAction::ZCullRegionSize
+    SET_ZCULL_REGION_SIZE_C => (shared, 0xffff,
+        MethodAction::Passive
     ),
-    SET_ZCULL_REGION_PIXEL_OFFSET_A => (
-        0x15fc, "SET_ZCULL_REGION_PIXEL_OFFSET_A", 0xffff,
-        MethodAction::ZCullRegionPixelOffset
+    SET_ZCULL_REGION_PIXEL_OFFSET_A => (shared, 0xffff,
+        MethodAction::Passive
     ),
-    SET_ZCULL_REGION_PIXEL_OFFSET_B => (
-        0x1600, "SET_ZCULL_REGION_PIXEL_OFFSET_B", 0xffff,
-        MethodAction::ZCullRegionPixelOffset
+    SET_ZCULL_REGION_PIXEL_OFFSET_B => (shared, 0xffff,
+        MethodAction::Passive
     ),
-    SET_ZCULL_REGION_PIXEL_OFFSET_C => (
-        0x07cc, "SET_ZCULL_REGION_PIXEL_OFFSET_C", 0xffff,
-        MethodAction::ZCullRegionPixelOffset
+    SET_ZCULL_REGION_PIXEL_OFFSET_C => (shared, 0xffff,
+        MethodAction::Passive
     ),
     // Allocation layout and policy are cache optimization state, not attachments.
     // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L351-L378
-    SET_ZCULL_SUBREGION_TO_REPORT => (0x036c, "SET_ZCULL_SUBREGION_TO_REPORT", 0x0ff1, MethodAction::ZCullReportSelection),
-    SET_ZCULL_SUBREGION_REPORT_TYPE => (0x0370, "SET_ZCULL_SUBREGION_REPORT_TYPE", 0x71, MethodAction::ZCullReportType),
-    SET_ZCULL_SUBREGION_ALLOCATION => (0x02f8, "SET_ZCULL_SUBREGION_ALLOCATION", 0x0fff_ffff, MethodAction::ZCullSubregionAllocation),
-    ASSIGN_ZCULL_SUBREGIONS => (0x02fc, "ASSIGN_ZCULL_SUBREGIONS", 3, MethodAction::ZCullSubregionAlgorithm),
-    SET_ZCULL_SUBREGION => (
-        0x02e8, "SET_ZCULL_SUBREGION", 0x0fff_fff1, MethodAction::ZCullSubregion
+    SET_ZCULL_SUBREGION_TO_REPORT => (shared, 0x0ff1, MethodAction::Passive),
+    SET_ZCULL_SUBREGION_REPORT_TYPE => (shared, 0x71, MethodAction::Passive),
+    SET_ZCULL_SUBREGION_ALLOCATION => (shared, 0x0fff_ffff, MethodAction::Passive),
+    ASSIGN_ZCULL_SUBREGIONS => (shared, 3, MethodAction::Passive),
+    SET_ZCULL_SUBREGION => (shared, 0x0fff_fff1, MethodAction::Passive
     ),
-    SET_ZCULL_DIR_FORMAT => (
-        0x0dbc, "SET_ZCULL_DIR_FORMAT", u32::MAX, MethodAction::ZCullDirectionFormat
+    SET_ZCULL_DIR_FORMAT => (shared, u32::MAX, MethodAction::Passive
     ),
-    CLEAR_REPORT_VALUE => (0x1530, "CLEAR_REPORT_VALUE", 0x1f, MethodAction::ClearReportValue),
-    CLEAR_ZCULL_REGION => (
-        0x12c8, "CLEAR_ZCULL_REGION", 0x001f_ffff, MethodAction::ZCullMaintenance
+    CLEAR_REPORT_VALUE => (shared, 0x1f, MethodAction::ClearReportValue),
+    CLEAR_ZCULL_REGION => (shared, 0x001f_ffff, MethodAction::ZCullMaintenance
     ),
     // Save/restore only the optional hierarchical culling cache. The neutral
     // renderer keeps ordinary depth testing authoritative and has no Maxwell
@@ -977,84 +652,71 @@ methods!(
     // Existing emulator semantics also leave these outside executable methods:
     // https://github.com/eden-emulator/mirror/blob/d16735f5b618942136d6ab53466e3be0a382c30a/src/video_core/engines/maxwell_3d.cpp
     // https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L2647-L2659
-    STORE_ZCULL => (0x1464, "STORE_ZCULL", 1, MethodAction::ZCullMaintenance),
-    LOAD_ZCULL => (0x1500, "LOAD_ZCULL", 1, MethodAction::ZCullMaintenance),
-    INVALIDATE_ZCULL => (
-        0x1958, "INVALIDATE_ZCULL", 0, MethodAction::ZCullMaintenance
+    STORE_ZCULL => (shared, 1, MethodAction::ZCullMaintenance),
+    LOAD_ZCULL => (shared, 1, MethodAction::ZCullMaintenance),
+    INVALIDATE_ZCULL => (shared, 0, MethodAction::ZCullMaintenance
     ),
     SET_STREAM_OUTPUT => (
-        0x0744,
-        "SET_STREAM_OUTPUT",
+        shared,
         0x0000_0001,
-        MethodAction::StreamOutputEnable
+        MethodAction::RasterState
     ),
     SET_STATISTICS_COUNTER => (
-        0x0d68,
-        "SET_STATISTICS_COUNTER",
+        shared,
         0x0000_ffff,
-        MethodAction::StatisticsCounterEnable
+        MethodAction::Passive
     ),
     SET_ZPASS_PIXEL_COUNT => (
-        0x1514,
-        "SET_ZPASS_PIXEL_COUNT",
+        shared,
         0x0000_0001,
-        MethodAction::ZPassPixelCountEnable
+        MethodAction::Passive
     ),
     SET_ZCULL_CRITERION => (
-        0x0dd8,
-        "SET_ZCULL_CRITERION",
+        shared,
         0xffff_03ff,
-        MethodAction::ZCullCriterion
+        MethodAction::Passive
     ),
     SET_ITERATED_BLEND => (
-        0x0dd0,
-        "SET_ITERATED_BLEND",
+        shared,
         0x0000_0003,
-        MethodAction::IteratedBlend
+        MethodAction::RasterState
     ),
     SET_ITERATED_BLEND_PASS => (
-        0x0dd4,
-        "SET_ITERATED_BLEND_PASS",
+        shared,
         0x0000_00ff,
-        MethodAction::IteratedBlendPassCount
+        MethodAction::RasterState
     ),
     SET_ZCULL => (
-        0x1968,
-        "SET_ZCULL",
+        shared,
         0x0000_0011,
-        MethodAction::ZCullEnable
+        MethodAction::Passive
     ),
     SET_ZCULL_BOUNDS => (
-        0x196c,
-        "SET_ZCULL_BOUNDS",
+        shared,
         0x0000_0011,
-        MethodAction::ZCullBounds
+        MethodAction::Passive
     ),
     SET_RENDER_ENABLE_OVERRIDE => (
-        0x1944,
-        "SET_RENDER_ENABLE_OVERRIDE",
+        shared,
         0x0000_0003,
-        MethodAction::RenderEnableOverride
+        MethodAction::Passive
     ),
-    SET_RENDER_ENABLE_A => (0x1550, "SET_RENDER_ENABLE_A", 0xff, MethodAction::RenderEnableAddressUpper),
-    SET_RENDER_ENABLE_B => (0x1554, "SET_RENDER_ENABLE_B", u32::MAX, MethodAction::RenderEnableAddressLower),
+    SET_RENDER_ENABLE_A => (shared, 0xff, MethodAction::Passive),
+    SET_RENDER_ENABLE_B => (shared, u32::MAX, MethodAction::Passive),
     SET_RENDER_ENABLE_C => (
-        0x1558,
-        "SET_RENDER_ENABLE_C",
+        shared,
         0x0000_0007,
         MethodAction::RenderEnableMode
     ),
     SET_ACTIVE_ZCULL_REGION => (
-        0x1590,
-        "SET_ACTIVE_ZCULL_REGION",
+        shared,
         0x0000_003f,
-        MethodAction::ActiveZCullRegion
+        MethodAction::Passive
     ),
     CSAA_ENABLE => (
         0x15b4,
-        "CSAA_ENABLE",
         0x0000_0001,
-        MethodAction::CsaaEnable
+        MethodAction::RasterState
     ),
 );
 
@@ -1118,28 +780,7 @@ pub(super) fn call_method<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHos
     // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/engines/draw_manager.cpp#L16-L85
     let consumed_origin = || origin().emitted_by_mme(method, argument);
     match method.0 {
-        0x1618 => {
-            if candidate.has_inline_indices() {
-                return Err(invalid_encoding(
-                    consumed_origin(),
-                    "BEGIN",
-                    "a pending inline primitive requires END",
-                )
-                .into());
-            }
-            let value = MaxwellThreeDBegin::parse(argument).ok_or_else(|| {
-                invalid_encoding(
-                    consumed_origin(),
-                    "BEGIN",
-                    "invalid topology or begin modifier",
-                )
-            })?;
-            if value.instance() == MaxwellThreeDBeginInstance::First {
-                draw::flush(candidate, execution, false)?;
-            }
-            draw::begin(candidate, argument, value, consumed_origin);
-            return Ok(());
-        }
+        0x1618 => return draw::begin(candidate, argument, execution, consumed_origin),
         0x1614 => return draw::end(candidate, argument, execution, consumed_origin),
         0x19d0 => return draw::clear(candidate, argument, execution, consumed_origin),
         0x2400..0x2500 if (method.0 - 0x2400) % 0x20 == 0x10 => {
@@ -1313,15 +954,19 @@ fn execute_register<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
         candidate.append_inline_indices(source)?;
         return Ok(());
     }
-    if family == RegisterFamily::InlineToMemory
-        && let Some((write, upload)) =
-            inline_to_memory::preflight(source, &candidate.operation_state().inline_to_memory())?
-    {
-        candidate.apply_inline(write);
-        if let Some(upload) = upload {
-            execution.inline_to_memory(upload, None)?;
+    if family == RegisterFamily::InlineToMemory {
+        match source.method().0 {
+            0x01b0 => {
+                inline_to_memory::launch(source, candidate)?;
+                return Ok(());
+            }
+            0x01b4 => {
+                let (upload, _) = inline_to_memory::data(source, candidate, 1)?;
+                execution.inline_to_memory(upload, None)?;
+                return Ok(());
+            }
+            _ => {}
         }
-        return Ok(());
     }
     let Some(declaration) = (source.method().0 & 3 == 0)
         .then(|| METHODS_BY_DWORD.get((source.method().0 / 4) as usize))
@@ -1358,94 +1003,11 @@ fn execute_register<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
         .into());
     }
     match declaration.action {
-        MethodAction::NotifyAddress
-        | MethodAction::Delay
-        | MethodAction::VpcPerfKnob
-        | MethodAction::InstrumentationHeader
-        | MethodAction::InstrumentationData
-        | MethodAction::IteratedBlend
-        | MethodAction::IteratedBlendPassCount
-        | MethodAction::SubtilingPerfKnobA
-        | MethodAction::SubtilingPerfKnobB
-        | MethodAction::TiledCacheEnable
-        | MethodAction::TiledCacheTileSize
-        | MethodAction::TiledCacheUnknownConfig
-        | MethodAction::ShaderWatermarks
-        | MethodAction::L1Configuration
-        | MethodAction::ColorReductionThresholdsEnable
-        | MethodAction::ColorReductionThresholdsUnorm8
-        | MethodAction::ColorReductionThresholdsUnorm10
-        | MethodAction::ColorReductionThresholdsUnorm16
-        | MethodAction::ColorReductionThresholdsFp16
-        | MethodAction::ColorReductionThresholdsSrgb8
-        | MethodAction::ConstantColorRenderingEnable
-        | MethodAction::ConstantColorRenderingComponent
-        | MethodAction::OpportunisticEarlyZHysteresis
-        | MethodAction::ApiMandatedEarlyZ
-        | MethodAction::PostPsInitialCoverage
-        | MethodAction::PostZPixelShaderImask
-        | MethodAction::PixelShaderInterlockControl
-        | MethodAction::AlphaFraction
-        | MethodAction::RasterBoundingBox
-        | MethodAction::VafL2CacheControl
-        | MethodAction::RopL2CacheControl
-        | MethodAction::ReportSemaphoreAddressUpper
-        | MethodAction::ReportSemaphoreAddressLower
-        | MethodAction::ReportSemaphorePayload
-        | MethodAction::PointSize
-        | MethodAction::PointSpriteSelect
-        | MethodAction::PointCenterMode
-        | MethodAction::EdgeFlag
-        | MethodAction::ViewportZClip
-        | MethodAction::RenderEnableAddressUpper
-        | MethodAction::RenderEnableAddressLower
-        | MethodAction::PsOutputSampleMaskUsage
-        | MethodAction::HybridAntiAliasControl
-        | MethodAction::TirMode
-        | MethodAction::TirControl
-        | MethodAction::TirModulation
-        | MethodAction::TirModulationFunction
-        | MethodAction::CoverageToColor
-        | MethodAction::AlphaToCoverageOverride
-        | MethodAction::AlphaToCoverageDither
-        | MethodAction::SampleLocations
-        | MethodAction::RenderEnableControl
-        | MethodAction::VisibleCallLimit
-        | MethodAction::SmTimeoutCounterBit
-        | MethodAction::ShaderExceptionsEnable
-        | MethodAction::ShaderLocalMemoryWindowBaseAddress
-        | MethodAction::ShaderLocalMemoryAddressUpper
-        | MethodAction::ShaderLocalMemoryAddressLower
-        | MethodAction::ShaderLocalMemorySizeUpper
-        | MethodAction::ShaderLocalMemorySizeLower
-        | MethodAction::ShaderLocalMemoryDefaultSizePerWarp
-        | MethodAction::CsaaEnable
-        | MethodAction::AliasedLineWidthEnable
-        | MethodAction::ActiveZCullRegion
-        | MethodAction::ZCullReportSelection
-        | MethodAction::ZCullReportType
-        | MethodAction::ZCullSubregionAllocation
-        | MethodAction::ZCullSubregionAlgorithm
-        | MethodAction::ZCullStorage
-        | MethodAction::ZCullRegionLocation
-        | MethodAction::ZCullRegionAliquots
-        | MethodAction::ZCullRegionSize
-        | MethodAction::ZCullRegionPixelOffset
-        | MethodAction::ZCullRegionFormat
-        | MethodAction::ZCullSubregion
-        | MethodAction::ZCullDirectionFormat
-        | MethodAction::ZCullStatsEnable
-        | MethodAction::StreamOutputEnable
-        | MethodAction::StatisticsCounterEnable
-        | MethodAction::ZPassPixelCountEnable
-        | MethodAction::ZCullCriterion
-        | MethodAction::ZCullEnable
-        | MethodAction::ZCullBounds
-        | MethodAction::RenderEnableOverride => {
+        MethodAction::Passive | MethodAction::RasterState => {
             unreachable!("passive method entered execution dispatch")
         }
         MethodAction::RenderEnableMode => {
-            if MaxwellThreeDRenderEnableMode::parse(source.argument()).is_none() {
+            if source.argument() > 4 {
                 return Err((MaxwellEngineDispatchError::InvalidMethodValue {
                     source,
                     metadata: declaration.metadata,
@@ -1790,7 +1352,7 @@ pub(in crate::engines) fn process_constant_buffer_data<
         return Ok(0);
     }
     let r = candidate.operation_state().register_words();
-    if r[0x030c / 4] == MaxwellThreeDConditionalLoadConstantBuffer::Enabled.raw() {
+    if r[0x030c / 4] == 1 {
         return Err(
             MaxwellEngineDispatchError::UnsupportedConditionalConstantBufferLoad {
                 source: origin(),
@@ -1878,25 +1440,26 @@ fn bind_constant_buffer<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>
     }
     let enabled = raw & 1 != 0;
     let slot = ((raw >> 4) & 0x1f) as u8;
-    let selector = candidate.operation_state().shader_bindings().selector();
+    let state = candidate.operation_state();
     let binding = if enabled {
-        let address = selector.address().ok_or_else(|| {
+        let address = state.register_address(0x2384).ok_or_else(|| {
             invalid_encoding(
                 origin(),
                 "BIND_GROUP_CONSTANT_BUFFER",
                 "enabled binding requires a complete selector address",
             )
         })?;
-        let size = *selector.size().value().ok_or_else(|| {
-            invalid_encoding(
+        let size = state.register_words()[0x2380 / 4];
+        if size > 0x1ffff {
+            return Err(invalid_encoding(
                 origin(),
                 "BIND_GROUP_CONSTANT_BUFFER",
                 "enabled binding requires selector size",
             )
-        })?;
+            .into());
+        }
         if size == 0
             || address
-                .get()
                 .checked_add(u64::from(size))
                 .is_none_or(|end| end > (1_u64 << 40))
         {
@@ -1908,7 +1471,7 @@ fn bind_constant_buffer<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>
             .into());
         }
         Some(MaxwellThreeDConstantBufferBinding {
-            address,
+            address: address,
             size: std::num::NonZeroU32::new(size).expect("validated binding size"),
         })
     } else {
@@ -1929,12 +1492,4 @@ fn invalid_encoding(
         method_name,
         reason,
     }
-}
-
-fn rectangle(raw: u32) -> Option<MaxwellThreeDRectangle> {
-    let value = MaxwellThreeDRectangle {
-        min: raw as u16,
-        max: (raw >> 16) as u16,
-    };
-    (value.min <= value.max).then_some(value)
 }

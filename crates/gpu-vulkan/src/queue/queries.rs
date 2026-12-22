@@ -321,7 +321,10 @@ impl VulkanDevice {
             &offsets,
             None,
         )?;
-        unsafe { self.dispatch.cmd_dispatch(1, 1, 1) };
+        unsafe {
+            self.dispatch
+                .cmd_dispatch([1, 1, 1], crate::dispatch::DispatchInputs::PriorWrites)
+        };
         #[cfg(feature = "execution-trace")]
         {
             self.submission.statistics.sample_report_copies += 1;

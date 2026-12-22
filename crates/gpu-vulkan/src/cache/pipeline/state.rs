@@ -1,6 +1,16 @@
 //! Owned pipeline state; dynamic values are canonicalized out of cache keys.
 use ash::vk;
 use std::sync::Arc;
+
+/// Four component bits per fragment output location, in RGBA order.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct FragmentOutputs(pub u32);
+impl FragmentOutputs {
+    pub(crate) fn components(self, slot: usize) -> vk::ColorComponentFlags {
+        vk::ColorComponentFlags::from_raw((self.0 >> (slot * 4)) & 15)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct BlendState {
     pub enabled: bool,
@@ -88,6 +98,7 @@ pub struct GraphicsState {
     pub logic_enabled: bool,
     pub logic_op: vk::LogicOp,
     pub viewport_count: u32,
+    pub shading_rate_image: bool,
     pub provoking: vk::ProvokingVertexModeEXT,
     pub line_mode: vk::LineRasterizationModeEXT,
 }
@@ -123,6 +134,7 @@ impl GraphicsState {
             logic_enabled: false,
             logic_op: vk::LogicOp::COPY,
             viewport_count: 1,
+            shading_rate_image: false,
             provoking: vk::ProvokingVertexModeEXT::FIRST_VERTEX,
             line_mode: vk::LineRasterizationModeEXT::DEFAULT,
         }
@@ -153,50 +165,6 @@ impl GraphicsState {
             .filter(|(b, _)| bindings & (1 << b) != 0)
             .copied()
             .collect();
-    }
-
-    pub(crate) fn normalized(mut self, dynamic: &[vk::DynamicState]) -> Self {
-        if dynamic.contains(&vk::DynamicState::CULL_MODE) {
-            self.cull = vk::CullModeFlags::NONE;
-            self.front_face = vk::FrontFace::COUNTER_CLOCKWISE;
-            self.depth_test = false;
-            self.depth_write = false;
-            self.depth_compare = vk::CompareOp::ALWAYS;
-            self.depth_bounds = false;
-            self.stencil_test = false;
-            self.front = StencilState::default();
-            self.back = StencilState::default();
-        }
-        if dynamic.contains(&vk::DynamicState::PRIMITIVE_TOPOLOGY)
-            && dynamic.contains(&vk::DynamicState::PRIMITIVE_RESTART_ENABLE)
-        {
-            self.topology = topology_class(self.topology);
-        }
-        if dynamic.contains(&vk::DynamicState::PRIMITIVE_RESTART_ENABLE) {
-            self.primitive_restart = false;
-            self.raster_discard = false;
-            self.depth_bias = false;
-        }
-        if dynamic.contains(&vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT) {
-            self.depth_clamp = false;
-        }
-        if dynamic.contains(&vk::DynamicState::VERTEX_INPUT_EXT) {
-            self.vertex_bindings = Arc::from([]);
-            self.vertex_attributes = Arc::from([]);
-            self.vertex_divisors = Arc::from([]);
-        } else if dynamic.contains(&vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE) {
-            for binding in Arc::make_mut(&mut self.vertex_bindings) {
-                binding.stride = 0;
-            }
-        }
-        if dynamic.contains(&vk::DynamicState::COLOR_BLEND_ENABLE_EXT) {
-            self.colors = self
-                .colors
-                .iter()
-                .map(|&(format, _)| (format, BlendState::opaque()))
-                .collect();
-        }
-        self
     }
 }
 
@@ -229,4 +197,17 @@ pub(crate) fn restart_supported(topology: vk::PrimitiveTopology, support: [bool;
         | vk::PrimitiveTopology::TRIANGLE_LIST_WITH_ADJACENCY => support[0],
         _ => true,
     }
+}
+
+/// Active color outputs used by asynchronous draw admission and write history.
+pub(crate) fn color_write_mask(colors: impl Iterator<Item = (vk::Format, BlendState)>) -> u8 {
+    colors
+        .enumerate()
+        .fold(0, |mask, (index, (format, blend))| {
+            mask | if format != vk::Format::UNDEFINED && !blend.write_mask.is_empty() {
+                1 << index
+            } else {
+                0
+            }
+        })
 }

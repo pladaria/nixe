@@ -82,7 +82,7 @@ impl AccessScope {
     pub const fn new(stages: vk::PipelineStageFlags2, access: vk::AccessFlags2) -> Self {
         Self { stages, access }
     }
-    pub(super) fn buffer_alignment(self, limits: &vk::PhysicalDeviceLimits) -> u64 {
+    pub(crate) fn buffer_alignment(self, limits: &vk::PhysicalDeviceLimits) -> u64 {
         let uniform = self.access.contains(vk::AccessFlags2::UNIFORM_READ);
         let storage = self.access.intersects(
             vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
@@ -145,7 +145,9 @@ impl Residency<'_> {
             | Stage::EARLY_FRAGMENT_TESTS
             | Stage::LATE_FRAGMENT_TESTS
             | Stage::COLOR_ATTACHMENT_OUTPUT;
-        let full = bits & 0x101 != 0;
+        // NVN2 barrier bit 9 emits WAIT_FOR_IDLE and INVALIDATE_RASTER_CACHE_NO_WFI.
+        // Vulkan provides raster cache visibility through the memory dependency.
+        let full = bits & 0x301 != 0;
         let indirect = bits & 8 != 0;
         if full || indirect {
             self.sync_query_values()?;
@@ -184,12 +186,29 @@ impl Residency<'_> {
             );
         }
         barriers.clear();
+        if full {
+            self.runtime.device.submission.compute_writes_pending = false;
+        }
         Ok(())
     }
     /// Order pixel producers without submitting or waiting on the host. Memory
     /// stays GPU-resident; physical cache publication is owned by fences/accesses.
     pub(crate) fn order_fragments(&mut self, before_depth: bool) -> Result<(), VulkanError> {
         self.runtime.device.realize_deferred_clear()?;
+        // An active pass containing only attachment writes already publishes
+        // those writes when it ends. Keep it open until an actual sampling
+        // dependency or a change of framebuffer requires that publication.
+        // Retain the full dependency for shader stores and pending imports.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp#L918-L921
+        let submission = &mut self.runtime.device.submission;
+        if self.runtime.barriers.is_empty()
+            && !submission.fragment_shader_writes
+            && let Some(index) = submission.recording
+            && let Some(active) = submission.slots[index].active_render_pass.as_mut()
+        {
+            active.deferred_fragment_barrier = true;
+            return Ok(());
+        }
         self.runtime.barriers.emit(&mut self.runtime.device)?;
         let pixels = vk::PipelineStageFlags2::FRAGMENT_SHADER
             | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
@@ -212,32 +231,39 @@ impl Residency<'_> {
                 &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier)),
             );
         }
+        self.runtime.device.submission.fragment_shader_writes = false;
         Ok(())
     }
-    /// WFI sets and waits for the rasterizer's event outside render passes.
-    /// Pixel output is excluded, while fragment storage writes remain ordered.
-    /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L955-L975
+    /// Order subsequent work after the guest WFI's shader and transfer stages.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4912
     pub(crate) fn order_device(&mut self) -> Result<(), VulkanError> {
         self.sync_query_values()?;
         self.runtime.barriers.emit(&mut self.runtime.device)?;
-        let mut stages = vk::PipelineStageFlags::DRAW_INDIRECT
-            | vk::PipelineStageFlags::VERTEX_INPUT
-            | vk::PipelineStageFlags::VERTEX_SHADER
-            | vk::PipelineStageFlags::TESSELLATION_CONTROL_SHADER
-            | vk::PipelineStageFlags::TESSELLATION_EVALUATION_SHADER
-            | vk::PipelineStageFlags::GEOMETRY_SHADER
-            | vk::PipelineStageFlags::FRAGMENT_SHADER
-            | vk::PipelineStageFlags::COMPUTE_SHADER
-            | vk::PipelineStageFlags::TRANSFER;
+        use vk::PipelineStageFlags2 as Stage;
+        let mut stages = Stage::DRAW_INDIRECT
+            | Stage::VERTEX_INPUT
+            | Stage::VERTEX_SHADER
+            | Stage::TESSELLATION_CONTROL_SHADER
+            | Stage::TESSELLATION_EVALUATION_SHADER
+            | Stage::GEOMETRY_SHADER
+            | Stage::FRAGMENT_SHADER
+            | Stage::COMPUTE_SHADER
+            | Stage::TRANSFER;
         if self.runtime.device.profile().transform_feedback {
-            stages |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
+            stages |= Stage::TRANSFORM_FEEDBACK_EXT;
         }
+        let barrier = vk::MemoryBarrier2::default()
+            .src_stage_mask(stages)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(Stage::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
         unsafe {
-            self.runtime
-                .device
-                .dispatch
-                .wait_for_idle(self.runtime.device.submission.wait_for_idle_event, stages);
+            self.runtime.device.dispatch.barrier(
+                &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier)),
+            );
         }
+        self.runtime.device.submission.fragment_shader_writes = false;
+        self.runtime.device.submission.compute_writes_pending = false;
         Ok(())
     }
     pub(super) fn use_buffer(
@@ -247,23 +273,31 @@ impl Residency<'_> {
         size: u64,
     ) -> Result<vk::Buffer, VulkanError> {
         self.check_buffer_range(id, offset, size)?;
-        self.resolve_sample_report_access(id, offset, size)?;
+        self.resolve_buffer_producers(id, offset, size)?;
+        Ok(self.mark_buffer_usage(id, offset, size))
+    }
+
+    /// Register native use after admission or an ordered import of this range.
+    /// No new coherence check: callers must keep the cache owner and complete
+    /// any required imports before marking their uses.
+    pub(super) fn mark_buffer_usage(&mut self, id: BufferId, offset: u64, size: u64) -> vk::Buffer {
         let work = self.runtime.device.current_work();
         let entry = &mut self.buffer_cache.buffers[id];
         let handle = entry.native.handle;
         entry.used.mark(offset, size);
         entry.contents.last_use = Some(work);
         self.touch(Resource::Buffer(id));
-        Ok(handle)
+        handle
     }
 
-    pub(super) fn resolve_sample_report_access(
+    pub(super) fn resolve_buffer_producers(
         &mut self,
         id: BufferId,
         offset: u64,
         size: u64,
     ) -> Result<(), VulkanError> {
         let entry = &self.buffer_cache.buffers[id];
+        let grid = entry.has_indirect_grid;
         if self
             .runtime
             .device
@@ -273,10 +307,19 @@ impl Residency<'_> {
         {
             self.runtime.device.end_rendering()?;
         }
-        if self.buffer_cache.has_pending_nvn_samples()
+        if self
+            .caches
+            .nvn_sample_pending
+            .load(std::sync::atomic::Ordering::Acquire)
             && let Some(address) = entry.device_address
+            && self.resolve_nvn_sample_access(address + offset, size)?
         {
-            self.resolve_nvn_sample_access(address + offset, size)?;
+            // This producer can publish RAM writes while the draw itself
+            // holds the buffer guard. Later stages must see them immediately.
+            self.synchronize_uniform_writes();
+        }
+        if grid {
+            self.materialize_grids(id, offset, size)?;
         }
         Ok(())
     }
@@ -294,6 +337,12 @@ impl Residency<'_> {
                 native_image_aspects(entry.description.format),
             ));
             entry.initialized = true;
+        } else if entry.contents.last_use == Some(work)
+            && entry.contents.touched_in(self.runtime.epoch)
+        {
+            // Partial draws can retain only some views. A prior use in this
+            // ticket already protects the image, including a different view.
+            return Ok(entry.native.handle);
         }
         entry.contents.last_use = Some(work);
         let handle = entry.native.handle;

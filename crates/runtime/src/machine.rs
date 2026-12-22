@@ -17,6 +17,8 @@ use std::{
     thread::JoinHandle,
     time::Duration,
 };
+pub(crate) mod affinity;
+pub use affinity::CommandAffinity;
 pub(crate) mod core;
 
 #[derive(Debug)]

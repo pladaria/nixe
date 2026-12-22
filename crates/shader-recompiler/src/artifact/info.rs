@@ -25,11 +25,25 @@ impl super::descriptors::DescriptorCount for ConstantBufferDescriptor {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 pub struct PointerTableSpan {
     /// Byte interval accessed relative to each pointer loaded from the table.
     pub start: i32,
     pub end: i32,
+}
+
+#[derive(
+    Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+pub enum StorageAddress {
+    #[default]
+    Direct,
+    /// One guest pointer at a fixed byte offset in the buffer named by the cbuf.
+    Field(u32),
+    /// Dense array of pointers translated to physical device addresses.
+    Table(PointerTableSpan),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -38,7 +52,7 @@ pub struct StorageBufferDescriptor {
     pub cbuf_offset: ByteOffset,
     pub count: u32,
     pub is_written: bool,
-    pub pointer_table: Option<PointerTableSpan>,
+    pub address: StorageAddress,
     pub write_extent: super::StorageWriteExtent,
 }
 
@@ -193,6 +207,7 @@ pub struct ShaderInfo {
     pub uses_atomic_s32_max: bool,
     pub uses_int64_bit_atomics: bool,
     pub uses_global_memory: bool,
+    pub requires_coherent_global_memory: bool,
     pub uses_atomic_image_u32: bool,
     pub uses_shadow_lod: bool,
     pub uses_rescaling_uniform: bool,
@@ -224,7 +239,7 @@ impl ShaderInfo {
         let Some(offset) = descriptor.cbuf_offset.0.checked_sub(self.nvn_buffer_base) else {
             return false;
         };
-        descriptor.pointer_table.is_none()
+        descriptor.address == StorageAddress::Direct
             && self.uses_global_memory
             && descriptor.cbuf_index.0 == 0
             && offset < 16 * 16

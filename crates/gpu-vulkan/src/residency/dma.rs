@@ -2,7 +2,8 @@
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/buffer_cache/buffer_cache.h#L200-L275
 use super::*;
 use nixe_gpu::native::{ImageAddressSpace, MemoryCopy, MemoryCopySurface};
-use nixe_gpu::physical::ImageStorage;
+use nixe_gpu::physical::{ImageStorage, WriteDomain};
+use nixe_memory::{AccessOperation, AccessResult, CapturedMemory, PhysicalMapping};
 
 fn failure(error: impl std::fmt::Display) -> VulkanError {
     VulkanError::Compilation(error.to_string().into())
@@ -48,6 +49,50 @@ impl Residency<'_> {
             self.dma_cpu_fallback();
         }
         Ok(accelerated)
+    }
+    /// Read directly from retained source spans after resolving their producers.
+    /// One reusable output holds all source bytes in destination order until
+    /// publication, so physical aliases never overwrite a later input.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/guest_memory.h#L120-L166
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_dma.cpp#L397-L454
+    pub(crate) fn copy_dma_ram(
+        &mut self,
+        copy: &MemoryCopy,
+        source: CapturedMemory,
+        destination: CapturedMemory,
+    ) -> Result<(), VulkanError> {
+        let source = source.into_ranges();
+        let destination = destination.into_ranges();
+        let src = Footprint::new(
+            PhysicalMapping::new(&source)?,
+            WriteDomain::Image(copy.source.layout),
+        )?;
+        let dst = Footprint::new(
+            PhysicalMapping::new(&destination)?,
+            WriteDomain::Image(copy.destination.layout),
+        )?;
+        let bounds = src.bounds();
+        let inputs = src.mapping().pin(bounds.start, bounds.end - bounds.start)?;
+        self.flush_captured_read(
+            inputs
+                .iter()
+                .flat_map(nixe_memory::AllocationRange::physical_extents),
+        )?;
+        let scratch = &mut self.runtime.dma_scratch;
+        self.runtime
+            .memory
+            .read_resources(&inputs, |reader| dst.repack_bytes(&src, reader, scratch))?;
+        let mut ranges = Vec::new();
+        for run in &scratch.ranges {
+            dst.mapping()
+                .pin_into(run.start, run.end - run.start, &mut ranges)?;
+        }
+        let mut write = AccessOperation::Write(std::mem::take(&mut scratch.bytes));
+        let AccessResult::Written(bytes) = self.access_memory(&ranges, &mut write)? else {
+            return Err(VulkanError::InvalidResource("invalid DMA write completion"));
+        };
+        self.runtime.dma_scratch.bytes = bytes;
+        Ok(())
     }
     /// Byte copies can use existing native subresources without changing their
     /// encoded storage. Resolve both geometries before issuing any transfer;
@@ -160,12 +205,8 @@ impl Residency<'_> {
         destination: u64,
         bytes: u64,
     ) -> Result<bool, VulkanError> {
-        const PAGE: u64 = 1 << 16;
-        let registered = |address: u64| {
-            (address / PAGE..(address + bytes).div_ceil(PAGE))
-                .any(|page| self.buffer_cache.buffer_index.at(page * PAGE).is_some())
-        };
-        if !registered(source) && !registered(destination) {
+        let index = &self.buffer_cache.buffer_index;
+        if !index.registered(source, bytes) && !index.registered(destination, bytes) {
             return Ok(false);
         }
         // Finish an earlier CPU read before replacing its destination. This
@@ -202,10 +243,6 @@ impl Residency<'_> {
         destination_address: u64,
         bytes: u64,
     ) -> Result<(), VulkanError> {
-        if MIRROR {
-            self.buffer_cache
-                .note_uniform_gpu_write(destination_address, bytes);
-        }
         let (source, destination) = loop {
             let src = self.device_buffer(
                 source_address,
@@ -246,6 +283,16 @@ impl Residency<'_> {
                 .gpu_modified_ranges
                 .subtract(destination_address, bytes);
             modified = !ranges.is_empty();
+            if modified {
+                // Publish physical producer history before arming the read
+                // traps. Clean CPU reads can reject the buffer cache without
+                // waiting for this owner to finish recording the copy.
+                self.buffer_cache
+                    .mark_buffer_producer(destination_address, bytes);
+            } else {
+                self.buffer_cache
+                    .note_uniform_write(destination_address, bytes);
+            }
             for (address, size) in ranges {
                 self.buffer_cache.outdate_downloads(address, size);
                 self.buffer_cache.gpu_modified_ranges.insert(address, size);
@@ -299,14 +346,12 @@ impl Residency<'_> {
         entry.contents.last_use = Some(work);
         self.runtime.statistics.gpu_copied_bytes += bytes;
         if !MIRROR {
-            return self
-                .buffer_cache
-                .mark_written(destination.buffer, destination.offset, bytes);
-        }
-        if modified {
-            self.buffer_cache
-                .memory_tracker
-                .gpu_write(destination_address, bytes);
+            return self.buffer_cache.mark_written(
+                destination.buffer,
+                destination.offset,
+                bytes,
+                None,
+            );
         }
         // Eden also mirrors RAM with UnsafeReadWrite, without invalidating the
         // native destination or downloading the GPU-produced source intervals.
@@ -325,11 +370,14 @@ impl Residency<'_> {
         self.buffer_cache
             .release_clean_read_traps(destination_address, bytes);
         if modified {
-            self.buffer_cache.collect_command_copies = true;
-            self.buffer_cache
-                .note_command_write(destination.buffer, destination_address, bytes);
-            self.buffer_cache.collect_command_copies = false;
-            self.copy_command_pages()?;
+            let mut copies = super::command_pages::CommandCopyRequests::default();
+            self.buffer_cache.note_command_write(
+                destination.buffer,
+                destination_address,
+                bytes,
+                Some(&mut copies),
+            );
+            self.copy_command_pages(copies)?;
         }
         Ok(())
     }
@@ -348,6 +396,9 @@ impl Residency<'_> {
             (&copy.source, &copy.destination)
         };
         let Some((image, [level, layer])) = self.dma_image_id(space, image_surface, upload)? else {
+            if upload {
+                return self.upload_mapped_dma(copy, space);
+            }
             return Ok(false);
         };
         let entry = self.texture_cache.get(image);
@@ -431,6 +482,44 @@ impl Residency<'_> {
         self.runtime.constructing.truncate(retained);
         result
     }
+
+    /// An upload may precede its first texture descriptor. Keep the original
+    /// destination layout in RAM and patch existing GPU aliases on consumption,
+    /// rather than download every old render target before a partial RAM store.
+    /// This uses the same physical-image publication as encoded image copies.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_dma.cpp#L340-L395
+    fn upload_mapped_dma(
+        &mut self,
+        copy: &MemoryCopy,
+        space: &(impl ImageAddressSpace + ?Sized),
+    ) -> Result<bool, VulkanError> {
+        let Some((address, pitch, bytes)) = linear_range(space, &copy.source)? else {
+            return Ok(false);
+        };
+        // A CPU snapshot cannot stand in for a live native buffer/image producer.
+        // Such sources retain the existing coherent DMA fallback.
+        if !self.physical_read_is_clean(address, bytes) {
+            return Ok(false);
+        }
+        let (mapping, _, _) =
+            self.capture_image_mapping(copy.destination.address, copy.destination.bytes, space)?;
+        let mut layout = copy.destination.layout;
+        // Native byte copies have one-byte elements. Their source starts at the
+        // copied rectangle, and can carry padding between subsequent rows.
+        layout.native_base = 0;
+        layout.native_row_pitch = u64::from(pitch);
+        let destination = Footprint::new(mapping, nixe_gpu::physical::WriteDomain::Image(layout))?;
+        let mut source = vec![0; bytes as usize];
+        self.runtime
+            .device_reader
+            .read_block_unsafe(address, &mut source)?;
+        self.write_image_memory(destination, source)?;
+        self.runtime.statistics.dma_mapped_uploads += 1;
+        self.runtime.statistics.dma_mapped_upload_bytes +=
+            u64::from(layout.rect.width) * u64::from(layout.rect.height);
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn record_dma_buffer_image(
         &mut self,
@@ -569,11 +658,9 @@ impl Residency<'_> {
             if let Some(attachment) = converted {
                 self.release_attachment(attachment)?;
             }
-            self.buffer_cache.collect_command_copies = true;
-            let writes = self.finish_buffer_write(buffer.buffer, buffer.offset, buffer_size);
-            self.buffer_cache.collect_command_copies = false;
-            writes?;
-            self.copy_command_pages()?;
+            let mut copies = super::command_pages::CommandCopyRequests::default();
+            self.finish_buffer_write(buffer.buffer, buffer.offset, buffer_size, Some(&mut copies))?;
+            self.copy_command_pages(copies)?;
             let end = self.buffer_cache.enqueue_dma_download(
                 super::buffer_download::ReadDownload::image_copy(
                     ticket,

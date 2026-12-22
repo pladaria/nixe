@@ -1,7 +1,7 @@
 //! Native display control ABI; presentation buffers have their own ownership.
 use super::*;
-use crate::gsv::display::DisplayEvent;
-use std::future::Future;
+use crate::gsv::{display::DisplayEvent, execution::Executor, syncpt::CounterWait};
+use std::{future::Future, pin::Pin, sync::atomic::Ordering, task::Poll};
 const DEFAULT_DISPLAY: u64 = 0x00746c7561666564;
 fn client_slot(data: &[u8]) -> u32 {
     // @SPECULATIVE: the native SDK writes only the low byte of this field.
@@ -95,17 +95,9 @@ pub(super) async fn dispatch(
                     "invalid native display layer registration",
                 ));
             }
-            display.layers.insert(
-                token,
-                crate::gsv::display::DisplayLayer {
-                    buffer_count,
-                    attached: false,
-                    available: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(
-                        (1 << buffer_count) - 1,
-                    )),
-                    next_present_ns: 0,
-                },
-            );
+            display
+                .layers
+                .insert(token, crate::gsv::display::DisplayLayer::new(buffer_count));
         }
         (202, 8) => {
             if display
@@ -119,10 +111,10 @@ pub(super) async fn dispatch(
         (212, 8) => {
             let layer = display
                 .layers
-                .get(&request_u64(data, 0).unwrap())
+                .get_mut(&request_u64(data, 0).unwrap())
                 .ok_or(IpcWireError::Malformed("unknown native display layer"))?;
             output.extend_from_slice(
-                &u64::from(layer.available.load(std::sync::atomic::Ordering::Acquire))
+                &u64::from(layer.available_at(process.kernel().clock().scheduler_time_ns()))
                     .to_le_bytes(),
             );
         }
@@ -134,10 +126,10 @@ pub(super) async fn dispatch(
             // it; only the token and low slot byte identify the returned buffer.
             let layer = display
                 .layers
-                .get(&request_u64(data, 0).unwrap())
+                .get_mut(&request_u64(data, 0).unwrap())
                 .ok_or(IpcWireError::Malformed("unknown native display layer"))?;
             let slot = client_slot(data);
-            let available = layer.available.load(std::sync::atomic::Ordering::Acquire);
+            let available = layer.available_at(process.kernel().clock().scheduler_time_ns());
             if slot >= layer.buffer_count || available & (1 << slot) == 0 {
                 return Err(IpcWireError::Malformed(
                     "cannot cancel an in-flight native display buffer",
@@ -293,6 +285,17 @@ pub(super) async fn dispatch(
             NOTICE.call_once(|| log::warn!("GSV DisplaySession command 351: speculative success with zeroed output; semantics undocumented"));
             output.resize(32 * 4, 0);
         }
+        (352, 20) | (353, 8) => {
+            let token = request_u64(data, 0).unwrap();
+            if !display.layers.contains_key(&token) {
+                return Err(IpcWireError::Malformed("unknown native display layer"));
+            }
+            // @SPECULATIVE: SDK 21.4.0 wires 352 to a layer ID and three
+            // floats, and 353 clears the same setting by layer ID. The pair
+            // matches the native window's adjustable HDR Bezier metadata.
+            // @SIMPLIFICATION: the default output is SDR and consumes SDR
+            // buffers. HDR metadata does not change those buffers or timing.
+        }
         _ => {
             log::debug!(
                 "unimplemented GSV DisplaySession command={} input={:02x?}",
@@ -334,7 +337,7 @@ async fn recorded_timestamps(
         ));
     }
     let output = one_receive_buffer(process, hipc)?;
-    let tick = {
+    let timestamp_ns = {
         let state = session.state.lock().unwrap();
         state
             .display
@@ -345,9 +348,13 @@ async fn recorded_timestamps(
                     .timestamp_recorders
                     .get(request_u32(request.data, 0).unwrap() as usize)
             })
-            .map_or(0, |recorder| {
-                recorder.load(std::sync::atomic::Ordering::Acquire)
-            })
+            .map_or(0, |recorder| recorder.load(Ordering::Acquire))
+    };
+    let tick = if timestamp_ns > process.kernel().clock().scheduler_time_ns() {
+        0
+    } else {
+        (u128::from(timestamp_ns) * u128::from(process.cpu().platform().counter_frequency())
+            / 1_000_000_000) as u64
     };
     let count = if tick == 0 {
         0
@@ -369,6 +376,20 @@ async fn recorded_timestamps(
     data[..8].copy_from_slice(&(size as u64).to_le_bytes());
     data[8] = u8::from(tick == 0);
     Ok(encode_tipc_response(0, &data, &[], &[])?)
+}
+
+// A layer can be destroyed and its token reused while the IPC is suspended.
+fn presenting_layer<'a>(
+    state: &'a mut crate::gsv::GsvState,
+    token: u64,
+    composited: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+) -> Result<&'a mut crate::gsv::display::DisplayLayer, IpcWireError> {
+    state
+        .display
+        .as_mut()
+        .and_then(|d| d.layers.get_mut(&token))
+        .filter(|layer| std::sync::Arc::ptr_eq(&layer.composited, composited))
+        .ok_or(IpcWireError::Cancelled)
 }
 
 async fn present(
@@ -404,7 +425,7 @@ async fn present(
     }
     let counter_id = !request_u32(data, 80).unwrap();
     let threshold = request_u32(data, 88).unwrap();
-    let (frame, counter, executor, deadline, recorder) = {
+    let (frame, counter, executor, deadline, previous, can_advance) = {
         let mut state = session.state.lock().unwrap();
         let gpu = state
             .gpu
@@ -459,19 +480,6 @@ async fn present(
         // The low nibble names recorder + 1; zero disables history for this
         // frame. Retain its identity across the async present and context close.
         let recorder_index = request_u32(data, 64).unwrap() & 15;
-        let recorder = if recorder_index == 0 {
-            None
-        } else {
-            Some(
-                display
-                    .timestamp_recorders
-                    .get(recorder_index as usize - 1)
-                    .cloned()
-                    .ok_or(IpcWireError::Malformed(
-                        "unknown presentation timestamp recorder",
-                    ))?,
-            )
-        };
         let layer = display
             .layers
             .get_mut(&token)
@@ -479,53 +487,70 @@ async fn present(
             .ok_or(IpcWireError::Malformed(
                 "invalid native presentation layer/slot",
             ))?;
-        let bit = 1 << slot;
-        layer
-            .available
-            .fetch_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-                |free| (free & bit != 0).then_some(free & !bit),
-            )
-            .map_err(|_| IpcWireError::Malformed("native presentation slot is still in flight"))?;
-        if let Some(recorder) = &recorder {
-            recorder.store(0, std::sync::atomic::Ordering::Release);
-        }
         let now = process.kernel().clock().scheduler_time_ns();
         let duration = u64::from(interval) * 1_000_000_000 / u64::from(refresh);
-        layer.next_present_ns = if layer.next_present_ns == 0 {
-            now + duration
-        } else {
-            layer.next_present_ns.saturating_add(duration).max(now)
-        };
+        let deadline = layer
+            .reserve(slot, now, duration)
+            .ok_or(IpcWireError::Malformed(
+                "native presentation slot is still in flight",
+            ))?;
+        let recorder = recorder_index.checked_sub(1).map(|index| {
+            let timestamp = &mut display.timestamp_recorders[index as usize];
+            // Reusing a recorder while its old frame is outstanding must
+            // detach the old writer from the new recording.
+            if let Some(tick) = std::sync::Arc::get_mut(timestamp) {
+                *tick.get_mut() = 0;
+            } else {
+                *timestamp = Default::default();
+            }
+            crate::gsv::display::Recorder {
+                timestamp_ns: timestamp.clone(),
+                clock: process.kernel().clock().clone(),
+                deadline,
+            }
+        });
         let frame = crate::gsv::display::Frame {
             image,
             _pool: pool,
-            available: layer.available.clone(),
+            available: layer.composited.clone(),
             slot,
             interval,
+            recorder,
         };
-        (frame, counter, executor, layer.next_present_ns, recorder)
+        (
+            frame,
+            counter,
+            executor,
+            deadline,
+            layer.previous.take(),
+            layer.buffer_count > 1,
+        )
     };
-    if let Some(counter) = counter {
-        let mut wait = std::pin::pin!(crate::gsv::syncpt::CounterWait::new(counter, threshold));
-        std::future::poll_fn(|cx| {
-            process.lifetime().check()?;
-            wait.as_mut().poll(cx).map(Ok::<(), IpcWireError>)
-        })
-        .await?;
+    let composited = frame.available.clone();
+    let producer = if let Some(counter) = counter {
+        let wait = CounterWait::new(counter, threshold);
+        wait_for_producer(process, &executor, wait, can_advance).await?
+    } else {
+        None
+    };
+    // The previous image must have left the compositor before this one
+    // can enter it, including when producers use different counters.
+    if let Some(previous) = previous {
+        previous.wait().await.map_err(|_| IpcWireError::Cancelled)?;
     }
-    let available = frame.available.clone();
-    executor
-        .present(frame)
-        .map_err(IpcWireError::GraphicsService)?
-        .wait()
-        .await
-        // The owner reports the original device failure. A dropped reply
-        // cancels this waiter, rather than creating a second failure at teardown.
-        .map_err(|_| IpcWireError::Cancelled)?;
-    // Composition has sealed its CPU measurement before this display-only wait.
-    // Producer-fence and composition waits above remain part of frame delivery.
+    let ahead = producer.is_some();
+    let completion = executor
+        .present(frame, producer)
+        .map_err(IpcWireError::GraphicsService)?;
+    if ahead {
+        let mut state = session.state.lock().unwrap();
+        presenting_layer(&mut state, token, &composited)?.previous = Some(completion);
+    } else {
+        completion
+            .wait()
+            .await
+            .map_err(|_| IpcWireError::Cancelled)?;
+    }
     let mut pacing = std::pin::pin!(process.kernel().deadline(deadline));
     std::future::poll_fn(|cx| {
         process.lifetime().check()?;
@@ -535,18 +560,57 @@ async fn present(
             .map(|result| result.map_err(|_| IpcWireError::Cancelled))
     })
     .await?;
-    if let Some(recorder) = recorder {
-        // @SIMPLIFICATION: all requested display checkpoints share the final
-        // presentation tick. Publish only after producer/composition and pacing
-        // complete, so history cannot report an unfinished frame as displayed.
-        let tick = (u128::from(process.kernel().clock().scheduler_time_ns())
-            * u128::from(process.cpu().platform().counter_frequency())
-            / 1_000_000_000) as u64;
-        recorder.store(tick.max(1), std::sync::atomic::Ordering::Release);
-    }
-    let mut output = u64::from(available.load(std::sync::atomic::Ordering::Acquire))
+    let mut state = session.state.lock().unwrap();
+    let layer = presenting_layer(&mut state, token, &composited)?;
+    let mut output = u64::from(layer.available_at(process.kernel().clock().scheduler_time_ns()))
         .to_le_bytes()
         .to_vec();
     output.resize(24, 0);
     Ok(encode_tipc_response(0, &output, &[], &[])?)
+}
+
+// @SPECULATIVE: a suspended channel can need guest work after Present
+// returns. After 3 ms, hand the unsignalled wait to the compositor instead
+// of releasing the image. Keep the wait for single-buffer layers.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/nx2_gsv.h#L2097-L2157
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/nx2_gsv.h#L2803-L2815
+async fn wait_for_producer(
+    process: &Request,
+    executor: &Executor,
+    mut wait: CounterWait,
+    can_advance: bool,
+) -> Result<Option<CounterWait>, IpcWireError> {
+    let kernel = process.kernel();
+    let limit = kernel.clock().scheduler_time_ns().saturating_add(3_000_000);
+    let mut suspended = executor.suspended_channels();
+    loop {
+        let now = kernel.clock().scheduler_time_ns();
+        // Once a suspension has been seen only the fence or the cutoff
+        // matters. All sleeps use the existing kernel timer and IPC waker.
+        let mut timer = kernel.deadline(if suspended {
+            limit
+        } else {
+            now.saturating_add(1_000_000)
+        });
+        let ready = std::future::poll_fn(|cx| {
+            process.lifetime().check()?;
+            if Pin::new(&mut wait).poll(cx).is_ready() {
+                return Poll::Ready(Ok(true));
+            }
+            if !can_advance {
+                return Poll::Pending;
+            }
+            Pin::new(&mut timer)
+                .poll(cx)
+                .map(|result| result.map(|_| false).map_err(|_| IpcWireError::Cancelled))
+        })
+        .await?;
+        if ready {
+            return Ok(None);
+        }
+        suspended = suspended || executor.suspended_channels();
+        if suspended && kernel.clock().scheduler_time_ns() >= limit {
+            return Ok(Some(wait));
+        }
+    }
 }

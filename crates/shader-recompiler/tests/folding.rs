@@ -34,6 +34,25 @@ fn shift(e: &mut Emitter<'_>, v: Value) -> Value {
         .unwrap()
 }
 #[test]
+fn bitfield_extraction_folds_empty_and_full_widths() {
+    let (mut ir, p, block) = program();
+    let mut e = Emitter::new(&mut ir, block).unwrap();
+    let input = Value::U32(0x8000_0005);
+    let mut cases = Vec::new();
+    for signed in [false, true] {
+        for (width, expected) in [(0, Value::U32(0)), (32, input)] {
+            let extraction = e
+                .bit_field_extract(input, Value::U32(0), Value::U32(width), signed)
+                .unwrap();
+            cases.push((extraction, expected));
+        }
+    }
+    fold(&mut ir, &p);
+    for (extraction, expected) in cases {
+        assert_eq!(ir.resolve(extraction).unwrap(), expected);
+    }
+}
+#[test]
 fn xmad_multiply_requires_matching_factors_and_halfword_widths() {
     for width in [16, 15] {
         let (mut ir, p, block) = program();

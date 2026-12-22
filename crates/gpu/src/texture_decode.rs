@@ -42,6 +42,16 @@ impl BlockDecoder {
         if format.astc_profile().is_none() {
             return self.decode_bc(format, width, height, blocks);
         }
+        self.decode_astc(format, width, height, blocks)
+    }
+
+    fn decode_astc(
+        &mut self,
+        format: ImageFormat,
+        width: u32,
+        height: u32,
+        blocks: &[u8],
+    ) -> Result<&[u8], TextureDecodeError> {
         let srgb = format
             .astc_profile()
             .ok_or_else(|| unsupported("ASTC decode format"))?;

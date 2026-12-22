@@ -4,6 +4,7 @@ mod geometry;
 mod integer;
 mod matrix;
 mod memory;
+mod mesh;
 mod special;
 mod surface;
 mod texture;
@@ -203,7 +204,7 @@ impl Visitor<'_> {
             0x3c4 => self.redux(),
             0x919 | 0x9c3 => self.special_register(),
             0x88c | 0x28c => self.uisetp(),
-            0x81c => self.plop3(),
+            0x81c | 0x89c => self.plop3(),
             0x307 | 0xb07 => self.frnd(),
             0x209 | 0x809 | 0xa09 | 0xc09 => self.fmnmx(),
             0x381 | 0x981 => self.global_load(),
@@ -219,6 +220,36 @@ impl Visitor<'_> {
             0x240 | 0x840 => self.hmnmx(),
             0x23a => self.matrix_transpose(),
             0x23c => self.matrix_multiply(),
+            0x992 => {
+                // MEMBAR.SC orders this invocation's accesses. Workgroup
+                // execution rendezvous uses BAR.SYNC, a separate instruction.
+                // https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L1694-L1702
+                let scope = i.bits(76, 3);
+                if i.bits(16, 16) != 0
+                    || i.bits(32, 32) != 0
+                    || i.bits(64, 32) != scope << 12
+                    || !matches!(scope, 0 | 2 | 3 | 5)
+                {
+                    return Err(unsupported("Native memory barrier scope"));
+                }
+                if scope == 0
+                    && (self.metadata.stage == crate::Stage::Compute
+                        || self.metadata.stage.uses_mesh_pipeline())
+                {
+                    self.emit.workgroup_memory_barrier()?;
+                } else {
+                    self.emit.device_memory_barrier()?;
+                }
+                Ok(())
+            }
+            0x9ab => {
+                if i.bits(16, 16) != 0 || i.bits(32, 32) != 0 || i.bits(64, 32) != 0 {
+                    return Err(unsupported("Native error barrier mode"));
+                }
+                // ERRBAR waits for asynchronous GPU fault reporting. The host
+                // backend reports GPU faults outside the shader.
+                Ok(())
+            }
             0xb1d => {
                 if i.bits(12, 4) != 7
                     || i.bits(16, 16) != 0
@@ -249,12 +280,38 @@ impl Visitor<'_> {
                 self.write(absolute)
             }
             0x217 | 0x817 | 0xa17 | 0xc17 => self.imnmx(),
+            0x21a | 0x81a | 0xa1a | 0xc1a => {
+                // SGXT selects the low bits of a word, then extends the sign
+                // when requested. The width clamps or wraps with .W.
+                let form = i.bits(9, 3);
+                if i.bits(64, 32) & !0x08000a00 != 0
+                    || i.bits(91, 1) != u32::from(form == 6)
+                    || (form == 1 && i.bits(40, 24) != 0)
+                    || (form == 5 && (i.bits(32, 6) != 0 || i.bits(59, 5) != 0))
+                {
+                    return Err(unsupported("Native sign extension mode"));
+                }
+                let source = self.reg(i.bits(24, 8))?;
+                let width = self.raw_b()?;
+                let width = if i.bits(75, 1) != 0 {
+                    self.emit.bitwise_and(width, Value::U32(31))?
+                } else {
+                    self.emit.u_min(width, Value::U32(32))?
+                };
+                let value = self.emit.bit_field_extract(
+                    source,
+                    Value::U32(0),
+                    width,
+                    i.bits(73, 1) != 0,
+                )?;
+                self.write(value)
+            }
             0x219 | 0x419 | 0xa19 | 0xc19 | 0x299 | 0x499 => self.shift_variable(),
             0x819 | 0x899 => self.shf(),
-            0x211 | 0x811 | 0xa11 | 0xc11 => self.lea(),
+            0x211 | 0x811 | 0xa11 | 0xc11 | 0x291 | 0x891 => self.lea(),
             0xb82 => self.ldc(),
             0xab9 | 0xabb => self.uldc(),
-            0x803 => self.p2r(),
+            0x803 | 0x883 => self.p2r(),
             0x804 => self.r2p(),
             0x805 => {
                 if i.bits(24, 8) != 0
@@ -271,7 +328,7 @@ impl Visitor<'_> {
                 Ok(())
             }
             0x305 | 0xb05 | 0xd05 => self.f2i(),
-            0x230 => self.hadd2_float(),
+            0x230 | 0x630 => self.hadd2_float(),
             0x23e | 0xa3e => self.pack_floats(),
             0x234 | 0x434 | 0x634 => self.hsetp(),
             0x207 | 0x807 | 0xa07 | 0x208 | 0x808 | 0xa08 | 0x287 | 0x887 => self.select(),
@@ -283,7 +340,9 @@ impl Visitor<'_> {
             0x822 => self.swizzled_add(),
             0x3a8 | 0x9a8 => self.global_atomic(),
             0x324 | 0x924 => self.geometry_output(),
+            0x923 if self.metadata.stage.uses_mesh_pipeline() => self.mesh_stage_memory(),
             0x923 => self.geometry_vertex_index(),
+            0x927 => self.mesh_stage_memory(),
             0x816 => self.permute_bytes(),
             0x245 | 0xa45 | 0xc45 => self.i2fp(),
             0x306 | 0xd06 => self.i2f_narrow(),

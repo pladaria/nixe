@@ -2,10 +2,13 @@
 use crate::{VulkanDevice, VulkanError, device::DeviceOwner};
 use ash::vk;
 use gpu_allocator::{
-    MemoryLocation,
+    AllocationError, MemoryLocation,
     vulkan::{Allocation, AllocationCreateDesc, AllocationScheme},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AllocationMode {
@@ -20,7 +23,7 @@ pub struct AllocatedBuffer {
     allocation: Option<Allocation>,
     size: u64,
     pub(crate) usage: vk::BufferUsageFlags,
-    pub(crate) charge: Option<AllocationCharge>,
+    charge: Option<AllocationCharge>,
     texel_views: Mutex<Vec<BufferView>>,
 }
 struct BufferView {
@@ -32,8 +35,55 @@ struct BufferView {
 pub struct AllocatedImage {
     pub(crate) owner: Arc<DeviceOwner>,
     pub(crate) handle: vk::Image,
-    allocation: Option<Allocation>,
-    pub(crate) charge: Option<AllocationCharge>,
+    // Sparse images acquire more native blocks over their lifetime. Every
+    // allocation stays owned by the same retained image until GPU retirement.
+    allocations: Mutex<smallvec::SmallVec<[(Allocation, Option<AllocationCharge>); 1]>>,
+}
+
+fn allocate_memory(
+    owner: &DeviceOwner,
+    mut request: AllocationCreateDesc<'_>,
+) -> Result<Allocation, VulkanError> {
+    let mut allocator = owner
+        .allocator
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let allocator = allocator.as_mut().expect("device allocator initialized");
+    match allocator.allocate(&request) {
+        Err(AllocationError::OutOfMemory) if request.location == MemoryLocation::GpuOnly => {
+            // Some discrete devices allow GPU resources in a system-memory heap.
+            // Retry the same resource using only compatible non-local types.
+            let memory = unsafe {
+                owner
+                    .instance
+                    .instance
+                    .get_physical_device_memory_properties(owner.physical)
+            };
+            for (index, ty) in memory.memory_types[..memory.memory_type_count as usize]
+                .iter()
+                .enumerate()
+            {
+                if memory.memory_heaps[ty.heap_index as usize]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                {
+                    request.requirements.memory_type_bits &= !(1 << index);
+                }
+            }
+            if request.requirements.memory_type_bits == 0 {
+                return Err(AllocationError::OutOfMemory.into());
+            }
+            request.location = MemoryLocation::Unknown;
+            let allocation = allocator.allocate(&request)?;
+            log::debug!(
+                "Vulkan allocated {} ({} MiB) in non-local memory after exhausting device memory",
+                request.name,
+                request.requirements.size >> 20
+            );
+            Ok(allocation)
+        }
+        result => Ok(result?),
+    }
 }
 
 pub(crate) fn aligned_host_requirements(
@@ -122,7 +172,7 @@ impl VulkanDevice {
             usage,
             flags: vk::ImageCreateFlags::empty(),
         };
-        allocate_image_charged(&self.owner, description, mode, label, |_| Ok(None))
+        allocate_image_charged(&self.owner, description, mode, label, |_| None)
     }
 }
 pub(crate) fn allocate_buffer(
@@ -133,7 +183,7 @@ pub(crate) fn allocate_buffer(
     mode: AllocationMode,
     label: &str,
 ) -> Result<AllocatedBuffer, VulkanError> {
-    allocate_buffer_charged(owner, size, usage, location, mode, label, 0, |_| Ok(None))
+    allocate_buffer_charged(owner, size, usage, location, mode, label, 0, |_| None)
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn allocate_buffer_charged(
@@ -144,7 +194,7 @@ pub(crate) fn allocate_buffer_charged(
     mode: AllocationMode,
     label: &str,
     minimum_alignment: u64,
-    charge: impl FnOnce(u64) -> Result<Option<AllocationCharge>, VulkanError>,
+    charge: impl FnOnce(&Allocation) -> Option<AllocationCharge>,
 ) -> Result<AllocatedBuffer, VulkanError> {
     let info = vk::BufferCreateInfo::default()
         .size(size)
@@ -194,28 +244,17 @@ pub(crate) fn allocate_buffer_charged(
     } else {
         AllocationScheme::GpuAllocatorManaged
     };
-    buffer.charge = charge(requirements.size)?;
-    let allocation = owner
-        .allocator
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_mut()
-        .expect("device allocator initialized")
-        .allocate(&AllocationCreateDesc {
+    let allocation = allocate_memory(
+        owner,
+        AllocationCreateDesc {
             name: label,
             requirements,
             location,
             linear: true,
             allocation_scheme: scheme,
-        })?;
-    if allocation
-        .memory_properties()
-        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-    {
-        owner
-            .local_allocation_bytes
-            .fetch_add(allocation.size(), std::sync::atomic::Ordering::Relaxed);
-    }
+        },
+    )?;
+    buffer.charge = charge(&allocation);
     buffer.allocation = Some(allocation);
     let allocation = buffer.allocation.as_ref().expect("allocated buffer");
     // SAFETY: this allocation meets the buffer's original requirements, and
@@ -431,10 +470,20 @@ impl AllocatedBuffer {
     }
 }
 impl AllocatedImage {
+    pub(crate) fn allocation_bytes(&self) -> u64 {
+        self.allocations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(allocation, _)| allocation.size())
+            .sum()
+    }
     pub fn is_dedicated(&self) -> bool {
-        self.allocation
-            .as_ref()
-            .is_some_and(Allocation::is_dedicated)
+        self.allocations
+            .lock()
+            .unwrap()
+            .first()
+            .is_some_and(|(allocation, _)| allocation.is_dedicated())
     }
 }
 impl Drop for AllocatedBuffer {
@@ -447,61 +496,59 @@ impl Drop for AllocatedBuffer {
             }
             self.owner.device.destroy_buffer(self.handle, None);
         }
-        if let Some(allocation) = self.allocation.as_ref()
-            && allocation
-                .memory_properties()
-                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        {
-            self.owner
-                .local_allocation_bytes
-                .fetch_sub(allocation.size(), std::sync::atomic::Ordering::Relaxed);
-        }
-        if let Some(allocation) = self.allocation.take()
-            && let Err(e) = self
+        if let Some(allocation) = self.allocation.take() {
+            let mut allocator = self
                 .owner
                 .allocator
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_mut()
-                .expect("live allocator")
-                .free(allocation)
-        {
-            log::error!("Vulkan buffer free failed: {e}");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(error) = allocator.as_mut().expect("live allocator").free(allocation) {
+                log::error!("Vulkan buffer free failed: {error}");
+            }
+            // Keep the residency charge consistent with the allocator snapshot.
+            drop(self.charge.take());
         }
     }
 }
 impl Drop for AllocatedImage {
     fn drop(&mut self) {
-        // SAFETY: the same retained-completion/ownership rule as AllocatedBuffer.
-        unsafe {
-            self.owner.device.destroy_image(self.handle, None);
-        }
-        if let Some(allocation) = self.allocation.as_ref()
-            && allocation
-                .memory_properties()
-                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        {
-            self.owner
-                .local_allocation_bytes
-                .fetch_sub(allocation.size(), std::sync::atomic::Ordering::Relaxed);
-        }
-        if let Some(allocation) = self.allocation.take()
-            && let Err(e) = self
-                .owner
-                .allocator
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_mut()
-                .expect("live allocator")
-                .free(allocation)
-        {
-            log::error!("Vulkan image free failed: {e}");
+        // Destroy the retained image before releasing any bound sparse blocks.
+        unsafe { self.owner.device.destroy_image(self.handle, None) };
+        let mut allocator = self
+            .owner
+            .allocator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (allocation, _charge) in self.allocations.get_mut().unwrap().drain(..) {
+            if let Err(error) = allocator.as_mut().expect("live allocator").free(allocation) {
+                log::error!("Vulkan image free failed: {error}");
+            }
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retiring_charge_is_not_live_but_remains_physically_accounted() {
+        let budget = AllocationBudget::default();
+        let main = budget.charge_heap(0, 4096);
+        let fallback = budget.charge_heap(2, 512);
+        assert_eq!(budget.main_live(), 4096);
+        assert_eq!(budget.spilled(), 512);
+        main.retire();
+        main.retire();
+        assert_eq!(budget.main_used(), 4096);
+        assert_eq!(budget.main_live(), 0);
+        assert_eq!(budget.used(), 4608);
+        assert_eq!(budget.live(), 512);
+        drop(main);
+        assert_eq!(budget.used(), 512);
+        drop(fallback);
+        assert_eq!(budget.live(), 0);
+    }
+
     #[test]
     fn flush_invalidate_ranges_cover_only_the_consumed_atoms() {
         assert_eq!(atom_range(256, 257, 1024, 256).unwrap(), (256, 512));
@@ -535,45 +582,115 @@ mod tests {
     }
 }
 
-/// The charge follows actual native allocations through timeline retirement.
-/// The limit is a frame-GC pressure threshold; Vulkan owns allocation failure.
-/// Metadata eviction alone cannot release the native allocation charge.
+/// Allocation charges describe actual placed storage, including native
+/// references retained by a submission after the cache entry was removed.
+#[derive(Default)]
+struct AllocationCounters {
+    used: AtomicU64,
+    retiring: AtomicU64,
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct AllocationBudget {
-    used: Arc<std::sync::atomic::AtomicU64>,
-    pub limit: u64,
+    // Main device heap, other device-local heaps, host fallback.
+    counters: Arc<[AllocationCounters; 3]>,
 }
 pub(crate) struct AllocationCharge {
-    used: Arc<std::sync::atomic::AtomicU64>,
+    counters: Arc<[AllocationCounters; 3]>,
+    heap: usize,
     bytes: u64,
+    retiring: AtomicBool,
 }
 impl AllocationBudget {
-    pub fn new(limit: u64) -> Self {
-        Self {
-            used: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            limit,
+    pub fn used(&self) -> u64 {
+        self.counters
+            .iter()
+            .map(|c| c.used.load(Ordering::Relaxed))
+            .sum()
+    }
+    pub fn main_used(&self) -> u64 {
+        self.counters[0].used.load(Ordering::Relaxed)
+    }
+    pub fn main_live(&self) -> u64 {
+        self.live_on(0)
+    }
+    pub fn spilled(&self) -> u64 {
+        self.live_on(2)
+    }
+    fn live_on(&self, heap: usize) -> u64 {
+        let c = &self.counters[heap];
+        c.used
+            .load(Ordering::Relaxed)
+            .saturating_sub(c.retiring.load(Ordering::Relaxed))
+    }
+    pub fn live(&self) -> u64 {
+        (0..3).map(|heap| self.live_on(heap)).sum()
+    }
+    pub fn charge(&self, allocation: &Allocation, main_types: u32) -> AllocationCharge {
+        let heap = if main_types & (1 << allocation.memory_type_index()) != 0 {
+            0
+        } else if allocation
+            .memory_properties()
+            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        {
+            1
+        } else {
+            2
+        };
+        self.charge_heap(heap, allocation.size())
+    }
+    pub(crate) fn charge_heap(&self, heap: usize, bytes: u64) -> AllocationCharge {
+        self.counters[heap].used.fetch_add(bytes, Ordering::Relaxed);
+        AllocationCharge {
+            counters: Arc::clone(&self.counters),
+            heap,
+            bytes,
+            retiring: AtomicBool::new(false),
         }
     }
-    pub fn used(&self) -> u64 {
-        self.used.load(std::sync::atomic::Ordering::Relaxed)
-    }
-    pub fn charge(&self, bytes: u64) -> Option<AllocationCharge> {
-        self.used
-            .fetch_update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |used| used.checked_add(bytes),
-            )
-            .ok()?;
-        Some(AllocationCharge {
-            used: Arc::clone(&self.used),
-            bytes,
-        })
+}
+impl AllocationCharge {
+    pub(crate) fn retire(&self) {
+        if !self.retiring.swap(true, Ordering::Relaxed) {
+            self.counters[self.heap]
+                .retiring
+                .fetch_add(self.bytes, Ordering::Relaxed);
+        }
     }
 }
 impl Drop for AllocationCharge {
     fn drop(&mut self) {
-        self.used
-            .fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        let counters = &self.counters[self.heap];
+        if *self.retiring.get_mut() {
+            counters.retiring.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+        counters.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+impl AllocatedBuffer {
+    pub(crate) fn is_spilled(&self) -> bool {
+        self.charge.as_ref().is_some_and(|charge| charge.heap == 2)
+    }
+    pub(crate) fn retire_charge(&self) {
+        if let Some(charge) = &self.charge {
+            charge.retire();
+        }
+    }
+}
+impl AllocatedImage {
+    pub(crate) fn is_spilled(&self) -> bool {
+        self.allocations
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, charge)| charge.as_ref().is_some_and(|charge| charge.heap == 2))
+    }
+    pub(crate) fn retire_charge(&self) {
+        for (_, charge) in self.allocations.lock().unwrap().iter() {
+            if let Some(charge) = charge {
+                charge.retire();
+            }
+        }
     }
 }
 /// Native description: guest tiling and encoding belong to the selected frontend.
@@ -594,7 +711,29 @@ pub(crate) fn allocate_image_charged(
     description: NativeImageDescription,
     mode: AllocationMode,
     label: &str,
-    charge: impl FnOnce(u64) -> Result<Option<AllocationCharge>, VulkanError>,
+    charge: impl FnOnce(&Allocation) -> Option<AllocationCharge>,
+) -> Result<AllocatedImage, VulkanError> {
+    let image = create_unbound_image(owner, description)?;
+    let mut dedicated = vk::MemoryDedicatedRequirements::default();
+    let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+    unsafe {
+        owner.device.get_image_memory_requirements2(
+            &vk::ImageMemoryRequirementsInfo2::default().image(image.handle),
+            &mut requirements,
+        );
+    }
+    let requirements = requirements.memory_requirements;
+    let dedicated =
+        mode == AllocationMode::Dedicated || dedicated.requires_dedicated_allocation != 0;
+    let (memory, offset) = image.allocate_storage(requirements, dedicated, label, charge)?;
+    unsafe { owner.device.bind_image_memory(image.handle, memory, offset) }
+        .map_err(|e| VulkanError::vk("vkBindImageMemory", e))?;
+    Ok(image)
+}
+
+pub(crate) fn create_unbound_image(
+    owner: &Arc<DeviceOwner>,
+    description: NativeImageDescription,
 ) -> Result<AllocatedImage, VulkanError> {
     let d = description;
     if d.extent.width == 0
@@ -655,59 +794,41 @@ pub(crate) fn allocate_image_charged(
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let handle = unsafe { owner.device.create_image(&info, None) }
         .map_err(|e| VulkanError::vk("vkCreateImage", e))?;
-    let mut image = AllocatedImage {
+    Ok(AllocatedImage {
         owner: Arc::clone(owner),
         handle,
-        allocation: None,
-        charge: None,
-    };
-    let mut dedicated = vk::MemoryDedicatedRequirements::default();
-    let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
-    unsafe {
-        owner.device.get_image_memory_requirements2(
-            &vk::ImageMemoryRequirementsInfo2::default().image(handle),
-            &mut requirements,
-        );
-    }
-    image.charge = charge(requirements.memory_requirements.size)?;
-    image.allocation = Some(
-        owner
-            .allocator
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-            .expect("allocator")
-            .allocate(&AllocationCreateDesc {
+        allocations: Mutex::new(smallvec::SmallVec::new()),
+    })
+}
+
+impl AllocatedImage {
+    pub(crate) fn allocate_storage(
+        &self,
+        requirements: vk::MemoryRequirements,
+        dedicated: bool,
+        label: &str,
+        charge: impl FnOnce(&Allocation) -> Option<AllocationCharge>,
+    ) -> Result<(vk::DeviceMemory, u64), VulkanError> {
+        let allocation = allocate_memory(
+            &self.owner,
+            AllocationCreateDesc {
                 name: label,
-                requirements: requirements.memory_requirements,
+                requirements,
                 location: MemoryLocation::GpuOnly,
                 linear: false,
-                allocation_scheme: if mode == AllocationMode::Dedicated
-                    || dedicated.requires_dedicated_allocation != 0
-                {
-                    AllocationScheme::DedicatedImage(handle)
+                allocation_scheme: if dedicated {
+                    AllocationScheme::DedicatedImage(self.handle)
                 } else {
                     AllocationScheme::GpuAllocatorManaged
                 },
-            })?,
-    );
-    let allocation = image.allocation.as_ref().expect("allocated image");
-    if allocation
-        .memory_properties()
-        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-    {
-        owner
-            .local_allocation_bytes
-            .fetch_add(allocation.size(), std::sync::atomic::Ordering::Relaxed);
+            },
+        )?;
+        let charge = charge(&allocation);
+        let storage = (unsafe { allocation.memory() }, allocation.offset());
+        self.allocations.lock().unwrap().push((allocation, charge));
+        self.owner.name(self.handle, label)?;
+        Ok(storage)
     }
-    unsafe {
-        owner
-            .device
-            .bind_image_memory(handle, allocation.memory(), allocation.offset())
-    }
-    .map_err(|e| VulkanError::vk("vkBindImageMemory", e))?;
-    owner.name(handle, label)?;
-    Ok(image)
 }
 
 impl AllocatedImage {

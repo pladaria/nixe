@@ -2,18 +2,15 @@
 //! state and performing memory effects through the coherent owner.
 mod condition;
 mod macros;
-use crate::{Class, DirtyFlags, Registers, Result, Source, compute, registers};
+use crate::{Class, ConstantBinding, DirtyFlags, Registers, Result, Source, compute, registers};
+use nixe_gpu::native::GraphicsDirty as D;
+use nixe_gpu::ordered::{ENGINE, LOCATION, ORIGIN, WordEncoding, Words};
 use std::sync::Arc;
 
 pub struct GraphicsState {
-    pub preparation_dirty: bool,
-    pub dynamic_dirty: bool,
-    pub vertex_input_dirty: bool,
-    pub shader_dirty: bool,
-    pub vertex_dirty: u32,
-    pub index_dirty: bool,
-    pub uniform_dirty: [u32; 5],
-    pub targets_dirty: u16,
+    pub dirty: D,
+    /// Binding changes since the preceding completed draw.
+    pub delta_binds: [u32; 5],
     /// (defined bits, values) of retained privileged configuration writes.
     /// Unwritten bits have no invented reset value.
     pub privileged: std::collections::BTreeMap<u32, (u32, u32)>,
@@ -23,14 +20,8 @@ pub struct GraphicsState {
 impl Default for GraphicsState {
     fn default() -> Self {
         Self {
-            targets_dirty: 0x1ff,
-            preparation_dirty: true,
-            dynamic_dirty: true,
-            vertex_input_dirty: true,
-            shader_dirty: true,
-            vertex_dirty: u32::MAX,
-            index_dirty: true,
-            uniform_dirty: [u32::MAX; 5],
+            dirty: D::default(),
+            delta_binds: [u32::MAX; 5],
             privileged: Default::default(),
             roots: [[0; 64]; 8],
             constants: [[None; 32]; 5],
@@ -39,13 +30,7 @@ impl Default for GraphicsState {
 }
 impl GraphicsState {
     fn dirty(&mut self, flags: DirtyFlags) {
-        self.vertex_dirty |= flags.0 as u32;
-        self.index_dirty |= flags.0 & DirtyFlags::INDEX != 0;
-        self.targets_dirty |= ((flags.0 >> DirtyFlags::TARGETS) & 0x1ff) as u16;
-        self.preparation_dirty |= flags.0 & DirtyFlags::PREPARATION != 0;
-        self.dynamic_dirty |= flags.0 & DirtyFlags::DYNAMIC != 0;
-        self.vertex_input_dirty |= flags.0 & DirtyFlags::VERTEX_INPUT != 0;
-        self.shader_dirty |= flags.0 & DirtyFlags::SHADER != 0;
+        self.dirty.mark(flags.0);
     }
 }
 /// A completed native primitive, with a consecutive range of hardware instance IDs.
@@ -56,12 +41,31 @@ pub struct Draw {
     pub instances: u32,
 }
 pub trait PreparationHost {
+    fn set_source(&mut self, source: Source);
+    fn invalidate_draw_reuse(&mut self);
     fn copy(&mut self, operation: &nixe_gpu::native::MemoryCopy) -> Result<()>;
-    fn read(&mut self, address: u64, bytes: usize) -> Result<Vec<u8>>;
     fn read_into(&mut self, address: u64, destination: &mut [u8]) -> Result<()>;
-    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<()>;
-    fn constants(&mut self, registers: &Registers, offset: u32, bytes: &[u8]) -> Result<()>;
-    fn flush_constants(&mut self) -> Result<()>;
+    fn read_qmd(&mut self, address: u64) -> Result<compute::Descriptor>;
+    fn write(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        grid: Option<&std::sync::Arc<crate::IndirectSnapshot>>,
+    ) -> Result<()>;
+    fn write_deferred(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        words: &[(usize, crate::IndirectWord)],
+    ) -> Result<()>;
+    fn read_indirect(&mut self, snapshot: &crate::IndirectSnapshot) -> Result<[u32; 3]>;
+    /// One selected constant buffer for a consecutive ordered sequence.
+    /// Each call performs its store before the ring publishes completion.
+    fn constant_writer<'a>(
+        &'a mut self,
+        target: &'a mut ConstantBinding,
+    ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + 'a;
+    fn flush_writes(&mut self) -> Result<()>;
     fn report(&mut self, address: u64, bytes: Vec<u8>) -> Result<()>;
     fn reduce_report(
         &mut self,
@@ -74,7 +78,7 @@ pub trait PreparationHost {
     fn report_samples_passed(&mut self, address: u64, short: bool) -> Result<()>;
     fn barrier(&mut self) -> Result<()>;
     fn fragment_barrier(&mut self, before_depth: bool) -> Result<()>;
-    fn invalidate_texture_data(&mut self) -> Result<()>;
+    fn invalidate_caches(&mut self, wait_for_idle: bool) -> Result<()>;
     fn timestamp(&self) -> u64;
     fn stopped(&self) -> bool;
     fn blit(&mut self, source: Source, operation: &crate::blit::Blit) -> Result<()>;
@@ -87,9 +91,79 @@ pub trait PreparationHost {
         state: &mut GraphicsState,
     ) -> Result<()>;
 }
+// Real PCAS execution. The placement view calls the same scheduler but never
+// decodes shader state or performs a dispatch.
+struct QmdExecution<'a, H> {
+    regs: &'a Registers,
+    host: &'a mut H,
+}
+impl<H: PreparationHost> compute::ScheduleHost for QmdExecution<'_, H> {
+    fn descriptor(&mut self, address: u64) -> Result<compute::Descriptor> {
+        self.host.read_qmd(address)
+    }
+    fn upload(&mut self, descriptor: &compute::Descriptor) -> Result<()> {
+        descriptor.write(self.host)
+    }
+    fn launch(&mut self, descriptor: &compute::Descriptor) -> Result<()> {
+        descriptor.launch(self.host)?.execute(self.regs, self.host)
+    }
+    fn stopped(&self) -> bool {
+        self.host.stopped()
+    }
+}
+/// Executable transfer with all launch registers consumed by its producer.
+/// Ordering and report timestamps remain on the preparation owner.
+pub enum Transfer {
+    Copy {
+        copy: Option<nixe_gpu::native::MemoryCopy>,
+        report: Option<(u64, u32, bool)>,
+    },
+    Blit(Option<crate::blit::Blit>),
+}
+impl Transfer {
+    pub(crate) fn decode(regs: &Registers, flags: u32) -> Result<Self> {
+        if regs.class == Class::TwoD {
+            return Ok(Self::Blit(crate::blit::decode(regs)?));
+        }
+        // @SIMPLIFICATION: DISABLE_PLC controls hardware compression. Native
+        // copies operate on decoded storage and need no separate PLC state.
+        // https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/class/clc7b5.h
+        if flags & !0x0600_039f != 0 || flags & 3 == 3 || flags & 0x18 > 0x10 {
+            return Err("unsupported DMA launch flags".into());
+        }
+        Ok(Self::Copy {
+            copy: (flags & 3 != 0)
+                .then(|| crate::dma::decode(regs, flags))
+                .transpose()?,
+            report: (flags & 0x18 != 0).then(|| {
+                (
+                    regs.address(0x240, 0x244),
+                    regs.get(0x248),
+                    flags & 0x18 == 0x10,
+                )
+            }),
+        })
+    }
+    pub fn writes(&self) -> crate::MemoryWrites {
+        match self {
+            Self::Copy { copy, report } => crate::writes::placed(
+                copy.as_ref()
+                    .map_or((0, 0), |c| (c.destination.address, c.destination.bytes)),
+                report.map_or((0, 0), |(a, _, long)| (a, if long { 16 } else { 4 })),
+            ),
+            Self::Blit(Some(blit)) => crate::MemoryWrites::Range {
+                address: blit.images[1].address,
+                bytes: blit.images[1].size,
+            },
+            Self::Blit(None) => crate::MemoryWrites::None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Upload {
     bytes: Vec<u8>,
+    deferred: Vec<(usize, crate::IndirectWord)>,
     expected: usize,
     address: u64,
     row_bytes: u32,
@@ -130,7 +204,8 @@ impl Engine {
     }
     fn flush(&mut self, host: &mut impl PreparationHost) -> Result<()> {
         if let Some(draw) = self.pending.take() {
-            host.flush_constants()?;
+            host.flush_writes()
+                .map_err(|error| draw.source.error(error))?;
             if self.condition.draw(draw.instances) {
                 host.draw(draw, &self.regs, self.graphics.as_mut().unwrap())
                     .map_err(|error| draw.source.error(error))?;
@@ -175,10 +250,11 @@ impl BackState {
     }
 }
 pub struct Preparation {
-    engines: [Engine; 5],
+    engines: [Engine; 3],
     host: [u32; 64],
     shadow: Arc<registers::Bank>,
     macros: Option<macros::Execution>,
+    constant_binding: ConstantBinding,
 }
 impl Preparation {
     pub fn new(back: BackState) -> Self {
@@ -186,13 +262,12 @@ impl Preparation {
             Engine::with_registers(back.registers),
             Engine::new(Class::Compute),
             Engine::new(Class::Inline),
-            Engine::new(Class::TwoD),
-            Engine::new(Class::Copy),
         ];
         Self {
             engines,
             host: [0; 64],
             shadow: back.shadow,
+            constant_binding: ConstantBinding::default(),
             macros: Some(macros::Execution::new(back.mme_jit)),
         }
     }
@@ -216,7 +291,7 @@ impl Preparation {
             .ok_or("unknown reconciled state")?
             .dirty();
         self.state(
-            source,
+            class.index(),
             dirty,
             &[u64::from(source.method) | (u64::from(source.argument) << 32)],
             host,
@@ -227,68 +302,249 @@ impl Preparation {
     /// The frontend resolves shadow replay and suppresses unchanged ordinary
     /// writes before admission. Flush a primitive with its old state, then store
     /// the entire block and apply its aggregated dirty domains once.
-    pub fn state(
+    pub(crate) fn state(
         &mut self,
-        source: Source,
+        engine: usize,
         dirty: DirtyFlags,
         writes: &[u64],
         host: &mut impl PreparationHost,
     ) -> Result<()> {
-        let class = Class::from_id(source.class)?;
         self.engines[Class::ThreeD.index()].flush(host)?;
-        let shadow = (class == Class::ThreeD).then_some(&*self.shadow);
-        let engine = &mut self.engines[class.index()];
+        let shadow = (engine == Class::ThreeD.index()).then_some(&*self.shadow);
+        let engine = &mut self.engines[engine];
         engine.regs.store_state(writes, shadow);
         if let Some(graphics) = engine.graphics.as_mut() {
             graphics.dirty(dirty);
         }
         Ok(())
     }
-    pub fn constants(
+    pub(crate) fn constants<T: WordEncoding>(
         &mut self,
-        source: Source,
-        words: &[crate::ordered::ConstantWord],
+        records: &mut Words<'_, T>,
+        source: &mut Source,
         host: &mut impl PreparationHost,
     ) -> Result<()> {
-        for word in words {
-            self.track(word.method, word.value);
-        }
+        use crate::ordered::{
+            constant_offset_state, constant_store, is_constant, read_source, record_words,
+        };
         let engine = &mut self.engines[Class::ThreeD.index()];
         engine.flush(host)?;
         let regs = &mut engine.regs;
-        let offset = regs.get(0x238c);
-        let end = u64::from(offset) + words.len() as u64 * 4;
-        if end > u64::from(regs.get(0x2380)) {
-            let failed =
-                ((u64::from(regs.get(0x2380)).saturating_sub(u64::from(offset))) / 4) as usize;
-            let word = words[failed.min(words.len() - 1)];
-            return Err(Source {
-                method: word.method,
-                argument: word.value,
-                offset: word.offset,
-                ..source
-            }
-            .error("constant-buffer upload outside selected buffer"));
+        let track = regs.get(0x124) <= 1;
+        let size = self.constant_binding.select(regs);
+        let mut write = host.constant_writer(&mut self.constant_binding);
+        let mut registers = [0u16; 64];
+        let mut values = [[0u8; 4]; 64];
+        while let Some(header) = records.header() {
+            let consumed = if is_constant(header) {
+                let start = regs.get(0x238c);
+                let available = size.saturating_sub(u64::from(start)) as usize / 4;
+                // SAFETY: header is the current admitted constant record.
+                let (first, count) = unsafe {
+                    constant_store(
+                        records,
+                        header,
+                        source,
+                        available,
+                        &mut registers,
+                        &mut values,
+                    )?
+                };
+                for i in 0..count {
+                    let register = usize::from(registers[i]);
+                    let value = u32::from_le_bytes(values[i]);
+                    if track {
+                        self.shadow.set(register, value);
+                    }
+                    regs.words.set(register, value);
+                }
+                let bytes = values[..count].as_flattened();
+                write(first, start, bytes).map_err(|e| first.error(e))?;
+                regs.words.set(0x238c / 4, start + bytes.len() as u32);
+                count
+            } else if matches!(header & 7, ORIGIN | LOCATION | ENGINE) {
+                // SAFETY: the current published record contains source metadata.
+                unsafe { read_source(header, records, source) }
+            // SAFETY: header is the current admitted record. The selected
+            // binding, shadow mode and graphics dirty flags cannot change.
+            } else if let Some(offset) = unsafe { constant_offset_state(header, records) } {
+                regs.store_state(offset, Some(&self.shadow));
+                record_words(header)
+            } else {
+                break;
+            };
+            // SAFETY: only successfully executed native records are released.
+            unsafe { records.advance(consumed) };
         }
-        let mut bytes = [0u8; 256];
-        for (i, word) in words.iter().enumerate() {
-            regs.set(word.method, word.value);
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&word.value.to_le_bytes());
-        }
-        host.constants(regs, offset, &bytes[..words.len() * 4])?;
-        regs.set(0x238c, end as u32);
         Ok(())
     }
     /// Drain before coherent frontend dependencies, channel switches and host access.
     /// BEGIN/END state and the instance counter survive a split command stream.
     pub fn flush(&mut self, host: &mut impl PreparationHost) -> Result<()> {
         self.engines[Class::ThreeD.index()].flush(host)?;
-        host.flush_constants()
+        host.flush_writes()
     }
-    pub fn execute(
+    pub fn transfer(
         &mut self,
         source: Source,
+        transfer: &Transfer,
+        host: &mut impl PreparationHost,
+    ) -> Result<()> {
+        self.flush(host)?;
+        match transfer {
+            Transfer::Copy { copy, report } => {
+                if let Some(copy) = copy {
+                    if host.stopped() {
+                        return Err("DMA copy cancelled".into());
+                    }
+                    host.copy(copy)?;
+                }
+                host.barrier()?;
+                if let Some((address, payload, long)) = *report {
+                    let mut bytes = payload.to_le_bytes().to_vec();
+                    if long {
+                        bytes.extend_from_slice(&[0; 4]);
+                        bytes.extend_from_slice(&host.timestamp().to_le_bytes());
+                    }
+                    host.report(address, bytes)?;
+                }
+            }
+            Transfer::Blit(Some(blit)) => host.blit(source, blit)?,
+            Transfer::Blit(None) => (),
+        }
+        Ok(())
+    }
+    /// Dispatch known graphics effects without reclassifying the engine or
+    /// looking up register metadata. Their only dirty domains are the topology
+    /// on BEGIN and the binding slot selected by a bind.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_3d.cpp#L579-L614
+    #[inline]
+    pub fn execute(&mut self, source: Source, host: &mut impl PreparationHost) -> Result<()> {
+        if source.class == Class::ThreeD as u32 {
+            match source.method {
+                0x1618 | 0x1614 | 0xd78 | 0x17e0 => return self.primitive_method(source, host),
+                0x2410 | 0x2430 | 0x2450 | 0x2470 | 0x2490 => {
+                    let value = source.argument;
+                    if value & !0x1f1 != 0 {
+                        return Err("invalid constant-buffer binding".into());
+                    }
+                    self.track(source.method, value);
+                    let engine = &mut self.engines[Class::ThreeD.index()];
+                    engine.flush(host)?;
+                    let regs = &engine.regs;
+                    regs.words.set(source.method as usize / 4, value);
+                    let group = ((source.method - 0x2410) / 32) as usize;
+                    let slot = ((value >> 4) & 31) as usize;
+                    let binding =
+                        (value & 1 != 0).then(|| (regs.address(0x2384, 0x2388), regs.get(0x2380)));
+                    let graphics = engine.graphics.as_mut().unwrap();
+                    if graphics.constants[group][slot] != binding {
+                        graphics.delta_binds[group] |= 1 << slot;
+                        graphics.constants[group][slot] = binding;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        self.execute_value(source, None, host)
+    }
+    pub fn deferred_method(
+        &mut self,
+        source: Source,
+        word: crate::IndirectWord,
+        host: &mut impl PreparationHost,
+    ) -> Result<()> {
+        if source.class != Class::Compute as u32 {
+            return Err("deferred word outside compute engine".into());
+        }
+        if source.method != 0x1b4 {
+            return Err("unsupported deferred compute method".into());
+        }
+        self.execute_value(source, Some(word), host)
+    }
+    pub fn qmd(
+        &mut self,
+        command: &compute::Command,
         scheduler: &mut compute::Scheduler,
+        host: &mut impl PreparationHost,
+    ) -> Result<()> {
+        // The descriptor and preceding inline uploads form one ordered
+        // batch. Dispatch consumes their invalidations, including empty grids.
+        self.engines[Class::ThreeD.index()].flush(host)?;
+        scheduler.execute(
+            command,
+            &mut QmdExecution {
+                regs: &self.engines[Class::Compute.index()].regs,
+                host,
+            },
+        )
+    }
+    /// Execute primitive effects in register order, retaining the current
+    /// instance and any deferred draw across ring publications.
+    fn primitive_method(&mut self, source: Source, host: &mut impl PreparationHost) -> Result<()> {
+        let m = source.method;
+        let value = source.argument;
+        self.track(m, value);
+        let engine = &mut self.engines[Class::ThreeD.index()];
+        if m == 0x1618 {
+            let topology_changed = (engine.regs.get(m) ^ value) & 0xffff != 0;
+            if (value >> 26) & 3 == 0 || topology_changed {
+                engine.flush(host)?;
+            }
+            if topology_changed {
+                engine.graphics.as_mut().unwrap().dirty.mark(
+                    D::PIPELINE_STATE
+                        | D::TOPOLOGY
+                        | D::DEPTH_BIAS_ENABLE
+                        | D::DEPTH_BIAS
+                        | D::LINE_WIDTH
+                        | D::PRIMITIVE_RESTART,
+                );
+            }
+        }
+        engine.regs.words.set(m as usize / 4, value);
+        match m {
+            0x1618 => {
+                if engine.primitive {
+                    return Err("nested primitive BEGIN".into());
+                }
+                if value & !0x0c00ffff != 0 {
+                    return Err(format!("unsupported primitive-ID/split BEGIN {value:#x}").into());
+                }
+                engine.instance = match (value >> 26) & 3 {
+                    0 => 0,
+                    1 => engine.instance.wrapping_add(1),
+                    2 => engine.instance,
+                    _ => return Err("reserved primitive instance mode".into()),
+                };
+                engine.primitive = true;
+            }
+            0xd78 | 0x17e0 => {
+                if !engine.primitive {
+                    return Err("draw without BEGIN".into());
+                }
+                engine.count = Some(source);
+            }
+            0x1614 => {
+                if !engine.primitive {
+                    return Err("END without BEGIN".into());
+                }
+                if value > 1 {
+                    return Err("invalid primitive END argument".into());
+                }
+                engine.primitive = false;
+                engine.end(host)?;
+            }
+            _ => unreachable!("primitive method"),
+        }
+        Ok(())
+    }
+
+    fn execute_value(
+        &mut self,
+        source: Source,
+        deferred: Option<crate::IndirectWord>,
         host: &mut impl PreparationHost,
     ) -> Result<()> {
         let m = source.method;
@@ -301,8 +557,25 @@ impl Preparation {
             return self.host_method(m, value, host);
         }
         let class = Class::from_id(source.class)?;
-        if class != Class::ThreeD {
+        if matches!(class, Class::Copy | Class::TwoD) {
             self.flush(host)?;
+            return match m {
+                0x100 | 0x1a2c | 0x148 | 0x14c => Ok(()),
+                0x110 | 0x13c | 0x1144 | 0x11f4 | 0x56c | 0x570 | 0xdec => host.barrier(),
+                _ => {
+                    let (name, _) =
+                        registers::describe(class, m).ok_or("unknown transfer method")?;
+                    Err(format!("unsupported {class:?} effect {name}").into())
+                }
+            };
+        }
+
+        if class != Class::ThreeD {
+            if matches!(m, 0x1b0 | 0x1b4) {
+                self.engines[Class::ThreeD.index()].flush(host)?;
+            } else {
+                self.flush(host)?;
+            }
         }
         if class == Class::ThreeD {
             self.track(m, value);
@@ -315,33 +588,23 @@ impl Preparation {
             engine.regs.set(0x11c, engine.regs.get(0x11c) + 1);
             return Ok(());
         }
-        host.flush_constants()?;
-        let previous = engine.regs.get(m);
+        // These graphics methods only change register/primitive bookkeeping.
+        // A preceding pending draw still flushes through Engine::flush, and
+        // the next real memory consumer sees the merged constant writes.
+        // Reference: FlushCaching is deferred to a consuming draw or operation.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_3d.cpp
+        if class == Class::ThreeD && !matches!(m, 0x100 | 0x1a2c | 0x1b0 | 0x1b4) {
+            host.flush_writes()?;
+        }
         if class == Class::ThreeD {
-            let continuing = match m {
-                0x1618 => (value >> 26) & 3 != 0 && (previous ^ value) & 0xffff == 0,
-                0x1614 | 0xd78 | 0x17e0 => true,
-                _ => false,
-            };
-            if !continuing {
-                engine.flush(host)?;
-            }
+            engine.flush(host)?;
         }
         if engine.regs.set(m, value)
             && let Some(graphics) = engine.graphics.as_mut()
         {
             graphics.dirty(info.dirty());
-            if m == 0x1618 {
-                graphics.preparation_dirty |= (previous ^ value) & 0xffff != 0;
-            }
         }
         let regs = &mut engine.regs;
-        if class == Class::TwoD && m == 0x8dc {
-            if let Some(operation) = crate::blit::decode(regs)? {
-                host.blit(source, &operation)?;
-            }
-            return Ok(());
-        }
         if class == Class::Compute {
             match m {
                 0x1b0c => {
@@ -353,15 +616,9 @@ impl Preparation {
                         return Err("unsupported compute semaphore operation/flags".into());
                     }
                     host.barrier()?;
-                    let address = regs.address(0x1b00, 0x1b04);
-                    if address == 0 {
-                        // @SPECULATIVE: the native SDK also emits null-target
-                        // compute releases. Preserve ordering without writing
-                        // a nonexistent destination, as the reference query
-                        // cache does for an unmapped report.
-                        // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/query_cache/query_cache.h
+                    let Some(address) = regs.report_destination(value) else {
                         return Ok(());
-                    }
+                    };
                     let payload = regs.get(0x1b08);
                     let bytes = if value & (1 << 28) != 0 {
                         payload.to_le_bytes().to_vec()
@@ -372,45 +629,11 @@ impl Preparation {
                     };
                     return host.report(address, bytes);
                 }
-                0x41c => {
-                    let address = regs
-                        .address(0x318, 0x31c)
-                        .checked_mul(256)
-                        .ok_or("inline QMD address overflow")?;
-                    let bytes: Vec<u8> = (0x320..=0x41c)
-                        .step_by(4)
-                        .flat_map(|m| regs.get(m).to_le_bytes())
-                        .collect();
-                    host.write(address, &bytes)?;
-                    if regs.get(0x29c) & (1 << 24) != 0 || regs.get(0x330) & (1 << 12) == 0 {
-                        scheduler.signal(address, 3, regs, host)?;
-                    }
-                    return Ok(());
-                }
-                0x2b8 => return Err("non-signaling PCAS queue operation not implemented".into()),
-                0x2bc => {
-                    if value & !3 != 0 {
-                        return Err("invalid signaling PCAS flags".into());
-                    }
-                    return scheduler.signal(
-                        u64::from(regs.get(0x2b4)) << 8,
-                        if value & 2 != 0 {
-                            if value & 1 != 0 { 3 } else { 2 }
-                        } else {
-                            value
-                        },
-                        regs,
-                        host,
-                    );
-                }
-                0x2c0 => {
-                    return scheduler.signal(u64::from(regs.get(0x2b4)) << 8, value, regs, host);
+                0x41c | 0x2b8..=0x2c0 => {
+                    return Err("QMD signal reached preparation before resolution".into());
                 }
                 _ => (),
             }
-        }
-        if class == Class::Copy && m == 0x300 {
-            return copy(regs, value, host);
         }
         if class == Class::ThreeD {
             let graphics = engine.graphics.as_mut().unwrap();
@@ -429,7 +652,7 @@ impl Preparation {
                     if value != 0 {
                         return Err("unsupported texture-data invalidation operand".into());
                     }
-                    return host.invalidate_texture_data();
+                    return host.invalidate_caches(true);
                 }
                 0x12c8 => {
                     // This resets hierarchical Z-cull metadata, not the depth/
@@ -468,14 +691,9 @@ impl Preparation {
                         return Err("graphics query report not implemented".into());
                     }
                     host.barrier()?;
-                    let address = regs.address(0x1b00, 0x1b04);
-                    if address == 0 && value & 3 == 0 && report == 0 {
-                        // @SPECULATIVE: native SDK streams use a null-target
-                        // release to drain preceding work. The reference drops
-                        // the unmapped report; retain the dependency explicitly,
-                        // without inventing writable backing or a counter signal.
+                    let Some(address) = regs.report_destination(value) else {
                         return Ok(());
-                    }
+                    };
                     let payload = if report == 20 {
                         host.timestamp()
                     } else {
@@ -517,17 +735,6 @@ impl Preparation {
                     }
                     return Ok(());
                 }
-                0x2410..=0x2490 if (m - 0x2410).is_multiple_of(32) => {
-                    if value & !0x1f1 != 0 {
-                        return Err("invalid constant-buffer binding".into());
-                    }
-                    graphics.uniform_dirty[((m - 0x2410) / 32) as usize] |=
-                        1 << ((value >> 4) & 31);
-                    graphics.constants[((m - 0x2410) / 32) as usize]
-                        [((value >> 4) & 31) as usize] =
-                        (value & 1 != 0).then(|| (regs.address(0x2384, 0x2388), regs.get(0x2380)));
-                    return Ok(());
-                }
                 0x504 => {
                     if value & !0xff07 != 0 || value & 0x300 != 0 {
                         return Err("invalid root table selector".into());
@@ -540,46 +747,10 @@ impl Preparation {
                     let slot = graphics.roots[engine.root_table]
                         .get_mut(engine.root_offset / 4)
                         .ok_or("root table upload overflow")?;
-                    *slot = value;
+                    if *slot != value {
+                        *slot = value;
+                    }
                     engine.root_offset += 4;
-                    return Ok(());
-                }
-                0x1618 => {
-                    if engine.primitive {
-                        return Err("nested primitive BEGIN".into());
-                    }
-                    // Instance selection is stateful across BEGIN/END pairs;
-                    // each draw consumes the current index plus the global base.
-                    // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/engines/draw_manager.cpp#L233-L246
-                    if value & !0x0c00ffff != 0 {
-                        return Err(
-                            format!("unsupported primitive-ID/split BEGIN {value:#x}").into()
-                        );
-                    }
-                    engine.instance = match (value >> 26) & 3 {
-                        0 => 0,
-                        1 => engine.instance.wrapping_add(1),
-                        2 => engine.instance,
-                        _ => return Err("reserved primitive instance mode".into()),
-                    };
-                    engine.primitive = true;
-                    return Ok(());
-                }
-                0x1614 => {
-                    if !engine.primitive {
-                        return Err("END without BEGIN".into());
-                    }
-                    if value > 1 {
-                        return Err("invalid primitive END argument".into());
-                    }
-                    engine.primitive = false;
-                    return engine.end(host);
-                }
-                0xd78 | 0x17e0 => {
-                    if !engine.primitive {
-                        return Err("draw without BEGIN".into());
-                    }
-                    engine.count = Some(source);
                     return Ok(());
                 }
                 0x1558 => return engine.condition.evaluate(regs, host),
@@ -598,6 +769,16 @@ impl Preparation {
         }
         match m {
             0x100 | 0x1a2c => Ok(()),
+            0x27c if class == Class::ThreeD && value <= 1 => {
+                // INVALIDATE_RASTER_CACHE_NO_WFI asks for raster data visibility.
+                // The Vulkan dependency makes image writes visible without
+                // waiting for the host queue or discarding resident images.
+                // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc797.h#L484-L485
+                host.fragment_barrier(true)
+            }
+            // @SPECULATIVE: use full device visibility for the observed
+            // tiled-cache barrier operand until narrower scopes are known.
+            0xf7c if class == Class::ThreeD && value == 2 => host.barrier(),
             0x2e0 if class == Class::ThreeD => {
                 // @SIMPLIFICATION: DECOMPRESS_SURFACE materializes a render
                 // target's hardware color-compression metadata. Cached images
@@ -608,11 +789,16 @@ impl Preparation {
             }
             0x110 | 0x13c | 0x1144 | 0x11f4 | 0x56c | 0x570 | 0xdec => host.barrier(),
             0x148 | 0x14c => Ok(()), // One ordered owner; no intra-channel interleaving.
-            0x21c | 0x1288 | 0x1330 | 0x1334 | 0x1338 | 0x1424 | 0x1428 | 0x244 if class.mme() => {
-                host.barrier()
-            }
-            0xda4 if class == Class::ThreeD => host.barrier(),
-            0x1698 if class == Class::Compute => host.barrier(),
+            0x21c | 0x1330 | 0x1334 | 0x1338 if class.mme() => host.barrier(),
+            // NO_WFI cache methods do not order every outstanding shader or
+            // query. Canonical CPU writes invalidate the actual native cache
+            // ranges, and resource access owns GPU image/buffer dependencies.
+            // @SIMPLIFICATION The guest's hardware cache tags are not
+            // emulated separately from these coherent native resources.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_3d.cpp#L444-L513
+            0x1288 | 0x1424 | 0x1428 if class.mme() => host.invalidate_caches(false),
+            0xda4 if class == Class::ThreeD => host.invalidate_caches(false),
+            0x244 | 0x1698 if class == Class::Compute => host.invalidate_caches(false),
             0x1b0 if matches!(class, Class::ThreeD | Class::Compute | Class::Inline) => {
                 if engine.upload.expected != 0 {
                     return Err("new inline upload before previous data completed".into());
@@ -628,6 +814,7 @@ impl Preparation {
                 }
                 engine.upload = Upload {
                     bytes: Vec::with_capacity(expected as usize),
+                    deferred: Vec::new(),
                     expected: expected as usize,
                     address: regs.address(0x188, 0x18c),
                     row_bytes,
@@ -643,9 +830,21 @@ impl Preparation {
                     return Err("inline data without LAUNCH_DMA".into());
                 }
                 let remaining = upload.expected - upload.bytes.len();
-                upload
-                    .bytes
-                    .extend_from_slice(&value.to_le_bytes()[..remaining.min(4)]);
+                if let Some(word) = deferred {
+                    if remaining < 4 {
+                        let values = host.read_indirect(&word.snapshot)?;
+                        upload.bytes.extend_from_slice(
+                            &values[word.index as usize].to_le_bytes()[..remaining],
+                        );
+                    } else {
+                        upload.deferred.push((upload.bytes.len(), word));
+                        upload.bytes.extend_from_slice(&[0; 4]);
+                    }
+                } else {
+                    upload
+                        .bytes
+                        .extend_from_slice(&value.to_le_bytes()[..remaining.min(4)]);
+                }
                 if upload.bytes.len() == upload.expected {
                     if upload.rows == 1 || upload.pitch == upload.row_bytes {
                         if host.stopped() {
@@ -653,8 +852,17 @@ impl Preparation {
                         }
                         // Transfer ownership of contiguous data directly to
                         // coherent publication, without copying it row by row.
-                        host.write(upload.address, &upload.bytes)?;
+                        if upload.deferred.is_empty() {
+                            host.write(upload.address, &upload.bytes, None)?;
+                        } else {
+                            host.write_deferred(upload.address, &upload.bytes, &upload.deferred)?;
+                        }
                     } else {
+                        for (offset, word) in upload.deferred.drain(..) {
+                            let values = host.read_indirect(&word.snapshot)?;
+                            upload.bytes[offset..offset + 4]
+                                .copy_from_slice(&values[word.index as usize].to_le_bytes());
+                        }
                         for row in 0..upload.rows {
                             if host.stopped() {
                                 return Err("inline upload cancelled".into());
@@ -666,6 +874,7 @@ impl Preparation {
                                     .checked_add(u64::from(row) * u64::from(upload.pitch))
                                     .ok_or("inline DMA address overflow")?,
                                 &upload.bytes[at..at + upload.row_bytes as usize],
+                                None,
                             )?;
                         }
                     }
@@ -684,6 +893,7 @@ impl Preparation {
                     }
                     upload.expected = 0;
                     upload.bytes.clear();
+                    upload.deferred.clear();
                 }
                 Ok(())
             }
@@ -719,32 +929,6 @@ impl Preparation {
         }
     }
 }
-fn copy(regs: &Registers, flags: u32, host: &mut impl PreparationHost) -> Result<()> {
-    // @SIMPLIFICATION: DISABLE_PLC controls the hardware compression path.
-    // Copies operate on decoded storage, so this flag does not change their
-    // bytes or ordering and requires no separate compression state.
-    // https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/class/clc7b5.h
-    if flags & !0x0600_039f != 0 || flags & 3 == 3 || flags & 0x18 > 0x10 {
-        return Err("unsupported DMA launch flags".into());
-    }
-    if flags & 3 != 0 {
-        if host.stopped() {
-            return Err("DMA copy cancelled".into());
-        }
-        host.copy(&crate::dma::decode(regs, flags)?)?;
-    }
-    host.barrier()?;
-    if flags & 0x18 != 0 {
-        let mut bytes = regs.get(0x248).to_le_bytes().to_vec();
-        if flags & 0x18 == 0x10 {
-            bytes.extend_from_slice(&[0; 4]);
-            bytes.extend_from_slice(&host.timestamp().to_le_bytes());
-        }
-        host.report(regs.address(0x240, 0x244), bytes)?;
-    }
-    Ok(())
-}
-
 /// @SPECULATIVE: Falcon-4 masked configuration protocol, inferred from the
 /// native SDK macros and the reference's completion mailbox. Restrict it to the
 /// observed SETUP/SWDX configuration registers, rather than acknowledging an
@@ -760,5 +944,526 @@ pub(crate) fn validate_firmware_write(address: u32) -> Result<()> {
         Ok(())
     } else {
         Err(format!("unsupported Falcon-4 configuration address {address:#x}").into())
+    }
+}
+
+#[cfg(test)]
+mod primitive_tests {
+    use super::*;
+    use crate::ordered::Writer;
+    use nixe_gpu::ordered::{self, Read};
+
+    enum Control {}
+    // SAFETY: all records come from the native writer.
+    unsafe impl ordered::WordEncoding for Control {
+        fn record_words(header: u64) -> usize {
+            crate::ordered::record_words(header)
+        }
+    }
+
+    #[derive(Default)]
+    struct Host {
+        draws: Vec<(Source, u32, u32, [u32; 4])>,
+        cache_invalidations: Vec<bool>,
+        fragment_barriers: Vec<bool>,
+        idle_barriers: usize,
+        dispatches: Vec<[u32; 3]>,
+        source: Source,
+        constant_batches: usize,
+        constant_uploads: Vec<(Source, u32, Vec<u8>)>,
+    }
+    impl PreparationHost for Host {
+        fn set_source(&mut self, source: Source) {
+            self.source = source;
+        }
+        fn invalidate_draw_reuse(&mut self) {}
+        fn copy(&mut self, _: &nixe_gpu::native::MemoryCopy) -> Result<()> {
+            unreachable!()
+        }
+        fn read_into(&mut self, _: u64, _: &mut [u8]) -> Result<()> {
+            unreachable!()
+        }
+        fn read_qmd(&mut self, _: u64) -> Result<compute::Descriptor> {
+            unreachable!()
+        }
+
+        fn write(
+            &mut self,
+            _: u64,
+            _: &[u8],
+            _: Option<&std::sync::Arc<crate::IndirectSnapshot>>,
+        ) -> Result<()> {
+            unreachable!()
+        }
+        fn write_deferred(
+            &mut self,
+            _: u64,
+            _: &[u8],
+            _: &[(usize, crate::IndirectWord)],
+        ) -> Result<()> {
+            unreachable!()
+        }
+        fn read_indirect(&mut self, _: &crate::IndirectSnapshot) -> Result<[u32; 3]> {
+            unreachable!()
+        }
+        fn constant_writer<'a>(
+            &'a mut self,
+            _: &'a mut ConstantBinding,
+        ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + 'a {
+            self.constant_batches += 1;
+            |source, offset, bytes| {
+                self.source = source;
+                self.constant_uploads.push((source, offset, bytes.to_vec()));
+                Ok(())
+            }
+        }
+        fn flush_writes(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn report(&mut self, _: u64, _: Vec<u8>) -> Result<()> {
+            unreachable!()
+        }
+        fn reduce_report(&mut self, _: u64, _: u32, _: u32, _: bool) -> Result<()> {
+            unreachable!()
+        }
+        fn reset_samples_passed(&mut self) -> Result<()> {
+            unreachable!()
+        }
+        fn report_samples_passed(&mut self, _: u64, _: bool) -> Result<()> {
+            unreachable!()
+        }
+        fn barrier(&mut self) -> Result<()> {
+            self.idle_barriers += 1;
+            Ok(())
+        }
+        fn fragment_barrier(&mut self, before_depth: bool) -> Result<()> {
+            self.fragment_barriers.push(before_depth);
+            Ok(())
+        }
+        fn invalidate_caches(&mut self, wait_for_idle: bool) -> Result<()> {
+            self.cache_invalidations.push(wait_for_idle);
+            Ok(())
+        }
+        fn timestamp(&self) -> u64 {
+            0
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+        fn blit(&mut self, _: Source, _: &crate::blit::Blit) -> Result<()> {
+            unreachable!()
+        }
+        fn dispatch(&mut self, launch: &compute::Launch, _: &Registers) -> Result<()> {
+            self.dispatches.push(launch.grid);
+            Ok(())
+        }
+        fn draw(&mut self, draw: Draw, regs: &Registers, _: &mut GraphicsState) -> Result<()> {
+            self.draws.push((
+                draw.source,
+                draw.first_instance,
+                draw.instances,
+                [
+                    regs.get(0x1618),
+                    regs.get(0x1614),
+                    regs.get(0xd78),
+                    regs.get(0x17e0),
+                ],
+            ));
+            Ok(())
+        }
+        fn clear(&mut self, _: Source, _: &Registers, _: &mut GraphicsState) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn qmd_dispatch_delegates_dependencies_without_an_idle_barrier() -> Result<()> {
+        let mut words = [0; 64];
+        words[18] = 0x0001_0030;
+        words[19] = 0x0001_0001;
+        let regs = Registers::new(Class::Compute);
+        let mut host = Host::default();
+        for grid in [[4, 1, 2], [0, 1, 2]] {
+            compute::Launch::from_words(0x1000, &words, grid, None)?.execute(&regs, &mut host)?;
+        }
+        assert_eq!(host.dispatches, [[4, 1, 2], [0, 1, 2]]);
+        assert_eq!(host.idle_barriers, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn null_releases_order_work_without_announcing_a_store() -> Result<()> {
+        use crate::MemoryWrites::{Cache, Range};
+        let mut preparation = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        for class in [Class::ThreeD, Class::Compute] {
+            let mut regs = Registers::new(class);
+            for (argument, bytes) in [(0, 16), (1 << 28, 4)] {
+                regs.set(0x1b04, 0);
+                regs.set(0x1b0c, argument);
+                assert_eq!(crate::writes::method(&regs, 0x1b0c), Cache);
+                preparation.execute(
+                    Source {
+                        class: class as u32,
+                        method: 0x1b0c,
+                        argument,
+                        ..Source::default()
+                    },
+                    &mut host,
+                )?;
+                regs.set(0x1b04, 0x4000);
+                assert_eq!(
+                    crate::writes::method(&regs, 0x1b0c),
+                    Range {
+                        address: 0x4000,
+                        bytes
+                    }
+                );
+            }
+        }
+        assert_eq!(host.idle_barriers, 4);
+        let mut regs = Registers::new(Class::ThreeD);
+        for query in [2, 20 << 23, (21 << 23) | 0xf002] {
+            regs.set(0x1b0c, query);
+            assert_eq!(
+                crate::writes::method(&regs, 0x1b0c),
+                Range {
+                    address: 0,
+                    bytes: 16
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_invalidation_does_not_invent_an_idle_barrier() -> Result<()> {
+        let mut preparation = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        for (class, method) in [
+            (Class::ThreeD, 0xda4),
+            (Class::ThreeD, 0x1288),
+            (Class::ThreeD, 0x1424),
+            (Class::ThreeD, 0x1428),
+            (Class::Compute, 0x244),
+            (Class::Compute, 0x1698),
+            (Class::Compute, 0x1288),
+            (Class::Compute, 0x1424),
+            (Class::ThreeD, 0xf74),
+            (Class::ThreeD, 0x27c),
+            (Class::ThreeD, 0x110),
+        ] {
+            preparation.execute(
+                Source {
+                    class: class as u32,
+                    method,
+                    ..Source::default()
+                },
+                &mut host,
+            )?;
+        }
+        assert_eq!(
+            host.cache_invalidations,
+            [false; 8].into_iter().chain([true]).collect::<Vec<_>>()
+        );
+        assert_eq!(host.fragment_barriers, [true]);
+        assert_eq!(host.idle_barriers, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn constant_blocks_set_offset_and_retain_exact_payload_locations() -> Result<()> {
+        let (send, mut recv) = ordered::channel::<Control>(256);
+        let mut writer = Writer::new(send);
+        let source = Source {
+            class: Class::ThreeD as u32,
+            channel: 1,
+            submission: 2,
+            entry: 3,
+            pushbuffer: 0x8000,
+            offset: (1 << 17) - 1,
+            ..Source::default()
+        };
+        writer.state(Class::ThreeD, 0x2380, 32, DirtyFlags::default())?;
+        writer.state(Class::ThreeD, 0x238c, 4, DirtyFlags::default())?;
+        writer.constant_words(source, &[0x1122334400002390, 0x5566778800002394], true)?;
+        writer.constant_words(
+            Source {
+                offset: source.offset + 20,
+                ..source
+            },
+            &[0xaabbccdd00002398],
+            true,
+        )?;
+        // An independent offset and source share the selected buffer lease
+        // but must remain an independent store at the exact address.
+        writer.state(Class::ThreeD, 0x238c, 24, DirtyFlags::default())?;
+        let sparse = Source {
+            entry: 4,
+            pushbuffer: 0xa000,
+            offset: source.offset + 3,
+            ..source
+        };
+        writer.constant_words(sparse, &[0xdeadbeef00002390], false)?;
+        // A target change ends the lease, even when the following payload
+        // would otherwise be a continuation of the previous constant run.
+        writer.state(Class::ThreeD, 0x2388, 0x1000, DirtyFlags::default())?;
+        writer.state(Class::ThreeD, 0x238c, 28, DirtyFlags::default())?;
+        writer.constant_words(
+            Source {
+                offset: source.offset + 4,
+                ..source
+            },
+            &[0x123400002390, 0x567800002394],
+            true,
+        )?;
+        writer.flush()?;
+        let mut preparation = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        let mut cursor = Source {
+            channel: 1,
+            submission: 2,
+            ..Source::default()
+        };
+        let Some(Read::Words(mut records)) = recv.try_recv() else {
+            panic!("missing records")
+        };
+        let error = preparation
+            .consume(&mut records, &mut cursor, &mut host)
+            .unwrap_err();
+        assert!(error.contains(&format!("word={}", source.offset + 5)));
+        assert!(error.contains("method=0x2394"));
+        assert_eq!(host.constant_batches, 2);
+        assert_eq!(host.constant_uploads.len(), 2);
+        assert_eq!(host.constant_uploads[0].1, 4);
+        assert_eq!(
+            host.constant_uploads[0].2,
+            [
+                0x11223344u32.to_le_bytes(),
+                0x55667788u32.to_le_bytes(),
+                0xaabbccddu32.to_le_bytes()
+            ]
+            .concat()
+        );
+        assert_eq!(
+            host.constant_uploads[1],
+            (
+                Source {
+                    method: 0x2390,
+                    argument: 0xdeadbeef,
+                    ..sparse
+                },
+                24,
+                0xdeadbeefu32.to_le_bytes().to_vec()
+            )
+        );
+        assert_eq!(preparation.engines[0].regs.get(0x238c), 28);
+        assert_eq!(preparation.shadow.get(0x238c / 4), 28);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_constant_continuation_leaves_payload_and_shadow_untouched() -> Result<()> {
+        let (send, mut recv) = ordered::channel::<Control>(128);
+        let mut writer = Writer::new(send);
+        let mut source = Source {
+            class: Class::ThreeD as u32,
+            ..Default::default()
+        };
+        writer.state(Class::ThreeD, 0x2380, 4, DirtyFlags::default())?;
+        writer.state(Class::ThreeD, 0x238c, 0, DirtyFlags::default())?;
+        writer.constant_words(source, &[0xface00002390], false)?;
+        writer.constant_words(source, &[0xbeef00002394], false)?;
+        writer.flush()?;
+        let mut prep = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        let Some(Read::Words(mut records)) = recv.try_recv() else {
+            panic!("missing constants")
+        };
+        let prior = prep.engines[0].regs.get(0x2390);
+        let shadow = prep.shadow.get(0x2390 / 4);
+        let error = prep
+            .consume(&mut records, &mut source, &mut host)
+            .unwrap_err();
+        assert!(error.contains("outside selected buffer"));
+        assert_eq!((source.method, source.argument), (0x2394, 0xbeef));
+        assert_eq!(prep.engines[0].regs.get(0x2390), prior);
+        assert_eq!(prep.shadow.get(0x2390 / 4), shadow);
+        assert_eq!(prep.engines[0].regs.get(0x238c), 0);
+        assert!(host.constant_uploads.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn scattered_constants_keep_order_shadow_and_final_cursor() -> Result<()> {
+        let (send, mut recv) = ordered::channel::<Control>(128);
+        let mut writer = Writer::new(send);
+        let mut source = Source {
+            class: Class::ThreeD as u32,
+            offset: 50,
+            ..Default::default()
+        };
+        writer.state(Class::ThreeD, 0x2380, 64, DirtyFlags::default())?;
+        writer.constant_words(source, &[0x700002390], false)?;
+        writer.state(Class::ThreeD, 0x238c, 28, DirtyFlags::default())?;
+        writer.constant_words(
+            Source {
+                offset: 53,
+                ..source
+            },
+            &[0x800002394, 0x900002398],
+            true,
+        )?;
+        writer.state(Class::ThreeD, 0x238c, 0, DirtyFlags::default())?;
+        writer.constant_words(
+            Source {
+                offset: 54,
+                ..source
+            },
+            &[0xa00002390],
+            false,
+        )?;
+        writer.flush()?;
+        let mut prep = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        let Some(Read::Words(mut records)) = recv.try_recv() else {
+            panic!("missing constants")
+        };
+        prep.consume(&mut records, &mut source, &mut host)?;
+        assert_eq!(host.constant_batches, 1);
+        let stores: Vec<_> = host
+            .constant_uploads
+            .iter()
+            .map(|(src, off, data)| (src.method, src.offset, *off, data.as_slice()))
+            .collect();
+        assert_eq!(
+            stores,
+            vec![
+                (0x2390, 50, 0, &[7, 0, 0, 0][..]),
+                (0x2394, 53, 28, &[8, 0, 0, 0, 9, 0, 0, 0][..]),
+                (0x2390, 54, 0, &[10, 0, 0, 0][..])
+            ]
+        );
+        assert_eq!(prep.engines[0].regs.get(0x238c), 4);
+        assert_eq!(prep.shadow.get(0x238c / 4), 0);
+        assert_eq!(prep.shadow.get(0x2390 / 4), 10);
+        Ok(())
+    }
+
+    #[test]
+    fn published_primitive_methods_span_wraps_and_keep_instances() -> Result<()> {
+        let (send, mut recv) = ordered::channel::<Control>(64);
+        let mut writer = Writer::new(send);
+        let mut prep = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        let mut cursor = Source::default();
+        for instance in 0..96 {
+            let begin = if instance == 0 { 3 } else { 3 | (1 << 26) };
+            for (method, argument) in [(0x1618, begin), (0xd78, 8), (0x1614, 0)] {
+                let source = Source {
+                    class: Class::ThreeD as u32,
+                    method,
+                    argument,
+                    offset: instance,
+                    ..Source::default()
+                };
+                let before = writer.position();
+                writer.method(source)?;
+                assert!(writer.position() > before);
+                writer.flush()?;
+                while let Some(Read::Words(mut records)) = recv.try_recv() {
+                    prep.consume(&mut records, &mut cursor, &mut host)?;
+                }
+                assert_eq!(cursor, source);
+            }
+        }
+        prep.flush(&mut host)?;
+        assert_eq!(host.draws.len(), 1);
+        assert_eq!((host.draws[0].1, host.draws[0].2), (0, 96));
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_and_direct_constants_share_a_bounded_store() -> Result<()> {
+        let (send, mut recv) = ordered::channel::<Control>(128);
+        let mut writer = Writer::new(send);
+        let mut cursor = Source {
+            class: Class::ThreeD as u32,
+            ..Default::default()
+        };
+        writer.state(Class::ThreeD, 0x2380, 260, DirtyFlags::default())?;
+        let data = |i: u64| (i << 32) | (0x2390 + 4 * (i % 16));
+        for i in 0..32 {
+            writer.constant_words(cursor, &[data(i)], false)?;
+        }
+        let direct: [_; 32] = std::array::from_fn(|i| data(32 + i as u64));
+        writer.constant_words(cursor, &direct, true)?;
+        writer.constant_words(
+            Source {
+                offset: 32,
+                ..cursor
+            },
+            &[data(64)],
+            false,
+        )?;
+        writer.flush()?;
+        let mut prep = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        while let Some(Read::Words(mut records)) = recv.try_recv() {
+            prep.consume(&mut records, &mut cursor, &mut host)?;
+        }
+        assert_eq!(host.constant_uploads.len(), 2);
+        assert_eq!(
+            host.constant_uploads[0].2,
+            (0..64u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>()
+        );
+        assert_eq!(host.constant_uploads[1].1, 256);
+        assert_eq!(cursor.offset, 32);
+        assert_eq!(prep.engines[0].regs.get(0x238c), 260);
+        assert_eq!(prep.shadow.get(0x2390 / 4), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn binds_commit_draws_and_track_only_changed_slots() -> Result<()> {
+        let mut prep = Preparation::new(BackState::new(false));
+        let mut host = Host::default();
+        let method = |method, argument| Source {
+            class: Class::ThreeD as u32,
+            method,
+            argument,
+            ..Default::default()
+        };
+        for m in [
+            0x1618, 0x1614, 0xd78, 0x17e0, 0x2410, 0x2430, 0x2450, 0x2470, 0x2490,
+        ] {
+            assert_eq!(prep.engines[0].regs.method(m).unwrap().dirty().0, 0);
+        }
+        prep.engines[0].regs.set(0x2380, 256);
+        prep.engines[0].regs.set(0x2388, 0x2000);
+        prep.engines[0]
+            .graphics
+            .as_mut()
+            .unwrap()
+            .delta_binds
+            .fill(0);
+        for effect in [method(0x1618, 3), method(0x17e0, 4), method(0x1614, 0)] {
+            prep.execute(effect, &mut host)?;
+        }
+        assert!(host.draws.is_empty());
+        prep.execute(method(0x2490, 0x1f1), &mut host)?;
+        assert_eq!(host.draws.len(), 1);
+        assert_eq!(prep.shadow.get(0x2490 / 4), 0x1f1);
+        let graphics = prep.engines[0].graphics.as_mut().unwrap();
+        assert_eq!(graphics.constants[4][31], Some((0x2000, 256)));
+        assert_eq!(graphics.delta_binds, [0, 0, 0, 0, 1 << 31]);
+        graphics.delta_binds.fill(0);
+        prep.execute(method(0x2490, 0x1f1), &mut host)?;
+        assert_eq!(
+            prep.engines[0].graphics.as_ref().unwrap().delta_binds,
+            [0; 5]
+        );
+        assert!(prep.execute(method(0x2490, 2), &mut host).is_err());
+        Ok(())
     }
 }

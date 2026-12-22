@@ -20,6 +20,26 @@ fn rectangle([x, y, _, width, height, _]: [u32; 6]) -> nixe_gpu::ScissorRect {
         height,
     }
 }
+
+fn compressed_copy_region(
+    texture: Texture,
+    mut region: [u32; 6],
+    blocks: [u32; 2],
+) -> Result<[u32; 6], VulkanError> {
+    // NVN transfers complete encoded blocks, including a partial final block.
+    // Vulkan requires a block-sized extent away from the edge of a mip.
+    for (axis, (limit, block)) in texture.view_extent().into_iter().zip(blocks).enumerate() {
+        let origin = region[axis];
+        let count = &mut region[3 + axis];
+        let remaining = limit
+            .checked_sub(origin)
+            .filter(|&remaining| origin.is_multiple_of(block) && *count <= remaining)
+            .ok_or_else(|| error("invalid NVN compressed copy region"))?;
+        *count = count.div_ceil(block).saturating_mul(block).min(remaining);
+    }
+    Ok(region)
+}
+
 impl NativeExecution<'_> {
     pub(super) fn copy_nvn_buffer_image(
         &mut self,
@@ -50,6 +70,10 @@ impl NativeExecution<'_> {
         }
         if texture.target == 2 {
             region[2] += u32::from(texture.first_layer);
+        }
+        let blocks = resources::format(texture.format)?.block_extent();
+        if blocks != [1, 1] {
+            region = compressed_copy_region(texture, region, blocks)?;
         }
         let info = resources::info(texture, false)?;
         let (id, base) = self.find_or_insert_image(&info, &resources::PoolSpace)?;
@@ -104,7 +128,7 @@ impl NativeExecution<'_> {
                 "unsupported NVN texture copy flags {flags:#x}"
             )));
         }
-        let [src, dst] = regions;
+        let [mut src, mut dst] = regions;
         // Copy flags reverse the source region independently on each axis.
         // https://github.com/seedds/nxnative/blob/a366365/dm/gfx/nvn/nvn_mtl.m#L16581-L16583
         let mirror = [flags & 4 != 0, flags & 8 != 0];
@@ -115,8 +139,9 @@ impl NativeExecution<'_> {
             return Ok(());
         }
         let source_format = resources::format(textures[0].format)?;
+        let blocks = source_format.block_extent();
         let core = &self.residency.device().profile().core;
-        let encoded_copy = source_format.block_extent() != [1, 1]
+        let mut encoded_copy = blocks != [1, 1]
             && if source_format.astc_profile().is_some() {
                 core.texture_compression_astc_ldr == 0
             } else {
@@ -130,6 +155,16 @@ impl NativeExecution<'_> {
             return Err(error(
                 "encoded NVN copy requires matching formats and block regions",
             ));
+        }
+        if blocks != [1, 1]
+            && textures[0].format == textures[1].format
+            && src[3..5] == dst[3..5]
+            && mirror == [false; 2]
+        {
+            src = compressed_copy_region(textures[0], src, blocks)?;
+            dst = compressed_copy_region(textures[1], dst, blocks)?;
+            // A buffer can carry the same block to a full or edge-clipped mip.
+            encoded_copy |= src[3..5] != dst[3..5];
         }
         for z in 0..src[5] {
             let get = |i: usize| {
@@ -247,4 +282,37 @@ fn encoded_plane(
         height: h.div_ceil(bh),
     };
     Ok((info.address, info.size, plane))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_copy_includes_the_last_block_without_exceeding_the_mip_edge() {
+        let texture = Texture {
+            width: 1024,
+            height: 1024,
+            target: 1,
+            ..Default::default()
+        };
+        let region = [0, 0, 0, 180, 511, 1];
+        assert_eq!(
+            compressed_copy_region(texture, region, [4, 4]).unwrap(),
+            [0, 0, 0, 180, 512, 1],
+        );
+        assert_eq!(
+            compressed_copy_region(
+                Texture {
+                    height: 511,
+                    ..texture
+                },
+                region,
+                [4, 4]
+            )
+            .unwrap(),
+            region,
+        );
+        assert!(compressed_copy_region(texture, [1, 0, 0, 180, 511, 1], [4, 4]).is_err());
+    }
 }

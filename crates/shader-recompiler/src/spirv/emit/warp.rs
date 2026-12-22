@@ -179,7 +179,9 @@ impl EmitContext<'_> {
                     }
                 } else if opcode == O::SubgroupBallot {
                     self.ballot(pred)?
-                } else if !self.profile.warp_size_potentially_larger_than_guest {
+                } else if self.profile.support_vote
+                    && !self.profile.warp_size_potentially_larger_than_guest
+                {
                     let scope = self.const_u32(Scope::Subgroup as u32)?;
                     let op = match opcode {
                         O::VoteAll => Op::GroupNonUniformAll,

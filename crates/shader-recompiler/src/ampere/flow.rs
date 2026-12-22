@@ -20,7 +20,32 @@ impl flow::Address for Location {
 }
 pub type FlowGraph = flow::FlowGraph<Location, ()>;
 
+/// Initial code capture and IR translation share this exact host-policy CFG.
+pub struct Analysis {
+    pub(crate) graph: FlowGraph,
+    pub(crate) compatible: Option<Vec<[u32; 4]>>,
+    pub(crate) nvidia_vertex: bool,
+}
+impl Analysis {
+    pub fn new(env: &mut impl Environment, host: &crate::HostTranslateInfo) -> Result<Self> {
+        let nvidia_vertex =
+            env.metadata().stage == crate::Stage::VertexB && host.nvidia_vertex_workarounds;
+        let (graph, compatible) = analyze_for_host(env, nvidia_vertex)?;
+        Ok(Self {
+            graph,
+            compatible,
+            nvidia_vertex,
+        })
+    }
+}
 pub fn analyze(env: &mut impl Environment) -> Result<FlowGraph> {
+    Ok(analyze_for_host(env, false)?.0)
+}
+
+pub(crate) fn analyze_for_host(
+    env: &mut impl Environment,
+    nvidia_vertex: bool,
+) -> Result<(FlowGraph, Option<Vec<[u32; 4]>>)> {
     let entry = env.metadata().entry_address()?;
     let exit_handler = super::geometry::analyze(env)?;
     let mut graph = FlowGraph {
@@ -34,11 +59,19 @@ pub fn analyze(env: &mut impl Environment) -> Result<FlowGraph> {
         dispatcher: None,
     };
     let mut function = 0;
+    let mut vertex = None;
     while function < graph.functions.len() {
-        analyze_function(env, &mut graph, FunctionId(function), exit_handler.as_ref())?;
+        let recognized = analyze_function(
+            env,
+            &mut graph,
+            FunctionId(function),
+            exit_handler.as_ref(),
+            nvidia_vertex && function == 0,
+        )?;
+        vertex = vertex.or(recognized);
         function += 1;
     }
-    Ok(graph)
+    Ok((graph, vertex))
 }
 
 fn analyze_function(
@@ -46,7 +79,8 @@ fn analyze_function(
     graph: &mut FlowGraph,
     function: FunctionId,
     exit_handler: Option<&super::geometry::ExitHandler>,
-) -> Result<()> {
+    identify_vertex: bool,
+) -> Result<Option<Vec<[u32; 4]>>> {
     let entry = graph.functions[function.0].entrypoint.0;
     let mut calls = BTreeMap::new();
     let mut code = BTreeMap::new();
@@ -408,5 +442,9 @@ fn analyze_function(
             _ => block.branch_true = Some(successor(end)?),
         }
     }
-    Ok(())
+    Ok(if identify_vertex {
+        super::vertex_compatibility::match_program(&code, entry)
+    } else {
+        None
+    })
 }

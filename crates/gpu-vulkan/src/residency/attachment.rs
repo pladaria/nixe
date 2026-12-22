@@ -33,7 +33,7 @@ impl Residency<'_> {
             description,
             AllocationMode::Managed,
             "resident-only attachment",
-            |bytes| self.charge(bytes),
+            |allocation| self.charge(allocation),
         )?);
         let aspects = if description
             .usage
@@ -81,6 +81,7 @@ impl Residency<'_> {
         self.attachment(id)?;
         self.invalidate_bindings();
         let entry = self.texture_cache.attachments.erase(id);
+        entry.view.image.retire_charge();
         if let Some(work) = entry.last_use {
             self.runtime
                 .device

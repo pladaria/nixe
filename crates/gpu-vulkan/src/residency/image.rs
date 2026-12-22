@@ -1,6 +1,8 @@
 //! Native image representations and persistent compatible views.
 use super::*;
 mod aliases;
+mod canonical;
+mod remap;
 
 #[derive(Clone)]
 pub(super) struct PlaneCopies {
@@ -64,7 +66,8 @@ impl Residency<'_> {
         // MakeImage enables storage whenever the native format or a compatible
         // mutable view supports it. Sampled and storage bindings share the image.
         // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_texture_cache.cpp#L218-L248
-        if description.usage.contains(vk::ImageUsageFlags::SAMPLED)
+        if decoded.is_none()
+            && description.usage.contains(vk::ImageUsageFlags::SAMPLED)
             && (description.samples == vk::SampleCountFlags::TYPE_1
                 || self
                     .runtime
@@ -113,6 +116,16 @@ impl Residency<'_> {
         {
             description.usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
         }
+        if self.runtime.device.profile().shading_rate_image
+            && description.format == vk::Format::R8_UINT
+            && description.image_type == vk::ImageType::TYPE_2D
+            && description.samples == vk::SampleCountFlags::TYPE_1
+            && guest_source
+                .as_ref()
+                .is_some_and(|source| source.address_space != crate::native::NVN_IMAGE_SPACE_ID)
+        {
+            description.usage |= vk::ImageUsageFlags::SHADING_RATE_IMAGE_NV;
+        }
         if let Some(decoded) = &decoded {
             let mut encoded = description;
             encoded.format = decoded.format;
@@ -132,6 +145,10 @@ impl Residency<'_> {
         let reactive_download = guest_source
             .as_ref()
             .is_some_and(|source| source.address_space == crate::native::NVN_IMAGE_SPACE_ID);
+        let native_color_sparse = guest_source.as_ref().is_some_and(|source| {
+            source.address_space != crate::native::NVN_IMAGE_SPACE_ID
+                && source.info.description.format().block_extent() == [1, 1]
+        });
         let cached = if let Some(source) = guest_source {
             for (address, bytes) in source.maps {
                 maps.insert(address, bytes);
@@ -192,23 +209,48 @@ impl Residency<'_> {
             return Ok(id);
         }
         let owner = Arc::clone(&self.runtime.device.owner);
-        let native = allocate_image_charged(
-            &owner,
+        let (native, sparse) = if super::sparse_image::uses_sparse_image(
             description,
-            AllocationMode::Managed,
-            "resident image",
-            |bytes| self.charge(bytes),
-        )?;
+            cached.as_ref().map(|cached| &cached.info),
+            &geometry,
+        ) && cached.as_ref().is_some_and(|cached| {
+            cached.info.description.format().block_extent() != [1, 1]
+                || (native_color_sparse && self.supports_sparse_color(description))
+        }) {
+            description.flags |=
+                vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY;
+            let source = decoded
+                .as_ref()
+                .map_or(planes.as_slice(), |decoded| &decoded.planes);
+            let (native, sparse) = self.allocate_sparse_image(description, &geometry, source)?;
+            (native, Some(sparse))
+        } else {
+            (
+                allocate_image_charged(
+                    &owner,
+                    description,
+                    AllocationMode::Managed,
+                    "resident image",
+                    |allocation| self.charge(allocation),
+                )?,
+                None,
+            )
+        };
         let storage_write = cached
             .as_ref()
             .is_some_and(|cached| cached.storage_access());
-        let can_rescale = cached.as_ref().is_some_and(|cached| {
-            cached.can_rescale(
-                sync::native_image_aspects(description.format) != vk::ImageAspectFlags::COLOR,
-            )
-        });
+        let can_rescale = sparse.is_none()
+            && cached.as_ref().is_some_and(|cached| {
+                cached.can_rescale(
+                    sync::native_image_aspects(description.format) != vk::ImageAspectFlags::COLOR,
+                )
+            });
         let native = Arc::new(native);
         let id = self.texture_cache.images.insert(ImageEntry {
+            first_draw_frame: None,
+            storage_written_levels: 0,
+            sparse,
+            sparse_written: None,
             synchronized: false,
             aliases_current: true,
             aliases: Vec::new(),
@@ -246,9 +288,12 @@ impl Residency<'_> {
             initialized: false,
             decoded,
         });
+        self.texture_cache
+            .physical_retirement
+            .register(id, &geometry);
         self.texture_cache.register_image_mappings(id);
-        // Keep existing image representations and their independent write history.
-        // Registering an array must not replace a previously resident layer.
+        // Incompatible representations keep independent storage and alias
+        // history. Canonical family migration removes compatible edges.
         self.register_image_aliases(id)?;
         if storage_write && !self.texture_cache.images[id].aliases.is_empty() {
             self.use_original_image_grid(id)?;
@@ -269,7 +314,8 @@ impl Residency<'_> {
         Some(image.current() && image.aliases_current)
     }
     /// Refresh CPU contents and aliases before consumption, or discard them
-    /// for a full clear. Modification belongs to the image, not its rectangles.
+    /// for a full clear. Image versions order alias copies. Sparse transfer
+    /// writes can also record the tiles that need publication on eviction.
     /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/texture_cache/texture_cache.h#L2523-L2553
     pub fn prepare_image(
         &mut self,
@@ -277,38 +323,89 @@ impl Residency<'_> {
         is_modification: bool,
         invalidate: bool,
     ) -> Result<(), VulkanError> {
-        self.runtime.constructing.push(Resource::Image(id));
-        let result = (|| {
-            if self.buffer_cache.has_pending_nvn_samples() {
-                let maps = self.texture_cache.get(id).maps.clone();
-                for &(address, bytes) in &maps {
-                    self.resolve_nvn_sample_access(address, bytes)?;
+        let sample_pending = self
+            .caches
+            .nvn_sample_pending
+            .load(std::sync::atomic::Ordering::Acquire);
+        let image = self.texture_cache.get(id);
+        // A current image needs no allocation or cache import. Keep actual
+        // modification publication and LRU ownership outside the import
+        // scope; only operations that can replace or allocate storage pin it.
+        if sample_pending || invalidate || !image.current() || !image.aliases_current {
+            self.runtime.constructing.push(Resource::Image(id));
+            let result: Result<(), VulkanError> = (|| {
+                if sample_pending {
+                    let maps = self.texture_cache.get(id).maps.clone();
+                    for &(address, bytes) in &maps {
+                        self.resolve_nvn_sample_access(address, bytes)?;
+                    }
                 }
-            }
-            if invalidate {
-                let entry = &mut self.texture_cache.images[id];
-                entry.dma.discard(dma_upload::DmaUse::Clear);
-                entry.synchronized = true;
-                entry.gpu_modified = false;
-                self.texture_cache.track_image_cpu(id)?;
-            } else {
-                if !self.texture_cache.get(id).synchronized {
+                if invalidate {
+                    if self
+                        .texture_cache
+                        .get(id)
+                        .sparse
+                        .as_ref()
+                        .is_some_and(|sparse| !sparse.added.is_empty())
+                    {
+                        self.refresh_sparse_image(id)?;
+                    }
+                    let entry = &mut self.texture_cache.images[id];
+                    entry.dma.discard(dma_upload::DmaUse::Clear);
+                    entry.synchronized = true;
+                    entry.gpu_modified = false;
                     self.texture_cache.track_image_cpu(id)?;
-                    self.refresh_image(id)?;
+                } else {
+                    if !self.texture_cache.get(id).synchronized {
+                        self.texture_cache.track_image_cpu(id)?;
+                        self.refresh_image(id)?;
+                    }
+                    self.apply_dma_patches(id, dma_upload::DmaUse::Graphics)?;
+                    if !self.texture_cache.get(id).aliases_current {
+                        self.synchronize_image_aliases(id)?;
+                    }
                 }
-                self.apply_dma_patches(id, dma_upload::DmaUse::Graphics)?;
-                if !self.texture_cache.get(id).aliases_current {
-                    self.synchronize_image_aliases(id)?;
-                }
-            }
-            if is_modification {
-                self.mark_image_modified(id)?;
-            }
-            self.touch(Resource::Image(id));
-            Ok(())
-        })();
-        self.unpin(Resource::Image(id));
-        result
+                Ok(())
+            })();
+            self.unpin(Resource::Image(id));
+            result?;
+        }
+        if is_modification {
+            self.mark_image_modified(id)?;
+        }
+        self.touch(Resource::Image(id));
+        Ok(())
+    }
+    pub(crate) fn prepare_shading_rate_view(
+        &mut self,
+        view: ImageViewId,
+        previously_visible: Option<(vk::Image, u64)>,
+    ) -> Result<(vk::Image, u64), VulkanError> {
+        let id = self.texture_cache.views[view].image;
+        let refreshed = self.sampled_image_ready(view) != Some(true);
+        if refreshed {
+            self.prepare_image(id, false, false)?;
+        }
+        let image = self.shader_image(id)?;
+        let visible = (image, self.texture_cache.get(id).modification_tick);
+        let view = &self.texture_cache.views[view].native;
+        if refreshed || previously_visible != Some(visible) {
+            // GENERAL is valid for both the guest's producer and Vulkan's rate-image fetch.
+            self.runtime.barriers.queue_image(
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::SHADING_RATE_IMAGE_NV)
+                    .dst_access_mask(vk::AccessFlags2::SHADING_RATE_IMAGE_READ_NV)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(view.range),
+            );
+        }
+        Ok(visible)
     }
     pub(crate) fn is_full_image_clear(
         &self,
@@ -347,6 +444,12 @@ impl Residency<'_> {
         let entry = self.texture_cache.get(id);
         if entry.reactive_download && entry.gpu_modified {
             self.texture_cache.forget_nvn_readback(id);
+        }
+        if self.texture_cache.get(id).sparse.is_some() {
+            return self.refresh_sparse_image(id);
+        }
+        if self.uses_astc_transcode(id) {
+            return self.refresh_transcoded_astc(id, None);
         }
         // Eden RefreshContents uploads the full CPU-modified image. Aliases are
         // synchronized separately by their image modification ticks.
@@ -465,36 +568,13 @@ impl Residency<'_> {
             bytes,
             plane.end().expect("validated image plane") - plane.offset
         );
-        let height = plane.extent.height;
-        let (image, layout) = self.transfer_image(id, commands::plane_range(plane))?;
-        let region = vk::BufferImageCopy::default()
-            .buffer_offset(slice.offset + source.start)
-            .image_subresource(
-                vk::ImageSubresourceLayers::default()
-                    .aspect_mask(plane.aspect)
-                    .mip_level(plane.mip_level)
-                    .base_array_layer(plane.array_layer)
-                    .layer_count(1),
-            )
-            .image_offset(vk::Offset3D {
-                x: 0,
-                y: 0,
-                z: plane.depth_slice as i32,
-            })
-            .image_extent(vk::Extent3D {
-                width: plane.extent.width,
-                height,
-                depth: 1,
-            });
-        self.runtime.barriers.emit(&mut self.runtime.device)?;
-        unsafe {
-            self.runtime.device.dispatch.copy_buffer_to_image(
-                self.runtime.device.submission.staging_buffer(slice).handle,
-                image,
-                layout,
-                &[region],
-            );
-        }
+        self.copy_image_rect_from_buffer(
+            id,
+            plane,
+            super::transfers::full_rect(plane),
+            slice.buffer,
+            slice.offset + source.start,
+        )?;
         self.runtime.statistics.cpu_uploaded_bytes += bytes;
         Ok(())
     }
@@ -553,6 +633,18 @@ impl Residency<'_> {
         {
             return Ok(view);
         }
+        let view = self.create_image_view(image, description)?;
+        let view = self.texture_cache.views.insert(view);
+        self.texture_cache.images[image].views.push(view);
+        Ok(view)
+    }
+
+    fn create_image_view(
+        &mut self,
+        image: ImageId,
+        description: ImageViewDescription,
+    ) -> Result<ImageView, VulkanError> {
+        let entry = self.texture_cache.get(image);
         let d = description;
         if d.size.width == 0 || d.size.height == 0 || d.size.depth == 0 {
             return Err(VulkanError::InvalidResource(
@@ -706,6 +798,16 @@ impl Residency<'_> {
         {
             usage &= !vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
         }
+        if d.format != vk::Format::R8_UINT
+            || !matches!(
+                d.view_type,
+                vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY
+            )
+            || d.mip_count != 1
+            || d.swizzle != [vk::ComponentSwizzle::IDENTITY; 4]
+        {
+            usage &= !vk::ImageUsageFlags::SHADING_RATE_IMAGE_NV;
+        }
         let mut view_usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
         let info = vk::ImageViewCreateInfo::default()
             .push_next(&mut view_usage)
@@ -768,17 +870,21 @@ impl Residency<'_> {
             .format_properties(description.format)
             .optimal_tiling_features
             .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_MINMAX);
-        let view = self.texture_cache.views.insert(ImageView {
+        self.runtime.statistics.image_view_allocations += 1;
+        self.texture_cache.view_revision = self
+            .texture_cache
+            .view_revision
+            .checked_add(1)
+            .expect("image view revision exhausted");
+        Ok(ImageView {
+            revision: self.texture_cache.view_revision,
             image,
             description,
             native,
             supports_minmax_filter,
             storage_views: [None; 8],
             downloaded,
-        });
-        self.texture_cache.images[image].views.push(view);
-        self.runtime.statistics.image_view_allocations += 1;
-        Ok(view)
+        })
     }
 }
 
@@ -908,5 +1014,16 @@ impl Residency<'_> {
         id: ImageViewId,
     ) -> Result<Arc<crate::AllocatedImageView>, VulkanError> {
         Ok(Arc::clone(&self.texture_cache.views[id].native))
+    }
+}
+
+impl TextureCache {
+    pub(crate) fn sampled_selection_ready(&self, selection: ViewSelection) -> Option<bool> {
+        let view = self.views.get(selection.id)?;
+        if view.revision == 0 || view.revision != selection.revision {
+            return None;
+        }
+        let image = self.get(view.image);
+        Some(image.current() && image.aliases_current)
     }
 }

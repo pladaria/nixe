@@ -27,6 +27,25 @@ pub(super) fn copy_dependency(after: bool) -> vk::MemoryBarrier2<'static> {
             .dst_access_mask(vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE)
     }
 }
+// Earlier graphics/compute/transfer writes feed the dispatch and indirect
+// argument fetch, as RecordDispatchBarrier does in the native renderer.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L398-L410
+unsafe fn dispatch_dependency(context: &worker::Context) {
+    let barrier = vk::MemoryBarrier2::default()
+        .src_stage_mask(GRAPHICS_COMPUTE_TRANSFER)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::DRAW_INDIRECT,
+        )
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ);
+    unsafe {
+        (context.functions.barrier)(
+            context.command,
+            &vk::DependencyInfo::default().memory_barriers(&[barrier]),
+        );
+    }
+}
+
 unsafe fn copy_barrier(context: &worker::Context, after: bool) {
     let barrier = copy_dependency(after);
     unsafe {
@@ -199,31 +218,6 @@ impl Dispatch {
             Ok(())
         });
     }
-    /// The event is owned by the queue and remains live through GPU completion.
-    /// Set and wait stay together in the native stream, with no memory scopes.
-    /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L955-L975
-    pub(crate) unsafe fn wait_for_idle(
-        &mut self,
-        event: vk::Event,
-        stages: vk::PipelineStageFlags,
-    ) {
-        self.recorder.record(move |context| {
-            unsafe {
-                context.device.cmd_set_event(context.command, event, stages);
-                context.device.cmd_wait_events(
-                    context.command,
-                    &[event],
-                    stages,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    &[],
-                    &[],
-                    &[],
-                );
-            }
-            Ok(())
-        });
-    }
-
     pub(crate) unsafe fn end_render_pass(
         &mut self,
         images: &[(vk::Image, vk::ImageSubresourceRange)],
@@ -401,32 +395,27 @@ impl Dispatch {
             });
         }
     }
-    /// Scheduler capture owns both descriptor arrays before the GPU owner can
-    /// reuse its channel slots. pNext stays null in these native descriptions.
+    /// The immutable description stays alive through queued native recording.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L7086-L7116
     pub(crate) unsafe fn cmd_set_vertex_input(
         &mut self,
-        bindings: &[vk::VertexInputBindingDescription2EXT<'static>],
-        attributes: &[vk::VertexInputAttributeDescription2EXT<'static>],
+        input: std::sync::Arc<crate::native::VertexInput>,
     ) {
-        unsafe {
-            self.recorder.record_pair(
-                bindings,
-                attributes,
-                move |context, bindings, attributes| {
-                    (context
-                        .functions
-                        .vertex_input
-                        .expect("enabled dynamic vertex input"))(
-                        context.command,
-                        bindings.len() as u32,
-                        bindings.as_ptr(),
-                        attributes.len() as u32,
-                        attributes.as_ptr(),
-                    );
-                    Ok(())
-                },
-            );
-        }
+        self.recorder.record(move |context| {
+            unsafe {
+                (context
+                    .functions
+                    .vertex_input
+                    .expect("enabled dynamic vertex input"))(
+                    context.command,
+                    input.bindings.len() as u32,
+                    input.bindings.as_ptr(),
+                    input.attributes.len() as u32,
+                    input.attributes.as_ptr(),
+                );
+            }
+            Ok(())
+        });
     }
     pub unsafe fn cmd_bind_vertex_buffers(
         &mut self,
@@ -597,20 +586,62 @@ impl Dispatch {
             Ok(())
         });
     }
-    pub unsafe fn cmd_dispatch(&mut self, x: u32, y: u32, z: u32) {
+    pub unsafe fn cmd_draw_indirect_count(
+        &mut self,
+        (buffer, offset): (vk::Buffer, vk::DeviceSize),
+        (count_buffer, count_offset): (vk::Buffer, vk::DeviceSize),
+        max: u32,
+        stride: u32,
+        indexed: bool,
+    ) {
+        // https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdDrawIndexedIndirectCount.html
         self.recorder.record(move |context| {
             let command = context.command;
             let device = &context.device;
-            let barriers = [vk::MemoryBarrier2::default()
-                .src_stage_mask(GRAPHICS_COMPUTE_TRANSFER)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::MEMORY_READ)];
             unsafe {
-                (context.functions.barrier)(
-                    command,
-                    &vk::DependencyInfo::default().memory_barriers(&barriers),
-                );
+                if indexed {
+                    device.cmd_draw_indexed_indirect_count(
+                        command,
+                        buffer,
+                        offset,
+                        count_buffer,
+                        count_offset,
+                        max,
+                        stride,
+                    );
+                } else {
+                    device.cmd_draw_indirect_count(
+                        command,
+                        buffer,
+                        offset,
+                        count_buffer,
+                        count_offset,
+                        max,
+                        stride,
+                    );
+                }
+            }
+            Ok(())
+        });
+    }
+    pub unsafe fn cmd_draw_mesh_tasks(&mut self, count: u32) {
+        self.recorder.record(move |context| {
+            let draw = context.functions.mesh_tasks.ok_or(
+                crate::queue::progress::NativeFailure::Vulkan {
+                    operation: "vkCmdDrawMeshTasksEXT",
+                    result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+                },
+            )?;
+            unsafe { draw(context.command, count, 1, 1) };
+            Ok(())
+        });
+    }
+    pub(crate) unsafe fn cmd_dispatch(&mut self, [x, y, z]: [u32; 3], inputs: DispatchInputs) {
+        self.recorder.record(move |context| {
+            let command = context.command;
+            let device = &context.device;
+            if matches!(inputs, DispatchInputs::PriorWrites) {
+                unsafe { dispatch_dependency(context) };
             }
             unsafe { device.cmd_dispatch(command, x, y, z) };
             Ok(())
@@ -620,17 +651,7 @@ impl Dispatch {
         self.recorder.record(move |context| {
             let command = context.command;
             let device = &context.device;
-            let barriers = [vk::MemoryBarrier2::default()
-                .src_stage_mask(GRAPHICS_COMPUTE_TRANSFER)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                .dst_access_mask(vk::AccessFlags2::MEMORY_READ)];
-            unsafe {
-                (context.functions.barrier)(
-                    command,
-                    &vk::DependencyInfo::default().memory_barriers(&barriers),
-                );
-            }
+            unsafe { dispatch_dependency(context) };
             unsafe { device.cmd_dispatch_indirect(command, buffer, offset) };
             Ok(())
         });

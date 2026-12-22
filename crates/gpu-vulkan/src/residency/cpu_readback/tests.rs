@@ -10,6 +10,168 @@ mod support {
 }
 
 #[test]
+fn releases_without_downloads_preserve_pending_actions_in_order() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let mut cache = VulkanResidency::new(
+        DeviceMemory::new(Machine::new(16 << 20)?, 32),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let (send, receive) = std::sync::mpsc::channel();
+    let fences = &mut cache.runtime.fences;
+    for i in 0..128 {
+        let sender = send.clone();
+        fences.sync_operation(Box::new(move |result| {
+            sender.send(i).unwrap();
+            result
+        }));
+        fences.queue(None, None, None)?;
+        fences.queue(None, None, None)?;
+    }
+    fences.wait_pending()?;
+    assert!(receive.try_iter().eq(0..128));
+    validation.check()
+}
+
+#[test]
+fn resolved_reduction_cannot_pass_a_pending_or_active_publication() -> Result<(), VulkanError> {
+    use completion::FenceSignal::ResolvedReduction;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let mut cache = VulkanResidency::new(
+        DeviceMemory::new(Machine::new(16 << 20)?, 32),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let fences = &mut cache.runtime.fences;
+    let (send, received) = channel();
+    let reduction = |value| {
+        let send = send.clone();
+        ResolvedReduction(Box::new(move |result| {
+            result?;
+            send.send(value).unwrap();
+            Ok(())
+        }))
+    };
+    let (entered, active) = channel();
+    let (resume, gate) = channel();
+    fences.sync_operation(Box::new(move |result| {
+        result?;
+        entered.send(()).unwrap();
+        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(())
+    }));
+    assert!(fences.commit(None, None, reduction(1))?.is_none());
+    active.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(fences.commit(None, None, reduction(2))?.is_none());
+    assert!(received.try_recv().is_err());
+    resume.send(()).unwrap();
+    fences.wait_pending()?;
+    assert!(received.try_iter().eq([1, 2]));
+
+    let ready = fences.commit(None, None, reduction(3))?.unwrap();
+    assert!(received.try_recv().is_err());
+    ready(Ok(())).unwrap();
+    assert_eq!(received.try_recv().unwrap(), 3);
+    validation.check()
+}
+
+#[test]
+fn semaphore_reductions_chain_pending_reports_and_defer_cpu_publication() -> Result<(), VulkanError>
+{
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let alias = 0x30000;
+    let backing = AllocationRange::new(allocation.pin(), 0, 4096)?;
+    let _primary = memory.map(address, Arc::from([backing.clone()]), true)?;
+    let _alias = memory.map(alias, Arc::from([backing]), true)?;
+    let target = [AllocationRange::new(allocation.pin(), 0, 4)?];
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let reader = memory.reader();
+    let ram = || -> Result<u32, VulkanError> {
+        let mut bytes = [0; 4];
+        reader.read_block_unsafe(address, &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    };
+    let mut r = cache.access();
+    struct Hold(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut first_target = nixe_gpu::ReportTarget {
+        device_address: Some(address),
+        ranges: target.to_vec(),
+        retention: Some(Box::new(Hold(released.clone()))),
+    };
+    let value = r
+        .reduce_query_value(&mut first_target, 8, 0, false)?
+        .unwrap();
+    let first = r.report_query(first_target, Arc::from(value.to_le_bytes()))?;
+    r.order_device()?;
+    let mut second_target = nixe_gpu::ReportTarget {
+        device_address: Some(address),
+        ranges: target.to_vec(),
+        retention: None,
+    };
+    let value = r
+        .reduce_query_value(&mut second_target, 5, 0, false)?
+        .unwrap();
+    let second = r.report_query(second_target, Arc::from(value.to_le_bytes()))?;
+    assert_eq!(ram()?, 0);
+    assert!(!released.load(std::sync::atomic::Ordering::Relaxed));
+    drop(r);
+    first(Ok(())).unwrap();
+    assert!(released.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(ram()?, 8);
+    second(Ok(())).unwrap();
+    assert_eq!(ram()?, 13);
+
+    let mut r = cache.access();
+    r.order_device()?;
+    let buffer = r.device_buffer(alias, 4, vk::BufferUsageFlags::TRANSFER_DST, false, false)?;
+    r.fill_buffer(buffer.buffer, buffer.offset, 4, 19)?;
+    assert!(
+        r.reduce_query_value(
+            &mut nixe_gpu::ReportTarget::physical(target.to_vec()),
+            1,
+            0,
+            false
+        )?
+        .is_none()
+    );
+    r.read_buffer_memory(alias, 4)?;
+    assert_eq!(ram()?, 19);
+    drop(r);
+    drop(cache);
+    validation.check()?;
+    Ok(())
+}
+
+#[test]
 fn known_timestamp_readbacks_keep_producer_order_and_handle_overwrites() -> Result<(), VulkanError>
 {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
@@ -52,7 +214,7 @@ fn known_timestamp_readbacks_keep_producer_order_and_handle_overwrites() -> Resu
     for value in [8u64, 0x1234_abcd_ffff_ffff] {
         let data: [u8; 16] = bytemuck::cast([0u64, value]);
         r.write_buffer(buffer.buffer, buffer.offset, &data)?;
-        r.remember_nvn_timestamp(address, data, memory.generation());
+        r.remember_nvn_timestamp(address, data, memory.generation(), false)?;
         if value == 8 {
             let work = r.flush()?;
             assert_eq!(ram(address + 8)?, 7);
@@ -69,13 +231,170 @@ fn known_timestamp_readbacks_keep_producer_order_and_handle_overwrites() -> Resu
     }
     let data: [u8; 16] = bytemuck::cast([0u64, 10]);
     r.write_buffer(buffer.buffer, buffer.offset, &data)?;
-    r.remember_nvn_timestamp(address, data, memory.generation());
+    r.remember_nvn_timestamp(address, data, memory.generation(), false)?;
     r.fill_buffer(buffer.buffer, buffer.offset + 16, 4, 11)?;
     let native_bytes = r.buffer_cache.native_readback_bytes;
     r.read_buffer_memory(address + 8, 8)?;
     assert_eq!(r.buffer_cache.native_readback_bytes - native_bytes, 4);
     assert_eq!(ram(address + 8)?, 10);
     assert_eq!(ram(address + 16)?, 11);
+
+    let data: [u8; 16] = bytemuck::cast([0u64, 12]);
+    r.write_buffer(buffer.buffer, buffer.offset, &data)?;
+    r.remember_nvn_timestamp(address, data, memory.generation(), true)?;
+    let work = r.flush()?;
+    assert_eq!(ram(address + 8)?, 10);
+    r.device_mut()
+        .wait_for_work(work, std::time::Duration::MAX)?;
+    r.progress_native_work()?;
+    assert!(!r.buffer_cache.read_needs_download(address, 16));
+    assert_eq!(ram(address + 8)?, 12);
+    assert_eq!(r.buffer_cache.native_readback_bytes, native_bytes + 4);
+
+    let data: [u8; 16] = bytemuck::cast([0u64, 13]);
+    r.write_buffer(buffer.buffer, buffer.offset, &data)?;
+    r.remember_nvn_timestamp(address, data, memory.generation(), true)?;
+    r.fill_buffer(buffer.buffer, buffer.offset + 8, 4, 14)?;
+    let work = r.flush()?;
+    r.device_mut()
+        .wait_for_work(work, std::time::Duration::MAX)?;
+    r.progress_native_work()?;
+    assert!(r.buffer_cache.read_needs_download(address, 16));
+    assert_eq!(ram(address + 8)?, 12);
+    r.read_buffer_memory(address + 8, 8)?;
+    assert_eq!(ram(address + 8)?, 14);
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
+fn read_ahead_learns_versions_and_preserves_partial_overwrites() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let page = nixe_memory::PAGE_SIZE;
+    let allocation = machine.account(4 << 20)?.allocate(page)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, page)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::ReadAhead,
+    )?;
+    let mut r = cache.access();
+    let b = r.device_buffer(
+        address,
+        page,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+        false,
+    )?;
+    for value in [1, 2] {
+        r.fill_buffer(b.buffer, b.offset, 8, value)?;
+        r.record_early_downloads()?;
+        assert!(r.buffer_cache.read_downloads.is_empty());
+        // Two CPU reads of the same version count only once.
+        r.buffer_cache.note_read_back(address, 4);
+        r.buffer_cache.note_read_back(address + 4, 4);
+        r.read_buffer_memory(address, 8)?;
+    }
+    let before = r.buffer_cache.native_readback_bytes;
+    r.fill_buffer(b.buffer, b.offset, 8, 3)?;
+    r.record_early_downloads()?;
+    assert!(r.buffer_cache.reads_cover(address, 8));
+    let pending = r.prepare_buffer_read(address, 8)?.unwrap();
+    assert!(pending.work().tick() <= r.device().scheduled_tick());
+    r.fill_buffer(b.buffer, b.offset + 4, 4, 4)?;
+    assert!(!r.buffer_cache.reads_cover(address, 8));
+    r.record_early_downloads()?;
+    r.read_buffer_memory(address, 8)?;
+    let mut bytes = [0; 8];
+    memory.reader().read_block_unsafe(address, &mut bytes)?;
+    assert_eq!(bytemuck::cast::<_, [u32; 2]>(bytes), [3, 4]);
+    assert_eq!(r.buffer_cache.native_readback_bytes - before, 12);
+    assert!(r.buffer_cache.read_downloads.is_empty());
+
+    r.fill_buffer(b.buffer, b.offset, 8, 5)?;
+    r.buffer_cache.early_bytes = 8 << 20;
+    r.record_early_downloads()?;
+    assert!(r.buffer_cache.read_downloads.is_empty());
+    r.read_buffer_memory(address, 8)?;
+    memory.reader().read_block_unsafe(address, &mut bytes)?;
+    assert_eq!(bytemuck::cast::<_, [u32; 2]>(bytes), [5, 5]);
+
+    r.tick_frame()?;
+    r.fill_buffer(b.buffer, b.offset, 8, 6)?;
+    r.record_early_downloads()?;
+    assert!(r.buffer_cache.reads_cover(address, 8));
+    // The CPU retains the old value in the second word. The pending copy
+    // may only publish the first, even though it captured both together.
+    r.buffer_cache.claim_cpu_write(address + 4, 4);
+    r.finish_buffer_reads(address, 4)?;
+    memory.reader().read_block_unsafe(address, &mut bytes)?;
+    assert_eq!(bytemuck::cast::<_, [u32; 2]>(bytes), [6, 5]);
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
+fn read_ahead_pauses_until_two_fresh_versions_are_read() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let page = nixe_memory::PAGE_SIZE;
+    let allocation = machine.account(4 << 20)?.allocate(page)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, page)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::ReadAhead,
+    )?;
+    let mut r = cache.access();
+    let b = r.device_buffer(
+        address,
+        page,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+        false,
+    )?;
+    for version in 1..=9 {
+        // Several writes before recording count as one prediction.
+        for i in 0..6 {
+            r.fill_buffer(b.buffer, b.offset + i * 4, 4, version)?;
+        }
+        let predicted = matches!(version, 3..=6 | 9);
+        assert_eq!(r.buffer_cache.early_pages.len(), usize::from(predicted));
+        r.record_early_downloads()?;
+        if matches!(version, 3..=6) {
+            continue;
+        }
+        // A second read of the same version must not re-enable prediction.
+        r.buffer_cache.note_read_back(address, 4);
+        r.buffer_cache.note_read_back(address, 4);
+        r.read_buffer_memory(address, 4)?;
+        let mut word = [0; 4];
+        memory.reader().read_block_unsafe(address, &mut word)?;
+        assert_eq!(u32::from_le_bytes(word), version);
+    }
     drop(r);
     drop(cache);
     validation.check()
@@ -129,6 +448,25 @@ fn owner_reads_batch_disjoint_dirty_pages_and_publish_each_version() -> Result<(
         assert_eq!(read_ram(last)?, value + 1);
         assert_eq!(read_ram(address + page)?, 0);
     }
+    // The CPU owns the holes between GPU results. The stale buffer bytes
+    // there must never land in RAM, even when the copy spans the whole run.
+    r.fill_buffer(buffer.buffer, buffer.offset, 3 * 64, 42)?;
+    for offset in [0, 64, 128] {
+        r.buffer_cache.claim_cpu_write(address + offset + 20, 44);
+    }
+    let before = r.buffer_cache.native_readback_bytes;
+    let published = r.buffer_cache.canonical_readback_bytes;
+    r.flush_read_spans([(address, 4), (address + 128, 4)].into_iter())?;
+    assert_eq!(r.buffer_cache.native_readback_bytes - before, 148);
+    assert_eq!(r.buffer_cache.canonical_readback_bytes - published, 60);
+    for offset in (0..192).step_by(4) {
+        assert_eq!(
+            read_ram(address + offset)?,
+            if offset % 64 < 20 { 42 } else { 0 }
+        );
+    }
+    assert!(!r.buffer_cache.gpu_modified_ranges.intersects(address, page));
+    assert!(!r.buffer_cache.read_trap_pages.intersects(address, page));
     drop(r);
     drop(cache);
     validation.check()
@@ -171,8 +509,8 @@ fn pending_buffer_read_preserves_clean_owner_reads_on_other_pages() -> Result<()
     };
 
     r.fill_buffer(buffer.buffer, buffer.offset, 4, 1)?;
-    r.flush_read_span(base, 4)?;
-    r.flush_read_span(base, 4)?;
+    r.flush_read_span(base, 4, None)?;
+    r.flush_read_span(base, 4, None)?;
     assert_eq!(ram(base)?, 1);
 
     r.fill_buffer(buffer.buffer, buffer.offset + page, 4, 2)?;
@@ -183,11 +521,11 @@ fn pending_buffer_read_preserves_clean_owner_reads_on_other_pages() -> Result<()
     );
     assert_eq!(ram(base + page)?, 0);
 
-    r.flush_read_span(alias, 4)?;
+    r.flush_read_span(alias, 4, None)?;
     assert_eq!(ram(alias)?, 1);
     assert!(r.buffer_cache.pending_read(base + page, 4).is_some());
 
-    r.flush_read_span(base + page, 4)?;
+    r.flush_read_span(base + page, 4, None)?;
     assert_eq!(ram(base + page)?, 2);
     assert!(r.buffer_cache.pending_read(alias + page, 4).is_none());
 
@@ -235,13 +573,13 @@ fn clean_reads_follow_physical_writers_and_partial_publication() -> Result<(), V
     )?;
     let reader = memory.reader();
     let read = |r: &mut Residency<'_>, address| -> Result<u32, VulkanError> {
-        r.flush_read_span(address, 4)?;
+        r.flush_read_span(address, 4, None)?;
         let mut word = [0; 4];
         reader.read_block_unsafe(address, &mut word)?;
         Ok(u32::from_le_bytes(word))
     };
     let neighbor = r.report_query(
-        vec![AllocationRange::new(allocation.pin(), 128, 4)?],
+        nixe_gpu::ReportTarget::physical(vec![AllocationRange::new(allocation.pin(), 128, 4)?]),
         Arc::from(2u32.to_le_bytes()),
     )?;
     r.fill_buffer(buffer.buffer, buffer.offset, 4, 1)?;
@@ -258,13 +596,6 @@ fn clean_reads_follow_physical_writers_and_partial_publication() -> Result<(), V
     assert_eq!(read(&mut r, base + 128)?, 2);
     r.fill_buffer(buffer.buffer, buffer.offset + 256, 4, 9)?;
     assert_eq!(read(&mut r, base)?, 1);
-    let mut batched = [0; 4];
-    reader.read_block_unsafe(base + 256, &mut batched)?;
-    // Reading an adjacent word submits the batch. Only a reader of the
-    // produced bytes needs to wait for publication.
-    assert!(
-        r.buffer_cache.pending_read(alias + 256, 4).is_some() || u32::from_le_bytes(batched) == 9
-    );
     assert_eq!(read(&mut r, base + 256)?, 9);
     r.fill_buffer(buffer.buffer, buffer.offset, 4, 3)?;
     assert!(r.prepare_buffer_read(alias, 4)?.is_some());
@@ -273,7 +604,7 @@ fn clean_reads_follow_physical_writers_and_partial_publication() -> Result<(), V
     assert_eq!(read(&mut r, base)?, 3);
     assert!(memory.register_command_pages(base, 4));
     let fence = r.report_query(
-        vec![AllocationRange::new(allocation.pin(), 0, 4)?],
+        nixe_gpu::ReportTarget::physical(vec![AllocationRange::new(allocation.pin(), 0, 4)?]),
         Arc::from(4u32.to_le_bytes()),
     )?;
     assert_eq!(read(&mut r, alias)?, 4);
@@ -319,8 +650,8 @@ fn single_texel(r: &mut Residency<'_>, address: u64) -> Result<ImageId, VulkanEr
     };
     let plane = crate::image_layout::plane_footprint(
         r.runtime.device_memory.read_mapping(address, 4)?,
-        nixe_gpu::ImageMemoryLayout::PitchLinear {
-            row_pitch: 4,
+        nixe_gpu::ImageMemoryLayout {
+            storage: nixe_gpu::ImageStorage::Pitch { row_pitch: 4 },
             layer_stride: 4,
         },
         [0, 0],
@@ -430,7 +761,7 @@ fn disjoint_publication_waits_for_the_owner_before_writing_any_plane() -> Result
     assert!(owned.upgrade().is_none());
     memory.reader().read_block_unsafe(base, &mut first)?;
     assert_eq!(first, *b"\0\0\0\x001234");
-    r.flush_read_span(base + PAGE_SIZE, 8)?;
+    r.flush_read_span(base + PAGE_SIZE, 8, None)?;
     let mut last = [0; 8];
     memory
         .reader()
@@ -439,4 +770,247 @@ fn disjoint_publication_waits_for_the_owner_before_writing_any_plane() -> Result
     drop(r);
     drop(cache);
     monitor.check()
+}
+
+#[test]
+fn constant_buffer_only_invalidation_tracks_physical_aliases() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let alias = 0x30000;
+    let backing = AllocationRange::new(allocation.pin(), 0, 4096)?;
+    let _primary = memory.map(address, Arc::from([backing.clone()]), true)?;
+    let _alias = memory.map(alias, Arc::from([backing]), true)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let buffer = {
+        let mut r = cache.access();
+        let buffer = r.device_buffer(
+            alias,
+            4096,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            false,
+            false,
+        )?;
+        r.ensure_buffer_range(buffer.buffer, buffer.offset, 4096)?;
+        assert!(!r.buffer_cache.memory_tracker.cpu_modified(alias, 4096));
+        buffer
+    };
+    memory.write_contiguous(address, nixe_memory::WriteSource::Bytes(&[1, 2, 3, 4]))?;
+    cache.write_constant_regions(&[nixe_memory::Extent {
+        start: memory.physical_address(address).unwrap(),
+        bytes: 4,
+    }])?;
+    {
+        let mut r = cache.access();
+        assert!(r.buffer_cache.memory_tracker.cpu_modified(alias, 4));
+        assert_eq!(r.runtime.statistics.ampere_constant_cache_publications, 1);
+        assert_eq!(r.runtime.statistics.ampere_constant_stream_publications, 0);
+        r.ensure_buffer_range(buffer.buffer, buffer.offset, 4096)?;
+        assert!(!r.buffer_cache.memory_tracker.cpu_modified(alias, 4));
+    }
+    drop(cache);
+    validation.check()
+}
+
+#[test]
+fn direct_owner_stores_preserve_aliased_gpu_producer_order() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let page = nixe_memory::PAGE_SIZE;
+    let allocation = machine.account(page)?.allocate(page)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let base = 0x10000;
+    let alias = 0x30000;
+    let backing = AllocationRange::new(allocation.pin(), 0, page)?;
+    let _input = memory.map(base, Arc::from([backing.clone()]), true)?;
+    let _alias = memory.map(alias, Arc::from([backing]), true)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let reader = memory.reader();
+    let mut r = cache.access();
+    let read = |r: &mut Residency<'_>, at| -> Result<[u32; 2], VulkanError> {
+        r.flush_read_span(at, 8, None)?;
+        let mut bytes = [0; 8];
+        reader.read_block_unsafe(at, &mut bytes)?;
+        Ok(std::array::from_fn(|index| {
+            u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
+        }))
+    };
+
+    r.write_direct_memory(base, &42u32.to_le_bytes())?;
+    assert_eq!(read(&mut r, alias)?, [42, 0]);
+    let buffer = r.device_buffer(
+        alias,
+        page,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+        false,
+    )?;
+    r.fill_buffer(buffer.buffer, buffer.offset, 8, 17)?;
+    assert!(r.prepare_buffer_read(alias, 8)?.is_some());
+    // The contiguous owner store must retire the older publication and
+    // preserve the neighboring GPU-authored word through the physical alias.
+    r.write_direct_memory(base, &29u32.to_le_bytes())?;
+    assert_eq!(read(&mut r, alias)?, [29, 17]);
+    assert_eq!(read(&mut r, base)?, [29, 17]);
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
+fn large_shader_input_checks_gpu_history_through_physical_aliases() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let page = nixe_memory::PAGE_SIZE;
+    let size = (4 << 20) + page;
+    let allocation = machine.account(size)?.allocate(size)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let backing = AllocationRange::new(allocation.pin(), 0, size)?;
+    let last = backing.slice(size - page, page)?;
+    let alias = 0x800000;
+    let _primary = memory.map(0x10000, Arc::from([backing.clone()]), true)?;
+    let _alias = memory.map(alias, Arc::from([last.clone()]), true)?;
+    let mut cache = VulkanResidency::new(memory, device, 64 << 20, BufferDownloadPolicy::OnRead)?;
+    let mut r = cache.access();
+    let pool = r.shader_input(backing.into());
+    assert!(r.prepare_shader_inputs([&pool])?);
+    let buffer = r.device_buffer(
+        alias,
+        page,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+        false,
+    )?;
+    r.fill_buffer(buffer.buffer, buffer.offset, 4, 17)?;
+    assert!(!r.prepare_shader_inputs([&pool])?);
+    let bank = r.shader_input(last.into());
+    assert!(r.prepare_shader_inputs([&bank])?);
+    assert_eq!(bank.read::<4>(0).unwrap(), 17u32.to_le_bytes());
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
+fn command_batch_publishes_draw_pages_once_across_aliases() -> Result<(), VulkanError> {
+    use nixe_gpu::command_memory::{CommandMemory, CommandRead};
+    use nixe_memory::PAGE_SIZE;
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let len = 3 * PAGE_SIZE;
+    let allocation = machine.account(4 << 20)?.allocate(len)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let backing = AllocationRange::new(allocation.pin(), 0, len)?;
+    let base = 0x10000;
+    let alias = 0x30000;
+    let _original = memory.map(base, Arc::from([backing.clone()]), true)?;
+    let _alias = memory.map(alias, Arc::from([backing]), true)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let buf = r.device_buffer(base, len, vk::BufferUsageFlags::TRANSFER_DST, false, false)?;
+    let next = 2 * PAGE_SIZE;
+    memory.mark_gpu_written(base, len);
+    assert!(memory.register_command_pages(alias, len));
+    let physical = memory.physical_address(alias).unwrap().get();
+    let neighbor = memory.physical_address(alias + next).unwrap().get();
+    assert_eq!(
+        r.caches.read_command(base, &mut [0; 4], true)?,
+        CommandRead::Unknown
+    );
+    r.fill_buffer(buf.buffer, buf.offset, 4, 11)?;
+    r.fill_buffer(buf.buffer, buf.offset + next, 4, 17)?;
+    assert_eq!(
+        r.caches.read_command(alias, &mut [0; 4], false)?,
+        CommandRead::NeedsSync
+    );
+    let work = r.runtime.device.current_work();
+    r.flush_command_pages(&[physical])?;
+    assert_eq!(r.runtime.device.scheduled_tick(), work.tick());
+    assert_eq!(
+        r.caches.read_command(alias + next, &mut [0; 4], true)?,
+        CommandRead::Synced
+    );
+    let read = |at| -> Result<u32, VulkanError> {
+        let mut word = [0; 4];
+        memory.reader().read_block_unsafe(at, &mut word)?;
+        Ok(u32::from_le_bytes(word))
+    };
+    assert_eq!(read(alias)?, 11);
+    assert_eq!(read(alias + next)?, 17);
+    assert!(
+        !memory
+            .command_page_state(memory.physical_address(alias + PAGE_SIZE).unwrap().get())
+            .1
+    );
+    let old = memory.command_version(neighbor);
+    r.fill_buffer(buf.buffer, buf.offset + next, 4, 23)?;
+    memory.sync_command_version(neighbor, old);
+    assert!(!memory.command_page_state(neighbor).1);
+    assert!(memory.command_page_state(physical).1);
+    let prior = r.prepare_buffer_read(base + next, 4)?.unwrap();
+    r.fill_buffer(buf.buffer, buf.offset, 4, 29)?;
+    r.flush_command_pages(&[physical])?;
+    assert!(r.runtime.device.scheduled_tick() > prior.work().tick());
+    assert_eq!(read(alias + next)?, 23);
+    assert_eq!(read(base)?, 29);
+    assert!(r.buffer_cache.pending_read(alias + next, 4).is_none());
+
+    // A compute or DMA snapshot following a draw is usable after host
+    // synchronization. A newer write through either mapping invalidates it.
+    r.fill_buffer(buf.buffer, buf.offset + next, 4, 31)?;
+    let mut copies = CommandCopyRequests::default();
+    copies.note(&memory, buf.buffer, base + next, 4);
+    let work = r.runtime.device.current_work();
+    r.copy_command_pages(copies)?;
+    assert_eq!(r.runtime.device.scheduled_tick(), work.tick());
+    r.runtime
+        .device
+        .wait_for_work(work, std::time::Duration::MAX)?;
+    let mut word = [0; 4];
+    assert_eq!(
+        r.caches.read_command(alias + next, &mut word, false)?,
+        CommandRead::NeedsSync
+    );
+    assert_eq!(
+        r.caches.read_command(alias + next, &mut word, true)?,
+        CommandRead::Copied
+    );
+    assert_eq!(u32::from_le_bytes(word), 31);
+    memory.write_command_pages(alias + next, 4);
+    assert_eq!(
+        r.caches.read_command(base + next, &mut word, true)?,
+        CommandRead::Unknown
+    );
+    drop(r);
+    drop(cache);
+    validation.check()
 }

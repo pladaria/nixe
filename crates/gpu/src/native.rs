@@ -1,9 +1,6 @@
 //! Owned guest facts at the native execution boundary. No host handles,
 //! resource-creation transactions, pass commands or aggregate access plans.
-use crate::physical::Footprint;
 use crate::*;
-use nixe_memory::AllocationRange;
-use std::sync::Arc;
 mod image;
 pub use image::{ImageAddressSpace, ImageInfo, ImagePacking, MappedGpuRange};
 
@@ -32,15 +29,17 @@ impl ReadSpan {
     }
 }
 
-/// Decoded byte-copy geometry. Engines select their own storage layout; the
+/// Decoded copy geometry. Engines select their own storage layout; the
 /// native resource owner decides whether existing GPU representations can copy it.
-/// Layout elements and rectangle columns are bytes (packed/aspect size one).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryCopySurface {
     pub address: u64,
     pub layout: crate::physical::ImageFootprint,
     pub bytes: u64,
 }
-/// Validated byte surfaces with identical rectangle width and height.
+/// Validated surfaces with identical rectangle width and height. Native byte
+/// copies use one-byte elements; component-remapped copies stay in the engine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MemoryCopy {
     pub source: MemoryCopySurface,
     pub destination: MemoryCopySurface,
@@ -61,15 +60,6 @@ pub struct NativePresentationImage {
     pub allow_canonical_import: bool,
 }
 
-#[derive(Clone, Debug)]
-pub struct GuestImage {
-    pub planes: Arc<[GuestImagePlane]>,
-    pub description: ImageDescription,
-    pub swizzle: Swizzle,
-    /// Frontend-defined sample grid in each guest plane. Native raster
-    /// coordinates stay in pixels; each plane includes every stored sample.
-    pub sample_grid: [u32; 2],
-}
 /// Canonical renderer flags are set by register writes and consumed directly
 /// by raster state, shader, buffer and texture owners on the GPU thread.
 /// The engine owns this bank exclusively. Resource retirement invalidates the
@@ -144,7 +134,12 @@ impl GraphicsDirty {
     pub const VERTEX_BUFFERS: u128 = Self::VERTEX_BUFFER_ADDRESSES | Self::VERTEX_STRIDES;
     pub const VIEWPORT_SWIZZLES: u128 = 1 << 77;
     pub const DEPTH_CLAMP_ENABLE: u128 = 1 << 78;
-    pub const NATIVE_STATE: u128 = Self::VERTEX_INPUT
+    pub const SHADING_RATE: u128 = 1 << 81;
+    pub const TOPOLOGY: u128 = 1 << 82;
+    /// Vertex descriptions are consumed by both pipeline selection and recording.
+    pub const VERTEX_PIPELINE: u128 = 1 << 83;
+    pub const NATIVE_STATE: u128 = Self::TOPOLOGY
+        | Self::VERTEX_INPUT
         | Self::COLOR_OUTPUT
         | Self::VIEWPORT
         | Self::SCISSOR
@@ -179,7 +174,9 @@ impl GraphicsDirty {
         | Self::RENDER_TARGET_CONTROL
         | Self::FRAMEBUFFER
         | Self::PARAMETERS
-        | Self::SHADERS;
+        | Self::SHADERS
+        | Self::SHADING_RATE
+        | Self::VERTEX_PIPELINE;
     /// Indexed writes touch one host word, as Maxwell3D::DirtyState::Flags.
     /// The 256-bit bank accepts every u8 table index without a bounds check.
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/engines/maxwell_3d.h#L3150-L3157
@@ -231,41 +228,13 @@ pub type GuestShaderCode = crate::shader_compilation::ShaderInputs;
 #[derive(Clone, Debug)]
 pub struct NativeNv12Conversion {
     pub frontend: FrontendSubmissionId,
-    pub destination: Box<GuestImage>,
+    pub destination: Box<ConversionImage>,
     pub source: Nv12Planes,
     pub transform: Nv12ColorTransform,
 }
-impl NativeNv12Conversion {
-    pub fn retain_inputs(
-        &self,
-        inputs: &mut Vec<AllocationRange>,
-    ) -> Result<(), nixe_memory::MemoryError> {
-        for plane in self.destination.planes.iter() {
-            let range = plane.footprint.bounds();
-            inputs.extend(
-                plane
-                    .footprint
-                    .mapping()
-                    .pin(range.start, range.end - range.start)?,
-            );
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum GuestImageAspect {
     Color,
     Depth,
     Stencil,
-}
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct GuestImagePlane {
-    pub depth_slice: u32,
-    pub mip_level: u32,
-    pub array_layer: u32,
-    pub aspect: GuestImageAspect,
-    pub footprint: Arc<Footprint>,
-    pub row_pitch: u64,
-    pub bytes_per_block: u32,
 }

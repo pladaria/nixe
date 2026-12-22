@@ -62,7 +62,8 @@ impl EmitContext<'_> {
     ) -> Result<()> {
         if let Some(id) = ir.associated_pseudo(producer, opcode)? {
             ir.inst_mut(id)?.definition = value.0;
-            ir.invalidate(id)?;
+            // Keep the association intact. A second emission of the same
+            // linked stage assigns fresh SPIR-V IDs to all producer results.
         }
         Ok(())
     }
@@ -71,6 +72,9 @@ impl EmitContext<'_> {
         use EmissionRoute as R;
         let result = match emission_route(opcode) {
             R::Noop => return Ok(()),
+            R::Invariant if opcode.pseudo_slot().is_some() && ir.inst(id)?.definition != 0 => {
+                return Ok(());
+            }
             R::Invariant => {
                 return Err(invariant(format!(
                     "Unlowered or unconsumed IR operation {} reached SPIR-V emission",

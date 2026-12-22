@@ -64,7 +64,14 @@ pub struct GpuConfig {
     pub mme_jit: bool,
     /// Implement resolved NVN calls in the host. Unsupported invocations stop execution.
     pub nvn_hle: bool,
+    /// Allow bounded waits and selective omission while guest pipelines compile.
+    pub async_shaders: bool,
+    /// Precompile RomFS compute programs, graphics libraries and all known Switch 2 LLE pipelines.
+    pub precompile_shaders: bool,
     pub resolution_scale: ResolutionScale,
+    /// Maximum estimated host backing size for a transcoded ASTC image, in MiB.
+    /// Zero disables mip trimming.
+    pub astc_max_image_mib: u32,
 }
 impl Default for GpuConfig {
     fn default() -> Self {
@@ -72,7 +79,10 @@ impl Default for GpuConfig {
             cache_directory: PathBuf::from("./storage/cache/gpu"),
             mme_jit: true,
             nvn_hle: false,
+            async_shaders: true,
+            precompile_shaders: false,
             resolution_scale: ResolutionScale::default(),
+            astc_max_image_mib: default_astc_max_image_mib(),
         }
     }
 }
@@ -150,7 +160,10 @@ impl NixeConfig {
             cache_directory: raw.gpu.cache_directory,
             mme_jit: raw.gpu.mme_jit,
             nvn_hle: raw.gpu.nvn_hle,
+            async_shaders: raw.gpu.async_shaders,
+            precompile_shaders: raw.gpu.precompile_shaders,
             resolution_scale: raw.gpu.resolution_scale,
+            astc_max_image_mib: raw.gpu.astc_max_image_mib,
         };
         gpu.cache_directory = resolve_path(base_directory, gpu.cache_directory);
 
@@ -516,8 +529,14 @@ struct RawGpuConfig {
     mme_jit: bool,
     #[serde(default)]
     nvn_hle: bool,
+    #[serde(default = "default_true")]
+    async_shaders: bool,
+    #[serde(default)]
+    precompile_shaders: bool,
     #[serde(default)]
     resolution_scale: ResolutionScale,
+    #[serde(default = "default_astc_max_image_mib")]
+    astc_max_image_mib: u32,
 }
 
 impl Default for RawGpuConfig {
@@ -526,7 +545,10 @@ impl Default for RawGpuConfig {
             cache_directory: default_gpu_cache_directory(),
             mme_jit: true,
             nvn_hle: false,
+            async_shaders: true,
+            precompile_shaders: false,
             resolution_scale: ResolutionScale::default(),
+            astc_max_image_mib: default_astc_max_image_mib(),
         }
     }
 }
@@ -666,6 +688,10 @@ fn default_screenshots_path() -> PathBuf {
 
 fn default_sd_card_path() -> PathBuf {
     PathBuf::from("./storage/sdmc")
+}
+
+const fn default_astc_max_image_mib() -> u32 {
+    512
 }
 
 fn default_gpu_cache_directory() -> PathBuf {
@@ -930,6 +956,71 @@ mod tests {
             }
         );
         assert!(config.input.profiles.is_empty());
+    }
+
+    #[test]
+    fn static_precompilation_is_opt_in_and_independent_of_async_shaders() {
+        let base = "version = 2\n[library]\npaths = []\n[system]\npreferred_languages = []\nkeys = 'keys'\nis_docked = true";
+        for (line, enabled) in [
+            ("", false),
+            ("precompile_shaders = false", false),
+            ("precompile_shaders = true", true),
+        ] {
+            let file =
+                TemporaryConfig::new(&format!("{base}\n[gpu]\nasync_shaders = false\n{line}\n"));
+            let config = NixeConfig::load(&file.path).unwrap();
+            assert_eq!(config.gpu.precompile_shaders, enabled);
+            assert!(!config.gpu.async_shaders);
+        }
+    }
+
+    #[test]
+    fn asynchronous_shaders_default_on_and_accept_explicit_wait_mode() {
+        let base = r#"version = 2
+[library]
+paths = []
+[system]
+preferred_languages = []
+keys = "keys"
+is_docked = false
+"#;
+        let default = TemporaryConfig::new(base);
+        assert!(NixeConfig::load(&default.path).unwrap().gpu.async_shaders);
+        for value in [true, false] {
+            let file = TemporaryConfig::new(&format!("{base}\n[gpu]\nasync_shaders = {value}\n"));
+            assert_eq!(
+                NixeConfig::load(&file.path).unwrap().gpu.async_shaders,
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn astc_image_budget_defaults_to_512_mib_and_accepts_zero() {
+        let base = r#"
+            version = 2
+            [library]
+            paths = []
+            [system]
+            preferred_languages = []
+            keys = "keys"
+            is_docked = false
+        "#;
+        let file = TemporaryConfig::new(base);
+        assert_eq!(
+            NixeConfig::load(&file.path).unwrap().gpu.astc_max_image_mib,
+            512
+        );
+        for value in [0, 128, 256, 512, 1024] {
+            let file =
+                TemporaryConfig::new(&format!("{base}\n[gpu]\nastc_max_image_mib = {value}\n"));
+            assert_eq!(
+                NixeConfig::load(&file.path).unwrap().gpu.astc_max_image_mib,
+                value
+            );
+        }
+        let file = TemporaryConfig::new(&format!("{base}\n[gpu]\nastc_max_image_mib = -1\n"));
+        assert!(NixeConfig::load(&file.path).is_err());
     }
 
     #[test]

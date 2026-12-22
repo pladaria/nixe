@@ -14,6 +14,36 @@ impl EmitContext<'_> {
                     .execution_mode(main, M::LocalSize, &p.execution.workgroup_size)?;
                 E::GLCompute
             }
+            Stage::Task | Stage::Mesh => {
+                self.builder.extension("SPV_EXT_mesh_shader")?;
+                self.builder.capability(C::MeshShadingEXT)?;
+                self.builder
+                    .execution_mode(main, M::LocalSize, &p.execution.workgroup_size)?;
+                if let Some(mesh) = p.mesh.as_ref().filter(|_| self.stage == Stage::Mesh) {
+                    let topology = match mesh.primitive_vertices {
+                        1 => M::OutputPoints,
+                        2 => M::OutputLinesEXT,
+                        3 => M::OutputTrianglesEXT,
+                        _ => {
+                            return Err(CompileError::new(
+                                FailureCategory::Unsupported,
+                                "Invalid mesh output topology",
+                            ));
+                        }
+                    };
+                    self.builder.execution_mode(main, topology, &[])?;
+                    self.builder
+                        .execution_mode(main, M::OutputVertices, &[mesh.max_vertices])?;
+                    self.builder.execution_mode(
+                        main,
+                        M::OutputPrimitivesEXT,
+                        &[mesh.max_primitives],
+                    )?;
+                    E::MeshEXT
+                } else {
+                    E::TaskEXT
+                }
+            }
             Stage::VertexB => E::Vertex,
             Stage::TessellationControl => {
                 self.builder.capability(C::Tessellation)?;
@@ -202,12 +232,18 @@ impl EmitContext<'_> {
         if profile.support_float_controls {
             self.float_controls(p, main)?;
         }
+        let palette_output = self.runtime.primitive_shading_rate_palette
+            && (info.stores.get(A::ShadingRateTableIndex)
+                || p.mesh
+                    .as_ref()
+                    .is_some_and(|mesh| mesh.primitive_header.vtg_output_shading_rate_table()));
         for (enabled, cap) in [
             (info.uses_sampled_1d, C::Sampled1D),
             (info.uses_image_1d, C::Image1D),
             (info.uses_sparse_residency, C::SparseResidency),
             (
-                info.stores.get(A::ViewportIndex) && profile.support_multi_viewport,
+                (info.stores.get(A::ViewportIndex) || palette_output)
+                    && profile.support_multi_viewport,
                 C::MultiViewport,
             ),
             (
@@ -244,7 +280,7 @@ impl EmitContext<'_> {
             self.builder.extension("SPV_NV_viewport_array2")?;
             self.builder.capability(C::ShaderViewportMaskNV)?;
         }
-        if (info.stores.get(A::Layer) || info.stores.get(A::ViewportIndex))
+        if (info.stores.get(A::Layer) || info.stores.get(A::ViewportIndex) || palette_output)
             && profile.support_viewport_index_layer_non_geometry
             && self.stage != Stage::Geometry
         {
@@ -262,7 +298,6 @@ impl EmitContext<'_> {
             || info.uses_subgroup_invocation_id
             || info.uses_subgroup_shuffles
             || info.uses_subgroup_mask)
-            && profile.support_vote
             && profile.supports_subgroup_stage(self.stage)
         {
             self.builder.capability(C::GroupNonUniformBallot)?;
@@ -270,7 +305,7 @@ impl EmitContext<'_> {
             if info.uses_subgroup_shuffles && profile.support_shuffle_relative {
                 self.builder.capability(C::GroupNonUniformShuffleRelative)?;
             }
-            if !profile.warp_size_potentially_larger_than_guest {
+            if profile.support_vote && !profile.warp_size_potentially_larger_than_guest {
                 self.builder.capability(C::GroupNonUniformVote)?;
             }
         }

@@ -4,7 +4,7 @@
 use super::*;
 use nixe_gpu::physical::{ImageFootprint, ImageStorage, WriteDomain};
 
-fn same_storage(a: ImageFootprint, b: ImageFootprint) -> bool {
+pub(super) fn same_storage(a: ImageFootprint, b: ImageFootprint) -> bool {
     if a.packed_bytes != b.packed_bytes
         || a.aspect_offset != b.aspect_offset
         || a.aspect_bytes != b.aspect_bytes
@@ -13,35 +13,10 @@ fn same_storage(a: ImageFootprint, b: ImageFootprint) -> bool {
     }
     match (a.storage, b.storage) {
         (ImageStorage::Pitch { row_pitch: a }, ImageStorage::Pitch { row_pitch: b }) => a == b,
-        (
-            ImageStorage::BlockLinear {
-                block_height_log2: ah,
-                block_depth_log2: ad,
-            },
-            ImageStorage::BlockLinear {
-                block_height_log2: bh,
-                block_depth_log2: bd,
-            },
-        )
-        | (
-            ImageStorage::BlockLinearAmpere {
-                block_height_log2: ah,
-                block_depth_log2: ad,
-            },
-            ImageStorage::BlockLinearAmpere {
-                block_height_log2: bh,
-                block_depth_log2: bd,
-            },
-        ) => {
-            ah == bh
-                && ad == bd
-                && (u64::from(a.columns) * u64::from(a.packed_bytes)).div_ceil(64)
-                    == (u64::from(b.columns) * u64::from(b.packed_bytes)).div_ceil(64)
-        }
-        _ => false,
+        _ => a.storage.same_block_shape(b.storage) && a.gobs_per_row() == b.gobs_per_row(),
     }
 }
-fn same_backing(a: &Footprint, b: &Footprint) -> bool {
+pub(super) fn same_backing(a: &Footprint, b: &Footprint) -> bool {
     if a.mapping().machine() != b.mapping().machine() {
         return false;
     }
@@ -71,7 +46,10 @@ fn same_backing(a: &Footprint, b: &Footprint) -> bool {
     lhs.peek().is_some() && lhs.eq(spans(b.mapping(), br.start, bytes))
 }
 impl Residency<'_> {
-    pub(super) fn register_image_aliases(&mut self, id: ImageId) -> Result<(), VulkanError> {
+    pub(in crate::residency) fn register_image_aliases(
+        &mut self,
+        id: ImageId,
+    ) -> Result<(), VulkanError> {
         let mut candidates = smallvec::SmallVec::<[ImageId; 16]>::new();
         for &(address, size) in &self.texture_cache.get(id).maps {
             for page in address >> 20..=(address + size - 1) >> 20 {
@@ -248,6 +226,7 @@ impl Residency<'_> {
             }
         }
         target.gpu_modified = modified;
+        target.sparse_written = None;
         Ok(())
     }
     pub(super) fn copy_alias_regions(

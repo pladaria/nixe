@@ -2,12 +2,8 @@
 
 use std::fmt::{Display, Formatter};
 
-use nixe_gpu::{CacheMaintenanceOperation, GuestSyncpointId};
+use nixe_gpu::GuestSyncpointId;
 
-use super::{
-    MaxwellThreeDColorCompressionMode, MaxwellThreeDRegister, MaxwellThreeDState,
-    MaxwellThreeDUnresolvedAddress,
-};
 use crate::{MaxwellMethodSource, MaxwellShaderCacheInvalidation};
 
 /// Surface selected by the execution-triggering `DECOMPRESS_SURFACE` method.
@@ -44,42 +40,6 @@ impl MaxwellThreeDDecompressSurface {
     #[must_use]
     pub const fn raw(self) -> u32 {
         (self.color_target as u32) | ((self.array_index as u32) << 4)
-    }
-}
-
-/// Source-preserving setup for the `SET_REPORT_SEMAPHORE_A..C` registers.
-///
-/// Register D is the execution trigger and is deliberately not folded into
-/// this passive state. Its operation, ordering, report, reduction, comparison,
-/// and structure-size fields require a neutral execution operation.
-///
-/// ABI source:
-/// <https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L3609-L3619>
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MaxwellThreeDReportSemaphoreState<'a> {
-    pub(super) registers: &'a super::state::MaxwellThreeDRawRegisterFile,
-}
-impl MaxwellThreeDReportSemaphoreState<'_> {
-    #[must_use]
-    pub fn address_upper(&self) -> MaxwellThreeDRegister<u8> {
-        self.registers.read(0x1b00, |raw| {
-            (raw & !(0x0000_00ff) == 0).then_some(raw as u8)
-        })
-    }
-    #[must_use]
-    pub fn address_lower(&self) -> MaxwellThreeDRegister<u32> {
-        self.registers.read(0x1b04, Some)
-    }
-    #[must_use]
-    pub fn payload(&self) -> MaxwellThreeDRegister<u32> {
-        self.registers.read(0x1b08, Some)
-    }
-    #[must_use]
-    pub fn address(&self) -> Option<MaxwellThreeDUnresolvedAddress> {
-        Some(MaxwellThreeDUnresolvedAddress::new(
-            *self.address_upper().value()?,
-            *self.address_lower().value()?,
-        ))
     }
 }
 
@@ -264,54 +224,6 @@ impl MaxwellThreeDReportSemaphoreControl {
 }
 
 /// One ordered payload report or release to guest-visible GPU memory.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MaxwellThreeDReportSemaphoreWrite {
-    address: MaxwellThreeDUnresolvedAddress,
-    payload: u32,
-    structure_size: MaxwellThreeDReportSemaphoreStructureSize,
-    fence: bool,
-    source: MaxwellMethodSource,
-    prior_work_pending: bool,
-    samples_passed: bool,
-}
-
-impl MaxwellThreeDReportSemaphoreWrite {
-    pub const fn samples_passed(self) -> bool {
-        self.samples_passed
-    }
-    #[must_use]
-    pub const fn address(self) -> MaxwellThreeDUnresolvedAddress {
-        self.address
-    }
-
-    #[must_use]
-    pub const fn payload(self) -> u32 {
-        self.payload
-    }
-
-    #[must_use]
-    pub const fn structure_size(self) -> MaxwellThreeDReportSemaphoreStructureSize {
-        self.structure_size
-    }
-
-    /// Only a short RELEASE commits pending reports as a fence.
-    /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/engines/maxwell_3d.cpp
-    #[must_use]
-    pub const fn is_fence(self) -> bool {
-        self.fence
-    }
-
-    #[must_use]
-    pub const fn source(self) -> MaxwellMethodSource {
-        self.source
-    }
-
-    #[must_use]
-    pub const fn prior_work_pending(self) -> bool {
-        self.prior_work_pending
-    }
-}
-
 /// Decoded ordered `INVALIDATE_SHADER_CACHES` request.
 ///
 /// The cache selectors and the two additional control flags are defined by
@@ -576,54 +488,6 @@ impl MaxwellThreeDSynchronizationTrigger {
     }
 }
 
-/// Validated host-independent lowering of one 3D synchronization operation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MaxwellThreeDSynchronizationPlan {
-    /// Orders prior work but performs no conversion because compression is
-    /// explicitly disabled for the selected color target.
-    DecompressUncompressedSurface {
-        request: MaxwellThreeDDecompressSurface,
-        prior_work_pending: bool,
-    },
-    /// Orders every earlier channel operation before later work.
-    WaitForIdle {
-        prior_work_pending: bool,
-    },
-    PixelShaderBarrier {
-        system_memory_barrier: bool,
-    },
-    TiledCacheBarrier,
-    InvalidateShaderCaches {
-        request: MaxwellThreeDShaderCacheInvalidation,
-        maintenance: CacheMaintenanceOperation,
-        prior_work_pending: bool,
-    },
-    InvalidateShaderCachesNoWfi {
-        caches: MaxwellShaderCacheInvalidation,
-        maintenance: CacheMaintenanceOperation,
-    },
-    InvalidateTextureCacheNoWfi {
-        request: MaxwellThreeDTextureCacheInvalidation,
-        maintenance: CacheMaintenanceOperation,
-    },
-    InvalidateTextureCache {
-        request: MaxwellThreeDTextureCacheInvalidation,
-        maintenance: CacheMaintenanceOperation,
-        prior_work_pending: bool,
-    },
-    FlushPendingWrites {
-        request: MaxwellThreeDFlushPendingWrites,
-    },
-    TiledCacheFlush {
-        mode: MaxwellThreeDTiledCacheFlushMode,
-        maintenance: CacheMaintenanceOperation,
-    },
-    ReportSemaphoreWrite(MaxwellThreeDReportSemaphoreWrite),
-    IncrementSyncpoint {
-        request: MaxwellThreeDSyncpointIncrement,
-    },
-}
-
 /// Invalid or unsupported state at the 3D synchronization boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaxwellThreeDSynchronizationError {
@@ -690,177 +554,6 @@ impl Display for MaxwellThreeDSynchronizationError {
                 "MAXWELL_B report semaphore control is not implemented: source=[{source}] control=0x{:08x}",
                 control.raw()
             ),
-        }
-    }
-}
-
-/// Checks the 3D state consumed by an ordering operation.
-///
-/// Channel execution validates syncpoint ownership and consumes increments in
-/// the shared PFIFO/3D path. The completion owner publishes them after prior
-/// memory updates and GPU work have completed.
-///
-/// NVIDIA exposes `WAIT_FOR_IDLE` as a full-width channel-ordering method:
-/// <https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L51-L52>
-pub fn lower_maxwell_three_d_synchronization(
-    trigger: MaxwellThreeDSynchronizationTrigger,
-    state: &MaxwellThreeDState,
-    prior_work_pending: bool,
-) -> Result<MaxwellThreeDSynchronizationPlan, MaxwellThreeDSynchronizationError> {
-    match trigger {
-        MaxwellThreeDSynchronizationTrigger::DecompressSurface { request, source } => {
-            let compression = state
-                .render_targets()
-                .color(usize::from(request.color_target()))
-                .compression()
-                .value()
-                .copied()
-                .ok_or(
-                    MaxwellThreeDSynchronizationError::IncompleteDecompressSurfaceState {
-                        source,
-                        target: request.color_target(),
-                    },
-                )?;
-            if compression == MaxwellThreeDColorCompressionMode::Enabled {
-                return Err(
-                    MaxwellThreeDSynchronizationError::CompressedSurfaceDecompressionUnavailable {
-                        source,
-                        request,
-                    },
-                );
-            }
-            Ok(
-                MaxwellThreeDSynchronizationPlan::DecompressUncompressedSurface {
-                    request,
-                    prior_work_pending,
-                },
-            )
-        }
-        MaxwellThreeDSynchronizationTrigger::WaitForIdle { .. } => {
-            Ok(MaxwellThreeDSynchronizationPlan::WaitForIdle { prior_work_pending })
-        }
-        MaxwellThreeDSynchronizationTrigger::PixelShaderBarrier {
-            system_memory_barrier,
-            ..
-        } => Ok(MaxwellThreeDSynchronizationPlan::PixelShaderBarrier {
-            system_memory_barrier,
-        }),
-        MaxwellThreeDSynchronizationTrigger::TiledCacheBarrier { .. } => {
-            Ok(MaxwellThreeDSynchronizationPlan::TiledCacheBarrier)
-        }
-        MaxwellThreeDSynchronizationTrigger::InvalidateShaderCaches { request, source } => {
-            if request.locks() {
-                return Err(
-                    MaxwellThreeDSynchronizationError::UnsupportedShaderCacheLockInvalidation {
-                        source,
-                    },
-                );
-            }
-            if request.flush_data() {
-                return Err(
-                    MaxwellThreeDSynchronizationError::UnsupportedShaderDataCacheFlush { source },
-                );
-            }
-            let caches = request.caches();
-            Ok(MaxwellThreeDSynchronizationPlan::InvalidateShaderCaches {
-                request,
-                maintenance: CacheMaintenanceOperation::InvalidateShaderCaches {
-                    instruction: caches.instruction(),
-                    global_data: caches.global_data(),
-                    constant: caches.constant(),
-                },
-                prior_work_pending,
-            })
-        }
-        MaxwellThreeDSynchronizationTrigger::InvalidateShaderCachesNoWfi { caches, .. } => Ok(
-            MaxwellThreeDSynchronizationPlan::InvalidateShaderCachesNoWfi {
-                caches,
-                maintenance: CacheMaintenanceOperation::InvalidateShaderCaches {
-                    instruction: caches.instruction(),
-                    global_data: caches.global_data(),
-                    constant: caches.constant(),
-                },
-            },
-        ),
-        MaxwellThreeDSynchronizationTrigger::InvalidateTextureCacheNoWfi { request, .. } => {
-            let maintenance = texture_cache_maintenance(request);
-            Ok(
-                MaxwellThreeDSynchronizationPlan::InvalidateTextureCacheNoWfi {
-                    request,
-                    maintenance,
-                },
-            )
-        }
-        MaxwellThreeDSynchronizationTrigger::InvalidateTextureCache { request, .. } => {
-            Ok(MaxwellThreeDSynchronizationPlan::InvalidateTextureCache {
-                request,
-                maintenance: texture_cache_maintenance(request),
-                prior_work_pending,
-            })
-        }
-        MaxwellThreeDSynchronizationTrigger::FlushPendingWrites { request, .. } => {
-            Ok(MaxwellThreeDSynchronizationPlan::FlushPendingWrites { request })
-        }
-        MaxwellThreeDSynchronizationTrigger::TiledCacheFlush { mode, source } => match mode {
-            MaxwellThreeDTiledCacheFlushMode::Flush => {
-                Ok(MaxwellThreeDSynchronizationPlan::TiledCacheFlush {
-                    mode,
-                    maintenance: CacheMaintenanceOperation::FlushDirtyDeviceWrites,
-                })
-            }
-            MaxwellThreeDTiledCacheFlushMode::Alternate => Err(
-                MaxwellThreeDSynchronizationError::UnsupportedTiledCacheFlushMode { source, mode },
-            ),
-        },
-        MaxwellThreeDSynchronizationTrigger::ReportSemaphore { control, source } => {
-            if !control.is_payload_write() && !control.is_samples_passed() {
-                return Err(
-                    MaxwellThreeDSynchronizationError::UnsupportedReportSemaphoreControl {
-                        source,
-                        control,
-                    },
-                );
-            }
-            let state = state.report_semaphore();
-            let (Some(address), Some(payload)) =
-                (state.address(), state.payload().value().copied())
-            else {
-                return Err(
-                    MaxwellThreeDSynchronizationError::IncompleteReportSemaphoreState { source },
-                );
-            };
-            Ok(MaxwellThreeDSynchronizationPlan::ReportSemaphoreWrite(
-                MaxwellThreeDReportSemaphoreWrite {
-                    address,
-                    payload,
-                    structure_size: control.structure_size(),
-                    fence: control.operation() == MaxwellThreeDReportSemaphoreOperation::Release
-                        && control.structure_size()
-                            == MaxwellThreeDReportSemaphoreStructureSize::OneWord,
-                    source,
-                    prior_work_pending,
-                    samples_passed: control.is_samples_passed(),
-                },
-            ))
-        }
-        MaxwellThreeDSynchronizationTrigger::IncrementSyncpoint { request, .. } => {
-            Ok(MaxwellThreeDSynchronizationPlan::IncrementSyncpoint { request })
-        }
-    }
-}
-
-const fn texture_cache_maintenance(
-    request: MaxwellThreeDTextureCacheInvalidation,
-) -> CacheMaintenanceOperation {
-    match request.target() {
-        MaxwellThreeDTextureCacheTarget::Data => {
-            CacheMaintenanceOperation::InvalidateTextureReadCaches
-        }
-        MaxwellThreeDTextureCacheTarget::Header => {
-            CacheMaintenanceOperation::InvalidateTextureHeaderCaches
-        }
-        MaxwellThreeDTextureCacheTarget::Sampler => {
-            CacheMaintenanceOperation::InvalidateSamplerCaches
         }
     }
 }

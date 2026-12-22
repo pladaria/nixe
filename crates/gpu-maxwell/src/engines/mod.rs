@@ -4,6 +4,37 @@
 //! order and returns the first typed fatal boundary. It contains no Horizon
 //! ABI, guest mappings, scheduler state, or host-backend objects.
 
+// Names/addresses shared with other classes come from the common NVIDIA
+// definitions. Each class retains its own masks and executable method actions.
+macro_rules! declare_methods {
+    (@address shared, $name:ident) => {
+        nixe_gpu::nvidia::methods::address(CLASS.0, stringify!($name))
+    };
+    (@address $address:literal, $name:ident) => { $address };
+    (@name $identifier:ident) => { stringify!($identifier) };
+    (@name $identifier:ident, $name:literal) => { $name };
+    ($words:expr; $($identifier:ident => ($method:tt $(as $name:literal)?, $mask:expr $(, $action:expr)?)),+ $(,)?) => {
+        $(const $identifier: MaxwellEngineMethodMetadata = MaxwellEngineMethodMetadata::new(
+            CLASS, CLASS_NAME,
+            nixe_gpu::GpuMethodId($crate::engines::declare_methods!(@address $method, $identifier)),
+            $crate::engines::declare_methods!(@name $identifier $(, $name)?),
+        );)+
+        static METHODS_BY_DWORD: [Option<MethodDeclaration>; $words] = {
+            let mut table = [None; $words];
+            $(let method = $identifier.method().0 as usize;
+            assert!(method % 4 == 0 && method / 4 < table.len());
+            assert!(table[method / 4].is_none());
+            table[method / 4] = Some(MethodDeclaration {
+                metadata: &$identifier,
+                defined_mask: $mask,
+                $(action: $action,)?
+            });)+
+            table
+        };
+    };
+}
+pub(crate) use declare_methods;
+
 mod bulk;
 pub mod compute;
 mod dma_copy;
@@ -18,132 +49,39 @@ pub mod twod;
 pub use spa::MaxwellSpaVersion;
 
 pub use compute::{
-    MAXWELL_COMPUTE_CWD_REF_COUNTER_COUNT, MaxwellComputeAddress,
-    MaxwellComputeBindlessTextureConstantBufferSlot, MaxwellComputeCwdRefCounterIndex,
-    MaxwellComputeCwdRefCounterState, MaxwellComputeCwdRefCounterValue,
-    MaxwellComputeDescriptorPoolState, MaxwellComputeInlineToMemoryLaunch,
-    MaxwellComputeInlineToMemoryLayout, MaxwellComputeInlineToMemoryPendingTransfer,
-    MaxwellComputeInlineToMemoryState, MaxwellComputeInlineToMemoryUpload, MaxwellComputeLaunch,
-    MaxwellComputeLaunchError, MaxwellComputeLocalMemoryAllocation, MaxwellComputeLocalMemoryState,
-    MaxwellComputeOperationTrigger, MaxwellComputeProgramState, MaxwellComputeRegister,
-    MaxwellComputeRegisterOrigin, MaxwellComputeShaderCacheInvalidation, MaxwellComputeSmCount,
-    MaxwellComputeSpaVersion, MaxwellComputeState, MaxwellComputeSynchronizationPlan,
-    MaxwellResolvedComputeLaunch, MaxwellShaderCacheInvalidation,
-    lower_maxwell_compute_synchronization,
+    MaxwellComputeLaunchError, MaxwellComputeState, MaxwellResolvedComputeLaunch,
+    MaxwellShaderCacheInvalidation,
 };
 
 pub(crate) use compute::resolve_compute_launch;
-pub use dma_copy::{MaxwellDmaCopyRegister, MaxwellDmaCopyRegisterName, MaxwellDmaCopyState};
-pub use inline_to_memory::{
-    MaxwellInlineToMemoryAddress, MaxwellInlineToMemoryLaunch,
-    MaxwellInlineToMemoryPendingTransfer, MaxwellInlineToMemoryRegister,
-    MaxwellInlineToMemorySemaphoreStructureSize, MaxwellInlineToMemoryState,
-    MaxwellInlineToMemoryUpload,
-};
+pub use dma_copy::MaxwellDmaCopyState;
+pub use inline_to_memory::MaxwellInlineToMemoryState;
+pub(crate) use inline_to_memory::MaxwellInlineToMemoryUpload;
 pub use memory_copy::{
-    MaxwellMemoryCopyComponentSource, MaxwellMemoryCopyError, MaxwellMemoryCopyLayout,
-    MaxwellMemoryCopyOperation, MaxwellMemoryCopyRemap,
+    MaxwellMemoryCopyComponentSource, MaxwellMemoryCopyError, MaxwellMemoryCopyOperation,
+    MaxwellMemoryCopyRemap,
 };
 pub use threed::{
     MAXWELL_BIND_GROUP_COUNT, MAXWELL_COLOR_TARGET_COUNT, MAXWELL_CONSTANT_BUFFER_SLOT_COUNT,
-    MAXWELL_PIPELINE_SHADER_COUNT, MAXWELL_POLYGON_STIPPLE_PATTERN_WORD_COUNT,
-    MAXWELL_SAMPLE_LOCATION_GROUP_COUNT, MAXWELL_SAMPLE_LOCATIONS_PER_GROUP, MAXWELL_SCISSOR_COUNT,
-    MAXWELL_TESSELLATION_LOD_COUNT, MAXWELL_THREE_D_MME_EMITTED_METHOD_LIMIT,
-    MAXWELL_THREE_D_MME_EXECUTION_INSTRUCTION_LIMIT, MAXWELL_THREE_D_MME_SHADOW_SCRATCH_COUNT,
-    MAXWELL_THREE_D_PRIMITIVE_AREA_MAX, MAXWELL_THREE_D_SHADER_LOCAL_MEMORY_PER_WARP_SIZE_MAX,
-    MAXWELL_THREE_D_SM_TIMEOUT_COUNTER_BIT_MAX, MAXWELL_VERTEX_ATTRIBUTE_COUNT,
-    MAXWELL_VERTEX_STREAM_COUNT, MAXWELL_VIEWPORT_COUNT, MAXWELL_WINDOW_CLIP_COUNT,
-    MaxwellLoweringError, MaxwellShaderStage, MaxwellTessellationModeError,
-    MaxwellThreeDAliasedLineWidthEnable, MaxwellThreeDAlphaFraction,
-    MaxwellThreeDAlphaToCoverageDither, MaxwellThreeDAlphaToCoverageOverride,
-    MaxwellThreeDAntiAliasedLineEnable, MaxwellThreeDApiMandatedEarlyZ,
-    MaxwellThreeDAttachmentReadiness, MaxwellThreeDAttributeDefaultVector,
-    MaxwellThreeDAttributeDefaults, MaxwellThreeDAttributePointSize,
-    MaxwellThreeDBalancedPrimitiveWorkload, MaxwellThreeDBegin, MaxwellThreeDBeginInstance,
-    MaxwellThreeDBindGroupState, MaxwellThreeDBlendControlState,
-    MaxwellThreeDBlendFloatPixelKillEnable, MaxwellThreeDBlendPerFormatEnable,
-    MaxwellThreeDBlendZeroTimesAnythingIsZero, MaxwellThreeDClearState, MaxwellThreeDClearSurface,
-    MaxwellThreeDClipAxis, MaxwellThreeDClipIdTestEnable, MaxwellThreeDColorCompressionMode,
-    MaxwellThreeDColorReductionFp16Threshold, MaxwellThreeDColorReductionSrgb8Threshold,
-    MaxwellThreeDColorReductionState, MaxwellThreeDColorReductionThresholdsEnable,
-    MaxwellThreeDColorReductionThresholdsFp16, MaxwellThreeDColorReductionThresholdsSrgb8,
-    MaxwellThreeDColorReductionThresholdsUnorm8, MaxwellThreeDColorReductionThresholdsUnorm10,
-    MaxwellThreeDColorReductionThresholdsUnorm16, MaxwellThreeDColorTargetFormat,
-    MaxwellThreeDColorTargetState, MaxwellThreeDCompareOp, MaxwellThreeDCompressionThreshold,
-    MaxwellThreeDConditionalLoadConstantBuffer, MaxwellThreeDConservativeRasterEnable,
-    MaxwellThreeDConstantBufferBinding, MaxwellThreeDConstantBufferSelectorState,
-    MaxwellThreeDCoverageState, MaxwellThreeDCoverageToColor, MaxwellThreeDCsaaEnable,
-    MaxwellThreeDCullFace, MaxwellThreeDDecompressSurface, MaxwellThreeDDepthArrayControl,
-    MaxwellThreeDDepthStencilFormat, MaxwellThreeDDepthStencilTargetState,
-    MaxwellThreeDDepthTargetCount, MaxwellThreeDDescriptorPoolState,
-    MaxwellThreeDDirectlyAddressableMemory, MaxwellThreeDDrawIndexBuffer, MaxwellThreeDDrawState,
-    MaxwellThreeDEdgeFlag, MaxwellThreeDFillViaTriangleMode, MaxwellThreeDFixedFunctionRegister,
-    MaxwellThreeDFixedFunctionState, MaxwellThreeDFixedFunctionValue,
-    MaxwellThreeDFlushPendingWrites, MaxwellThreeDFrontFace, MaxwellThreeDGuestImageFormat,
-    MaxwellThreeDHybridAntiAliasCentroid, MaxwellThreeDHybridAntiAliasControl,
-    MaxwellThreeDImageKind, MaxwellThreeDImageLayout, MaxwellThreeDInlineToMemoryCompletion,
-    MaxwellThreeDInlineToMemoryLaunch, MaxwellThreeDInlineToMemoryLayout,
-    MaxwellThreeDInlineToMemoryState, MaxwellThreeDIteratedBlend,
-    MaxwellThreeDIteratedBlendPassCount, MaxwellThreeDLineState,
-    MaxwellThreeDLineStippleParameters, MaxwellThreeDLogicOp, MaxwellThreeDMmeExecutionError,
-    MaxwellThreeDMmeInstruction, MaxwellThreeDMmeLoadError, MaxwellThreeDMmeRam,
-    MaxwellThreeDMmeRamAddress, MaxwellThreeDMmeShadowRamControl, MaxwellThreeDMmeState,
-    MaxwellThreeDMutableMethodControl, MaxwellThreeDPatchSize, MaxwellThreeDPipelineBindingState,
-    MaxwellThreeDPixelShaderClampRange, MaxwellThreeDPixelShaderInterlockControl,
-    MaxwellThreeDPixelShaderInterlockFragmentOrder, MaxwellThreeDPixelShaderInterlockMode,
-    MaxwellThreeDPixelShaderInterlockTileSize, MaxwellThreeDPixelShaderSaturate,
-    MaxwellThreeDPointCenterMode, MaxwellThreeDPointSize, MaxwellThreeDPointSpriteOrigin,
-    MaxwellThreeDPointSpriteRMode, MaxwellThreeDPointSpriteSelect,
-    MaxwellThreeDPolygonClipGeneratedEdge, MaxwellThreeDPolygonMode,
-    MaxwellThreeDPostZPixelShaderImask, MaxwellThreeDPrimitiveCircularBufferThrottle,
-    MaxwellThreeDPrimitiveState, MaxwellThreeDPrimitiveTopology, MaxwellThreeDProgramRegionState,
-    MaxwellThreeDProvokingVertex, MaxwellThreeDPsOutputSampleMaskUsage,
-    MaxwellThreeDRasterBoundingBox, MaxwellThreeDRasterBoundingBoxMode, MaxwellThreeDRasterState,
-    MaxwellThreeDRawValue, MaxwellThreeDRectangle, MaxwellThreeDRegister,
-    MaxwellThreeDRenderEnableMode, MaxwellThreeDRenderEnableOverride,
-    MaxwellThreeDRenderEnableState, MaxwellThreeDRenderTargetIndexOffset,
-    MaxwellThreeDRenderTargetLayer, MaxwellThreeDRenderTargetLayerControl,
-    MaxwellThreeDRenderTargetState, MaxwellThreeDReportSemaphoreControl,
+    MAXWELL_PIPELINE_SHADER_COUNT, MAXWELL_TESSELLATION_LOD_COUNT,
+    MAXWELL_THREE_D_MME_EMITTED_METHOD_LIMIT, MAXWELL_THREE_D_MME_EXECUTION_INSTRUCTION_LIMIT,
+    MAXWELL_THREE_D_MME_SHADOW_SCRATCH_COUNT, MAXWELL_VERTEX_STREAM_COUNT, MaxwellLoweringError,
+    MaxwellShaderStage, MaxwellTessellationModeError, MaxwellThreeDClearSurface,
+    MaxwellThreeDConstantBufferBinding, MaxwellThreeDDecompressSurface,
+    MaxwellThreeDDrawIndexBuffer, MaxwellThreeDDrawState, MaxwellThreeDFlushPendingWrites,
+    MaxwellThreeDMmeExecutionError, MaxwellThreeDMmeInstruction, MaxwellThreeDMmeLoadError,
+    MaxwellThreeDMmeRam, MaxwellThreeDMmeRamAddress, MaxwellThreeDMmeShadowRamControl,
+    MaxwellThreeDMmeState, MaxwellThreeDReportSemaphoreControl,
     MaxwellThreeDReportSemaphoreOperation, MaxwellThreeDReportSemaphorePipelineLocation,
-    MaxwellThreeDReportSemaphoreState, MaxwellThreeDReportSemaphoreStructureSize,
-    MaxwellThreeDReportSemaphoreWrite, MaxwellThreeDResourceError, MaxwellThreeDResourceRole,
-    MaxwellThreeDSampleLocation, MaxwellThreeDSampleLocationGroup, MaxwellThreeDSampleMode,
-    MaxwellThreeDSamplerBindingMode, MaxwellThreeDScissorState, MaxwellThreeDSeparateFragmentData,
-    MaxwellThreeDShadeMode, MaxwellThreeDShaderBindingState, MaxwellThreeDShaderCacheInvalidation,
-    MaxwellThreeDShaderExceptionsEnable, MaxwellThreeDShaderExecutionState,
-    MaxwellThreeDShaderLocalMemoryPerWarpSize, MaxwellThreeDShaderLocalMemoryState,
-    MaxwellThreeDShaderWatermarkRange, MaxwellThreeDShaderWatermarkTarget,
-    MaxwellThreeDSmTimeoutCounterBit, MaxwellThreeDState, MaxwellThreeDStencilOp,
-    MaxwellThreeDSubtilingPerfKnobA, MaxwellThreeDSubtilingPerfKnobB,
-    MaxwellThreeDSynchronizationError, MaxwellThreeDSynchronizationPlan,
-    MaxwellThreeDSynchronizationTrigger, MaxwellThreeDSyncpointCondition,
-    MaxwellThreeDSyncpointIncrement, MaxwellThreeDTessellationLod, MaxwellThreeDTessellationMode,
-    MaxwellThreeDTextureCacheInvalidation, MaxwellThreeDTextureCacheLines,
-    MaxwellThreeDTextureCacheTarget, MaxwellThreeDTiledCacheFlushMode, MaxwellThreeDTirControl,
-    MaxwellThreeDTirMode, MaxwellThreeDTirModulationComponentSelect,
-    MaxwellThreeDTirModulationFunction, MaxwellThreeDUnorm8, MaxwellThreeDUnresolvedAddress,
-    MaxwellThreeDVertexArrayPrimitiveRestartEnable, MaxwellThreeDVertexAssemblyState,
-    MaxwellThreeDVertexAttributeFormat, MaxwellThreeDVertexComponentWidths,
-    MaxwellThreeDVertexIdUsesArrayStart, MaxwellThreeDVertexInputState,
-    MaxwellThreeDVertexNumericalType, MaxwellThreeDVertexStreamFormat,
-    MaxwellThreeDVertexStreamState, MaxwellThreeDVertexStreamSubstituteState,
-    MaxwellThreeDViewportClipControl, MaxwellThreeDViewportCoordinateSwizzle,
-    MaxwellThreeDViewportPixelCenter, MaxwellThreeDViewportScaleOffsetEnable,
-    MaxwellThreeDViewportState, MaxwellThreeDViewportSwizzleComponent,
-    MaxwellThreeDViewportTransformState, MaxwellThreeDViewportZClipRange,
-    MaxwellThreeDVisibleCallLimit, MaxwellThreeDWindowClipState, MaxwellThreeDWindowClipType,
-    MaxwellThreeDZCompressionMode, lower_maxwell_three_d_synchronization,
+    MaxwellThreeDReportSemaphoreStructureSize, MaxwellThreeDResourceError,
+    MaxwellThreeDResourceRole, MaxwellThreeDShaderCacheInvalidation, MaxwellThreeDState,
+    MaxwellThreeDSynchronizationError, MaxwellThreeDSynchronizationTrigger,
+    MaxwellThreeDSyncpointCondition, MaxwellThreeDSyncpointIncrement,
+    MaxwellThreeDTessellationMode, MaxwellThreeDTextureCacheInvalidation,
+    MaxwellThreeDTextureCacheLines, MaxwellThreeDTextureCacheTarget,
+    MaxwellThreeDTiledCacheFlushMode,
 };
-pub use twod::{
-    MAXWELL_TWO_D_CORRAL_SIZE_MAX, MAXWELL_TWO_D_NOTIFY_ADDRESS_UPPER_MAX, MaxwellTwoDBeta1,
-    MaxwellTwoDBeta4, MaxwellTwoDBetaState, MaxwellTwoDBlitOperation, MaxwellTwoDClipEnable,
-    MaxwellTwoDColorKeyEnable, MaxwellTwoDNotifyAddressLower, MaxwellTwoDNotifyAddressUpper,
-    MaxwellTwoDNotifyState, MaxwellTwoDOperation, MaxwellTwoDPixelsFromMemoryCorralSize,
-    MaxwellTwoDPixelsFromMemorySafeOverlap, MaxwellTwoDPixelsFromMemoryState,
-    MaxwellTwoDProcessingClusters, MaxwellTwoDRegister, MaxwellTwoDRegisterOrigin,
-    MaxwellTwoDRenderEnableMode, MaxwellTwoDRenderEnableState, MaxwellTwoDSolidOperation,
-    MaxwellTwoDState,
-};
+pub use twod::{MaxwellTwoDBlitOperation, MaxwellTwoDSolidOperation, MaxwellTwoDState};
 
 use std::fmt::{Display, Formatter};
 

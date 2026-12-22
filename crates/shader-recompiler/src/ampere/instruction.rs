@@ -45,10 +45,14 @@ impl Instruction {
                 self.opcode(),
                 0xc82
                     | 0x882
+                    | 0x883
+                    | 0x89c
                     | 0x88c
                     | 0x28c
                     | 0x290
                     | 0x890
+                    | 0x291
+                    | 0x891
                     | 0x292
                     | 0x892
                     | 0x2a4
@@ -75,8 +79,11 @@ impl Instruction {
         })
     }
     pub fn branch_target(self, pc: ProgramOffset) -> Result<ProgramOffset> {
-        // Relative 50-bit byte displacement, from the following instruction.
-        if self.bits(32, 2) != 0
+        // BRA mode 1 retains both predicates. The low two bits encode the
+        // branch mode, not part of the signed displacement from the next PC.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L4035-L4067
+        let mode = self.bits(32, 2);
+        if (mode != 0 && !(self.opcode() == 0x947 && mode == 1 && self.bits(92, 13) == 0))
             || self.bits(82, 5)
                 != if matches!(self.opcode(), 0x944 | 0x950) {
                     16
@@ -90,7 +97,7 @@ impl Instruction {
                 "Native branch convergence/extra predicate mode",
             ));
         }
-        let raw = ((self.0 >> 32) & ((1u128 << 50) - 1)) as u64;
+        let raw = ((self.0 >> 32) & ((1u128 << 50) - 1)) as u64 & !3;
         let relative = ((raw << 14) as i64) >> 14;
         let target = i64::from(pc.0) + 16 + relative;
         if target < 0 || target > i64::from(u32::MAX) || target & 15 != 0 {

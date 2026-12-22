@@ -205,6 +205,7 @@ impl Visitor<'_> {
     }
     pub(super) fn plop3(&mut self) -> Result<()> {
         let i = self.instruction;
+        let uniform = i.opcode() == 0x89c;
         let outputs = [i.bits(81, 3), i.bits(84, 3)];
         if i.bits(24, 8) != 0
             || i.bits(32, 32) != 0
@@ -215,11 +216,11 @@ impl Visitor<'_> {
             return Err(unsupported("Native predicate LUT mode"));
         }
         let mut inputs = [Value::None; 3];
-        for (value, (bit, uniform)) in
-            inputs
-                .iter_mut()
-                .zip([(87, false), (77, false), (68, i.bits(67, 1) != 0)])
-        {
+        for (value, (bit, uniform)) in inputs.iter_mut().zip([
+            (87, uniform),
+            (77, uniform),
+            (68, uniform || i.bits(67, 1) != 0),
+        ]) {
             *value = self.emit.get_pred(
                 Self::predicate(i.bits(bit, 3), uniform)?,
                 i.bits(bit + 3, 1) != 0,
@@ -246,7 +247,8 @@ impl Visitor<'_> {
         }
         for (output, result) in outputs.into_iter().zip(results) {
             if output != 7 {
-                self.emit.set_pred(Pred::new(output as u8)?, result)?;
+                self.emit
+                    .set_pred(Self::predicate(output, uniform)?, result)?;
             }
         }
         Ok(())

@@ -43,6 +43,7 @@ pub(super) use nvdrv2::dispatch_nvdrv2;
 mod hid;
 pub(super) use csrng::dispatch_csrng;
 pub(super) use friends::dispatch_friends;
+pub(super) use gsv::dispatch_camera as dispatch_gsv_camera;
 pub(super) use gsv::dispatch_gsv;
 mod hwopus;
 mod prepo;

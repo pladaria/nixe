@@ -13,6 +13,7 @@
 #include <span>
 
 #include <boost/container/small_vector.hpp>
+#include <boost/smart_ptr/shared_ptr.hpp>
 
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
@@ -48,11 +49,19 @@ public:
     A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface);
     ~A64EmitX64() override;
 
-    /**
-     * Emit host machine code for a basic block with intermediate representation `block`.
-     * @note block is modified.
-     */
-    BlockDescriptor Emit(IR::Block& block);
+    struct Body;
+    // One translation attempt, including any prefix fetched while checking a
+    // stale template. Unused words are never read or cleared.
+    struct Source {
+        std::array<u32, 128> words;
+        size_t count = 0;
+        std::optional<size_t> set;
+        std::span<const unsigned> faults;
+        bool missing = false;
+        boost::shared_ptr<const Body> observed;
+    };
+    std::optional<BlockDescriptor> Reuse(IR::Block& block, IR::LocationDescriptor location, Source& source);
+    BlockDescriptor Emit(IR::Block& block, const Source& source, const Body* cached = nullptr);
 
     void ClearCache() override;
 
@@ -61,6 +70,7 @@ public:
     std::optional<FakeCall> ResolveFastmemFault(u64 rip, bool (*recover_alias)(void*), void* context);
 
 protected:
+    bool body_has_link = false;
     bool check_bit_in_zf = false;
     std::optional<IR::LocationDescriptor> host_call_return_target;
     const A64::UserConfig conf;
@@ -110,24 +120,32 @@ protected:
     std::string LocationDescriptorToFriendlyName(const IR::LocationDescriptor&) const override;
 
     // Fastmem information
-    struct FastmemPatchInfo {
-        u64 resume_rip;
-        u64 callback;
-        DoNotFastmemMarker marker;
-        bool recompile;
-    };
-    tsl::robin_map<u64, FastmemPatchInfo> fastmem_patch_info;
     tsl::robin_map<IR::LocationDescriptor, FastmemFaultSites, CodeCacheHash> fastmem_faults;
     bool WasFastmemFaulted(const A64EmitContext& ctx, const DoNotFastmemMarker& marker) const {
         const auto& sites = ctx.fastmem_fault_sites;
         return std::find(sites.begin(), sites.end(), std::get<1>(marker)) != sites.end();
     }
     void RememberFastmemFault(const DoNotFastmemMarker& marker);
+    struct FastmemSite {
+        u64 location;
+        u32 offset;
+        u32 after;
+        u32 name;
+        FastmemOperand operand;
+    };
+    friend class A64::BlockCache;
+    bool EmitInstructions(A64EmitContext& ctx);
+    const u8* hot_begin = nullptr;
+    std::vector<FastmemSite> fastmem_sites;
+    void EmitFastmemSite(IR::LocationDescriptor block, const FastmemSite& site);
+    void EmitMemoryAbort(u64 location);
     std::optional<DoNotFastmemMarker> ShouldFastmem(A64EmitContext& ctx, IR::Inst* inst) const;
     FakeCall FastmemCallback(u64 rip);
 
     // Memory access helpers
     void EmitCheckMemoryAbort(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
+    void DeferFastmem(A64EmitContext& ctx, IR::Inst* inst, Xbyak::Label* abort, Xbyak::Label* end,
+                      CodePtr site, FastmemOperand operand);
     template<std::size_t bitsize, auto callback>
     void EmitMemoryRead(A64EmitContext& ctx, IR::Inst* inst, const std::optional<DoNotFastmemMarker>& fastmem_marker);
     template<std::size_t bitsize, auto callback>
@@ -152,8 +170,8 @@ protected:
     void EmitTerminalImpl(IR::Term::CheckBit terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
     void EmitTerminalImpl(IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) override;
 
-    tsl::robin_map<u64, CodePtr, CodeCacheHash> exit_stubs;
-    std::vector<std::pair<u64, Xbyak::Label*>> pending_exit_stubs;
+    BlockTables<CodePtr> exit_stubs;
+    std::vector<std::pair<IR::LocationDescriptor, Xbyak::Label*>> pending_exit_stubs;
     bool emitting_block = false;
     Xbyak::Label* PendingExitStub(const IR::LocationDescriptor& target);
     void FlushPendingExitStubs();
@@ -161,7 +179,7 @@ protected:
     void EmitCompactPatch(const IR::LocationDescriptor& target, CodePtr target_code_ptr, int condition);
 
     // Patching
-    void Unpatch(const IR::LocationDescriptor& target_desc) override;
+    void InvalidateFastDispatch(const IR::LocationDescriptor& target_desc) override;
     void EmitPatchJg(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJz(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;
     void EmitPatchJmp(const IR::LocationDescriptor& target_desc, CodePtr target_code_ptr = nullptr) override;

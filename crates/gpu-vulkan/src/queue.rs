@@ -48,7 +48,7 @@ pub enum WorkStatus {
 pub struct ReadbackTicket {
     pub(crate) work: WorkTicket,
     pub(crate) slice: Slice,
-    allocation: staging::ReadbackAllocation,
+    allocation: staging::DeferredAllocation,
     progress: Arc<progress::SubmissionProgress>,
 }
 impl std::fmt::Debug for ReadbackTicket {
@@ -172,7 +172,7 @@ pub(crate) struct Slot {
     pub bound_graphics_layout: vk::PipelineLayout,
     pub bound_compute: usize,
     pub bound_graphics: usize,
-    pub geometry_owner: Option<GeometryOwner>,
+    pub vertex_bindings: [Option<crate::residency::draw_bindings::NativeVertexBinding>; 32],
     pub index_binding: Option<(vk::Buffer, u64, vk::IndexType)>,
     pub push_layout: vk::PipelineLayout,
     pub push_stages: vk::ShaderStageFlags,
@@ -180,6 +180,8 @@ pub(crate) struct Slot {
     pub active_render_pass: Option<crate::residency::execution::RenderPassState>,
     pub graphics_state: crate::native::maxwell::dynamic_state::CommandState,
     pub feedback_aspects: Option<vk::ImageAspectFlags>,
+    pub shading_rate_view: Option<vk::ImageView>,
+    pub shading_rate_palettes: u64,
     pub bound_compute_binding: Option<DescriptorBinding>,
 }
 impl Slot {
@@ -203,7 +205,7 @@ impl Slot {
             bound_graphics_layout: vk::PipelineLayout::null(),
             bound_compute: 0,
             bound_graphics: 0,
-            geometry_owner: None,
+            vertex_bindings: [None; 32],
             index_binding: None,
             push_layout: vk::PipelineLayout::null(),
             push_stages: vk::ShaderStageFlags::empty(),
@@ -211,6 +213,8 @@ impl Slot {
             active_render_pass: None,
             graphics_state: Default::default(),
             feedback_aspects: None,
+            shading_rate_view: None,
+            shading_rate_palettes: 0,
             bound_compute_binding: None,
         };
         Ok(slot)
@@ -230,6 +234,7 @@ pub struct RecordingStatistics {
     pub index_binds: u64,
     pub push_updates: u64,
     pub graphics_updates: u64,
+    pub ampere_dynamic_fields_emitted: u64,
     pub rendering_scopes: u64,
     pub draw_calls: u64,
     #[cfg(feature = "execution-trace")]
@@ -255,7 +260,6 @@ pub(crate) struct QueueState {
     pub recording_wait_ns: u64,
     owner: Arc<DeviceOwner>,
     pub timeline: Arc<progress::Timeline>,
-    pub(crate) wait_for_idle_event: vk::Event,
     instance: BackendInstanceId,
     family: u32,
     pub(crate) staging: staging::StagingPool,
@@ -263,6 +267,11 @@ pub(crate) struct QueueState {
     in_flight: std::collections::VecDeque<usize>,
     pub recording: Option<usize>,
     pub(crate) deferred_clear: Option<crate::residency::execution::DeferredClear>,
+    /// Storage writes are not covered by the attachment barriers that end
+    /// a render pass. Remember them until an explicit fragment dependency.
+    pub(crate) fragment_shader_writes: bool,
+    /// Native compute writes become visible to the next graphics pass.
+    pub(crate) compute_writes_pending: bool,
     next_slot: usize,
     pub scheduled: u64,
     submitted_serial: u64,
@@ -271,6 +280,7 @@ pub(crate) struct QueueState {
     nvn_frame_operations: u32,
     nvn_previous_frame_operations: u32,
     nvn_submitted_early: bool,
+    next_nvn_idle_probe: Option<Instant>,
     last_flush: Option<Instant>,
     pub(crate) flush_pending: bool,
     pub completed: u64,
@@ -310,17 +320,18 @@ impl QueueState {
             frame_metrics: frame_metrics::Recorder::new(),
             calibration,
             recording_handle: dispatch.recording_handle(),
-            progress: Arc::new(progress::SubmissionProgress::default()),
+            progress: Arc::new(progress::SubmissionProgress::new(&owner)),
             staging,
             owner,
             timeline: Arc::clone(&timeline),
-            wait_for_idle_event: vk::Event::null(),
             instance: BackendInstanceId::new(instance),
             family,
             slots: Vec::new(),
             in_flight: Default::default(),
             recording: None,
             deferred_clear: None,
+            fragment_shader_writes: false,
+            compute_writes_pending: false,
             next_slot: 0,
             statistics: Default::default(),
             #[cfg(feature = "performance-counters")]
@@ -334,25 +345,13 @@ impl QueueState {
             nvn_frame_operations: 0,
             nvn_previous_frame_operations: 0,
             nvn_submitted_early: false,
+            next_nvn_idle_probe: None,
             last_flush: None,
             flush_pending: false,
             completed: 0,
             stopped: false,
             lost: false,
         };
-        // One device event is reused in queue order, as RasterizerVulkan's WFI
-        // event. Queue shutdown drains both recording and GPU use before drop.
-        // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L231
-        state.wait_for_idle_event = unsafe {
-            state
-                .owner
-                .device
-                .create_event(&vk::EventCreateInfo::default(), None)
-        }
-        .map_err(|e| VulkanError::vk("vkCreateEvent(wait for idle)", e))?;
-        state
-            .owner
-            .name(state.wait_for_idle_event, "nixe wait for idle")?;
         state
             .owner
             .name(timeline.handle, "nixe submission timeline")?;
@@ -597,13 +596,15 @@ impl QueueState {
         slot.tick = tick;
         slot.bound_compute = 0;
         slot.bound_graphics = 0;
-        slot.geometry_owner = None;
+        slot.vertex_bindings = [None; 32];
         slot.index_binding = None;
         slot.push_layout = vk::PipelineLayout::null();
         slot.push_stages = vk::ShaderStageFlags::empty();
         slot.push_bytes.clear();
         slot.graphics_state = Default::default();
         slot.feedback_aspects = None;
+        slot.shading_rate_view = None;
+        slot.shading_rate_palettes = 0;
         slot.bound_compute_binding = None;
         slot.bound_graphics_binding = None;
         slot.bound_compute_offsets.clear();
@@ -650,7 +651,7 @@ impl QueueState {
             ReadbackTicket {
                 work: self.ticket(self.scheduled + 1),
                 slice,
-                allocation: self.staging.retain_readback(&slice),
+                allocation: self.staging.retain_deferred(&slice),
                 progress: Arc::clone(&self.progress),
             },
         ))
@@ -664,19 +665,51 @@ impl QueueState {
         if self.stopped {
             return Err(VulkanError::QueueStopped);
         }
-        let slice = self.staging.reserve(
-            size,
-            alignment,
-            usage,
-            self.current_tick(),
-            self.completed.max(self.progress.completed()),
-        )?;
-        Ok(slice)
+        // Match Lichii's staging allocation recovery: reclaim idle storage,
+        // then wait only already sealed work if a native allocation failed.
+        // Submitting the open tick here would split a partially prepared draw.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp#L234-L269
+        for attempt in 0..3 {
+            if attempt != 0 {
+                if attempt == 2 && self.scheduled > self.completed {
+                    let started = Instant::now();
+                    self.wait_sealed()?;
+                    nixe_gpu::trace::event(
+                        "staging_memory_wait",
+                        size,
+                        started.elapsed().as_nanos() as u64,
+                        self.scheduled,
+                    );
+                } else {
+                    self.refresh_completed()?;
+                }
+                self.staging.release_idle(self.completed);
+            }
+            match self.staging.reserve(
+                size,
+                alignment,
+                usage,
+                self.current_tick(),
+                self.completed.max(self.progress.completed()),
+            ) {
+                Err(error) if attempt < 2 && error.is_out_of_memory() => continue,
+                result => return result,
+            }
+        }
+        unreachable!()
     }
-    pub(crate) fn retain_predicate(&mut self, buffer: &Arc<AllocatedBuffer>) {
+    /// Reclaim a submitted prefix under native allocation pressure. Never
+    /// submit the open tick: it can contain a partially prepared operation.
+    pub(crate) fn wait_sealed(&mut self) -> Result<u64, VulkanError> {
+        if self.scheduled > self.completed {
+            self.wait_for_completion(self.ticket(self.scheduled), Duration::MAX)?;
+        }
+        self.refresh_completed()
+    }
+    pub(crate) fn retain_buffer(&mut self, buffer: &Arc<AllocatedBuffer>) {
         let slot = &mut self.slots[self
             .recording
-            .expect("predicate requires active command buffer")];
+            .expect("retained buffer requires active command buffer")];
         if !slot
             .retired_buffers
             .last()
@@ -709,16 +742,9 @@ impl QueueState {
         self.flush_pending |= self.has_recorded_work(dispatch);
     }
     /// Only seal between complete guest operations, after a natural pass end.
-    pub(crate) fn nvn_can_submit_early(&self, dispatch: &crate::dispatch::Dispatch) -> bool {
-        // A new native batch has to rebind state. Amortize that over a substantial prefix.
-        const MIN_PREFIX: u32 = 773;
-        !self.nvn_submitted_early
-            && self.nvn_pass_end >= MIN_PREFIX
+    pub(crate) fn nvn_at_pass_boundary(&self, dispatch: &crate::dispatch::Dispatch) -> bool {
+        self.nvn_pass_end != 0
             && self.nvn_operations <= self.nvn_pass_end + 1
-            // Save the extra submission for the end of the estimated frame.
-            && self.nvn_previous_frame_operations != 0
-            && self.nvn_frame_operations.saturating_add(self.nvn_operations)
-                >= self.nvn_previous_frame_operations.saturating_sub(MIN_PREFIX)
             && self.deferred_clear.is_none()
             && self.in_flight.len() + 1 < self.slots.len()
             && self
@@ -726,8 +752,38 @@ impl QueueState {
                 .is_some_and(|index| self.slots[index].active_render_pass.is_none())
             && self.has_recorded_work(dispatch)
     }
+    pub(crate) fn nvn_near_frame_end(&self) -> bool {
+        // A new native batch has to rebind state. Amortize that over a substantial prefix.
+        const MIN_PREFIX: u32 = 773;
+        !self.nvn_submitted_early
+            && self.nvn_pass_end >= MIN_PREFIX
+            && self.nvn_previous_frame_operations != 0
+            && self
+                .nvn_frame_operations
+                .saturating_add(self.nvn_operations)
+                >= self
+                    .nvn_previous_frame_operations
+                    .saturating_sub(MIN_PREFIX)
+    }
     pub(crate) fn mark_nvn_early_submit(&mut self) {
         self.nvn_submitted_early = true;
+    }
+    pub(crate) fn nvn_previous_batch_done(&mut self) -> Result<bool, VulkanError> {
+        // Probe only once the worker has submitted the entire recorded prefix.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_scheduler.cpp#L252-L274
+        const PROBE_INTERVAL: Duration = Duration::from_micros(100);
+        if self.scheduled == 0 || self.progress.submitted() < self.scheduled {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        if self.last_flush.is_some_and(|at| now - at < PROBE_INTERVAL)
+            || self.next_nvn_idle_probe.is_some_and(|next| now < next)
+        {
+            return Ok(false);
+        }
+        self.next_nvn_idle_probe = Some(now + PROBE_INTERVAL);
+        let _probe = nixe_gpu::trace::span("nvn_idle_probe", self.scheduled, 0, 0);
+        self.timeline.is_done(&self.progress, self.scheduled)
     }
     /// Bound long command streams in guest operations. Pipeline and descriptor
     /// binds emitted for one draw belong to that same operation.
@@ -741,6 +797,13 @@ impl QueueState {
         }
         self.account_nvn_operations();
         false
+    }
+    pub(crate) fn nvn_recording_due(&self) -> bool {
+        // Keep the recorder working on complete operations while the owner
+        // prepares the rest of the same submission.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/submission_policy.h#L33-L44
+        const OPERATIONS_PER_HANDOFF: u32 = 32;
+        self.nvn_operations != 0 && self.nvn_operations.is_multiple_of(OPERATIONS_PER_HANDOFF)
     }
     fn account_nvn_operations(&mut self) {
         self.nvn_frame_operations = self
@@ -861,6 +924,7 @@ impl QueueState {
         self.allocate_context(dispatch)?;
         Ok(self.ticket(tick))
     }
+    #[track_caller]
     fn wait_for_completion(
         &mut self,
         ticket: WorkTicket,
@@ -908,18 +972,30 @@ impl QueueState {
         // https://docs.vulkan.org/refpages/latest/refpages/source/vkWaitSemaphores.html
         #[cfg(feature = "performance-counters")]
         let waited_at = std::time::Instant::now();
+        const WAIT_SLICE: Duration = Duration::from_millis(50);
+        let mut stall = progress::TimelineStall::default();
         let result = loop {
             self.progress.check(ticket.tick)?;
             let remaining = deadline.map_or(Duration::MAX, |d| {
                 d.saturating_duration_since(Instant::now())
             });
-            let slice = remaining.min(Duration::from_millis(50));
+            let slice = remaining.min(WAIT_SLICE);
             let result = unsafe {
                 self.owner
                     .device
                     .wait_semaphores(&info, slice.as_nanos() as u64)
             };
-            if result != Err(vk::Result::TIMEOUT) || remaining <= slice {
+            if result != Err(vk::Result::TIMEOUT) || slice < WAIT_SLICE {
+                break result;
+            }
+            // Earlier submissions can finish while this particular ticket is pending.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_master_semaphore.cpp#L156-L182
+            let completed = self.refresh_completed()?;
+            if completed >= ticket.tick {
+                break Ok(());
+            }
+            stall.timed_out(&self.progress, ticket.tick, "owner");
+            if remaining <= slice {
                 break result;
             }
         };
@@ -990,7 +1066,11 @@ impl QueueState {
                     self.progress.observe_completed(submitted);
                     self.reclaim(submitted);
                 }
-                Err(vk::Result::ERROR_DEVICE_LOST) => self.lost = true,
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    self.lost = true;
+                    self.progress
+                        .report_device_loss("shutdown timeline wait", Some(submitted));
+                }
                 Err(error) => return Err(self.error("shutdown timeline wait", error)),
             }
         }
@@ -1029,11 +1109,6 @@ impl Drop for QueueState {
                 result.err()
             );
             std::process::abort();
-        }
-        unsafe {
-            self.owner
-                .device
-                .destroy_event(self.wait_for_idle_event, None);
         }
     }
 }
@@ -1086,6 +1161,7 @@ impl VulkanDevice {
     }
     /// Wait only for sealed work. Call flush explicitly before waiting on a
     /// recording ticket; the timeout covers acknowledgement and GPU completion.
+    #[track_caller]
     pub fn wait_for_work(
         &mut self,
         ticket: WorkTicket,
@@ -1169,9 +1245,3 @@ impl Drop for VulkanDevice {
 
 #[cfg(test)]
 mod tests;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GeometryOwner {
-    Channel(u64),
-    StaticPipeline(usize),
-}

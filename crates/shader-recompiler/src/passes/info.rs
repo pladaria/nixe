@@ -162,7 +162,55 @@ fn fp_control(info: &mut ShaderInfo, ir: &Ir, id: InstId) -> Result<()> {
     }
     Ok(())
 }
-fn usages(info: &mut ShaderInfo, ir: &Ir, id: InstId) -> Result<()> {
+// @SPECULATIVE A generic float load reinterpreted as an integer index can
+// indicate an unsigned vertex attribute. Require this for every load of a
+// location. The live vertex format is still authoritative at draw time.
+#[derive(Default)]
+struct VertexInputs {
+    unmatched: [i32; 32],
+    candidates: u32,
+}
+
+impl VertexInputs {
+    fn integer_operand(&mut self, ir: &Ir, value: Value) -> Result<()> {
+        // A single use at each step ensures a repeated operand cannot cancel
+        // another component's load. Consumers can precede loads in postorder.
+        if let Value::Inst(cast) = value
+            && ir.inst(cast)?.opcode() == O::BitCastU32F32
+            && ir.inst(cast)?.use_count() == 1
+            && let Value::Inst(load) = arg(ir, cast, 0)?
+            && ir.inst(load)?.opcode() == O::GetAttribute
+            && ir.inst(load)?.use_count() == 1
+            && let Value::Attribute(attr) = arg(ir, load, 0)?
+            && attr.is_generic()
+        {
+            let slot = attr.generic_index()?;
+            self.unmatched[slot as usize] -= 1;
+            self.candidates |= 1 << slot;
+        }
+        Ok(())
+    }
+
+    fn mask(self) -> u32 {
+        let mut mask = self.candidates;
+        let mut pending = mask;
+        while pending != 0 {
+            let slot = pending.trailing_zeros();
+            if self.unmatched[slot as usize] != 0 {
+                mask &= !(1 << slot);
+            }
+            pending &= pending - 1;
+        }
+        mask
+    }
+}
+
+fn usages(
+    info: &mut ShaderInfo,
+    ir: &Ir,
+    id: InstId,
+    inputs: Option<&mut VertexInputs>,
+) -> Result<()> {
     let inst = ir.inst(id)?;
     let op = inst.opcode();
     simple_usages(info, op);
@@ -174,6 +222,12 @@ fn usages(info: &mut ShaderInfo, ir: &Ir, id: InstId) -> Result<()> {
         info.used_storage_buffer_types |= Type::U32 | Type::U32x2 | Type::U32x4;
     }
     match op {
+        O::IAdd32 | O::ISub32 | O::IMul32 => {
+            if let Some(inputs) = inputs {
+                inputs.integer_operand(ir, arg(ir, id, 0)?)?;
+                inputs.integer_operand(ir, arg(ir, id, 1)?)?;
+            }
+        }
         O::GetAttribute | O::GetAttributeU32 | O::SetAttribute => {
             let Value::Attribute(attribute) = arg(ir, id, 0)? else {
                 return Err(malformed("Attribute metadata"));
@@ -182,6 +236,11 @@ fn usages(info: &mut ShaderInfo, ir: &Ir, id: InstId) -> Result<()> {
                 info.stores.set(attribute, true);
             } else {
                 info.loads.set(attribute, true);
+                if attribute.is_generic()
+                    && let Some(inputs) = inputs
+                {
+                    inputs.unmatched[attribute.generic_index()? as usize] += 1;
+                }
             }
         }
         O::GetPatch | O::SetPatch => {
@@ -410,13 +469,22 @@ pub fn collect_shader_info<E: Environment>(env: &E, ir: &Ir, program: &mut Progr
         Stage::TessellationEval | Stage::Compute => 0x310,
         Stage::Geometry => 0x410,
         Stage::Fragment => 0x510,
+        Stage::Task => 0x670,
+        Stage::Mesh => 0x770,
     };
     let (base, count) = env.nvn_storage_table().unwrap_or((default_base, 16));
     program.info.nvn_buffer_base = base;
+    let mut inputs = (program.stage == Stage::VertexB && env.predict_vertex_inputs())
+        .then(VertexInputs::default);
     for &block in &program.post_order {
         for &id in ir.block(block)?.instructions() {
-            usages(&mut program.info, ir, id)?;
+            usages(&mut program.info, ir, id, inputs.as_mut())?;
         }
+    }
+    if let Some(inputs) = inputs
+        && !program.info.loads_indexed_attributes
+    {
+        program.unsigned_vertex_inputs = inputs.mask();
     }
     // Dynamic constant reads conservatively visit all table entries.
     program.info.nvn_buffer_used &= ((1u32 << count) - 1) as u16;

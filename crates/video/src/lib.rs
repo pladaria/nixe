@@ -20,6 +20,40 @@ pub enum ScalingFilter {
     Fsr,
 }
 
+impl ScalingFilter {
+    pub const MODES: [Self; 8] = [
+        Self::Nearest,
+        Self::Bilinear,
+        Self::Bicubic,
+        Self::Lanczos,
+        Self::Gaussian,
+        Self::Area,
+        Self::ScaleForce,
+        Self::Fsr,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nearest => "Nearest",
+            Self::Bilinear => "Bilinear",
+            Self::Bicubic => "Bicubic",
+            Self::Lanczos => "Lanczos",
+            Self::Gaussian => "Gaussian",
+            Self::Area => "Area",
+            Self::ScaleForce => "ScaleForce",
+            Self::Fsr => "FSR",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let index = Self::MODES
+            .iter()
+            .position(|&filter| filter == self)
+            .unwrap();
+        Self::MODES[(index + 1) % Self::MODES.len()]
+    }
+}
+
 /// Post-process antialiasing applied before presentation scaling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]

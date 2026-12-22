@@ -1,10 +1,5 @@
 use super::{Builder, CommonConstants, CommonTypes, Id};
-use crate::{
-    Profile, Result, RuntimeInfo,
-    artifact::{Bindings, ResourceBinding},
-    ir::Program,
-    types::Stage,
-};
+use crate::{Profile, Result, RuntimeInfo, artifact::StageLayout, ir::Program, types::Stage};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InputLoad {
@@ -65,12 +60,12 @@ pub struct EmitContext<'a> {
     pub profile: &'a Profile,
     pub runtime: &'a RuntimeInfo,
     pub stage: Stage,
+    pub requires_coherent_global_memory: bool,
     pub types: CommonTypes,
     pub constants: CommonConstants,
     pub objects: Objects,
     pub interfaces: Vec<Id>,
-    pub resource_bindings: Vec<ResourceBinding>,
-    pub push_constant_bytes: u32,
+    pub(crate) layout: StageLayout,
     pub uniform_types: [Id; BufferKind::COUNT],
     pub storage_types: [StoragePointers; BufferKind::COUNT],
     pub cbufs: [[Id; BufferKind::COUNT]; crate::artifact::MAX_CBUFS],
@@ -94,13 +89,14 @@ pub struct EmitContext<'a> {
     pub opcode_rewrites: Vec<(Id, spirv::Op)>,
     pub uses_nonuniform: [bool; 4],
     pub non_uniform_ids: std::collections::HashSet<Id>,
+    pub(super) mesh: super::mesh::MeshObjects,
 }
 impl<'a> EmitContext<'a> {
     pub fn new(
         profile: &'a Profile,
         runtime: &'a RuntimeInfo,
         program: &Program,
-        bindings: &mut Bindings,
+        layout: StageLayout,
     ) -> Result<Self> {
         let mut builder = Builder::new(profile.supported_spirv);
         builder.capability(spirv::Capability::Shader)?;
@@ -111,12 +107,11 @@ impl<'a> EmitContext<'a> {
             profile,
             runtime,
             stage: program.stage,
+            requires_coherent_global_memory: program.info.requires_coherent_global_memory,
             types,
             constants,
             objects: Objects::default(),
             interfaces: Vec::new(),
-            resource_bindings: Vec::new(),
-            push_constant_bytes: 0,
             uniform_types: [Id::NONE; BufferKind::COUNT],
             storage_types: [StoragePointers::default(); BufferKind::COUNT],
             cbufs: [[Id::NONE; BufferKind::COUNT]; crate::artifact::MAX_CBUFS],
@@ -131,8 +126,8 @@ impl<'a> EmitContext<'a> {
             frag_colors: [Id::NONE; 8],
             need_input_position_indirect: false,
             uses_explicit_workgroup_layout: false,
-            texture_scaling_index: bindings.texture_scaling_index,
-            image_scaling_index: bindings.image_scaling_index,
+            texture_scaling_index: layout.texture_scaling_index,
+            image_scaling_index: layout.image_scaling_index,
             clip_distance_written: 0,
             fix_bloom_effects: false,
             deferred_phis: Vec::new(),
@@ -140,68 +135,29 @@ impl<'a> EmitContext<'a> {
             opcode_rewrites: Vec::new(),
             uses_nonuniform: [false; 4],
             non_uniform_ids: std::collections::HashSet::new(),
+            layout,
+            mesh: super::mesh::MeshObjects::default(),
         };
         ctx.define_inputs(program)?;
         ctx.define_outputs(program)?;
         ctx.define_local_memory(program)?;
         ctx.define_shared_memory(program)?;
         ctx.define_shared_atomics(program)?;
-        ctx.define_constant_buffers(
-            &program.info,
-            if profile.unified_descriptor_binding {
-                &mut bindings.unified
-            } else {
-                &mut bindings.uniform_buffer
-            },
-        )?;
+        ctx.define_constant_buffers(&program.info)?;
         ctx.define_cbuf_accessors(&program.info)?;
-        ctx.define_storage_buffers(
-            &program.info,
-            if profile.unified_descriptor_binding {
-                &mut bindings.unified
-            } else {
-                &mut bindings.storage_buffer
-            },
-        )?;
+        ctx.define_storage_buffers(&program.info)?;
         ctx.define_storage_atomics(&program.info)?;
-        ctx.define_texture_buffers(
-            &program.info,
-            if profile.unified_descriptor_binding {
-                &mut bindings.unified
-            } else {
-                &mut bindings.texture
-            },
-        )?;
-        ctx.define_image_buffers(
-            &program.info,
-            if profile.unified_descriptor_binding {
-                &mut bindings.unified
-            } else {
-                &mut bindings.image
-            },
-        )?;
-        ctx.define_textures(
-            &program.info,
-            if profile.unified_descriptor_binding {
-                &mut bindings.unified
-            } else {
-                &mut bindings.texture
-            },
-            &mut bindings.texture_scaling_index,
-        )?;
-        ctx.define_images(
-            &program.info,
-            if profile.unified_descriptor_binding {
-                &mut bindings.unified
-            } else {
-                &mut bindings.image
-            },
-            &mut bindings.image_scaling_index,
-        )?;
+        ctx.define_texture_buffers(&program.info)?;
+        ctx.define_image_buffers(&program.info)?;
+        ctx.define_textures(&program.info)?;
+        ctx.define_images(&program.info)?;
         ctx.define_attribute_accessors(&program.info)?;
         ctx.define_narrow_storage_write(&program.info)?;
         ctx.define_global_accessors(&program.info)?;
         ctx.define_host_uniforms(&program.info)?;
+        if let Some(mesh) = &program.mesh {
+            ctx.define_mesh_memory(mesh)?;
+        }
         Ok(ctx)
     }
     pub fn const_u32(&mut self, value: u32) -> Result<Id> {
@@ -239,6 +195,9 @@ pub struct Objects {
     pub clip_distances: Id,
     pub layer: Id,
     pub viewport_index: Id,
+    pub fragment_size: Id,
+    pub shading_rate_table_input: Id,
+    pub shading_rate_table_output: Id,
     pub viewport_mask: Id,
     pub primitive_id: Id,
     pub fswzadd_lut_a: Id,
@@ -249,6 +208,7 @@ pub struct Objects {
     pub rescaling_push_constants: Id,
     pub instance_offset_push_constants: Id,
     pub instance_offset_member: Id,
+    pub mesh_first_workgroup_member: Id,
     pub rescaling_textures_type: Id,
     pub rescaling_images_type: Id,
     pub render_area_push_constant: Id,

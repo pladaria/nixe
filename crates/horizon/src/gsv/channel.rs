@@ -14,6 +14,8 @@ pub(crate) struct Channel {
     pub inflight_jobs: u32,
     pub deterministic: bool,
     pub timeline: Option<Arc<Mutex<crate::gsv::syncpt::Counter>>>,
+    /// Odd only while an admitted semaphore word is unsatisfied.
+    pub suspensions: Arc<std::sync::atomic::AtomicU64>,
     pub objects: BTreeSet<u32>,
     pub client_data: u64,
     pub timeout_ms: u32,

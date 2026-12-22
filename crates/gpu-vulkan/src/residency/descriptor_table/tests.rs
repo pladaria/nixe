@@ -1,4 +1,5 @@
 use super::*;
+use crate::residency::texture_bindings::ImageDescriptor;
 use nixe_memory::{AllocationRange, Machine, WriteSource, device_memory::DeviceMemory};
 use std::cell::Cell;
 
@@ -38,10 +39,10 @@ fn live_descriptor_reads_follow_publication_and_concurrent_remaps() -> Result<()
     let samples = Cell::new(0);
     let locations = Cell::new(0);
     let read = |r: &mut Residency<'_>| {
-        r.read_descriptor(
+        r.read_descriptor::<_, ImageDescriptor>(
             &mut (),
             0,
-            |t| &mut t.image_descriptors[0],
+            false,
             |_, _| {
                 samples.set(samples.get() + 1);
                 DescriptorMapping::Guarded(1)
@@ -55,7 +56,7 @@ fn live_descriptor_reads_follow_publication_and_concurrent_remaps() -> Result<()
             },
             |_, _, _, _| unreachable!(),
         )
-        .map(|(bytes, revision)| (*bytes, revision))
+        .map(|record| (record.bytes, record.revision))
     };
     memory.write_contiguous(address, WriteSource::Bytes(&[1; 32]))?;
     let (bytes, first) = read(&mut r)?;
@@ -85,10 +86,10 @@ fn live_descriptor_reads_follow_publication_and_concurrent_remaps() -> Result<()
     // Force a remap inside the fragmented read, after its coherence call.
     // Only the retry's bytes and revision may be published to the table.
     let mut generation = 1;
-    let (bytes, revision) = r.read_descriptor(
+    let record = r.read_descriptor::<_, ImageDescriptor>(
         &mut generation,
         0,
-        |t| &mut t.image_descriptors[0],
+        false,
         |g, device| DescriptorMapping::Concurrent {
             gpu: *g,
             device: device.generation(),
@@ -104,16 +105,45 @@ fn live_descriptor_reads_follow_publication_and_concurrent_remaps() -> Result<()
             })
         },
         |r, g, addr, bytes| {
-            r.flush_read_span(addr, 32)?;
+            r.flush_read_span(addr, 32, None)?;
             bytes.fill(99);
             *g = 2;
             Ok(())
         },
     )?;
-    assert_eq!(*bytes, [0; 32]);
-    assert_eq!(revision, third + 1);
+    assert_eq!(record.bytes, [0; 32]);
+    assert_eq!(record.revision, third + 1);
     drop(r);
     drop(cache);
     validation.check()?;
     Ok(())
+}
+
+#[test]
+fn sparse_descriptor_indices_keep_live_records_until_the_pool_changes() {
+    let mut table = DescriptorTable::<ImageDescriptor>::default();
+    let last = (1 << 20) - 1;
+    let pool = Some((0x10000, last));
+    table.synchronize(1, pool);
+
+    table.entries.install(63).bytes = [1; 32];
+    let first = std::ptr::from_ref(table.entries.get(63).unwrap());
+    table.entries.install(64).bytes = [2; 32];
+    table.entries.install(last).bytes = [3; 32];
+    assert!(table.entries.get(last / 2).is_none());
+    assert_eq!(std::ptr::from_ref(table.entries.get(63).unwrap()), first);
+    assert_eq!(table.selection(63).bytes, [1; 32]);
+    assert_eq!(table.selection(64).bytes, [2; 32]);
+
+    let revision = table.selection(last).revision;
+    table.synchronize(1, pool);
+    assert_eq!(table.selection(last).revision, revision);
+    table.invalidate();
+    assert!(table.selection(last).revision > revision);
+    assert_eq!(table.selection(last).bytes, [3; 32]);
+
+    table.synchronize(2, pool);
+    assert!(table.entries.get(63).is_none());
+    assert!(table.entries.get(last).is_none());
+    assert_eq!(table.entries.install(last).revision, 0);
 }

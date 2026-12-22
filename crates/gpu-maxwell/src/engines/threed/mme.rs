@@ -10,7 +10,8 @@ use nixe_gpu::GpuMethodId;
 
 use crate::MaxwellMethodSource;
 
-use super::{MaxwellThreeDRegister, state::MaxwellThreeDRawRegisterFile as ShadowRegisters};
+use super::state::MaxwellThreeDRawRegisterFile as ShadowRegisters;
+use crate::engines::MaxwellEngineDispatchError;
 
 /// Number of indexed MME shadow scratch registers exposed by `MAXWELL_B`.
 ///
@@ -30,39 +31,6 @@ pub enum MaxwellThreeDMmeShadowRamControl {
     MethodTrackWithFilter = 1,
     MethodPassthrough = 2,
     MethodReplay = 3,
-}
-
-/// Whether Maxwell must process mutable methods through its heavyweight path.
-///
-/// NVIDIA publishes this as a single boolean scheduling-control field. The
-/// neutral frontend already preserves strict method order, so the value is
-/// retained with provenance but does not introduce a host pipeline dependency:
-/// <https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/3d/clb197.h#L1812-L1815>
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum MaxwellThreeDMutableMethodControl {
-    Lightweight,
-    Heavyweight,
-}
-
-impl MaxwellThreeDMutableMethodControl {
-    #[must_use]
-    pub const fn parse(raw: u32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Lightweight),
-            1 => Some(Self::Heavyweight),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn treats_mutable_as_heavyweight(self) -> bool {
-        matches!(self, Self::Heavyweight)
-    }
-
-    #[must_use]
-    pub const fn raw(self) -> u32 {
-        self.treats_mutable_as_heavyweight() as u32
-    }
 }
 
 impl MaxwellThreeDMmeShadowRamControl {
@@ -635,14 +603,12 @@ pub struct MaxwellThreeDMmeState {
     interpreted: bool,
     #[cfg(target_arch = "x86_64")]
     runtime: Option<std::rc::Rc<jit::Runtime>>,
-    instruction_pointer: MaxwellThreeDRegister<MaxwellThreeDMmeRamAddress>,
+    upload_base: Option<u32>,
     next_instruction_address: Option<MaxwellThreeDMmeRamAddress>,
     uploaded_code: HashMap<u32, Vec<MaxwellThreeDMmeInstruction>>,
     programs: HashMap<u32, CachedMmeProgram>,
-    start_address_pointer: MaxwellThreeDRegister<MaxwellThreeDMmeRamAddress>,
     next_start_address_index: Option<MaxwellThreeDMmeRamAddress>,
-    start_addresses: Box<[MaxwellThreeDRegister<MaxwellThreeDMmeRamAddress>; MME_MACRO_POSITIONS]>,
-    mutable_method_control: MaxwellThreeDRegister<MaxwellThreeDMutableMethodControl>,
+    start_addresses: Box<[Option<u32>; MME_MACRO_POSITIONS]>,
     shadow_registers: ShadowRegisters,
 }
 
@@ -663,14 +629,12 @@ impl Default for MaxwellThreeDMmeState {
             interpreted: false,
             #[cfg(target_arch = "x86_64")]
             runtime: None,
-            instruction_pointer: MaxwellThreeDRegister::default(),
+            upload_base: None,
             next_instruction_address: None,
             uploaded_code: HashMap::default(),
             programs: HashMap::default(),
-            start_address_pointer: MaxwellThreeDRegister::default(),
             next_start_address_index: None,
-            start_addresses: Box::new(std::array::from_fn(|_| MaxwellThreeDRegister::default())),
-            mutable_method_control: MaxwellThreeDRegister::default(),
+            start_addresses: Box::new([None; MME_MACRO_POSITIONS]),
             shadow_registers: ShadowRegisters::default(),
         }
     }
@@ -692,9 +656,7 @@ impl MaxwellThreeDMmeState {
     ) -> Result<MaxwellThreeDMmeProgram, MaxwellThreeDMmeExecutionError> {
         let index = usize::from(macro_index) % MME_MACRO_POSITIONS;
         let start = self.start_addresses[index]
-            .value()
-            .ok_or(MaxwellThreeDMmeExecutionError::MissingStartAddress { macro_index })?
-            .raw();
+            .ok_or(MaxwellThreeDMmeExecutionError::MissingStartAddress { macro_index })?;
         if let Some(cached) = self.programs.get(&start) {
             return Ok(cached.program.clone());
         }
@@ -746,50 +708,19 @@ impl MaxwellThreeDMmeState {
         Ok(program)
     }
 
-    #[must_use]
-    pub const fn instruction_pointer(&self) -> &MaxwellThreeDRegister<MaxwellThreeDMmeRamAddress> {
-        &self.instruction_pointer
-    }
-
-    #[must_use]
-    pub const fn next_instruction_address(&self) -> Option<MaxwellThreeDMmeRamAddress> {
-        self.next_instruction_address
-    }
-
-    #[must_use]
-    pub const fn start_address_pointer(
-        &self,
-    ) -> &MaxwellThreeDRegister<MaxwellThreeDMmeRamAddress> {
-        &self.start_address_pointer
-    }
-
-    #[must_use]
-    pub const fn next_start_address_index(&self) -> Option<MaxwellThreeDMmeRamAddress> {
+    pub(super) fn next_start_address_index(&self) -> u32 {
         self.next_start_address_index
+            .expect("MME entry was written")
+            .raw()
     }
 
-    #[must_use]
-    pub fn start_address(
-        &self,
-        index: MaxwellThreeDMmeRamAddress,
-    ) -> Option<&MaxwellThreeDRegister<MaxwellThreeDMmeRamAddress>> {
-        self.start_addresses.get(index.raw() as usize)
+    pub(super) fn shadow_ram_control(&self) -> Option<MaxwellThreeDMmeShadowRamControl> {
+        MaxwellThreeDMmeShadowRamControl::parse(self.shadow_registers.word(GpuMethodId(0x0124)))
     }
 
-    #[must_use]
-    pub fn shadow_ram_control(&self) -> MaxwellThreeDRegister<MaxwellThreeDMmeShadowRamControl> {
-        // The mode is the shadow bank's control register, as in Eden's Regs
-        // union. Keep one authority even when the live control word is replayed.
-        // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/engines/maxwell_3d.cpp
+    pub(super) fn set_shadow_ram_control(&mut self, value: MaxwellThreeDMmeShadowRamControl) {
         self.shadow_registers
-            .read(0x0124, MaxwellThreeDMmeShadowRamControl::parse)
-    }
-
-    #[must_use]
-    pub const fn mutable_method_control(
-        &self,
-    ) -> &MaxwellThreeDRegister<MaxwellThreeDMutableMethodControl> {
-        &self.mutable_method_control
+            .write(GpuMethodId(0x0124), value.raw());
     }
 
     #[inline]
@@ -828,103 +759,124 @@ impl MaxwellThreeDMmeState {
         self.shadow_registers.write(method, argument);
     }
 
-    pub(super) fn apply(&mut self, write: MaxwellThreeDMmeStateWrite) {
-        match write {
-            MaxwellThreeDMmeStateWrite::InstructionPointer { value, source: _ } => {
-                self.instruction_pointer = MaxwellThreeDRegister::decoded(value.raw(), value);
-                self.next_instruction_address = Some(value);
-                self.uploaded_code.remove(&value.raw());
+    /// Consume the MME RAM load method directly. Validation precedes the
+    /// affected upload/entry mutation; no separate write transaction or raw
+    /// copy of the canonical method register is retained.
+    pub(super) fn write_ram(
+        &mut self,
+        source: MaxwellMethodSource,
+    ) -> Result<(), MaxwellEngineDispatchError> {
+        let error = |ram, error| MaxwellEngineDispatchError::MmeRamLoad { source, ram, error };
+        let value = source.argument();
+        match source.method().0 {
+            0x114 => {
+                self.upload_base = Some(value);
+                self.next_instruction_address = Some(MaxwellThreeDMmeRamAddress::new(value));
+                self.uploaded_code.remove(&value);
                 self.programs
-                    .retain(|_, cached| cached.upload_address != value.raw());
+                    .retain(|_, cached| cached.upload_address != value);
             }
-            MaxwellThreeDMmeStateWrite::Instruction {
-                address,
-                value,
-                source: _,
-            } => {
-                nixe_gpu::trace::event(
-                    "mme_upload",
-                    u64::from(address.raw()),
-                    u64::from(value.raw()),
-                    0,
-                );
-                let base = self
-                    .instruction_pointer
-                    .value()
-                    .expect("admitted MME upload")
+            0x118 => {
+                let ram = MaxwellThreeDMmeRam::Instruction;
+                let address = self
+                    .next_instruction_address
+                    .ok_or_else(|| error(ram, MaxwellThreeDMmeLoadError::PointerUnset))?
                     .raw();
+                let next = address
+                    .checked_add(1)
+                    .ok_or_else(|| error(ram, MaxwellThreeDMmeLoadError::PointerOverflow))?;
+                let base = self.upload_base.expect("admitted MME upload");
+                nixe_gpu::trace::event("mme_upload", u64::from(address), u64::from(value), 0);
                 self.programs
                     .retain(|_, cached| cached.upload_address != base);
-                self.uploaded_code.entry(base).or_default().push(value);
-                self.next_instruction_address = Some(MaxwellThreeDMmeRamAddress::new(
-                    address
-                        .raw()
-                        .checked_add(1)
-                        .expect("MME address was preflighted"),
-                ));
+                self.uploaded_code
+                    .entry(base)
+                    .or_default()
+                    .push(MaxwellThreeDMmeInstruction::new(value));
+                self.next_instruction_address = Some(MaxwellThreeDMmeRamAddress::new(next));
             }
-            MaxwellThreeDMmeStateWrite::StartAddressPointer { value, source: _ } => {
-                self.start_address_pointer = MaxwellThreeDRegister::decoded(value.raw(), value);
-                self.next_start_address_index = Some(value);
+            0x11c => {
+                self.next_start_address_index = Some(MaxwellThreeDMmeRamAddress::new(value));
             }
-            MaxwellThreeDMmeStateWrite::StartAddress {
-                index,
-                address,
-                source: _,
-            } => {
-                nixe_gpu::trace::event(
-                    "mme_start",
-                    u64::from(index.raw()),
-                    u64::from(address.raw()),
-                    0,
-                );
-                self.start_addresses[index.raw() as usize] =
-                    MaxwellThreeDRegister::decoded(address.raw(), address);
-                self.next_start_address_index = Some(MaxwellThreeDMmeRamAddress::new(
-                    index
-                        .raw()
-                        .checked_add(1)
-                        .expect("MME index was preflighted"),
-                ));
+            0x120 => {
+                let ram = MaxwellThreeDMmeRam::StartAddress;
+                let index = self
+                    .next_start_address_index
+                    .ok_or_else(|| error(ram, MaxwellThreeDMmeLoadError::PointerUnset))?
+                    .raw();
+                let next = index
+                    .checked_add(1)
+                    .ok_or_else(|| error(ram, MaxwellThreeDMmeLoadError::PointerOverflow))?;
+                let entry = self
+                    .start_addresses
+                    .get_mut(index as usize)
+                    .ok_or_else(|| {
+                        error(
+                            ram,
+                            MaxwellThreeDMmeLoadError::StorageLimitExceeded {
+                                limit: MME_MACRO_POSITIONS,
+                            },
+                        )
+                    })?;
+                nixe_gpu::trace::event("mme_start", u64::from(index), u64::from(value), 0);
+                *entry = Some(value);
+                self.next_start_address_index = Some(MaxwellThreeDMmeRamAddress::new(next));
             }
-            MaxwellThreeDMmeStateWrite::ShadowRamControl { value, source: _ } => {
-                self.shadow_registers
-                    .write(GpuMethodId(0x0124), value.raw());
-            }
-            MaxwellThreeDMmeStateWrite::MutableMethodControl { value, source: _ } => {
-                self.mutable_method_control = MaxwellThreeDRegister::decoded(value.raw(), value);
-            }
+            _ => unreachable!("not an MME RAM load method"),
         }
+        Ok(())
     }
 }
 
-/// One checked MME RAM transition ready for direct application.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MaxwellThreeDMmeStateWrite {
-    InstructionPointer {
-        value: MaxwellThreeDMmeRamAddress,
-        source: MaxwellMethodSource,
-    },
-    Instruction {
-        address: MaxwellThreeDMmeRamAddress,
-        value: MaxwellThreeDMmeInstruction,
-        source: MaxwellMethodSource,
-    },
-    StartAddressPointer {
-        value: MaxwellThreeDMmeRamAddress,
-        source: MaxwellMethodSource,
-    },
-    StartAddress {
-        index: MaxwellThreeDMmeRamAddress,
-        address: MaxwellThreeDMmeRamAddress,
-        source: MaxwellMethodSource,
-    },
-    ShadowRamControl {
-        value: MaxwellThreeDMmeShadowRamControl,
-        source: MaxwellMethodSource,
-    },
-    MutableMethodControl {
-        value: MaxwellThreeDMutableMethodControl,
-        source: MaxwellMethodSource,
-    },
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MaxwellChannelId, MaxwellGpfifoSourceLocation, MaxwellPushbufferSubchannel};
+    use nixe_gpu::{FrontendSubmissionId, GpuVirtualAddress};
+
+    fn method(method: u32, value: u32) -> MaxwellMethodSource {
+        MaxwellMethodSource::dma(
+            MaxwellGpfifoSourceLocation {
+                channel: MaxwellChannelId::new(1),
+                frontend: FrontendSubmissionId::new(1),
+                entry_index: 0,
+                pushbuffer: GpuVirtualAddress::try_new(0, 40).unwrap(),
+                word_offset: 0,
+            },
+            MaxwellPushbufferSubchannel::try_new(0).unwrap(),
+            GpuMethodId(method),
+            value,
+        )
+    }
+
+    #[test]
+    fn ram_upload_rebases_entries_and_invalidates_replaced_programs() {
+        let mut mme = MaxwellThreeDMmeState::new(false);
+        assert!(mme.write_ram(method(0x118, 1)).is_err());
+        assert!(mme.write_ram(method(0x120, 1)).is_err());
+        for (register, value) in [(0x114, 8), (0x118, 10), (0x118, 20), (0x11c, 1), (0x120, 9)] {
+            mme.write_ram(method(register, value)).unwrap();
+        }
+        assert_eq!(mme.next_start_address_index(), 2);
+        let words = |mme: &mut MaxwellThreeDMmeState| match mme.program(1).unwrap() {
+            MaxwellThreeDMmeProgram::Interpreted {
+                instructions,
+                start,
+            } => {
+                assert_eq!(start, 9);
+                instructions.iter().map(|i| i.raw()).collect::<Vec<_>>()
+            }
+            #[cfg(target_arch = "x86_64")]
+            _ => unreachable!(),
+        };
+        assert_eq!(words(&mut mme), [20]);
+        for (register, value) in [(0x114, 8), (0x118, 30), (0x118, 40)] {
+            mme.write_ram(method(register, value)).unwrap();
+        }
+        assert_eq!(words(&mut mme), [40]);
+        mme.write_ram(method(0x11c, MME_MACRO_POSITIONS as u32))
+            .unwrap();
+        assert!(mme.write_ram(method(0x120, 9)).is_err());
+        assert_eq!(words(&mut mme), [40]);
+    }
 }

@@ -57,6 +57,13 @@ field!(polygon_mode, 2, |c: &Call| c.args[1] as u8);
 field!(polygon_offset, 3, |c: &Call| c.args[1] as u8);
 field!(stencil_test, 3, |c: &Call| u8::from(c.args[1] as u8 != 0));
 field!(logic, 1, |c: &Call| c.args[1] as u8);
+field!(alpha_test, 2, |c: &Call| c.args[1] as u8);
+pub fn get_alpha_test(c: &Call) -> Result<u64> {
+    Ok(match c.read::<u8>(c.args[0] + 2)? {
+        0 => 8,
+        value => u64::from(value),
+    })
+}
 field!(multisample, 0, |_: &Call| 0u32);
 field!(multisample_enable, 0, |c: &Call| u8::from(
     c.args[1] as u8 != 0

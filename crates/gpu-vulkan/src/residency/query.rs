@@ -16,6 +16,26 @@ pub(crate) struct Query {
     gpu_rewritten: AtomicBool,
 }
 impl Query {
+    fn new(
+        machine: Machine,
+        address: u64,
+        target: Vec<nixe_memory::AllocationRange>,
+        bytes: Arc<[u8]>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            address,
+            machine,
+            target,
+            bytes,
+            invalidated: AtomicBool::new(false),
+            rewritten: AtomicBool::new(false),
+            gpu_rewritten: AtomicBool::new(false),
+        })
+    }
+    fn sync_value(&self) -> Option<&[u8]> {
+        (!self.invalidated.load(Ordering::Relaxed) && !self.rewritten.load(Ordering::Relaxed))
+            .then(|| self.value())
+    }
     pub(super) fn outdate(&self, address: u64, bytes: u64) {
         if self.address < address + bytes && address < self.address + self.bytes.len() as u64 {
             self.gpu_rewritten.store(true, Ordering::Relaxed);
@@ -74,6 +94,7 @@ pub(crate) struct QueryCache {
     uniform_sync: Arc<std::sync::atomic::AtomicU64>,
     cached: BTreeMap<u64, Arc<Query>>,
     pending_sync: Vec<Arc<Query>>,
+    report_publication: Option<nixe_gpu_ampere::ReportPublication>,
     pub(super) canonical_readback_bytes: u64,
 }
 impl QueryCache {
@@ -82,22 +103,18 @@ impl QueryCache {
             uniform_sync,
             cached: Default::default(),
             pending_sync: Vec::new(),
+            report_publication: None,
             canonical_readback_bytes: 0,
         }
     }
-    pub(super) fn invalidate_region(&mut self, address: u64, bytes: u64) {
-        let end = address.saturating_add(bytes);
-        let start = address.saturating_sub(15);
-        let keys: Vec<_> = self
-            .cached
-            .range(start..end)
-            .filter_map(|(&at, query)| (at + query.bytes.len() as u64 > address).then_some(at))
-            .collect();
-        for key in keys {
-            if let Some(query) = self.cached.remove(&key) {
-                query.invalidated.store(true, Ordering::Relaxed);
-            }
+    pub(crate) fn bind_report_publication(&mut self, observer: nixe_gpu_ampere::ReportPublication) {
+        self.report_publication = Some(observer);
+    }
+    fn activate(&mut self, query: Arc<Query>) {
+        if let Some(previous) = self.cached.insert(query.address, query.clone()) {
+            previous.rewritten.store(true, Ordering::Relaxed);
         }
+        self.pending_sync.push(query);
     }
     fn unregister(&mut self, query: &Arc<Query>) {
         if self
@@ -116,6 +133,11 @@ impl QueryCache {
         let result = result.and_then(|()| {
             if !query.invalidated.load(Ordering::Relaxed) {
                 query.write(&query.bytes).map_err(Arc::new)?;
+                // Match completed physical writes, never queued or invalidated reports.
+                // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/query_cache/query_cache.h#L431
+                if let Some(publish) = &self.report_publication {
+                    publish(&query.target, &query.bytes);
+                }
                 self.uniform_sync.fetch_add(1, Ordering::Release);
                 self.canonical_readback_bytes += query.bytes.len() as u64;
             }
@@ -135,6 +157,30 @@ impl QueryCache {
                     && !query.invalidated.load(Ordering::Relaxed)
             })
     }
+    /// Read the logical value of a word without publishing an unfinished
+    /// report to guest RAM. Overlapping partial reports require the normal
+    /// device path.
+    pub(super) fn pending_word(&self, address: u64) -> Result<Option<u32>, ()> {
+        let mut word = None;
+        for (&at, query) in self.cached.range(address.saturating_sub(15)..address + 4) {
+            if at + query.bytes.len() as u64 <= address || query.invalidated.load(Ordering::Relaxed)
+            {
+                continue;
+            }
+            if at > address
+                || address + 4 > at + query.value().len() as u64
+                || word.is_some()
+                || query.gpu_rewritten.load(Ordering::Relaxed)
+            {
+                return Err(());
+            }
+            let offset = (address - at) as usize;
+            word = Some(u32::from_le_bytes(
+                query.value()[offset..offset + 4].try_into().unwrap(),
+            ));
+        }
+        Ok(word)
+    }
     pub(super) fn flush_region(&mut self, address: u64, bytes: u64) -> Result<(), VulkanError> {
         #[cfg(feature = "performance-counters")]
         let _trace = nixe_gpu::trace::span("read_query", address, bytes, 0);
@@ -150,61 +196,70 @@ impl QueryCache {
         Ok(())
     }
 }
-impl Residency<'_> {
-    pub(crate) fn report_query(
-        &mut self,
-        target: Vec<nixe_memory::AllocationRange>,
-        bytes: Arc<[u8]>,
-    ) -> Result<nixe_gpu::FenceAction, VulkanError> {
-        self.caches.sync_guest_memory();
-        if !matches!(bytes.len(), 4 | 8 | 16) {
+impl cache_owners::CacheOwners {
+    pub(crate) fn query_address(
+        &self,
+        target: &mut nixe_gpu::ReportTarget,
+        bytes: usize,
+    ) -> Result<Option<u64>, VulkanError> {
+        if !matches!(bytes, 4 | 8 | 16) {
             return Err(VulkanError::InvalidResource(
                 "report requires four, eight or sixteen bytes",
             ));
         }
-        let mapping = PhysicalMapping::new(&target)?;
-        if mapping.bytes() != bytes.len() as u64 {
+        if target.ranges.iter().map(|range| range.bytes()).sum::<u64>() != bytes as u64 {
             return Err(VulkanError::InvalidResource(
                 "query payload differs from retained destination",
             ));
         }
-        let address = self
-            .runtime
-            .device_memory
-            .find_address(&mapping, 0..mapping.bytes())?
-            .ok_or(VulkanError::InvalidResource(
-                "query destination has no device address",
-            ))?;
-        self.resolve_nvn_sample_access(address, bytes.len() as u64)?;
-        self.runtime
-            .device_memory
-            .mark_gpu_written(address, bytes.len() as u64);
-        self.caches.command_pages.draw_write(
-            &self.runtime.device_memory,
-            address,
-            bytes.len() as u64,
-            false,
-        );
-        let query = Arc::new(Query {
-            address,
-            machine: self.runtime.memory.clone(),
-            target,
-            bytes,
-            invalidated: AtomicBool::new(false),
-            rewritten: AtomicBool::new(false),
-            gpu_rewritten: AtomicBool::new(false),
-        });
-        let report_noted = self.buffer_cache.note_report_pending(address, &query);
-        let caches = Arc::clone(self.caches);
-        caches.query_pages.mark(address, query.bytes.len() as u64);
-        {
-            let mut cache = caches.query_cache.lock().unwrap();
-            if let Some(previous) = cache.cached.insert(address, Arc::clone(&query)) {
-                previous.rewritten.store(true, Ordering::Relaxed);
-            }
-            cache.pending_sync.push(Arc::clone(&query));
+        if target.device_address.is_none() {
+            // Physical-only service reports may not name a device address.
+            // Native GPU reports keep the DAddr resolved during admission.
+            let mapping = PhysicalMapping::new(&target.ranges)?;
+            target.device_address = self
+                .device_memory
+                .find_address(&mapping, 0..mapping.bytes())?;
         }
-        Ok(Box::new(move |result| {
+        Ok(target.device_address)
+    }
+
+    pub(super) fn invalidate_queries(&self, ranges: impl IntoIterator<Item = (u64, u64)>) {
+        // mark_query publishes all pages before activation. Only take the lock
+        // for the first possible hit and retain it across the rest of the batch.
+        let mut queries = None;
+        for (address, bytes) in ranges {
+            if !self.query_pages.any(address, bytes) {
+                continue;
+            }
+            let cache = queries.get_or_insert_with(|| self.query_cache.lock().unwrap());
+            let start = address.saturating_sub(15);
+            let end = address.saturating_add(bytes);
+            for (_, query) in cache.cached.extract_if(start..end, |&at, query| {
+                at + query.bytes.len() as u64 > address
+            }) {
+                query.invalidated.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn mark_query(&self, query: &Query) {
+        let address = query.address;
+        let bytes = query.bytes.len() as u64;
+        self.device_memory.mark_gpu_written(address, bytes);
+        self.command_pages
+            .draw_write(&self.device_memory, address, bytes, false);
+        self.query_pages.mark(address, bytes);
+    }
+
+    fn report_action(
+        self: &Arc<Self>,
+        query: Arc<Query>,
+        report_noted: bool,
+        retention: Option<Box<dyn Send>>,
+    ) -> nixe_gpu::FenceAction {
+        let caches = self.clone();
+        Box::new(move |result| {
+            let _retention = retention;
             // A report must land after overlapping reactive copies. The wait
             // uses only the shared timeline, with no cache lock held.
             // https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/query_cache/query_cache.h#L684-L694
@@ -219,7 +274,7 @@ impl Residency<'_> {
             });
             // Only learned readback pages need a buffer-cache lock at report
             // publication. Keep that lock before the query lock, as on the owner.
-            let mut buffers = report_noted.then(|| caches.buffer_cache.lock().unwrap());
+            let mut buffers = report_noted.then(|| caches.buffer_cache.lock());
             let result = caches.query_cache.lock().unwrap().publish(&query, result);
             if let Some(buffers) = buffers.as_mut() {
                 if let Some((address, bytes)) = query.pending_overwrite()
@@ -238,16 +293,38 @@ impl Residency<'_> {
                     .retain(|pending| !Arc::ptr_eq(pending, &query));
             }
             result
-        }))
+        })
     }
-    pub(super) fn sync_query_values(&mut self) -> Result<(), VulkanError> {
+}
+impl Residency<'_> {
+    pub(crate) fn report_query(
+        &mut self,
+        mut target: nixe_gpu::ReportTarget,
+        bytes: Arc<[u8]>,
+    ) -> Result<nixe_gpu::FenceAction, VulkanError> {
+        let address = self.caches.query_address(&mut target, bytes.len())?.ok_or(
+            VulkanError::InvalidResource("query destination has no device address"),
+        )?;
+        self.caches.sync_guest_memory();
+        self.resolve_nvn_sample_access(address, bytes.len() as u64)?;
+        let query = Query::new(self.runtime.memory.clone(), address, target.ranges, bytes);
+        self.caches.mark_query(&query);
+        let report_noted = self.buffer_cache.note_report_pending(address, &query);
+        self.caches
+            .query_cache
+            .lock()
+            .unwrap()
+            .activate(query.clone());
+        Ok(self
+            .caches
+            .report_action(query, report_noted, target.retention))
+    }
+    pub(crate) fn sync_query_values(&mut self) -> Result<(), VulkanError> {
         let pending = std::mem::take(&mut self.caches.query_cache.lock().unwrap().pending_sync);
         for query in pending {
-            if query.invalidated.load(Ordering::Relaxed) || query.rewritten.load(Ordering::Relaxed)
-            {
+            let Some(value) = query.sync_value() else {
                 continue;
-            }
-            let value = query.value();
+            };
             let range = self.device_buffer(
                 query.address,
                 value.len() as u64,

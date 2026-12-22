@@ -1,3 +1,5 @@
+mod fault;
+
 use crate::{
     ApiPreference, DeviceProfile, SurfaceTarget, ValidationMode, ValidationMonitor, VulkanError,
     dispatch::Dispatch,
@@ -12,15 +14,34 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DeviceOptions {
+    /// Bound eligible guest pipeline waits to 8 ms per frame.
+    pub async_shaders: bool,
     pub scaling_filter: nixe_video::ScalingFilter,
     pub anti_aliasing: nixe_video::AntiAliasing,
     pub resolution_scale: nixe_shader_recompiler::profile::ResolutionScaling,
+    /// Per-image estimated host ASTC backing budget; zero is unlimited.
+    pub astc_max_image_mib: u32,
     pub validation: ValidationMode,
     pub api: ApiPreference,
     /// Case-insensitive adapter-name substring. No vendor-specific selection.
     pub adapter: Option<String>,
+}
+
+impl Default for DeviceOptions {
+    fn default() -> Self {
+        Self {
+            async_shaders: true,
+            scaling_filter: Default::default(),
+            anti_aliasing: Default::default(),
+            resolution_scale: Default::default(),
+            astc_max_image_mib: 512,
+            validation: Default::default(),
+            api: Default::default(),
+            adapter: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -38,13 +59,16 @@ pub struct SurfaceProfile {
 /// Sole queue owner. Buffers/images retain its device lifetime, not its queue.
 /// Construct before GPU workers start, then move this concrete value to the owner.
 pub struct VulkanDevice {
+    pub(crate) async_shaders: bool,
     pub(crate) scaling_filter: nixe_video::ScalingFilter,
     pub(crate) anti_aliasing: nixe_video::AntiAliasing,
     pub(crate) resolution_scale: crate::ResolutionScaling,
+    pub(crate) astc_max_image_bytes: u64,
     pub(crate) owner: Arc<DeviceOwner>,
     pub(crate) submission: QueueState,
     pub(crate) dispatch: Dispatch,
     pub(crate) objects: Arc<crate::cache::NativeObjects>,
+    pub(crate) pipeline_layouts: std::sync::OnceLock<Arc<crate::cache::LayoutCache>>,
     pub(crate) queue: vk::Queue,
     pub(crate) profile: Arc<DeviceProfile>,
     queues: QueueSelection,
@@ -58,8 +82,10 @@ pub(crate) struct DeviceOwner {
     pub queue_mutex: Arc<Mutex<()>>,
     pub allocator: Mutex<Option<Allocator>>,
     pub debug: Option<ash::ext::debug_utils::Device>,
+    fault_query: Option<vk::PFN_vkGetDeviceFaultInfoEXT>,
     pub non_coherent_atom_size: u64,
-    pub local_allocation_bytes: std::sync::atomic::AtomicU64,
+    main_memory_heap: usize,
+    pub main_memory_types: u32,
     pub calibrated_timestamps: bool,
     pub attachment_feedback_loop: bool,
     pub render_passes: Mutex<crate::render_pass::Cache>,
@@ -108,50 +134,60 @@ struct Candidate {
     score: u32,
 }
 
+pub(crate) struct MemoryBudget {
+    pub capacity: u64,
+    pub driver_usage: u64,
+    pub block_bytes: u64,
+    pub allocation_bytes: u64,
+    pub resident_bytes: u64,
+}
+
 impl VulkanDevice {
-    pub(crate) fn local_memory_budget(&self) -> (u64, u64) {
-        let available = self
+    /// The main device-local heap has its own budget. Summing budgets of
+    /// multiple heaps can count the same physical VRAM twice on some drivers.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/vulkan_common/vulkan_device.cpp
+    pub(crate) fn local_memory_budget(
+        &self,
+        residency: &crate::memory::AllocationBudget,
+    ) -> MemoryBudget {
+        let extended = self
             .profile
             .enabled_extensions
             .iter()
             .any(|name| name == "VK_EXT_memory_budget");
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut properties = vk::PhysicalDeviceMemoryProperties2::default();
-        if available {
+        if extended {
             properties = properties.push_next(&mut budget);
         }
+        let allocator = self
+            .owner
+            .allocator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = self.owner.main_memory_heap;
+        let heap = allocator
+            .as_ref()
+            .expect("live allocator")
+            .heap_usage(index);
         unsafe {
             self.owner
                 .instance
                 .instance
                 .get_physical_device_memory_properties2(self.owner.physical, &mut properties);
         }
-        let heaps = &properties.memory_properties.memory_heaps
-            [..properties.memory_properties.memory_heap_count as usize];
-        let mut capacity = 0;
-        let mut usage = 0;
-        for (index, heap) in heaps.iter().enumerate() {
-            if !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
-                continue;
-            }
-            capacity += if available {
-                budget.heap_budget[index]
-            } else {
-                heap.size
-            };
-            if available {
-                usage += budget.heap_usage[index];
-            }
+        let capacity = if extended {
+            budget.heap_budget[index]
+        } else {
+            properties.memory_properties.memory_heaps[index].size
+        };
+        MemoryBudget {
+            capacity,
+            driver_usage: budget.heap_usage[index].max(heap.block_bytes),
+            block_bytes: heap.block_bytes,
+            allocation_bytes: heap.allocation_bytes,
+            resident_bytes: residency.main_used(),
         }
-        // Driver usage includes allocator blocks, imported storage and internal
-        // native objects. Allocation accounting is the fallback without EXT.
-        // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/vulkan_common/vulkan_device.cpp
-        usage = usage.max(
-            self.owner
-                .local_allocation_bytes
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
-        (capacity, usage)
     }
 
     pub fn new(options: DeviceOptions, target: Option<SurfaceTarget>) -> Result<Self, VulkanError> {
@@ -213,6 +249,25 @@ impl VulkanDevice {
             .enabled_extension_names(&names);
         // SAFETY: only supported feature bits and dependency-complete extensions
         // are enabled; selected families have nonzero queue counts.
+        let memory = unsafe {
+            instance
+                .instance
+                .get_physical_device_memory_properties(selected.physical)
+        };
+        let main_memory_heap = memory
+            .memory_heaps_as_slice()
+            .iter()
+            .enumerate()
+            .filter(|(_, heap)| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|(_, heap)| heap.size)
+            .map(|(index, _)| index)
+            .ok_or(VulkanError::InvalidResource("no device-local memory heap"))?;
+        let main_memory_types = memory
+            .memory_types_as_slice()
+            .iter()
+            .enumerate()
+            .filter(|(_, ty)| ty.heap_index as usize == main_memory_heap)
+            .fold(0, |mask, (index, _)| mask | (1 << index));
         let device = unsafe {
             instance
                 .instance
@@ -222,6 +277,11 @@ impl VulkanDevice {
         let debug = instance
             .debug_utils
             .then(|| ash::ext::debug_utils::Device::new(&instance.instance, &device));
+        let fault_query = (selected.features.fault.device_fault != vk::FALSE).then(|| {
+            ash::ext::device_fault::Device::new(&instance.instance, &device)
+                .fp()
+                .get_device_fault_info_ext
+        });
         let owner = Arc::new(DeviceOwner {
             instance,
             device,
@@ -231,8 +291,10 @@ impl VulkanDevice {
             attachment_feedback_loop: selected.profile.attachment_feedback_loop,
             render_passes: Mutex::new(Default::default()),
             debug,
+            fault_query,
             non_coherent_atom_size: selected.profile.limits.non_coherent_atom_size,
-            local_allocation_bytes: std::sync::atomic::AtomicU64::new(0),
+            main_memory_heap,
+            main_memory_types,
             calibrated_timestamps: selected
                 .features
                 .names
@@ -280,9 +342,12 @@ impl VulkanDevice {
             &mut dispatch,
         )?;
         Ok(Self {
+            pipeline_layouts: std::sync::OnceLock::new(),
+            async_shaders: options.async_shaders,
             scaling_filter: options.scaling_filter,
             anti_aliasing: options.anti_aliasing,
             resolution_scale: options.resolution_scale,
+            astc_max_image_bytes: u64::from(options.astc_max_image_mib) << 20,
             owner,
             dispatch,
             objects,

@@ -68,20 +68,25 @@ fn immediate(op: O, a: &[Value]) -> Result<Option<Value>> {
                     "Unsigned bitfield exceeds word",
                 ));
             }
-            if *shift >= 32 || *count >= 32 {
-                return Err(undefined());
-            }
-            Value::U32((a >> shift) & ((1 << count) - 1))
+            Value::U32(if *count == 0 {
+                0
+            } else {
+                (a >> shift) & (u32::MAX >> (32 - count))
+            })
         }
         (O::BitFieldSExtract, [Value::U32(a), Value::U32(shift), Value::U32(count)]) => {
             let back = u64::from(*shift) + u64::from(*count);
-            if back > 32 || back == 0 || *count == 0 {
+            if back > 32 {
                 return Err(CompileError::new(
                     FailureCategory::Internal,
                     "Signed bitfield has undefined shift",
                 ));
             }
-            Value::U32((a.wrapping_shl((32 - back) as u32) as i32 >> (32 - count)) as u32)
+            Value::U32(if *count == 0 {
+                0
+            } else {
+                ((a << (32 - back)) as i32 >> (32 - count)) as u32
+            })
         }
         (
             O::BitFieldInsert,
@@ -287,19 +292,9 @@ fn cbuf<E: Environment>(
         } else {
             e.get_attribute(attribute)?
         };
-        e.ir.replace_uses_with(id, value)?;
+        return e.ir.replace_uses_with(id, value);
     }
     if env.metadata().is_proprietary_driver {
-        // Consume the current instruction, including any preceding replacement.
-        if ir.inst(id)?.num_args() < 2 {
-            return Err(CompileError::new(
-                FailureCategory::UnsupportedReferenceCase,
-                "Driver constant folding follows an HLE replacement without cbuf operands",
-            ));
-        }
-        let (Value::U32(bank), Value::U32(offset)) = (arg(ir, id, 0)?, arg(ir, id, 1)?) else {
-            return Ok(());
-        };
         if bank == 1 && offset < u16::MAX as u32 {
             let bits = env.read_cbuf_value(CbufIndex(bank), ByteOffset(offset))?;
             let value = if ir.inst(id)?.opcode() == O::GetCbufU32 {

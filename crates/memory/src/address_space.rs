@@ -29,6 +29,8 @@ pub(crate) struct MappedPage {
 impl MappedPage {
     pub(crate) const RAM: u8 = 1;
     pub(crate) const CACHED: u8 = 8;
+    /// A cached page that may contain a newer GPU-produced value.
+    const GPU_READ: u8 = 16;
     const EMPTY: Self = Self {
         physical_page: 0,
         permissions: MemoryPermissions::NONE,
@@ -50,9 +52,24 @@ impl MappedPage {
         }
         Ok(())
     }
+    fn cache_tracking(mut self, device: &crate::device_memory::DeviceMemory) -> Self {
+        self.kind &= !(Self::CACHED | Self::GPU_READ);
+        if self.present() {
+            let physical = ArenaOffset::new(u64::from(self.physical_page) * PAGE_SIZE);
+            if device.physical_cached(physical) {
+                self.kind |= Self::CACHED;
+                if device.physical_gpu_written(physical) {
+                    self.kind |= Self::GPU_READ;
+                }
+            }
+        }
+        self
+    }
     fn direct_permissions(self) -> MemoryPermissions {
-        let permissions = if self.kind & (Self::CACHED) != 0 {
+        let permissions = if self.kind & Self::GPU_READ != 0 {
             MemoryPermissions::NONE
+        } else if self.kind & Self::CACHED != 0 {
+            self.permissions.intersection(MemoryPermissions::READ)
         } else {
             self.permissions
         };
@@ -79,6 +96,9 @@ impl PageEntry {
 // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/common/page_table.h
 const MARKED: u64 = 1;
 const READ_MARKED: u64 = 1 << PageEntry::READ_MARKED_BIT;
+// READ_MARKED also encodes guest permission denial. Retain GPU read tracking
+// independently so a later permission edit cannot lose or invent a trap.
+const GPU_READ_TRACKED: u64 = 1 << 7;
 const PAGE_TYPE_SHIFT: u32 = 1;
 const MEMORY: u64 = 1;
 const CHECKED: u64 = 2;
@@ -300,8 +320,8 @@ impl AllocationRange {
     pub fn mapping(&self) -> Option<MappingVersion> {
         self.mapping
     }
-    /// The SMMU retains the original CPU process/address as well as RAM pins,
-    /// so cached-page count transitions can update its native page table.
+    /// The device-sharing lock retains the original CPU process and mapping
+    /// identity in addition to the pinned physical allocation.
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/core/device_memory_manager.inc#L206-L240
     pub fn cpu_backing(&self) -> Option<(Arc<AddressSpace>, GuestVirtualAddress)> {
         Some((self.cpu_space.upgrade()?, self.mapping?.start))
@@ -618,6 +638,11 @@ impl AddressSpace {
                     MappedPage::CACHED
                 } else {
                     0
+                }
+                | if raw & GPU_READ_TRACKED != 0 {
+                    MappedPage::GPU_READ
+                } else {
+                    0
                 },
         }
     }
@@ -647,7 +672,12 @@ impl AddressSpace {
             | (u64::from(entry.permissions.bits()) << PERMISSION_SHIFT)
             | (page_type << PAGE_TYPE_SHIFT)
             | if page_type == MEMORY { 0 } else { MARKED }
-            | if page_type == RASTERIZER_CACHED
+            | if entry.kind & MappedPage::GPU_READ != 0 {
+                GPU_READ_TRACKED
+            } else {
+                0
+            }
+            | if entry.kind & MappedPage::GPU_READ != 0
                 || !entry.permissions.contains(MemoryPermissions::READ)
             {
                 READ_MARKED
@@ -703,7 +733,7 @@ impl AddressSpace {
         self.check_native_access(native, address, MemoryPermissions::EXECUTE)?;
         let entry = unsafe { self.entry(address.get()) };
         let start = address.get() & !(PAGE_SIZE - 1);
-        if entry.kind & (MappedPage::CACHED) == 0 {
+        if entry.kind & MappedPage::GPU_READ == 0 {
             let source = self
                 .machine()
                 .arena()
@@ -877,18 +907,14 @@ impl AddressSpace {
                 let page = u32::try_from(page).map_err(|_| {
                     MemoryError::Invalid("physical page exceeds translation entry capacity")
                 })?;
-                let entry = MappedPage {
-                    kind: MappedPage::RAM
-                        | if self.machine().gpu_device_memory().is_some_and(|device| {
-                            device.physical_cached(ArenaOffset::new(u64::from(page) * PAGE_SIZE))
-                        }) {
-                            MappedPage::CACHED
-                        } else {
-                            0
-                        },
+                let mut entry = MappedPage {
+                    kind: MappedPage::RAM,
                     physical_page: page,
                     permissions,
                 };
+                if let Some(device) = self.machine().gpu_device_memory() {
+                    entry = entry.cache_tracking(&device);
+                }
                 let direct = entry.direct_permissions();
                 if let Some((base, previous)) = run.filter(|(_, previous)| *previous != direct) {
                     unsafe {
@@ -1099,24 +1125,7 @@ impl AddressSpace {
         &self,
         words: &mut [(GuestVirtualAddress, u32)],
     ) -> Result<usize, MemoryError> {
-        let _access = self.quiescence.enter_host()?;
-        for (i, (address, word)) in words.iter_mut().enumerate() {
-            self.range(*address, 4)?;
-            let at = address.get();
-            if at % PAGE_SIZE > PAGE_SIZE - 4 {
-                return Ok(i);
-            }
-            // Admission retains the PTE and its backing until the scalar load completes.
-            let entry = unsafe { self.raw_entry(at) };
-            if entry & READ_MARKED != 0 || entry == 0 {
-                require_entry(entry, *address, MemoryPermissions::READ)?;
-                if entry_cached(entry) {
-                    return Ok(i);
-                }
-            }
-            *word = unsafe { crate::raw::read_value(entry_pointer(entry, at), 4) } as u32;
-        }
-        Ok(words.len())
+        self.read_batch().read_direct_words(words)
     }
 
     pub fn read_batch(&self) -> ReadBatch<'_> {
@@ -1133,7 +1142,7 @@ impl AddressSpace {
         let end = self.range(start, destination.len() as u64)?;
         let access = self.quiescence.enter_host()?;
         let kinds = self.validate_access(start.get(), end, MemoryPermissions::READ)?;
-        if kinds & MappedPage::CACHED != 0 {
+        if kinds & MappedPage::GPU_READ != 0 {
             let ranges =
                 unsafe { self.capture_admitted(start.get(), end, MemoryPermissions::READ) }?;
             drop(access);
@@ -1313,6 +1322,7 @@ impl AddressSpace {
         // inputs invalidate through their actual owners before ordinary writes.
         // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/core/gpu_dirty_memory_manager.h
         if tracked {
+            let _publication = self.machine().begin_gpu_memory_change(true);
             let mut extents = smallvec::SmallVec::<[Extent; 2]>::new();
             for (index, page) in (first..end).step_by(PAGE_SIZE as usize).enumerate() {
                 let within = start.get().max(page) - page;
@@ -1383,7 +1393,7 @@ impl AddressSpace {
         entry.require(start, MemoryPermissions::READ)?;
         let physical =
             ArenaOffset::new(u64::from(entry.physical_page) * PAGE_SIZE + start.get() % PAGE_SIZE);
-        if entry.kind & MappedPage::CACHED != 0 {
+        if entry.kind & MappedPage::GPU_READ != 0 {
             drop(access);
             let mut value = [0u8; 16];
             return match self.read_into(start, &mut value[..bytes])? {
@@ -1476,7 +1486,8 @@ impl AddressSpace {
             .unwrap()
             .as_ptr() as usize;
         for &(address, count, raw) in &entries {
-            if entry_cached(raw)
+            if raw & READ_MARKED != 0
+                && entry_cached(raw)
                 && !native.prepare_read(Extent {
                     start: ArenaOffset::new((entry_pointer(raw, address) as usize - base) as u64),
                     bytes: count as u64,
@@ -1691,139 +1702,52 @@ impl AddressSpace {
         }
         Ok(keys)
     }
-    // The single atomic store keeps pointer and attributes coherent.
-    unsafe fn publish_tracking(&self, address: u64, entry: MappedPage) {
-        unsafe {
-            self.set_entry(address, entry);
-        }
-    }
-    /// Change the process CPU page type only on an SMMU cached-count edge.
-    /// Mapping/protection writers serialize the atomic PTE updates; changing a
-    /// cache flag does not interrupt native execution or acquire RAM access.
-    /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/core/memory.cpp#L451-L527
-    pub(crate) fn refresh_cached_region(
+    /// The machine alias lock excludes remaps. Keep the writer and fastmem
+    /// lock for the entire address space batch, including sparse runs.
+    pub(crate) fn publish_cached_regions(
         &self,
-        start: GuestVirtualAddress,
-        bytes: u64,
+        ranges: &crate::RangeSet,
         device: &crate::device_memory::DeviceMemory,
     ) -> Result<(), MemoryError> {
-        self.machine()
-            .refresh_cached_cpu_region(self, start, bytes, device)
-    }
-    /// Caller holds the machine alias index, which excludes VA remapping.
-    pub(crate) fn cached_physical_regions(
-        &self,
-        start: GuestVirtualAddress,
-        bytes: u64,
-    ) -> Result<crate::RangeSet, MemoryError> {
-        let end = self.pages(start, bytes)?;
-        let mut physical = crate::RangeSet::default();
-        for address in (start.get()..end).step_by(PAGE_SIZE as usize) {
-            let entry = unsafe { self.entry(address) };
-            if entry.present() {
-                physical.insert(u64::from(entry.physical_page) * PAGE_SIZE, PAGE_SIZE);
-            }
-        }
-        Ok(physical)
-    }
-    pub(crate) fn publish_cached_region(
-        &self,
-        start: GuestVirtualAddress,
-        bytes: u64,
-        device: &crate::device_memory::DeviceMemory,
-    ) -> Result<(), MemoryError> {
-        let end = self.pages(start, bytes)?;
         let _writer = self.quiescence.writer.lock().unwrap();
-        unsafe {
-            self.update_tracking_flags(start.get(), end - start.get(), |mut entry| {
-                if entry.present() {
-                    if device.physical_cached(ArenaOffset::new(
-                        u64::from(entry.physical_page) * PAGE_SIZE,
-                    )) {
-                        entry.kind |= MappedPage::CACHED;
-                    } else {
-                        entry.kind &= !MappedPage::CACHED;
+        let mut aliases = self.fastmem.lock();
+        for (start, bytes) in ranges.iter() {
+            let end = self.pages(GuestVirtualAddress::new(start), bytes)?;
+            let mut run: Option<(u64, MemoryPermissions, bool)> = None;
+            let mut protect = |(base, permissions, relaxing), limit| -> Result<(), MemoryError> {
+                unsafe { aliases.protect(&self.arena, base, limit - base, permissions)? };
+                // On relaxation, publish only after the host mapping is
+                // writable/readable. Another alias may have changed the watch.
+                if relaxing {
+                    for address in (base..limit).step_by(PAGE_SIZE as usize) {
+                        let entry = unsafe { self.entry(address) }.cache_tracking(device);
+                        unsafe { self.set_entry(address, entry) };
                     }
                 }
-                entry
-            })
-        }
-    }
-    unsafe fn update_tracking_flags(
-        &self,
-        start: u64,
-        bytes: u64,
-        update: impl Fn(MappedPage) -> MappedPage + Copy,
-    ) -> Result<(), MemoryError> {
-        let mut aliases = self.fastmem.lock();
-        let mut run: Option<(u64, MemoryPermissions, bool)> = None;
-        for address in (start..start + bytes).step_by(PAGE_SIZE as usize) {
-            let old = unsafe { self.entry(address) };
-            let entry = update(old);
-            let permissions = entry.direct_permissions();
-            let changed = old.direct_permissions() != permissions;
-            let relaxing = !old.direct_permissions().contains(permissions);
-            if let Some((base, previous, was_relaxing)) =
-                run.filter(|(_, previous, was_relaxing)| {
-                    !changed || *previous != permissions || *was_relaxing != relaxing
-                })
-            {
-                unsafe {
-                    self.protect_tracking_run(
-                        &mut aliases,
-                        base,
-                        address - base,
-                        previous,
-                        was_relaxing,
-                        update,
-                    )?;
+                Ok(())
+            };
+            for address in (start..end).step_by(PAGE_SIZE as usize) {
+                let old = unsafe { self.entry(address) };
+                let entry = old.cache_tracking(device);
+                let previous = old.direct_permissions();
+                let permissions = entry.direct_permissions();
+                let changed = previous != permissions;
+                let relaxing = !previous.contains(permissions);
+                if let Some(active) = run
+                    && (!changed || active.1 != permissions || active.2 != relaxing)
+                {
+                    protect(active, address)?;
+                    run = None;
                 }
-                run = None;
-            }
-            if old == entry {
-                continue;
-            }
-            if !changed || !relaxing {
-                unsafe {
-                    self.publish_tracking(address, entry);
+                if old != entry && !relaxing {
+                    unsafe { self.set_entry(address, entry) };
+                }
+                if changed && run.is_none() {
+                    run = Some((address, permissions, relaxing));
                 }
             }
-            if changed && run.is_none() {
-                run = Some((address, permissions, relaxing));
-            }
-        }
-        if let Some((base, permissions, relaxing)) = run {
-            unsafe {
-                self.protect_tracking_run(
-                    &mut aliases,
-                    base,
-                    start + bytes - base,
-                    permissions,
-                    relaxing,
-                    update,
-                )?;
-            }
-        }
-        Ok(())
-    }
-    unsafe fn protect_tracking_run(
-        &self,
-        aliases: &mut fastmem::Residency,
-        start: u64,
-        bytes: u64,
-        permissions: MemoryPermissions,
-        relaxing: bool,
-        update: impl Fn(MappedPage) -> MappedPage,
-    ) -> Result<(), MemoryError> {
-        unsafe {
-            aliases.protect(&self.arena, start, bytes, permissions)?;
-        }
-        if relaxing {
-            for address in (start..start + bytes).step_by(PAGE_SIZE as usize) {
-                let entry = update(unsafe { self.entry(address) });
-                unsafe {
-                    self.publish_tracking(address, entry);
-                }
+            if let Some(active) = run {
+                protect(active, end)?;
             }
         }
         Ok(())

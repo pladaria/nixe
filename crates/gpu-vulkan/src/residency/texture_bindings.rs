@@ -3,6 +3,7 @@
 //! the texture mutex, without sharing the GPU engine's register flags.
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h
 use super::*;
+use crate::cache::FragmentOutputs;
 /// Current TIC entries belong to the channel, not to a shader's descriptor ABI.
 /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h
 pub(crate) struct DescriptorTable<T> {
@@ -11,7 +12,7 @@ pub(crate) struct DescriptorTable<T> {
     pub(crate) maximum: u32,
     pub(crate) changes: u64,
     pub(crate) next_revision: u64,
-    pub(crate) entries: Vec<DescriptorRecord<T>>,
+    pub(crate) entries: DescriptorRecords<T>,
 }
 impl<T> Default for DescriptorTable<T> {
     fn default() -> Self {
@@ -21,7 +22,7 @@ impl<T> Default for DescriptorTable<T> {
             maximum: 0,
             changes: 1,
             next_revision: 0,
-            entries: Vec::new(),
+            entries: DescriptorRecords { pages: Vec::new() },
         }
     }
 }
@@ -31,8 +32,7 @@ impl<T> DescriptorTable<T> {
         let maximum = pool.map_or(0, |p| p.1);
         if self.table != table || self.address_space != Some(space) || self.maximum != maximum {
             // A different pool no longer owns these retained fragmented inputs.
-            // Keep the allocation capacity, but release obsolete physical pins.
-            self.entries.clear();
+            self.entries.pages.clear();
             self.table = table;
             self.address_space = Some(space);
             self.maximum = maximum;
@@ -49,8 +49,8 @@ impl<T> DescriptorTable<T> {
 impl<T: BoundDescriptor> DescriptorTable<T> {
     /// Preparing one image can invalidate other views after their descriptor
     /// bytes were read. Validate the bound selection again at its actual use.
-    pub(crate) fn selection(&mut self, index: u32) -> Option<&mut T> {
-        let entry = &mut self.entries[index as usize];
+    pub(crate) fn selection(&mut self, index: u32) -> &mut DescriptorRecord<T> {
+        let entry = self.entries.record_mut(index);
         if entry.changes != self.changes {
             if let Some(value) = &mut entry.value {
                 value.invalidate_selection();
@@ -61,10 +61,48 @@ impl<T: BoundDescriptor> DescriptorTable<T> {
                 .expect("descriptor revision exhausted");
             entry.revision = self.next_revision;
             entry.changes = self.changes;
+            entry.observation_epoch = 0;
         }
-        entry.value.as_mut()
+        entry
     }
 }
+
+// Lichii reserves compact descriptor and ID arrays up front. Our records also
+// own translations and native views. Allocate 64 at a time so a high TIC or TSC
+// index neither initializes the gaps nor moves the records of earlier draws.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/descriptor_table.h
+const PAGE_SLOTS: usize = 64;
+pub(crate) struct DescriptorRecords<T> {
+    pages: Vec<Box<[DescriptorRecord<T>]>>,
+}
+impl<T> DescriptorRecords<T> {
+    pub(crate) fn get(&self, index: u32) -> Option<&DescriptorRecord<T>> {
+        let i = index as usize;
+        self.pages.get(i / PAGE_SLOTS)?.get(i % PAGE_SLOTS)
+    }
+
+    pub(crate) fn record_mut(&mut self, index: u32) -> &mut DescriptorRecord<T> {
+        let i = index as usize;
+        &mut self.pages[i / PAGE_SLOTS][i % PAGE_SLOTS]
+    }
+
+    // Only install after the pool limit and physical source were checked.
+    pub(super) fn install(&mut self, index: u32) -> &mut DescriptorRecord<T> {
+        let i = index as usize;
+        let page = i / PAGE_SLOTS;
+        if page >= self.pages.len() {
+            self.pages.resize_with(page + 1, Box::default);
+        }
+        let records = &mut self.pages[page];
+        if records.is_empty() {
+            *records = std::iter::repeat_with(DescriptorRecord::default)
+                .take(PAGE_SLOTS)
+                .collect();
+        }
+        &mut records[i % PAGE_SLOTS]
+    }
+}
+
 /// A channel/pool index owns one live descriptor and its physical read location.
 /// Pipeline bindings keep revisions, not copies of these bytes or translations.
 pub(crate) struct DescriptorRecord<T> {
@@ -72,6 +110,9 @@ pub(crate) struct DescriptorRecord<T> {
     pub(crate) mapping: DescriptorMapping,
     pub(crate) changes: u64,
     pub(crate) revision: u64,
+    // Actual observation within a compatible graphics sequence. Its owner
+    // retires the epoch on header writes or a new resource resolve.
+    pub(crate) observation_epoch: u64,
     pub(crate) bytes: [u8; 32],
     pub(crate) value: Option<T>,
 }
@@ -82,6 +123,7 @@ impl<T> Default for DescriptorRecord<T> {
             mapping: DescriptorMapping::Guarded(0),
             changes: 0,
             revision: 0,
+            observation_epoch: 0,
             bytes: [0; 32],
             value: None,
         }
@@ -105,17 +147,22 @@ pub(crate) enum DescriptorSource {
     /// preserves the memory manager's hole semantics under the consuming owner.
     Virtual(u64),
 }
-pub(crate) trait BoundDescriptor {
+pub(crate) trait BoundDescriptor: Sized {
+    fn table(channel: &mut TextureChannel, compute: bool) -> &mut DescriptorTable<Self>;
     #[cfg(feature = "performance-counters")]
     const DIAGNOSTIC_INDEX: usize;
     fn invalidate_selection(&mut self);
 }
 pub(crate) struct ImageDescriptor {
     /// Array/non-array selections for ordinary and depth-comparison sampling.
-    pub(crate) views: [Option<ImageViewId>; 4],
-    pub(crate) info: Option<nixe_gpu::native::ImageInfo>,
+    pub(crate) views: [Option<ViewSelection>; 4],
+    pub(crate) dimension: nixe_gpu::nvidia::TextureDimension,
+    pub(crate) info: nixe_gpu::nvidia::SampledImageInfo,
 }
 impl BoundDescriptor for ImageDescriptor {
+    fn table(channel: &mut TextureChannel, compute: bool) -> &mut DescriptorTable<Self> {
+        &mut channel.image_descriptors[usize::from(compute)]
+    }
     #[cfg(feature = "performance-counters")]
     const DIAGNOSTIC_INDEX: usize = 0;
     fn invalidate_selection(&mut self) {
@@ -128,19 +175,12 @@ pub(crate) struct SamplerDescriptor {
     pub(crate) variants: [Option<vk::Sampler>; 8],
 }
 impl BoundDescriptor for SamplerDescriptor {
+    fn table(channel: &mut TextureChannel, compute: bool) -> &mut DescriptorTable<Self> {
+        &mut channel.sampler_descriptors[usize::from(compute)]
+    }
     #[cfg(feature = "performance-counters")]
     const DIAGNOSTIC_INDEX: usize = 1;
     fn invalidate_selection(&mut self) {}
-}
-/// Channel selections and texture contents share the actual texture-cache
-/// mutex, including CPU coherence and native image deletion.
-/// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/control/channel_state_cache.h
-#[derive(Default)]
-pub(crate) struct TextureBindings {
-    pub(crate) channel: Box<TextureChannel>,
-    channels: HashMap<u64, Option<Box<TextureChannel>>>,
-    current_channel: Option<u64>,
-    pub(crate) has_deleted_images: bool,
 }
 #[derive(Default)]
 pub(crate) struct TextureChannel {
@@ -165,6 +205,18 @@ pub(crate) struct FramebufferKey {
     pub(crate) draw_buffers: [u8; 8],
     pub(crate) size: [u32; 2],
 }
+impl FramebufferKey {
+    pub(crate) fn color_attachments_changed(
+        &self,
+        before: FragmentOutputs,
+        after: FragmentOutputs,
+    ) -> bool {
+        self.views[..8].iter().enumerate().any(|(slot, view)| {
+            view.is_some()
+                && before.components(slot).is_empty() != after.components(slot).is_empty()
+        })
+    }
+}
 impl TextureChannel {
     pub(crate) fn render_targets_changed(&mut self) {
         self.render_targets_serial = self
@@ -173,53 +225,25 @@ impl TextureChannel {
             .expect("render target serial exhausted");
     }
 }
-impl TextureBindings {
+impl TextureCache {
     pub(super) fn reset_resolution(&mut self) {
-        for bank in std::iter::once(&mut *self.channel)
-            .chain(self.channels.values_mut().flatten().map(Box::as_mut))
-        {
+        for bank in self.bindings.banks_mut() {
             bank.rescaled = false;
             bank.invalidated_targets = 0x1ff;
             bank.last_framebuffer_id = None;
             bank.render_targets_changed();
         }
     }
-    pub(crate) fn create_channel(&mut self, id: u64) {
-        assert!(self.channels.insert(id, Some(Box::default())).is_none());
-    }
-    pub(crate) fn bind_channel(&mut self, id: u64) {
-        if self.current_channel == Some(id) {
-            return;
-        }
-        let next = self
-            .channels
-            .get_mut(&id)
-            .expect("registered texture channel")
-            .take()
-            .expect("inactive texture channel");
-        let old = std::mem::replace(&mut self.channel, next);
-        if let Some(previous) = self.current_channel.replace(id) {
-            *self.channels.get_mut(&previous).unwrap() = Some(old);
-        }
-    }
-    pub(crate) fn close_channel(&mut self, id: u64) {
-        self.channels.remove(&id);
-        if self.current_channel == Some(id) {
-            self.current_channel = None;
-            *self.channel = Default::default();
-        }
-    }
-    pub(super) fn invalidate_image_views(&mut self, removed: &[ImageViewId]) {
+    /// Native storage changed. Descriptor selections carry per-view revisions
+    /// and resolve on demand; only framebuffer/target combinations containing
+    /// the affected IDs need explicit invalidation.
+    pub(super) fn invalidate_image_views(&mut self, moved: &[ImageViewId]) {
         self.has_deleted_images = true;
-        let invalidate = |bank: &mut TextureChannel| {
-            for table in &mut bank.image_descriptors {
-                // Deletion can invalidate many channels repeatedly in one draw.
-                // Clear bound selections lazily on their next descriptor read.
-                table.invalidate();
-            }
+        self.image_invalidation_serial += 1;
+        for bank in self.bindings.banks_mut() {
             let mut flags = 0;
             for (slot, current) in bank.render_targets.views.iter_mut().enumerate() {
-                if current.is_some_and(|id| removed.contains(&id)) {
+                if current.is_some_and(|id| moved.contains(&id)) {
                     *current = None;
                     flags |= 1 << slot;
                 }
@@ -229,14 +253,31 @@ impl TextureBindings {
                 bank.last_framebuffer_id = None;
                 bank.render_targets_changed();
             }
-        };
-        invalidate(&mut self.channel);
-        for bank in self.channels.values_mut().flatten() {
-            invalidate(bank);
         }
     }
 }
 impl Residency<'_> {
+    /// Leave the channel's full binding intact for clears. A draw can
+    /// sample an unexported color surface without attaching it to its pass.
+    pub(crate) fn draw_framebuffer(
+        &mut self,
+        outputs: FragmentOutputs,
+    ) -> Result<Arc<execution::PreparedTargets>, VulkanError> {
+        let mut key = self.texture_cache.bindings.channel.render_targets;
+        for (slot, view) in key.views[..8].iter_mut().enumerate() {
+            if outputs.components(slot).is_empty() {
+                *view = None;
+            }
+        }
+        // The channel still scales the viewport and scissor for draws that
+        // only write storage. No attachment remains to supply that scale.
+        if self.is_rescaling() && key.views.iter().all(Option::is_none) {
+            key.size = key.size.map(|v| self.resolution().scale(v));
+        }
+        let id = self.framebuffer_id(key)?;
+        Ok(Arc::clone(&self.texture_cache.slot_framebuffers[id]))
+    }
+
     /// GetFramebuffer returns the slot selected at the current render-target
     /// serial. Changed combinations resolve through TextureCache's single map.
     /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/texture_cache/texture_cache.h#L529-L582
@@ -306,7 +347,7 @@ impl Residency<'_> {
 }
 impl TextureCache {
     /// RemoveFramebuffers unregisters every combination containing a removed
-    /// view. Delayed native destruction is owned by the existing retirement ring.
+    /// view. Native queue slots retain framebuffers through GPU completion.
     /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/texture_cache/texture_cache.h#L2444-L2460
     pub(super) fn remove_framebuffers(&mut self, views: &[ImageViewId]) {
         if views.is_empty() {
@@ -320,8 +361,7 @@ impl TextureCache {
             .collect();
         for (key, id) in removed {
             self.framebuffers.remove(&key);
-            self.retired
-                .push_framebuffer(self.slot_framebuffers.erase(id));
+            self.slot_framebuffers.erase(id);
         }
     }
 }

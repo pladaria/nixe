@@ -19,8 +19,12 @@ mod table;
 mod writer;
 pub use reader::DeviceMemoryReader;
 use table::TrackedTable;
+pub use writer::ConstantWrite;
 const LEAF_SHIFT: u32 = 21;
 const LEAF_PAGES: usize = 1 << (LEAF_SHIFT - 12);
+// A conservative 64 KiB coherence region avoids one version publication
+// per 4 KiB page for images, while keeping independent resources local.
+pub(crate) const READ_REGION_BYTES: u64 = 64 << 10;
 
 // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/common/range_mutex.h
 #[derive(Debug, Default)]
@@ -64,6 +68,8 @@ impl Drop for CachedRangeGuard<'_> {
 /// before the old CPU backing disappears. This is not an owner-thread queue.
 /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/core/device_memory_manager.inc#L244-L270
 pub trait DeviceMemoryInterface: Send + Sync + std::fmt::Debug {
+    /// GPU producers publish their physical write history before exposing
+    /// work to the guest. Never-written physical pages need no owner lookup.
     fn must_flush_region(&self, address: u64, bytes: u64) -> bool;
     /// Resolve an already available read without blocking native execution.
     /// Return only preemptive areas. A reactive read must remain pending and
@@ -100,6 +106,9 @@ impl CpuBinding {
         }
     }
     pub fn must_flush(&self, extent: crate::Extent, scratch: &RefCell<Vec<u32>>) -> bool {
+        if !self.device.physical_may_be_gpu_written(extent) {
+            return false;
+        }
         let mut flush = false;
         self.device
             .apply_on_physical(extent, scratch, |address, bytes| {
@@ -167,18 +176,8 @@ struct State {
     sources: BTreeMap<u64, Weak<PhysicalMapping>>,
     aliases: AliasChains,
     changed: crate::RangeSet,
-    processes: Vec<Weak<crate::AddressSpace>>,
 }
 impl State {
-    fn register_process(&mut self, process: &Arc<crate::AddressSpace>) -> u32 {
-        let weak = Arc::downgrade(process);
-        if let Some(index) = self.processes.iter().position(|entry| entry.ptr_eq(&weak)) {
-            return index as u32;
-        }
-        let index = u32::try_from(self.processes.len()).expect("SMMU process table capacity");
-        self.processes.push(weak);
-        index
-    }
     fn add_reverse(&mut self, reverse: &[AtomicU32], physical: usize, address: u64) {
         // Page+1 preserves the existing zero-address mapping contract. The
         // upper bit selects the indexed multi-address container, as in Eden.
@@ -239,13 +238,20 @@ pub(crate) struct Inner {
     command_versions: Box<[OnceLock<Box<CommandVersions>>]>,
     command_blocks: Box<[AtomicU64]>,
     command_generation: AtomicU64,
-    read_generation: AtomicU64,
+    // Low bit: a core has observed this physical region version. A producer
+    // retires it only once, regardless of the number of image writes.
+    // Mapping generations independently cover alias changes.
+    read_versions: Box<[AtomicU64]>,
     // Pin coverage is serialized independently of table readers. Cache
     // invalidation may inspect the original backing before taking its writer.
     pin_guard: Mutex<()>,
     interface: RwLock<Option<Weak<dyn DeviceMemoryInterface>>>,
     generation: AtomicU64,
     counts: Box<[OnceLock<Box<[AtomicU8; LEAF_PAGES]>>]>,
+    // Number of live, watched device mappings of each canonical RAM page.
+    // Device counts retain logical cache ownership across unmapped holes;
+    // the physical count owns CPU protection, not a second reverse walk.
+    physical_watches: Box<[AtomicU32]>,
     counter_guard: CachedRangeMutex,
 }
 #[derive(Debug)]
@@ -301,6 +307,13 @@ impl DeviceMapping {
     pub fn ranges(&self) -> &[AllocationRange] {
         &self.ranges
     }
+    pub(crate) fn slice(&self, offset: u64, bytes: u64) -> Result<Self, MemoryError> {
+        let ranges = crate::capture_subrange(&self.ranges, offset, bytes)?;
+        // A fixed mapping owns its continuity records even when the
+        // enclosing address space holds the reservation on its behalf.
+        self.memory
+            .map(self.address + offset, ranges.into(), self.tracked)
+    }
 }
 impl Drop for DeviceMapping {
     fn drop(&mut self) {
@@ -329,7 +342,8 @@ impl Drop for DeviceMapping {
         }
         let mut state = self.memory.0.state.write().unwrap();
         let mut changed = false;
-        let mut refresh = BTreeMap::<u32, crate::RangeSet>::new();
+        let mut refresh = crate::RangeSet::default();
+        let mut publication = self.memory.machine().begin_gpu_memory_change(false);
         for at in (self.address..self.address + self.bytes).step_by(PAGE_SIZE as usize) {
             let page = state.page_mut(at);
             assert!(page.users != 0);
@@ -339,12 +353,12 @@ impl Drop for DeviceMapping {
             let physical = physical as usize;
             if retired {
                 changed = true;
-                let (process, cpu) = self.memory.0.tracked.entry(at).cpu_backing();
-                if cpu != 0 && self.memory.cached_count(at) != 0 {
-                    refresh.entry(process).or_default().insert(cpu, PAGE_SIZE);
+                if self.memory.cached_count(at) != 0 {
+                    publication.mark_changed();
+                    self.memory
+                        .change_physical_watch(physical, -1, &mut refresh);
                 }
-                self.memory.0.tracked.entry(at).set_cpu_backing(0, 0);
-                self.memory.0.tracked.entry(at).set_physical(0);
+                self.memory.0.tracked.unmap_page(at);
                 state.remove_reverse(&self.memory.0.reverse, physical, at);
                 state.changed.insert(at, PAGE_SIZE);
             }
@@ -363,7 +377,8 @@ impl Drop for DeviceMapping {
         }
         drop(state);
         self.memory
-            .refresh_cpu_backing(refresh)
+            .machine()
+            .refresh_cached_physical_regions(&refresh, &self.memory)
             .expect("retired SMMU mapping protection update");
     }
 }
@@ -396,7 +411,6 @@ impl DeviceMemory {
                 sources: BTreeMap::new(),
                 aliases: AliasChains::default(),
                 changed: Default::default(),
-                processes: vec![Weak::new()],
             }),
             reverse: (0..physical_pages).map(|_| AtomicU32::new(0)).collect(),
             #[cfg(feature = "performance-counters")]
@@ -411,11 +425,14 @@ impl DeviceMemory {
                 .map(|_| AtomicU64::new(0))
                 .collect(),
             command_generation: AtomicU64::new(0),
-            read_generation: AtomicU64::new(1),
+            read_versions: (0..(physical_pages as u64 * PAGE_SIZE).div_ceil(READ_REGION_BYTES))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
             generation: AtomicU64::new(1),
             counts: (0..1usize << (address_bits - LEAF_SHIFT))
                 .map(|_| OnceLock::new())
                 .collect(),
+            physical_watches: (0..physical_pages).map(|_| AtomicU32::new(0)).collect(),
             counter_guard: CachedRangeMutex::default(),
             pin_guard: Mutex::new(()),
             interface: RwLock::new(None),
@@ -424,56 +441,155 @@ impl DeviceMemory {
     pub fn reader(&self) -> DeviceMemoryReader {
         DeviceMemoryReader::new(self.clone())
     }
-    /// End per-core cached read areas before exposing a new GPU-owned version.
-    pub fn invalidate_read_areas(&self) {
-        self.0.read_generation.fetch_add(1, Ordering::Release);
+    /// End per-core cached read proofs before a new GPU-owned version.
+    pub fn invalidate_cpu_reads(&self, address: u64, bytes: u64) {
+        self.any_physical_run(address, bytes, |start, bytes| {
+            self.invalidate_physical_reads(crate::Extent {
+                start: crate::ArenaOffset::new(start),
+                bytes,
+            });
+            false
+        });
     }
-    pub(crate) fn read_generation(&self) -> [u64; 2] {
-        [
-            self.0.read_generation.load(Ordering::Acquire),
-            self.generation(),
-        ]
+    pub fn invalidate_physical_reads(&self, extent: crate::Extent) {
+        if extent.bytes == 0 {
+            return;
+        }
+        let start = extent.start.get();
+        let first = (start / READ_REGION_BYTES) as usize;
+        let end = (start + extent.bytes).div_ceil(READ_REGION_BYTES) as usize;
+        for version in &self.0.read_versions[first..end] {
+            let observed = version.load(Ordering::Relaxed);
+            if observed & 1 != 0 {
+                // A producer without a newly observed proof has nothing to
+                // revoke. Keep consecutive writes on the read-only path.
+                let _ = version.fetch_update(Ordering::Release, Ordering::Relaxed, |value| {
+                    (value & 1 != 0).then(|| value.wrapping_add(1))
+                });
+            }
+        }
+    }
+    pub(crate) fn read_proof_generation(&self, physical: u64) -> [u64; 2] {
+        let version = &self.0.read_versions[(physical / READ_REGION_BYTES) as usize];
+        let observed = version.load(Ordering::Acquire);
+        // Arm before resolving a miss. A producer racing the resolution
+        // retires this generation even if the proof is published later.
+        let generation = if observed & 1 == 0 {
+            version.fetch_or(1, Ordering::AcqRel) | 1
+        } else {
+            observed
+        };
+        [generation, self.generation()]
     }
     /// Record producers by physical page so aliases and address reuse cannot
     /// turn a written page into a false clean result. History is never cleared.
     #[inline]
     pub fn mark_gpu_written(&self, address: u64, bytes: u64) {
-        self.visit_physical_pages(address, bytes, |page| {
-            self.mark_owner_page_written(page);
-            if let Some(versions) = self.0.command_versions[page / 64].get() {
-                let version = &versions.versions[page % 64];
-                if version.load(Ordering::Relaxed) != 0 {
-                    let _ = version.fetch_update(Ordering::Release, Ordering::Relaxed, |state| {
-                        Some((state.wrapping_add(2)) & !1)
-                    });
+        self.mark_gpu_written_with(address, bytes, |_, _| {});
+    }
+
+    /// Share the physical translation with consumers of the exact written
+    /// bytes. Report incomplete coverage even if mapped pages follow a hole.
+    pub fn mark_gpu_written_with(
+        &self,
+        address: u64,
+        bytes: u64,
+        mut observe: impl FnMut(u64, u64),
+    ) -> bool {
+        let mut first_writes = crate::RangeSet::default();
+        let mut covered = 0;
+        self.any_physical_run(address, bytes, |start, count| {
+            covered += count;
+            observe(start, count);
+            let first = (start / PAGE_SIZE) as usize;
+            let end = (start + count).div_ceil(PAGE_SIZE) as usize;
+            self.mark_owner_pages_written(first, end, &mut first_writes);
+            for block in first / 64..end.div_ceil(64) {
+                let Some(versions) = self.0.command_versions[block].get() else {
+                    continue;
+                };
+                let lo = first.saturating_sub(block * 64);
+                let hi = (end - block * 64).min(64);
+                for version in &versions.versions[lo..hi] {
+                    if version.load(Ordering::Relaxed) != 0 {
+                        let _ =
+                            version.fetch_update(Ordering::Release, Ordering::Relaxed, |state| {
+                                Some((state.wrapping_add(2)) & !1)
+                            });
+                    }
                 }
             }
             false
         });
+        self.publish_first_producers(&first_writes);
+        covered == bytes
     }
     /// A pending readback may publish to these pinned pages. Revoke their
     /// clean-read proofs even when the copy represents an older GPU write.
     pub fn invalidate_owner_reads(&self, destination: &AllocationRange) {
+        let mut first_writes = crate::RangeSet::default();
         for extent in destination.physical_extents() {
             let start = extent.start.get();
-            for page in start / PAGE_SIZE..(start + extent.bytes).div_ceil(PAGE_SIZE) {
-                self.mark_owner_page_written(page as usize);
+            self.mark_owner_pages_written(
+                (start / PAGE_SIZE) as usize,
+                (start + extent.bytes).div_ceil(PAGE_SIZE) as usize,
+                &mut first_writes,
+            );
+        }
+        self.publish_first_producers(&first_writes);
+    }
+    #[inline]
+    fn mark_owner_pages_written(
+        &self,
+        first: usize,
+        end: usize,
+        first_writes: &mut crate::RangeSet,
+    ) {
+        // Skip a whole word of already dirty pages. Each page has two bits,
+        // so the producer history and read invalidation advance together.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/nx2.h#L54-L71
+        const HISTORY: u64 = 0x5555_5555_5555_5555;
+        for index in first / 32..end.div_ceil(32) {
+            let word = &self.0.gpu_written[index];
+            let lo = first.saturating_sub(index * 32) * 2;
+            let hi = (end - index * 32).min(32) * 2;
+            let mask = (u64::MAX << lo) & (u64::MAX >> (64 - hi));
+            if word.load(Ordering::Relaxed) & mask == mask {
+                continue;
+            }
+            let previous = word.fetch_or(mask, Ordering::AcqRel);
+            #[cfg(feature = "performance-counters")]
+            {
+                let invalidated = previous & !(previous >> 1) & mask & HISTORY;
+                self.0
+                    .owner_read_invalidations
+                    .fetch_add(u64::from(invalidated.count_ones()), Ordering::Relaxed);
+            }
+            let mut fresh = !previous & mask & HISTORY;
+            while fresh != 0 {
+                let page = index * 32 + fresh.trailing_zeros() as usize / 2;
+                first_writes.insert(page as u64 * PAGE_SIZE, PAGE_SIZE);
+                fresh &= fresh - 1;
             }
         }
     }
-    #[inline]
-    fn mark_owner_page_written(&self, page: usize) {
-        let word = &self.0.gpu_written[page / 32];
-        let mask = 3 << ((page % 32) * 2);
-        let state = word.load(Ordering::Relaxed) & mask;
-        if state != mask {
-            #[cfg(feature = "performance-counters")]
-            if state != 0 {
-                self.0
-                    .owner_read_invalidations
-                    .fetch_add(1, Ordering::Relaxed);
+
+    /// A CPU-only cached page previously allowed direct reads. The ordered
+    /// producer must arm read protection on all its CPU aliases before any
+    /// GPU result becomes observable. Reuse the existing tagged PTE and
+    /// fastmem protection publication; no second CPU page table.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L4338-L4386
+    fn publish_first_producers(&self, pages: &crate::RangeSet) {
+        if !pages.is_empty() {
+            for (start, bytes) in pages.iter() {
+                self.invalidate_physical_reads(crate::Extent {
+                    start: crate::ArenaOffset::new(start),
+                    bytes,
+                });
             }
-            word.fetch_or(mask, Ordering::Release);
+            self.machine()
+                .refresh_cached_physical_regions(pages, self)
+                .expect("GPU producer read protection publication");
         }
     }
     /// Physical identity and producer versions survive SMMU aliases. Allocate
@@ -610,6 +726,21 @@ impl DeviceMemory {
                 .fetch_add(2, Ordering::Release);
         });
     }
+    /// A concurrent CPU write or a newer producer must not inherit the
+    /// synchronized state of the batch that just landed.
+    pub fn sync_command_version(&self, physical: u64, version: u64) {
+        let page = (physical / PAGE_SIZE) as usize;
+        if version != 0
+            && let Some(block) = self.0.command_versions[page / 64].get()
+        {
+            let _ = block.versions[page % 64].compare_exchange(
+                version << 1,
+                (version << 1) | 1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+    }
     /// Call only after publishing every byte of the covered physical pages.
     pub fn sync_command_pages(&self, address: u64, bytes: u64) {
         self.visit_command_pages(address, bytes, |_, physical| {
@@ -623,21 +754,45 @@ impl DeviceMemory {
         (self.0.gpu_written[page / 32].load(Ordering::Acquire) >> ((page % 32) * 2)) & 3
     }
     /// Classify a synchronous rasterizer read in physical coordinates. Reads
-    /// spanning pages keep the ordinary per-range publication order.
+    /// spanning pages keep the ordinary per-range publication order. A host
+    /// address must describe the exact device span admitted by the caller's
+    /// retained mapping; unadmitted/device-only ranges use None.
     #[inline]
-    pub fn owner_read_span(&self, address: u64, bytes: u64) -> OwnerReadSpan {
+    pub fn owner_read_span(
+        &self,
+        address: u64,
+        bytes: u64,
+        host: Option<crate::HostAddress>,
+    ) -> OwnerReadSpan {
         if bytes == 0 {
             return OwnerReadSpan::Unwritten;
         }
-        if address >= 1 << self.0.address_bits || bytes > PAGE_SIZE - address % PAGE_SIZE {
-            return if self.may_be_gpu_written(address, bytes) {
-                OwnerReadSpan::CheckRange
-            } else {
-                OwnerReadSpan::Unwritten
+        let physical = if let Some(host) = host {
+            // The caller already admitted this contiguous location. Use its
+            // physical producer history directly, not a second SMMU lookup.
+            let Some(extent) = self.host_extent(host, bytes) else {
+                return OwnerReadSpan::CheckRange;
             };
-        }
-        let Some(physical) = self.physical_address(address) else {
-            return OwnerReadSpan::Unwritten;
+            if bytes > PAGE_SIZE - extent.start.get() % PAGE_SIZE {
+                return if self.physical_may_be_gpu_written(extent) {
+                    OwnerReadSpan::CheckRange
+                } else {
+                    OwnerReadSpan::Unwritten
+                };
+            }
+            extent.start
+        } else {
+            if address >= 1 << self.0.address_bits || bytes > PAGE_SIZE - address % PAGE_SIZE {
+                return if self.may_be_gpu_written(address, bytes) {
+                    OwnerReadSpan::CheckRange
+                } else {
+                    OwnerReadSpan::Unwritten
+                };
+            }
+            let Some(physical) = self.physical_address(address) else {
+                return OwnerReadSpan::Unwritten;
+            };
+            physical
         };
         let page = (physical.get() / PAGE_SIZE) as usize;
         match self.gpu_page_state(page) {
@@ -661,6 +816,51 @@ impl DeviceMemory {
     pub fn may_be_gpu_written(&self, address: u64, bytes: u64) -> bool {
         self.visit_physical_pages(address, bytes, |page| self.gpu_page_state(page) & 1 != 0)
     }
+    /// Check a previously admitted contiguous host span directly in the
+    /// physical producer history, without repeating its SMMU translation.
+    #[inline]
+    pub fn host_may_be_gpu_written(&self, host: crate::HostAddress, bytes: u64) -> bool {
+        self.host_extent(host, bytes)
+            .is_none_or(|extent| self.physical_may_be_gpu_written(extent))
+    }
+    #[inline]
+    pub fn host_extent(&self, host: crate::HostAddress, bytes: u64) -> Option<crate::Extent> {
+        let arena = self.machine().arena();
+        let base = arena.host_address(crate::ArenaOffset::new(0), 0).unwrap();
+        let start = (host.as_ptr() as usize).checked_sub(base.as_ptr() as usize)? as u64;
+        (start.checked_add(bytes)? <= arena.capacity()).then_some(crate::Extent {
+            start: crate::ArenaOffset::new(start),
+            bytes,
+        })
+    }
+    /// Use the same producer history in the CPU's physical coordinates,
+    /// without a reverse SMMU lookup or a rendezvous with either cache owner.
+    #[inline]
+    pub fn physical_may_be_gpu_written(&self, extent: crate::Extent) -> bool {
+        if extent.bytes == 0 {
+            return false;
+        }
+        let start = extent.start.get() / PAGE_SIZE;
+        let Some(end) = extent.start.get().checked_add(extent.bytes) else {
+            return true;
+        };
+        let end = end.div_ceil(PAGE_SIZE);
+        if end.div_ceil(32) > self.0.gpu_written.len() as u64 {
+            return true;
+        }
+        // Even bits hold monotonic producer history; odd bits are mutable
+        // read-proof invalidations and must not affect this classification.
+        const HISTORY: u64 = 0x5555_5555_5555_5555;
+        for word in start / 32..end.div_ceil(32) {
+            let first = start.saturating_sub(word * 32) * 2;
+            let last = (end - word * 32).min(32) * 2;
+            let mask = HISTORY & (u64::MAX << first) & (u64::MAX >> (64 - last));
+            if self.0.gpu_written[word as usize].load(Ordering::Acquire) & mask != 0 {
+                return true;
+            }
+        }
+        false
+    }
     fn visit_physical_pages(
         &self,
         address: u64,
@@ -683,6 +883,48 @@ impl DeviceMemory {
             }
         }
         false
+    }
+    /// Visit physical extents without walking the reverse SMMU table. The
+    /// reader's continuity describes CPU backing and can survive an unmap;
+    /// cache ownership instead follows every currently mapped physical page.
+    pub fn any_physical_run(
+        &self,
+        address: u64,
+        bytes: u64,
+        mut visit: impl FnMut(u64, u64) -> bool,
+    ) -> bool {
+        let Some(end) = address
+            .checked_add(bytes)
+            .filter(|&end| end <= 1 << self.0.address_bits)
+        else {
+            return true;
+        };
+        let mut at = address;
+        let mut run: Option<(u64, u64)> = None;
+        while at < end {
+            let (page, count) = self.0.tracked.mapped_run(at, end - at);
+            if page != 0 {
+                let physical = u64::from(page - 1) * PAGE_SIZE + at % PAGE_SIZE;
+                if let Some((start, bytes)) = &mut run
+                    && *start + *bytes == physical
+                {
+                    *bytes += count;
+                } else {
+                    if let Some((start, bytes)) = run.take()
+                        && visit(start, bytes)
+                    {
+                        return true;
+                    }
+                    run = Some((physical, count));
+                }
+            } else if let Some((start, bytes)) = run.take()
+                && visit(start, bytes)
+            {
+                return true;
+            }
+            at += count;
+        }
+        run.is_some_and(|(start, bytes)| visit(start, bytes))
     }
     pub fn physical_address(&self, address: u64) -> Option<crate::ArenaOffset> {
         if address >= 1 << self.0.address_bits {
@@ -759,8 +1001,10 @@ impl DeviceMemory {
     /// ApplyOpOnPAddr directly consumes the compressed single destination.
     /// Only genuine aliases borrow scratch and enter InnerGatherDeviceAddresses.
     /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/core/device_memory_manager.h#L78-L97
+    /// Visit every live device mapping of an allocated physical RAM extent.
+    /// The caller can reuse scratch storage across a batch of aliased pages.
     #[inline]
-    pub(crate) fn apply_on_physical(
+    pub fn apply_on_physical(
         &self,
         extent: crate::Extent,
         scratch: &RefCell<Vec<u32>>,
@@ -903,11 +1147,9 @@ impl DeviceMemory {
         }
         let mut at = address;
         let mut changed = false;
-        let mut refresh = BTreeMap::<u32, crate::RangeSet>::new();
+        let mut refresh = crate::RangeSet::default();
+        let mut publication = self.machine().begin_gpu_memory_change(false);
         for range in ranges.iter() {
-            let (process, cpu) = range.cpu_backing().map_or((0, 0), |(space, address)| {
-                (state.register_process(&space), address.get())
-            });
             let mut offset = range.offset();
             for extent in range.physical_extents() {
                 for p in (0..extent.bytes).step_by(PAGE_SIZE as usize) {
@@ -922,32 +1164,25 @@ impl DeviceMemory {
                     let entry = self.0.tracked.entry(at);
                     entry.set_physical(((extent.start.get() + p) / PAGE_SIZE) as u32 + 1);
                     if added {
-                        entry.set_cpu_backing(
-                            if cpu == 0 { 0 } else { process },
-                            if cpu == 0 {
-                                0
-                            } else {
-                                cpu + offset - range.offset()
-                            },
-                        );
-                    }
-                    if added {
                         state.add_reverse(
                             &self.0.reverse,
                             ((extent.start.get() + p) / PAGE_SIZE) as usize,
                             at,
                         );
                         state.changed.insert(at, PAGE_SIZE);
-                        if cpu != 0 && self.cached_count(at) != 0 {
-                            refresh
-                                .entry(process)
-                                .or_default()
-                                .insert(cpu + offset - range.offset(), PAGE_SIZE);
+                        if self.cached_count(at) != 0 {
+                            publication.mark_changed();
+                            self.change_physical_watch(
+                                ((extent.start.get() + p) / PAGE_SIZE) as usize,
+                                1,
+                                &mut refresh,
+                            );
                         }
                     }
                     at += PAGE_SIZE;
                     offset += PAGE_SIZE;
                 }
+                self.0.tracked.map_blocks(at - extent.bytes, extent);
             }
         }
         // HeapMapper changes the device table only for newly covered pages.
@@ -963,7 +1198,9 @@ impl DeviceMemory {
             ranges,
             tracked,
         };
-        let refreshed = self.refresh_cpu_backing(refresh);
+        let refreshed = self
+            .machine()
+            .refresh_cached_physical_regions(&refresh, self);
         drop(_pins);
         refreshed?;
         Ok(mapping)
@@ -974,32 +1211,6 @@ impl DeviceMemory {
             .map_or(0, |counts| {
                 counts[((address >> 12) as usize) & (LEAF_PAGES - 1)].load(Ordering::Acquire)
             })
-    }
-    // Logical cache references can cover SMMU holes. Mapping changes must
-    // refresh the affected CPU aliases even when no reference changes count.
-    fn refresh_cpu_backing(
-        &self,
-        regions: BTreeMap<u32, crate::RangeSet>,
-    ) -> Result<(), MemoryError> {
-        if regions.is_empty() {
-            return Ok(());
-        }
-        let state = self.0.state.read().unwrap();
-        let regions: Vec<_> = regions
-            .into_iter()
-            .filter_map(|(process, ranges)| {
-                state.processes[process as usize]
-                    .upgrade()
-                    .map(|space| (space, ranges))
-            })
-            .collect();
-        drop(state);
-        for (space, ranges) in regions {
-            for (start, bytes) in ranges.iter() {
-                space.refresh_cached_region(crate::GuestVirtualAddress::new(start), bytes, self)?;
-            }
-        }
-        Ok(())
     }
     /// Canonical DAddr cached-page counts, shared by all buffer/image users.
     /// Only zero/one edges change CPU page types, coalesced by CPU continuity.
@@ -1020,127 +1231,102 @@ impl DeviceMemory {
             .ok_or(MemoryError::Invalid("cached-page range exceeds SMMU"))?;
         let first = address & !(PAGE_SIZE - 1);
         let end = end.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        let _counter = self.0.counter_guard.lock(first, end);
-        self.update_pages_cached_count_no_lock(first, end, delta)
+        self.update_pages_cached_batch(&[(first, end - first)], delta)
     }
-    /// Apply the union of changed page ranges under one range lock, as Eden's
-    /// DeviceMemoryManager::UpdatePagesCachedBatch. Each page changes once.
-    /// https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/core/device_memory_manager.inc#L624-L658
+
+    /// The buffer tracker supplies sorted, disjoint page runs. Update the
+    /// complete physical ownership batch before publishing CPU protections.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/device_memory_manager.inc#L828-L997
     pub fn update_pages_cached_batch(
         &self,
         ranges: &[(u64, u64)],
         delta: i8,
     ) -> Result<(), MemoryError> {
         assert!(delta == 1 || delta == -1);
-        let mut ranges: Vec<_> = ranges
-            .iter()
-            .copied()
-            .filter(|&(_, bytes)| bytes != 0)
-            .collect();
-        if ranges.is_empty() {
+        let Some(&(first, _)) = ranges.first() else {
             return Ok(());
-        }
-        ranges.sort_unstable_by_key(|&(address, _)| address);
-        let mut coalesced: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-        for (address, bytes) in ranges {
-            let end = address
+        };
+        let mut end = first;
+        for &(address, bytes) in ranges {
+            if address < end || bytes == 0 || !(address | bytes).is_multiple_of(PAGE_SIZE) {
+                return Err(MemoryError::Invalid("invalid ordered cached-page runs"));
+            }
+            end = address
                 .checked_add(bytes)
                 .filter(|&end| end <= 1 << self.0.address_bits)
                 .ok_or(MemoryError::Invalid("cached-page range exceeds SMMU"))?;
-            let first = address & !(PAGE_SIZE - 1);
-            let end = end.div_ceil(PAGE_SIZE) * PAGE_SIZE;
-            if let Some((_, previous_end)) = coalesced.last_mut()
-                && *previous_end >= first
-            {
-                *previous_end = (*previous_end).max(end);
-            } else {
-                coalesced.push((first, end));
-            }
         }
-        let _counter = self
-            .0
-            .counter_guard
-            .lock(coalesced[0].0, coalesced.last().unwrap().1);
-        for (first, end) in coalesced {
-            self.update_pages_cached_count_no_lock(first, end, delta)?;
-        }
-        Ok(())
-    }
-    fn update_pages_cached_count_no_lock(
-        &self,
-        first: u64,
-        end: u64,
-        delta: i8,
-    ) -> Result<(), MemoryError> {
+        let _counter = self.0.counter_guard.lock(first, end);
+        let mut publication = self.machine().begin_gpu_memory_change(false);
         let state = self.0.state.read().unwrap();
-        let mut pending: Option<(u32, u64, u64, bool)> = None;
-        let mut callbacks = Vec::new();
-        let mut flush = |pending: &mut Option<(u32, u64, u64, bool)>| -> Result<(), MemoryError> {
-            if let Some((process, start, bytes, cached)) = pending.take()
-                && let Some(space) = state.processes[process as usize].upgrade()
-            {
-                callbacks.push((space, start, bytes, cached));
-            }
-            Ok(())
-        };
-        for at in (first..end).step_by(PAGE_SIZE as usize) {
-            let (cpu_process, cpu_address) = self.0.tracked.entry(at).cpu_backing();
-            // Count the cache's logical reference even through a device hole.
-            // Skipping acquisition here but releasing after the page is mapped
-            // would subtract a reference that was never counted.
-            let counts = self.0.counts[(at >> LEAF_SHIFT) as usize]
-                .get_or_init(|| Box::new(std::array::from_fn(|_| AtomicU8::new(0))));
-            let count = &counts[((at >> 12) as usize) & (LEAF_PAGES - 1)];
-            let previous = count.fetch_add(delta as u8, Ordering::Release);
-            assert!(
-                (delta > 0 && previous < u8::MAX) || (delta < 0 && previous > 0),
-                "unbalanced SMMU cached-page references at {at:#x}: previous={previous}, delta={delta}, range={first:#x}..{end:#x}"
-            );
-            let changed = if delta > 0 {
-                previous == 0
-            } else {
-                previous == 1
-            };
-            if !changed || cpu_address == 0 {
-                flush(&mut pending)?;
-                continue;
-            }
-            let cached = delta > 0;
-            if let Some((process, start, size, state)) = &mut pending
-                && *process == cpu_process
-                && *start + *size == cpu_address
-                && *state == cached
-            {
-                *size += PAGE_SIZE;
-            } else {
-                flush(&mut pending)?;
-                pending = Some((cpu_process, cpu_address, PAGE_SIZE, cached));
+        let mut refresh = crate::RangeSet::default();
+        for &(address, bytes) in ranges {
+            for at in (address..address + bytes).step_by(PAGE_SIZE as usize) {
+                // The logical watch survives a device hole. Mapping and
+                // unmapping transfer its physical ownership exactly once.
+                let counts = self.0.counts[(at >> LEAF_SHIFT) as usize]
+                    .get_or_init(|| Box::new(std::array::from_fn(|_| AtomicU8::new(0))));
+                let count = &counts[((at >> 12) as usize) & (LEAF_PAGES - 1)];
+                let previous = count.fetch_add(delta as u8, Ordering::Release);
+                assert!(
+                    (delta > 0 && previous < u8::MAX) || (delta < 0 && previous > 0),
+                    "unbalanced SMMU cached-page references at {at:#x}: previous={previous}, delta={delta}"
+                );
+                if previous == if delta > 0 { 0 } else { 1 } {
+                    publication.mark_changed();
+                    let physical = self.0.tracked.entry(at).page().physical;
+                    if physical != 0 {
+                        self.change_physical_watch((physical - 1) as usize, delta, &mut refresh);
+                    }
+                }
             }
         }
-        flush(&mut pending)?;
         drop(state);
-        // As in the reference, cached counts select CPU process-memory callbacks.
-        // A shared Rust map handle must release its metadata guard before those
-        // callbacks publish page flags or inspect device aliases.
-        for (space, start, bytes, _cached) in callbacks {
-            space.refresh_cached_region(crate::GuestVirtualAddress::new(start), bytes, self)?;
+        self.machine()
+            .refresh_cached_physical_regions(&refresh, self)
+    }
+
+    fn change_physical_watch(&self, page: usize, delta: i8, refresh: &mut crate::RangeSet) {
+        let count = &self.0.physical_watches[page];
+        if delta > 0 {
+            let previous = count.fetch_add(1, Ordering::Release);
+            assert_ne!(previous, u32::MAX);
+        } else {
+            let previous = count.fetch_sub(1, Ordering::Release);
+            assert_ne!(previous, 0);
         }
-        Ok(())
+        // Even a nonzero-to-nonzero transition must join publication: a
+        // concurrent alias may not have finished installing CPU protection.
+        refresh.insert(page as u64 * PAGE_SIZE, PAGE_SIZE);
     }
     pub(crate) fn physical_cached(&self, physical: crate::ArenaOffset) -> bool {
-        let scratch = RefCell::new(Vec::new());
-        let mut cached = false;
-        self.apply_on_physical(
-            crate::Extent {
-                start: physical,
-                bytes: 1,
-            },
-            &scratch,
-            |address, _| {
-                cached |= self.cached_count(address) != 0;
-            },
-        );
-        cached
+        self.0.physical_watches[(physical.get() / PAGE_SIZE) as usize].load(Ordering::Acquire) != 0
+    }
+    #[inline]
+    pub(crate) fn physical_gpu_written(&self, physical: crate::ArenaOffset) -> bool {
+        self.gpu_page_state((physical.get() / PAGE_SIZE) as usize) & 1 != 0
+    }
+    /// A bound RAM store can affect a native cache only if any physical
+    /// alias is watched (a valid CPU-backed copy) or has a GPU producer
+    /// history (including queries and retained command pages). Unwatched
+    /// buffer pages remain CPU-dirty; untracked CPU images are unsynchronized.
+    /// The ordered producer is the only owner that can register new copies
+    /// between a bound store and publication at its consuming operation.
+    pub fn physical_write_reaches_cache(&self, extent: crate::Extent) -> bool {
+        if extent.bytes == 0 {
+            return false;
+        }
+        if self.physical_may_be_gpu_written(extent) {
+            return true;
+        }
+        let Some(end) = extent.start.get().checked_add(extent.bytes) else {
+            return true;
+        };
+        let start = extent.start.get() / PAGE_SIZE;
+        let end = end.div_ceil(PAGE_SIZE);
+        end > self.0.physical_watches.len() as u64
+            || (start..end)
+                .any(|page| self.0.physical_watches[page as usize].load(Ordering::Acquire) != 0)
     }
     /// Walk additional SMMU aliases using the same compressed reverse table as
     /// CPU write notifications. Called when cached GPU writes are invalidated,
@@ -1340,6 +1526,30 @@ mod tests {
     }
 
     #[test]
+    fn read_region_versions_retire_observed_proofs_without_repeated_publication() {
+        let memory = DeviceMemory::new(Machine::new(3 * READ_REGION_BYTES).unwrap(), 34);
+        let first = memory.read_proof_generation(0);
+        let neighbor = memory.read_proof_generation(PAGE_SIZE);
+        let second = memory.read_proof_generation(READ_REGION_BYTES);
+        let third = memory.read_proof_generation(2 * READ_REGION_BYTES);
+        assert_eq!(first, neighbor);
+        let extent = crate::Extent {
+            start: crate::ArenaOffset::new(PAGE_SIZE),
+            bytes: READ_REGION_BYTES,
+        };
+        memory.invalidate_physical_reads(extent);
+        let retired = memory.0.read_versions[0].load(Ordering::Acquire);
+        assert_eq!(retired & 1, 0);
+        for _ in 0..16 {
+            memory.invalidate_physical_reads(extent);
+        }
+        assert_eq!(memory.0.read_versions[0].load(Ordering::Acquire), retired);
+        assert_ne!(memory.read_proof_generation(0), first);
+        assert_ne!(memory.read_proof_generation(READ_REGION_BYTES), second);
+        assert_eq!(memory.read_proof_generation(2 * READ_REGION_BYTES), third);
+    }
+
+    #[test]
     fn dynamic_reservations_leave_fixed_cpu_addresses_available() {
         let machine = Machine::new(2 * PAGE_SIZE).unwrap();
         let (_space, input) = cpu_pages(&machine, 0x10000, 2 * PAGE_SIZE);
@@ -1358,11 +1568,27 @@ mod tests {
     }
 
     #[test]
-    fn scatter_reads_leave_gpu_cached_words_for_the_coherency_owner() {
-        let machine = Machine::new(2 * PAGE_SIZE).unwrap();
-        let (space, input) = cpu_pages(&machine, 0x10000, 2 * PAGE_SIZE);
-        let first = crate::GuestVirtualAddress::new(0x10000);
+    fn cpu_only_cached_pages_allow_reads_until_first_gpu_producer() {
+        use crate::{
+            AddressSpace, AddressWidth, GuestVirtualAddress as Va, MemoryPermissions as P,
+        };
+        let machine = Machine::new(4 * PAGE_SIZE).unwrap();
+        let allocation = machine
+            .account(2 * PAGE_SIZE)
+            .unwrap()
+            .allocate(2 * PAGE_SIZE)
+            .unwrap();
+        let mirror = allocation.view(0, 2 * PAGE_SIZE).unwrap();
+        let space = AddressSpace::new(machine.clone(), AddressWidth::Bits32).unwrap();
+        let first = Va::new(0x10000);
         let second = first.checked_add(PAGE_SIZE).unwrap();
+        let alias = Va::new(0x20000);
+        space
+            .map(first, allocation, 0, 2 * PAGE_SIZE, P::READ_WRITE)
+            .unwrap();
+        space
+            .map(alias, mirror, 0, 2 * PAGE_SIZE, P::READ_WRITE)
+            .unwrap();
         space
             .write_value(first, 4, 17)
             .unwrap()
@@ -1373,21 +1599,202 @@ mod tests {
             .unwrap()
             .into_ready()
             .unwrap();
-        let device = DeviceMemory::new(machine, 34);
-        let reservation = device.reserve(PAGE_SIZE * 2, PAGE_SIZE).unwrap();
-        let _mapping = device.map(reservation.address(), input, true).unwrap();
-        let cached = reservation.address() + PAGE_SIZE;
+        let input: Arc<[AllocationRange]> = space
+            .capture(first, 2 * PAGE_SIZE, P::READ_WRITE)
+            .unwrap()
+            .into();
+        let device = DeviceMemory::new(machine.clone(), 34);
+        let _primary = device.map(0x10000, input.clone(), true).unwrap();
+        let _alias = device.map(0x30000, input, true).unwrap();
+        let cached = 0x10000 + PAGE_SIZE;
         device
             .update_pages_cached_count(cached, PAGE_SIZE, 1)
             .unwrap();
         let mut words = [(first, 0), (second, 0), (first, 0)];
+        assert_eq!(space.read_direct_words(&mut words).unwrap(), 3);
+        assert_eq!(words.map(|(_, word)| word), [17, 42, 17]);
+        let core = space.register_core(Arc::new(|| {}));
+        let mirrored = alias.checked_add(PAGE_SIZE).unwrap();
+        let native = core.enter_native().unwrap();
+        assert_eq!(space.read_native(&native, second, 4).unwrap(), Some(42));
+        assert_eq!(space.read_native(&native, mirrored, 4).unwrap(), Some(42));
+        assert!(!space.write_native(&native, second, &[9]).unwrap());
+        assert!(!space.write_native(&native, mirrored, &[9]).unwrap());
+        let protection_calls = machine.tracking_statistics().protection_calls;
+
+        // A first producer through a different DAddr must arm all CPU aliases
+        // before publishing its result, even though the page was already held
+        // by a write-only cache watch and a native core is admitted.
+        device.mark_gpu_written(0x30000 + PAGE_SIZE, 4);
+        assert_eq!(
+            machine.tracking_statistics().protection_calls,
+            protection_calls + 2
+        );
+        assert!(space.read_native(&native, second, 4).unwrap().is_none());
+        assert!(space.read_native(&native, mirrored, 4).unwrap().is_none());
+        assert_eq!(space.read_native(&native, first, 4).unwrap(), Some(17));
+        assert!(
+            space
+                .read_native(&native, Va::new(second.get() - 2), 4)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!space.write_native(&native, second, &[9]).unwrap());
+        drop(native);
         assert_eq!(space.read_direct_words(&mut words).unwrap(), 1);
-        assert_eq!(words.map(|(_, word)| word), [17, 0, 0]);
+
+        device.mark_gpu_written(cached, 4);
+        assert_eq!(
+            machine.tracking_statistics().protection_calls,
+            protection_calls + 2
+        );
+        space.protect(second, PAGE_SIZE, P::NONE).unwrap();
+        space.protect(second, PAGE_SIZE, P::READ_WRITE).unwrap();
+        let native = core.enter_native().unwrap();
+        assert!(space.read_native(&native, second, 4).unwrap().is_none());
+        drop(native);
+
         device
             .update_pages_cached_count(cached, PAGE_SIZE, -1)
             .unwrap();
-        assert_eq!(space.read_direct_words(&mut words[1..]).unwrap(), 2);
-        assert_eq!(words.map(|(_, word)| word), [17, 42, 17]);
+        assert_eq!(space.read_direct_words(&mut words).unwrap(), 3);
+        let native = core.enter_native().unwrap();
+        assert!(space.write_native(&native, mirrored, &[9]).unwrap());
+        assert_eq!(space.read_native(&native, second, 1).unwrap(), Some(9));
+    }
+
+    #[test]
+    fn physical_write_history_covers_unaligned_ranges_and_aliases() {
+        let machine = Machine::new(128 * PAGE_SIZE).unwrap();
+        let (_space, input) = cpu_pages(&machine, 0x10000, 65 * PAGE_SIZE);
+        let memory = DeviceMemory::new(machine, 34);
+        let _first = memory.map(0x10000, input.clone(), true).unwrap();
+        let _alias = memory.map(0x100000, input, true).unwrap();
+        let start = memory.physical_address(0x10000).unwrap();
+        let range = |at, bytes| crate::Extent {
+            start: crate::ArenaOffset::new(at),
+            bytes,
+        };
+        let last = memory.physical_address(0x10000 + 64 * PAGE_SIZE).unwrap();
+        assert_eq!(last.get(), start.get() + 64 * PAGE_SIZE);
+        assert!(!memory.physical_may_be_gpu_written(range(start.get(), 65 * PAGE_SIZE)));
+        assert!(!memory.physical_write_reaches_cache(range(start.get(), 65 * PAGE_SIZE)));
+        // An imported copy through a different DAddr must make the original
+        // physical extent a cache write. Releasing the watch restores the
+        // ordinary RAM classification if there has been no GPU producer.
+        memory
+            .update_pages_cached_count(0x100000 + 64 * PAGE_SIZE, 1, 1)
+            .unwrap();
+        assert!(memory.physical_write_reaches_cache(range(last.get() - 1, 2)));
+        assert!(!memory.physical_write_reaches_cache(range(start.get(), 64 * PAGE_SIZE)));
+        memory
+            .update_pages_cached_count(0x100000 + 64 * PAGE_SIZE, 1, -1)
+            .unwrap();
+        assert!(!memory.physical_write_reaches_cache(range(last.get() - 1, 2)));
+
+        let address = 0x10000 + 64 * PAGE_SIZE;
+        let host = memory.span(address, 4).unwrap();
+        assert!(matches!(
+            memory.owner_read_span(address, 4, Some(host)),
+            OwnerReadSpan::Unwritten
+        ));
+        memory.mark_gpu_written(0x100000 + 64 * PAGE_SIZE, 1);
+        assert!(memory.physical_write_reaches_cache(range(last.get() - 1, 2)));
+        // The directly admitted pointer observes producers through every
+        // physical alias, just like the translated device-only read.
+        for source in [None, Some(host)] {
+            assert!(matches!(
+                memory.owner_read_span(address, 4, source),
+                OwnerReadSpan::Page { physical, .. } if physical == last.get()
+            ));
+        }
+        let crossing = memory.span(address - 1, 2).unwrap();
+        assert!(matches!(
+            memory.owner_read_span(address - 1, 2, Some(crossing)),
+            OwnerReadSpan::CheckRange
+        ));
+        assert!(memory.physical_may_be_gpu_written(range(last.get() - 1, 2)));
+        assert!(memory.physical_may_be_gpu_written(range(start.get(), 65 * PAGE_SIZE)));
+        assert!(!memory.physical_may_be_gpu_written(range(start.get(), 64 * PAGE_SIZE)));
+        assert!(!memory.physical_may_be_gpu_written(range(last.get(), 0)));
+        memory.remember_owner_read(last.get());
+        assert!(memory.physical_may_be_gpu_written(range(last.get(), PAGE_SIZE)));
+    }
+
+    #[test]
+    fn gpu_write_spans_follow_live_pages_after_a_block_is_split() {
+        let bytes = 64 * PAGE_SIZE;
+        let machine = Machine::new(4 << 20).unwrap();
+        let allocation = machine.account(1 << 20).unwrap().allocate(1 << 20).unwrap();
+        let ram = AllocationRange::new(allocation.pin(), 0, bytes * 2).unwrap();
+        let memory = DeviceMemory::new(machine, 34);
+        let base = bytes;
+        let map = |at, offset, size| {
+            memory
+                .map(at, Arc::from([ram.slice(offset, size).unwrap()]), false)
+                .unwrap()
+        };
+        let block = map(base, 0, bytes);
+        let _alias = map(3 * bytes, 0, bytes);
+        let physical = memory.physical_address(base).unwrap().get();
+        assert_eq!(memory.0.tracked.mapped_run(base, bytes).1, bytes);
+        let gap = 32 * PAGE_SIZE;
+        let _left = map(base, 0, gap);
+        let _right = map(
+            base + gap + PAGE_SIZE,
+            gap + PAGE_SIZE,
+            bytes - gap - PAGE_SIZE,
+        );
+        drop(block);
+
+        let mut spans = Vec::new();
+        let complete =
+            memory.mark_gpu_written_with(base + gap - 1, PAGE_SIZE + 2, |p, n| spans.push((p, n)));
+        assert!(!complete);
+        assert_eq!(
+            spans,
+            [(physical + gap - 1, 1), (physical + gap + PAGE_SIZE, 1)]
+        );
+        assert!(!memory.may_be_gpu_written(3 * bytes + gap, PAGE_SIZE));
+        let _replacement = map(base + gap, bytes, PAGE_SIZE);
+        memory.mark_gpu_written(base + gap, PAGE_SIZE);
+        assert!(memory.may_be_gpu_written(base + gap, PAGE_SIZE));
+        assert!(!memory.may_be_gpu_written(3 * bytes + gap, PAGE_SIZE));
+    }
+
+    #[test]
+    fn gpu_write_word_masks_revoke_only_overlapping_reads_and_commands() {
+        let bytes = 128 * PAGE_SIZE;
+        let machine = Machine::new(4 << 20).unwrap();
+        let allocation = machine.account(1 << 20).unwrap().allocate(1 << 20).unwrap();
+        let memory = DeviceMemory::new(machine, 34);
+        let ram = Arc::from([AllocationRange::new(allocation.pin(), 0, bytes).unwrap()]);
+        let _block = memory.map(bytes, Arc::clone(&ram), true).unwrap();
+        let alias = 3 * bytes;
+        let _alias = memory.map(alias, ram, true).unwrap();
+        let start = 31 * PAGE_SIZE + 1;
+        let size = 33 * PAGE_SIZE;
+        memory.mark_gpu_written(bytes + start, size);
+        let physical = memory.physical_address(alias).unwrap().get();
+        let page = (physical / PAGE_SIZE) as usize;
+        for i in 0..128 {
+            assert_eq!(
+                memory.gpu_page_state(page + i),
+                if (31..=64).contains(&i) { 3 } else { 0 }
+            );
+        }
+        let last = physical + 64 * PAGE_SIZE;
+        memory.remember_owner_read(last);
+        assert!(memory.register_command_pages(alias + 64 * PAGE_SIZE, 4));
+        memory.sync_command_pages(alias + 64 * PAGE_SIZE, 4);
+        let (version, synced) = memory.command_page_state(last);
+        assert!(synced);
+        memory.mark_gpu_written(bytes + start, size - 1);
+        assert_eq!(memory.gpu_page_state(page + 64), 1);
+        assert_eq!(memory.command_page_state(last), (version, true));
+        memory.mark_gpu_written(bytes + start, size);
+        assert_eq!(memory.gpu_page_state(page + 64), 3);
+        assert_eq!(memory.command_page_state(last), (version + 1, false));
     }
 
     #[test]
@@ -1414,6 +1821,105 @@ mod tests {
             assert_eq!(memory.command_page_state(page), (version + 1, false));
         });
         assert_eq!(visited, [physical]);
+    }
+
+    #[test]
+    fn physical_watch_protects_cpu_alias_without_original_virtual_capture() {
+        let machine = Machine::new(4 * PAGE_SIZE).unwrap();
+        let (space, input) = cpu_pages(&machine, 0x10000, PAGE_SIZE);
+        let memory = DeviceMemory::new(machine.clone(), 34);
+        let raw = AllocationRange::new(input[0].allocation().clone(), input[0].offset(), PAGE_SIZE)
+            .unwrap();
+        assert!(raw.cpu_backing().is_none());
+        let base = 0x20000;
+        let _mapping = memory.map(base, Arc::from([raw]), true).unwrap();
+        let core = space.register_core(Arc::new(|| {}));
+        let write = |value| {
+            let native = core.enter_native().unwrap();
+            space
+                .write_native(&native, crate::GuestVirtualAddress::new(0x10000), &[value])
+                .unwrap()
+        };
+        assert!(write(1));
+        machine.observe_gpu_memory();
+        memory
+            .update_pages_cached_count(base, PAGE_SIZE, 1)
+            .unwrap();
+        assert!(!machine.gpu_memory_unchanged());
+        assert!(!write(2));
+        machine.observe_gpu_memory();
+        memory
+            .update_pages_cached_count(base, PAGE_SIZE, 1)
+            .unwrap();
+        memory
+            .update_pages_cached_count(base, PAGE_SIZE, -1)
+            .unwrap();
+        assert!(machine.gpu_memory_unchanged());
+        assert!(!write(3));
+        memory
+            .update_pages_cached_count(base, PAGE_SIZE, -1)
+            .unwrap();
+        assert!(!machine.gpu_memory_unchanged());
+        assert!(write(4));
+    }
+
+    #[test]
+    fn physical_watch_ownership_follows_aliases_and_unmapped_references() {
+        let machine = Machine::new(4 * PAGE_SIZE).unwrap();
+        let (_space, input) = cpu_pages(&machine, 0x10000, PAGE_SIZE);
+        let memory = DeviceMemory::new(machine.clone(), 34);
+        let physical = input[0].physical_extents().next().unwrap().start;
+        let a = 0x20000;
+        let b = 0x40000;
+        let calls = machine.tracking_statistics().protection_calls;
+        memory
+            .update_pages_cached_batch(&[(a, PAGE_SIZE), (b, PAGE_SIZE)], 1)
+            .unwrap();
+        assert!(!memory.physical_cached(physical));
+        let first = memory.map(a, input.clone(), true).unwrap();
+        let second = memory.map(b, input.clone(), true).unwrap();
+        assert!(memory.physical_cached(physical));
+        assert_eq!(machine.tracking_statistics().protection_calls, calls + 1);
+
+        drop(first);
+        assert!(memory.physical_cached(physical));
+        memory.update_pages_cached_count(a, PAGE_SIZE, -1).unwrap();
+        assert_eq!(machine.tracking_statistics().protection_calls, calls + 1);
+        drop(second);
+        assert!(!memory.physical_cached(physical));
+        assert_eq!(machine.tracking_statistics().protection_calls, calls + 2);
+
+        let _remapped = memory.map(b, input, true).unwrap();
+        assert!(memory.physical_cached(physical));
+        memory.update_pages_cached_count(b, PAGE_SIZE, -1).unwrap();
+        assert!(!memory.physical_cached(physical));
+        assert_eq!(machine.tracking_statistics().protection_calls, calls + 4);
+    }
+
+    #[test]
+    fn sparse_watch_batch_keeps_gaps_writable_and_distinguishes_gpu_writes() {
+        let machine = Machine::new(5 * PAGE_SIZE).unwrap();
+        let base = 0x10000;
+        let (space, input) = cpu_pages(&machine, base, 5 * PAGE_SIZE);
+        let memory = DeviceMemory::new(machine, 34);
+        let _mapping = memory.map(base, input, true).unwrap();
+        let pages = [base + PAGE_SIZE, base + 3 * PAGE_SIZE];
+        let ranges = pages.map(|address| (address, PAGE_SIZE));
+        memory.mark_gpu_written(pages[1], 4);
+        let core = space.register_core(Arc::new(|| {}));
+        let native = core.enter_native().unwrap();
+        for delta in [1, -1, 1, -1] {
+            memory.update_pages_cached_batch(&ranges, delta).unwrap();
+            for address in (base..base + 5 * PAGE_SIZE).step_by(PAGE_SIZE as usize) {
+                let va = crate::GuestVirtualAddress::new(address);
+                let watched = delta > 0 && pages.contains(&address);
+                assert_eq!(space.write_native(&native, va, &[7]).unwrap(), !watched);
+                assert_eq!(
+                    space.read_native(&native, va, 1).unwrap().is_none(),
+                    watched && address == pages[1]
+                );
+            }
+        }
     }
 
     #[test]
@@ -1456,46 +1962,6 @@ mod tests {
         );
         drop(native);
         drop(mapped);
-    }
-    #[test]
-    fn cached_counts_split_cpu_processes_and_unmapped_device_holes() {
-        let machine = Machine::new(4 * PAGE_SIZE).unwrap();
-        let (_first, first) = cpu_pages(&machine, 0x10000, 2 * PAGE_SIZE);
-        let (_second, second) = cpu_pages(&machine, 0x30000, PAGE_SIZE);
-        let memory = DeviceMemory::new(machine.clone(), 34);
-        let reservation = memory.reserve(4 * PAGE_SIZE, PAGE_SIZE).unwrap();
-        let base = reservation.address();
-        let _a = memory
-            .map(
-                base,
-                vec![first[0].slice(0, PAGE_SIZE).unwrap()].into(),
-                true,
-            )
-            .unwrap();
-        let _b = memory
-            .map(
-                base + 2 * PAGE_SIZE,
-                vec![first[0].slice(PAGE_SIZE, PAGE_SIZE).unwrap()].into(),
-                true,
-            )
-            .unwrap();
-        let _c = memory.map(base + 3 * PAGE_SIZE, second, true).unwrap();
-        let before = machine.tracking_statistics().protection_calls;
-        memory
-            .update_pages_cached_count(base, 4 * PAGE_SIZE, 1)
-            .unwrap();
-        assert_eq!(machine.tracking_statistics().protection_calls, before + 3);
-        memory
-            .update_pages_cached_count(base, 4 * PAGE_SIZE, -1)
-            .unwrap();
-        assert_eq!(machine.tracking_statistics().protection_calls, before + 6);
-        memory
-            .update_pages_cached_count(base + PAGE_SIZE, PAGE_SIZE, 1)
-            .unwrap();
-        memory
-            .update_pages_cached_count(base + PAGE_SIZE, PAGE_SIZE, -1)
-            .unwrap();
-        assert_eq!(machine.tracking_statistics().protection_calls, before + 6);
     }
     #[test]
     fn mapped_page_reads_retain_ram_until_the_last_smmu_user_retires() {
@@ -1603,6 +2069,35 @@ mod tests {
 mod reader_tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn physical_membership_does_not_skip_mapped_tail_after_unmap() {
+        let machine = Machine::new(3 * PAGE_SIZE).unwrap();
+        let allocation = machine
+            .account(3 * PAGE_SIZE)
+            .unwrap()
+            .allocate(3 * PAGE_SIZE)
+            .unwrap();
+        let full = AllocationRange::new(allocation.pin(), 0, 3 * PAGE_SIZE).unwrap();
+        let backing = PhysicalMapping::new(std::slice::from_ref(&full)).unwrap();
+        let tail = full.slice(2 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        let expected = tail.physical_extents().next().unwrap().start.get();
+        let memory = DeviceMemory::new(machine, 34);
+        let reservation = memory.reserve(3 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        let address = reservation.address();
+        memory.track_backing(address, &backing).unwrap();
+        let _mapped = memory
+            .map(address + 2 * PAGE_SIZE, vec![tail].into(), false)
+            .unwrap();
+        let mut spans = Vec::new();
+        assert!(
+            !memory.any_physical_run(address, 3 * PAGE_SIZE, |at, bytes| {
+                spans.push((at, bytes));
+                false
+            })
+        );
+        assert_eq!(spans, vec![(expected, PAGE_SIZE)]);
+    }
 
     #[test]
     fn retracked_cpu_holes_do_not_keep_previous_backing_continuity() {

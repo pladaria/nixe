@@ -1,4 +1,8 @@
+#[path = "build/shader_version.rs"]
+mod shader_version;
+
 fn main() {
+    shader_version::emit();
     println!("cargo:rerun-if-changed=native/present_counter.cpp");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return;

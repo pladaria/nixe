@@ -1,9 +1,9 @@
 use super::*;
 use nixe_gpu::{
-    BlockLinearLayout, ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind,
-    ImageMemoryLayout, SampleCount, Swizzle,
+    ImageDescription, ImageDimension, ImageExtent, ImageFormat, ImageKind, ImageMemoryLayout,
+    ImageStorage, SampleCount, Swizzle,
 };
-pub(super) struct PoolSpace;
+pub(crate) struct PoolSpace;
 impl ImageAddressSpace for PoolSpace {
     fn image_space_id(&self) -> u64 {
         NVN_IMAGE_SPACE_ID
@@ -24,23 +24,26 @@ impl ImageAddressSpace for PoolSpace {
     }
 }
 fn mip_layout(t: Texture, l: &nixe_nvn::Layout, m: nixe_nvn::Mip) -> ImageMemoryLayout {
-    if t.flags & 0x50 != 0 || t.target == 10 {
-        ImageMemoryLayout::PitchLinear {
+    let storage = if t.flags & 0x50 != 0 || t.target == 10 {
+        ImageStorage::Pitch {
             row_pitch: m.pitch.into(),
-            layer_stride: l.layer_stride,
+        }
+    } else if t.ampere_gob_order() {
+        ImageStorage::BlockLinearAmpere {
+            row_alignment_log2: 0,
+            block_height_log2: m.block_height,
+            block_depth_log2: m.block_depth,
         }
     } else {
-        let layout = BlockLinearLayout {
-            block_width_log2: 0,
-            block_depth_log2: m.block_depth,
+        ImageStorage::BlockLinear {
+            row_alignment_log2: 0,
             block_height_log2: m.block_height,
-            layer_stride: l.layer_stride,
-        };
-        if t.ampere_gob_order() {
-            ImageMemoryLayout::BlockLinearAmpere(layout)
-        } else {
-            ImageMemoryLayout::BlockLinear(layout)
+            block_depth_log2: m.block_depth,
         }
+    };
+    ImageMemoryLayout {
+        storage,
+        layer_stride: l.layer_stride,
     }
 }
 pub(super) fn layout(t: Texture) -> Result<(nixe_nvn::Layout, ImageMemoryLayout), VulkanError> {
@@ -236,6 +239,7 @@ pub(super) fn info(t: Texture, sampled: bool) -> Result<ImageInfo, VulkanError> 
         maybe_unaligned_layer_stride: l.layer_stride,
         size,
         packing: ImagePacking::Native,
+        sparse: t.flags & 0x20 != 0,
         storage: false,
         sample_grid: grid,
     })
@@ -256,16 +260,21 @@ pub(super) struct SampledSelections {
 struct SampledImage {
     source: Texture,
     info: Rc<ImageInfo>,
-    views: [Option<((u64, u64), ImageViewId)>; 2],
+    views: [Option<((u64, u64), ImageViewId)>; 4],
 }
 impl SampledImage {
     fn new(source: Texture) -> Result<Self, VulkanError> {
         Ok(Self {
             source,
             info: Rc::new(info(source, true)?),
-            views: [None; 2],
+            views: [None; 4],
         })
     }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SampledMode {
+    pub arrayed: bool,
+    pub depth: bool,
 }
 pub(super) fn null_binding(native: &mut NativeExecution<'_>) -> Result<HostBinding, VulkanError> {
     // A combined descriptor still requires a valid sampler with a null image view.
@@ -285,7 +294,7 @@ pub(super) fn null_binding(native: &mut NativeExecution<'_>) -> Result<HostBindi
 pub(super) fn descriptor_view(
     native: &mut NativeExecution<'_>,
     input: &nixe_nvn::Sampled,
-    arrayed: bool,
+    mode: SampledMode,
     writable: bool,
 ) -> Result<ImageViewId, VulkanError> {
     let texture_id = input.descriptor_ids()[0];
@@ -312,14 +321,22 @@ pub(super) fn descriptor_view(
         Rc::make_mut(&mut selected.info).storage = true;
         selected.views.fill(None);
     }
-    let index = usize::from(arrayed);
+    let index = usize::from(mode.arrayed) | (usize::from(mode.depth) << 1);
     Ok(match selected.views[index] {
         Some((generation, view)) if generation == epoch => view,
         _ => {
-            let info = selected.info.clone();
+            let mut info = selected.info.clone();
+            if mode.depth {
+                let description = native.depth_comparison_description(info.description)?;
+                if description != info.description {
+                    let alias = Rc::make_mut(&mut info);
+                    alias.description = description;
+                    alias.storage = false;
+                }
+            }
             let (image, base) = native.find_or_insert_image(&info, &PoolSpace)?;
             native.residency.prepare_image(image, false, false)?;
-            let view = sampled_view(native, input.texture, &info, image, base, arrayed)?;
+            let view = sampled_view(native, input.texture, &info, image, base, mode.arrayed)?;
             let epoch = (
                 native.residency.device_memory().generation(),
                 native.residency.texture_cache.binding_revision,
@@ -339,12 +356,16 @@ pub(super) fn descriptor_view(
 pub(super) fn binding(
     native: &mut NativeExecution<'_>,
     input: &nixe_nvn::Sampled,
-    arrayed: bool,
+    mode: SampledMode,
 ) -> Result<HostBinding, VulkanError> {
     let sampler_id = input.descriptor_ids()[1];
-    let view = descriptor_view(native, input, arrayed, false)?;
+    let view = descriptor_view(native, input, mode, false)?;
     let format = native.residency.image_view_description(view)?.format;
-    let force_nearest = input.sampler.comparison == 0
+    let mut description = input.sampler;
+    if !mode.depth {
+        description.comparison = 0;
+    }
+    let force_nearest = description.comparison == 0
         && !native
             .residency
             .device()
@@ -353,15 +374,15 @@ pub(super) fn binding(
             .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
     let key = (sampler_id, force_nearest);
     let sampler = match native.state.nvn.sampled.samplers.get(&key) {
-        Some((s, sampler)) if *s == input.sampler => sampler.clone(),
+        Some((s, sampler)) if *s == description => sampler.clone(),
         _ => {
-            let sampler = sampled_sampler(native, input.sampler, force_nearest)?;
+            let sampler = sampled_sampler(native, description, force_nearest)?;
             native
                 .state
                 .nvn
                 .sampled
                 .samplers
-                .insert(key, (input.sampler, sampler.clone()));
+                .insert(key, (description, sampler.clone()));
             sampler
         }
     };

@@ -49,7 +49,7 @@ impl Registers {
             }
             .into());
         }
-        let control = self.mme.shadow_ram_control().value().copied();
+        let control = self.mme.shadow_ram_control();
         let value = self.mme.resolve_shadow_argument(method, source.argument());
         self.mme.track_shadow_register(control, method, value);
         let same = self.words.word(method) == value;
@@ -97,9 +97,7 @@ impl Registers {
         }
         let mut raw = false;
         if matches!(method.0, 0x114..=0x120) {
-            if let Some(write) = preflight_mme_state(resolved, &self.mme)? {
-                self.mme.apply(write);
-            }
+            self.mme.write_ram(resolved)?;
             raw = true;
         } else if method.0 == 0x124 {
             let value =
@@ -110,19 +108,19 @@ impl Registers {
                         "invalid shadow RAM mode",
                     )
                 })?;
-            self.mme
-                .apply(MaxwellThreeDMmeStateWrite::ShadowRamControl { value, source });
+            self.mme.set_shadow_ram_control(value);
             raw = true;
         } else if method.0 == 0x1134 {
-            let value = MaxwellThreeDMutableMethodControl::parse(value).ok_or_else(|| {
-                invalid_encoding(
+            // The live register already retains the scheduling selector.
+            // Strict method ordering needs no second copy of this bit.
+            if value > 1 {
+                return Err(invalid_encoding(
                     resolved,
                     "SET_MUTABLE_METHOD_CONTROL",
                     "invalid mutable method mode",
                 )
-            })?;
-            self.mme
-                .apply(MaxwellThreeDMmeStateWrite::MutableMethodControl { value, source });
+                .into());
+            }
             raw = true;
         } else if (0x2390..=0x23fc).contains(&method.0) {
             self.words.write(
@@ -140,7 +138,7 @@ impl Registers {
         }
         self.note_primitive(method);
         if method.0 == 0x120 {
-            let pointer = self.mme.next_start_address_index().unwrap().raw();
+            let pointer = self.mme.next_start_address_index();
             let method = GpuMethodId(0x11c);
             // Loading a macro entry advances the visible pointer without writing
             // its shadow. The JIT reads this same register bank directly.
@@ -174,7 +172,7 @@ impl Registers {
                     .wrapping_add(data.len() as u32 * 4),
             );
         } else if matches!(method.0, 0x1b4 | 0x1300 | 0x15e8 | 0x15ec) {
-            let control = self.mme.shadow_ram_control().value().copied();
+            let control = self.mme.shadow_ram_control();
             if control == Some(MaxwellThreeDMmeShadowRamControl::MethodReplay) {
                 return Ok(false);
             }
@@ -277,73 +275,4 @@ impl<H: MaxwellMethodSink> MaxwellThreeDMmeHost for Host<'_, '_, H> {
         self.registers
             .write(self.source.emitted_by_mme(method, argument), self.writer)
     }
-}
-
-fn preflight_mme_state(
-    source: crate::MaxwellMethodSource,
-    mme: &MaxwellThreeDMmeState,
-) -> Result<Option<MaxwellThreeDMmeStateWrite>, MaxwellEngineDispatchError> {
-    let write = match source.method().0 {
-        0x0114 => MaxwellThreeDMmeStateWrite::InstructionPointer {
-            value: MaxwellThreeDMmeRamAddress::new(source.argument()),
-            source,
-        },
-        0x0118 => {
-            let address =
-                mme.next_instruction_address()
-                    .ok_or(MaxwellEngineDispatchError::MmeRamLoad {
-                        source,
-                        ram: MaxwellThreeDMmeRam::Instruction,
-                        error: MaxwellThreeDMmeLoadError::PointerUnset,
-                    })?;
-            if address.raw() == u32::MAX {
-                return Err(MaxwellEngineDispatchError::MmeRamLoad {
-                    source,
-                    ram: MaxwellThreeDMmeRam::Instruction,
-                    error: MaxwellThreeDMmeLoadError::PointerOverflow,
-                });
-            }
-            MaxwellThreeDMmeStateWrite::Instruction {
-                address,
-                value: MaxwellThreeDMmeInstruction::new(source.argument()),
-                source,
-            }
-        }
-        0x011c => MaxwellThreeDMmeStateWrite::StartAddressPointer {
-            value: MaxwellThreeDMmeRamAddress::new(source.argument()),
-            source,
-        },
-        0x0120 => {
-            let index =
-                mme.next_start_address_index()
-                    .ok_or(MaxwellEngineDispatchError::MmeRamLoad {
-                        source,
-                        ram: MaxwellThreeDMmeRam::StartAddress,
-                        error: MaxwellThreeDMmeLoadError::PointerUnset,
-                    })?;
-            if index.raw() == u32::MAX {
-                return Err(MaxwellEngineDispatchError::MmeRamLoad {
-                    source,
-                    ram: MaxwellThreeDMmeRam::StartAddress,
-                    error: MaxwellThreeDMmeLoadError::PointerOverflow,
-                });
-            }
-            if index.raw() as usize >= mme::MME_MACRO_POSITIONS {
-                return Err(MaxwellEngineDispatchError::MmeRamLoad {
-                    source,
-                    ram: MaxwellThreeDMmeRam::StartAddress,
-                    error: MaxwellThreeDMmeLoadError::StorageLimitExceeded {
-                        limit: mme::MME_MACRO_POSITIONS,
-                    },
-                });
-            }
-            MaxwellThreeDMmeStateWrite::StartAddress {
-                index,
-                address: MaxwellThreeDMmeRamAddress::new(source.argument()),
-                source,
-            }
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(write))
 }

@@ -2,8 +2,7 @@
 //! https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/texture_cache/texture_cache.h#L365
 use super::*;
 use crate::cache::{
-    DescriptorCache, DescriptorResource, GraphicsState, NativePipeline, PipelineCompiler,
-    PipelineRecipe, ShaderArtifact,
+    DescriptorCache, DescriptorResource, NativePipeline, PipelineCompiler, ShaderArtifact,
 };
 use crate::{AttachmentSource, Draw, GraphicsParameters, RenderAttachment, RenderingTargets};
 use nixe_gpu::{
@@ -87,7 +86,7 @@ impl TextureCache {
     fn invalidate_scale(&mut self, id: ImageId) {
         self.images[id].scale_tick = self.images[id].scale_tick.max(self.frame_tick + 1);
         let removed = std::mem::take(&mut self.images[id].views);
-        self.bindings.invalidate_image_views(&removed);
+        self.invalidate_image_views(&removed);
         self.remove_framebuffers(&removed);
         self.binding_revision += 1;
         let views = removed
@@ -138,7 +137,9 @@ impl Residency<'_> {
             self.runtime.device.wait_for_work(work, Duration::MAX)?;
             for image in images {
                 let entry = &mut self.texture_cache.images[image];
-                entry.scaled = None;
+                if let Some(scaled) = entry.scaled.take() {
+                    scaled.retire_charge();
+                }
                 entry.scaled_initialized = false;
             }
             self.runtime.device.resolution_scale = resolution;
@@ -146,7 +147,7 @@ impl Residency<'_> {
             for slot in &mut self.runtime.device.submission.slots {
                 slot.graphics_state = Default::default();
             }
-            self.texture_cache.bindings.reset_resolution();
+            self.texture_cache.reset_resolution();
             Ok(())
         })();
         self.runtime.constructing.truncate(retained);
@@ -395,7 +396,7 @@ impl Residency<'_> {
                 scaled,
                 AllocationMode::Managed,
                 "scaled resident image",
-                |bytes| self.charge(bytes),
+                |allocation| self.charge(allocation),
             )?;
             self.texture_cache.images[id].scaled = Some(Arc::new(native));
             self.runtime.statistics.image_allocations += 1;
@@ -566,19 +567,13 @@ impl Residency<'_> {
             crate::native::images::color_kind(d.format)
         };
         let multisample = d.samples != vk::SampleCountFlags::TYPE_1;
-        let mut state = GraphicsState::color(d.format);
+        let mut state = sampled_blit::blit_state(d.format, depth);
         state.samples = d.samples;
-        if depth {
-            state.colors = Arc::from([]);
-            state.depth_format = d.format;
-            state.depth_test = true;
-            state.depth_write = true;
-            if stencil {
-                state.stencil_format = d.format;
-                state.stencil_test = true;
-                state.front.pass = vk::StencilOp::REPLACE;
-                state.back.pass = vk::StencilOp::REPLACE;
-            }
+        if stencil {
+            state.stencil_format = d.format;
+            state.stencil_test = true;
+            state.front.pass = vk::StencilOp::REPLACE;
+            state.back.pass = vk::StencilOp::REPLACE;
         }
         let key = (d.format, d.samples, kind);
         let pipeline = if let Some(pipeline) = helpers.pipelines.get(&key) {
@@ -586,10 +581,7 @@ impl Residency<'_> {
         } else {
             let pipeline = helpers
                 .compiler
-                .request(PipelineRecipe::Graphics {
-                    shader: shader(kind, multisample),
-                    state: state.clone(),
-                })
+                .request_graphics(shader(kind, multisample), &state)
                 .map_err(|e| VulkanError::Compilation(e.to_string().into()))?;
             helpers.pipelines.insert(key, pipeline.clone());
             pipeline

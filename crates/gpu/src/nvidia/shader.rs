@@ -168,7 +168,7 @@ pub fn pixel_format(words: [u32; 8]) -> Result<F> {
         (0x1e, 2, false) => Some(F::G4R4_UNORM),
         (0x20, 7, false) => Some(F::E5B9G9R9_FLOAT),
         (0x29 | 0x0e, 4, false) if components[1] == 2 => Some(F::S8_UINT_D24_UNORM),
-        (0x2b, 2, false) if components[1] == 4 => Some(F::D24_UNORM_S8_UINT),
+        (0x2b | 0x0d, 2, false) if components[1] == 4 => Some(F::D24_UNORM_S8_UINT),
         (0x30 | 0x05, 7, false) if components[1] == 4 => Some(F::D32_FLOAT_S8_UINT),
         (0x2a, 2, false) => Some(F::X8_D24_UNORM),
         (0x3a, 2, false) => Some(F::D16_UNORM),
@@ -192,7 +192,9 @@ pub fn pixel_format(words: [u32; 8]) -> Result<F> {
     if let Some(format) = compressed {
         let storage = match format {
             F::D32_FLOAT_S8_UINT => Some(crate::ImageFormat::Depth32FloatStencil8Uint),
-            F::S8_UINT_D24_UNORM => Some(crate::ImageFormat::Depth24UnormStencil8Uint),
+            F::S8_UINT_D24_UNORM | F::D24_UNORM_S8_UINT => {
+                Some(crate::ImageFormat::Depth24UnormStencil8Uint)
+            }
             _ => None,
         };
         if let Some(storage) = storage {
@@ -201,8 +203,13 @@ pub fn pixel_format(words: [u32; 8]) -> Result<F> {
                 [19, 22, 25, 28].map(|shift| ((words[0] >> shift) & 7) as u8),
             )
             .ok_or_else(|| invalid("invalid depth/stencil swizzle".into()))?;
-            let aspect =
-                super::sampled_aspect(storage, swizzle).map_err(|detail| invalid(detail.into()))?;
+            let packing = if format == F::S8_UINT_D24_UNORM {
+                crate::native::ImagePacking::Depth24High
+            } else {
+                crate::native::ImagePacking::Native
+            };
+            let aspect = super::sampled_aspect(storage, swizzle, packing)
+                .map_err(|detail| invalid(detail.into()))?;
             if aspect == crate::native::GuestImageAspect::Stencil {
                 return Ok(F::S8_UINT);
             }
@@ -250,6 +257,24 @@ pub fn is_integer(format: F) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_depth_order_determines_which_channel_is_integer() {
+        use F::{D24_UNORM_S8_UINT, S8_UINT, S8_UINT_D24_UNORM};
+        let mut words = [0; 8];
+        let red = 2 << 19;
+        let green = 3 << 19;
+        for (format, depth_channel, stencil_channel, depth) in [
+            (0x0012512b, red, green, D24_UNORM_S8_UINT),
+            (0x00124a29, green, red, S8_UINT_D24_UNORM),
+        ] {
+            words[0] = (format & 0x7ffff) | depth_channel;
+            assert_eq!(pixel_format(words).unwrap(), depth);
+            words[0] = (format & 0x7ffff) | stencil_channel;
+            assert_eq!(pixel_format(words).unwrap(), S8_UINT);
+        }
+    }
+
     #[test]
     fn depth_stencil_and_integer_color_have_different_shader_classes() {
         let words = |format, components: [u32; 4]| {

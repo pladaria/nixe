@@ -42,8 +42,28 @@ impl MaxwellStage {
 }
 
 impl AmpereShader {
-    pub fn expand(self, layout: ComputeLayout, local_memory_size: u32) -> Shader {
+    pub fn expand(self, program: &AmpereProgram) -> Shader {
         let compute = self.kind & Self::COMPUTE != 0;
+        if matches!(self.kind, Self::TASK | Self::MESH) {
+            let mut layout = if self.kind == Self::MESH {
+                program.mesh
+            } else {
+                MeshLayout::default()
+            };
+            layout.payload_bytes = self.extra as u16;
+            let mut stage_layout = [0; 16];
+            stage_layout[..size_of::<MeshLayout>()].copy_from_slice(bytemuck::bytes_of(&layout));
+            return Shader {
+                address: self.address,
+                bytes: self.bytes,
+                constants: self.constants,
+                stage: self.kind,
+                group: [(self.extra >> 16) as u16, 1, 1],
+                isa: 1,
+                stage_layout,
+                ..Default::default()
+            };
+        }
         Shader {
             address: self.address,
             bytes: self.bytes,
@@ -58,8 +78,8 @@ impl AmpereShader {
             shared: if compute { self.extra } else { 0 },
             isa: 1,
             early_fragment_tests: if compute { 0 } else { self.extra as u8 },
-            compute: if compute { layout } else { ComputeLayout::default() },
-            local_memory_size: if compute { local_memory_size } else { 0 },
+            stage_layout: if compute { bytemuck::cast(program.compute) } else { [0; 16] },
+            local_memory_size: if compute { program.compute_local_memory_size } else { 0 },
         }
     }
 }

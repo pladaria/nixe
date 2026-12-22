@@ -12,17 +12,6 @@ pub struct MaxwellSpaVersion {
 }
 
 impl MaxwellSpaVersion {
-    pub(crate) const fn parse(raw: u32) -> Option<Self> {
-        if raw <= 0xffff {
-            Some(Self {
-                major: (raw >> 8) as u8,
-                minor: raw as u8,
-            })
-        } else {
-            None
-        }
-    }
-
     #[must_use]
     pub const fn major(self) -> u8 {
         self.major

@@ -212,15 +212,61 @@ pub enum ImageStorage {
         row_pitch: u64,
     },
     BlockLinear {
+        row_alignment_log2: u8,
         block_height_log2: u8,
         block_depth_log2: u8,
     },
     BlockLinearAmpere {
+        row_alignment_log2: u8,
         block_height_log2: u8,
         block_depth_log2: u8,
     },
 }
 impl ImageStorage {
+    pub fn gobs_per_row(self, row_bytes: u64) -> u64 {
+        let alignment = match self {
+            Self::BlockLinear {
+                row_alignment_log2, ..
+            }
+            | Self::BlockLinearAmpere {
+                row_alignment_log2, ..
+            } => row_alignment_log2,
+            Self::Pitch { .. } => unreachable!("pitched images do not contain GOBs"),
+        };
+        row_bytes.div_ceil(64).next_multiple_of(1 << alignment)
+    }
+
+    pub fn same_gob_order(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::BlockLinear { .. }, Self::BlockLinear { .. })
+                | (
+                    Self::BlockLinearAmpere { .. },
+                    Self::BlockLinearAmpere { .. }
+                )
+        )
+    }
+    fn block_shape_log2(self) -> (u8, u8) {
+        match self {
+            Self::BlockLinear {
+                block_height_log2,
+                block_depth_log2,
+                ..
+            }
+            | Self::BlockLinearAmpere {
+                block_height_log2,
+                block_depth_log2,
+                ..
+            } => (block_height_log2, block_depth_log2),
+            Self::Pitch { .. } => unreachable!("pitched images do not contain GOBs"),
+        }
+    }
+    /// Compare GOB order and block height/depth without requiring identical
+    /// row alignment. Subcopy admission compares the actual row widths.
+    pub fn same_block_shape(self, other: Self) -> bool {
+        self.same_gob_order(other) && self.block_shape_log2() == other.block_shape_log2()
+    }
+
     /// @SPECULATIVE: native GOB byte order follows observed Switch 2 surfaces;
     /// the complete platform layout is not publicly specified.
     /// https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/textures/decoders.cpp
@@ -270,6 +316,7 @@ pub struct ByteIntersection {
     pub native: u64,
 }
 /// Bytes packed in the same order as exact logical destination runs.
+#[derive(Default)]
 pub struct PackedWrite {
     pub ranges: Vec<std::ops::Range<u64>>,
     pub bytes: Vec<u8>,
@@ -306,10 +353,12 @@ impl WriteDomain {
                     && let ImageStorage::BlockLinear {
                         block_height_log2,
                         block_depth_log2,
+                        ..
                     }
                     | ImageStorage::BlockLinearAmpere {
                         block_height_log2,
                         block_depth_log2,
+                        ..
                     } = image.storage
                 {
                     // Resolve a GOB's base once, then copy its four fixed-width
@@ -358,10 +407,12 @@ impl WriteDomain {
                         ImageStorage::BlockLinear {
                             block_height_log2,
                             block_depth_log2,
+                            ..
                         }
                         | ImageStorage::BlockLinearAmpere {
                             block_height_log2,
                             block_depth_log2,
+                            ..
                         } => {
                             row + (x >> 6) * (512u64 << (block_height_log2 + block_depth_log2))
                                 + ((x & 32) << 3)
@@ -407,6 +458,30 @@ impl WriteDomain {
     }
 }
 impl ImageFootprint {
+    /// A complete packed element, with no aspect selection or native padding.
+    pub fn packed_rect(
+        extent: [u32; 2],
+        depth_slice: u32,
+        packed_bytes: u32,
+        storage: ImageStorage,
+        rect: ByteRect,
+    ) -> Self {
+        Self {
+            depth_slice,
+            base: 0,
+            columns: extent[0],
+            rows: extent[1],
+            packed_bytes,
+            aspect_offset: 0,
+            aspect_bytes: packed_bytes,
+            storage,
+            native_base: 0,
+            native_element_bytes: packed_bytes,
+            native_row_pitch: u64::from(extent[0]) * u64::from(packed_bytes),
+            rect,
+        }
+    }
+
     /// Validate the layout and return the required storage extent from its base.
     pub fn storage_bytes(self) -> Result<u64, MemoryError> {
         self.dimensions().map(|(_, bytes)| bytes)
@@ -430,7 +505,14 @@ impl ImageFootprint {
         }
         Some((packed, lanes))
     }
-    fn offset(self, x: u64, y: u64) -> u64 {
+    pub fn gobs_per_row(self) -> u64 {
+        self.storage
+            .gobs_per_row(u64::from(self.columns) * u64::from(self.packed_bytes))
+    }
+
+    /// Offset within validated storage, using absolute byte X and row Y.
+    #[inline]
+    pub fn offset(self, x: u64, y: u64) -> u64 {
         match self.storage {
             ImageStorage::Pitch { row_pitch } => {
                 (u64::from(self.depth_slice) * u64::from(self.rows) + y) * row_pitch + x
@@ -438,26 +520,24 @@ impl ImageFootprint {
             ImageStorage::BlockLinear {
                 block_height_log2,
                 block_depth_log2,
+                ..
             }
             | ImageStorage::BlockLinearAmpere {
                 block_height_log2,
                 block_depth_log2,
+                ..
             } => {
                 // GOB X/block-row strides include all Z slices even for a
                 // 2D plane; only the selected slice owns physical bytes.
                 // https://github.com/eden-emulator/mirror/blob/master/src/video_core/textures/decoders.cpp
                 let height = 8u64 << block_height_log2;
-                let row_bytes = u64::from(self.columns) * u64::from(self.packed_bytes);
+                let pitch = self.gobs_per_row() * (512 << (block_height_log2 + block_depth_log2));
                 let slice = u64::from(self.depth_slice);
-                let slice_bytes = u64::from(self.rows).div_ceil(height)
-                    * row_bytes.div_ceil(64)
-                    * (512u64 << (block_height_log2 + block_depth_log2));
+                let slice_bytes = u64::from(self.rows).div_ceil(height) * pitch;
                 self.storage.gob_offset(
                     (slice >> block_depth_log2) * slice_bytes
                         + (slice % (1u64 << block_depth_log2)) * (512u64 << block_height_log2)
-                        + (y / height)
-                            * row_bytes.div_ceil(64)
-                            * (512 << (block_height_log2 + block_depth_log2))
+                        + (y / height) * pitch
                         + (x / 64) * (512 << (block_height_log2 + block_depth_log2))
                         + (y % height / 8) * 512
                         + (x % 64 / 32) * 256
@@ -479,13 +559,14 @@ impl ImageFootprint {
                 ImageStorage::BlockLinear {
                     block_height_log2,
                     block_depth_log2,
+                    ..
                 }
                 | ImageStorage::BlockLinearAmpere {
                     block_height_log2,
                     block_depth_log2,
+                    ..
                 } => {
-                    (u64::from(self.columns) * u64::from(self.packed_bytes)).div_ceil(64)
-                        == (u64::from(other.columns) * u64::from(other.packed_bytes)).div_ceil(64)
+                    self.gobs_per_row() == other.gobs_per_row()
                         && (self.depth_slice < (1 << block_depth_log2)
                             || self.rows.div_ceil(8 << block_height_log2)
                                 == other.rows.div_ceil(8 << block_height_log2))
@@ -524,16 +605,18 @@ impl ImageFootprint {
                 .checked_mul((u64::from(self.depth_slice) + 1) * u64::from(self.rows) - 1)
                 .and_then(|size| size.checked_add(row_bytes)),
             ImageStorage::BlockLinear {
+                row_alignment_log2,
                 block_height_log2,
                 block_depth_log2,
             }
             | ImageStorage::BlockLinearAmpere {
+                row_alignment_log2,
                 block_height_log2,
                 block_depth_log2,
-            } if block_height_log2 <= 5 && block_depth_log2 <= 5 => {
+            } if row_alignment_log2 <= 5 && block_height_log2 <= 5 && block_depth_log2 <= 5 => {
                 let height = 8u64 << block_height_log2;
-                let padded = row_bytes
-                    .div_ceil(64)
+                let padded = self
+                    .gobs_per_row()
                     .checked_mul(512 << (block_height_log2 + block_depth_log2))
                     .and_then(|row| row.checked_mul(u64::from(self.rows).div_ceil(height)))
                     .and_then(|slice| {
@@ -550,12 +633,17 @@ impl ImageFootprint {
         .ok_or(MemoryError::Invalid(
             "image footprint storage size overflows",
         ))?;
-        let native_row = u64::from(self.columns) * u64::from(self.native_element_bytes);
+        // A cropped native copy can have a tightly packed row pitch while
+        // the guest layout still describes the full image.
+        let native_element = u64::from(self.native_element_bytes);
+        let native_row = u64::from(self.rect.width) * native_element;
+        let right = u64::from(self.rect.x + self.rect.width) * native_element;
         if self.native_element_bytes < self.aspect_bytes
             || self.native_row_pitch < native_row
             || self
                 .native_row_pitch
-                .checked_mul(u64::from(self.rows))
+                .checked_mul(u64::from(self.rect.y + self.rect.height - 1))
+                .and_then(|size| size.checked_add(right))
                 .and_then(|size| self.native_base.checked_add(size))
                 .is_none()
         {
@@ -565,7 +653,10 @@ impl ImageFootprint {
         }
         Ok((row_bytes, size))
     }
-    fn coordinates(self, offset: u64) -> (u64, u64, u64) {
+    /// Inverse of `offset` within validated storage. Returns byte X, row Y
+    /// and the consecutive byte count. Padding and other depth slices can
+    /// produce coordinates outside the image.
+    pub fn coordinates(self, offset: u64) -> (u64, u64, u64) {
         match self.storage {
             ImageStorage::Pitch { row_pitch } => (
                 offset % row_pitch,
@@ -579,14 +670,15 @@ impl ImageFootprint {
             ImageStorage::BlockLinear {
                 block_height_log2,
                 block_depth_log2,
+                ..
             }
             | ImageStorage::BlockLinearAmpere {
                 block_height_log2,
                 block_depth_log2,
+                ..
             } => {
-                let row_bytes = u64::from(self.columns) * u64::from(self.packed_bytes);
                 let block_bytes = 512u64 << (block_height_log2 + block_depth_log2);
-                let pitch = row_bytes.div_ceil(64) * block_bytes;
+                let pitch = self.gobs_per_row() * block_bytes;
                 let slice_bytes = u64::from(self.rows).div_ceil(8u64 << block_height_log2) * pitch;
                 let slice_group = offset / slice_bytes;
                 let in_slice_group = offset % slice_bytes;
@@ -618,15 +710,17 @@ impl ImageFootprint {
     }
 }
 impl Footprint {
-    /// Reorder a byte-addressed rectangular copy into destination storage order.
-    /// The returned runs exclude padding; adjacent runs share one memory access.
-    /// Taking the source snapshot first also preserves overlapping-copy semantics.
+    /// Gather a rectangular DMA directly into destination order. The caller
+    /// publishes only after this returns, even if the two mappings alias.
     pub fn repack_bytes(
         &self,
         source: &Self,
-        source_start: u64,
-        bytes: &[u8],
-    ) -> Result<PackedWrite, MemoryError> {
+        reader: &nixe_memory::ResourceReader<'_>,
+        result: &mut PackedWrite,
+    ) -> Result<(), MemoryError> {
+        if reader.machine() != source.mapping.machine() {
+            return Err(MemoryError::Invalid("DMA input belongs to another machine"));
+        }
         let (WriteDomain::Image(dst), WriteDomain::Image(src)) = (self.domain, source.domain)
         else {
             return Err(MemoryError::Invalid(
@@ -646,48 +740,74 @@ impl Footprint {
         {
             return Err(MemoryError::Invalid("incompatible byte-copy footprints"));
         }
-        let mut result = PackedWrite {
-            ranges: Vec::new(),
-            bytes: Vec::with_capacity(src.rect.width as usize * src.rect.height as usize),
-        };
-        for (index, span) in self.mapping.spans().iter().enumerate() {
-            let mut error = None;
-            self.visit(index, span.start, span.bytes, |copy| {
-                let y = (copy.native - dst.native_base) / dst.native_row_pitch;
-                let x = (copy.native - dst.native_base) % dst.native_row_pitch;
-                let mut sx = x - u64::from(dst.rect.x) + u64::from(src.rect.x);
-                let sy = y - u64::from(dst.rect.y) + u64::from(src.rect.y);
-                let mut remaining = copy.bytes;
-                while remaining != 0 {
-                    let count = match src.storage {
-                        ImageStorage::Pitch { .. } => remaining,
-                        _ => remaining.min(16 - sx % 16),
+        let pixels = src.rect.width as usize * src.rect.height as usize;
+        result.ranges.clear();
+        result.bytes.resize(pixels, 0);
+        let mut read = source.mapped_reader(reader);
+        if src == dst && source.end - source.start == pixels as u64 {
+            read(source.start, &mut result.bytes)?;
+            result.ranges.push(self.bounds());
+            return Ok(());
+        }
+        let mut output = result.bytes.as_mut_slice();
+        let left = u64::from(dst.rect.x);
+        let top = u64::from(dst.rect.y);
+        let right = left + u64::from(dst.rect.width);
+        let bottom = top + u64::from(dst.rect.height);
+        // Both layouts group 64-byte by 8-row GOBs vertically. Copy whole
+        // GOBs up to the next block boundary on either side. At cropped
+        // edges and between different byte orders only linear runs agree.
+        let aligned = src.storage.same_gob_order(dst.storage)
+            && src.rect.x % 64 == dst.rect.x % 64
+            && src.rect.y % 8 == dst.rect.y % 8;
+        for span in self.mapping.spans() {
+            let mut at = self.start.max(span.logical);
+            let end = self.end.min(span.logical + span.bytes);
+            while at < end {
+                let offset = at - dst.base;
+                let (x, y, linear) = dst.coordinates(offset);
+                let gob = aligned && offset.is_multiple_of(512);
+                if x < left || x >= right || y < top || y >= bottom {
+                    at += if gob && (x >= right || x + 64 <= left || y >= bottom || y + 8 <= top) {
+                        512
+                    } else if x < left {
+                        linear.min(left - x)
+                    } else {
+                        linear
                     };
-                    let offset = src.base + src.offset(sx, sy);
-                    let data = offset
-                        .checked_sub(source_start)
-                        .and_then(|offset| bytes.get(offset as usize..(offset + count) as usize));
-                    let Some(data) = data else {
-                        error = Some(MemoryError::Invalid("copy source snapshot is incomplete"));
-                        return false;
-                    };
-                    result.bytes.extend_from_slice(data);
-                    remaining -= count;
-                    sx += count;
+                    continue;
                 }
-                let start = span.logical + copy.start.get() - span.start.get();
-                if let Some(last) = result.ranges.last_mut().filter(|r| r.end == start) {
-                    last.end += copy.bytes;
+                let sx = x - left + u64::from(src.rect.x);
+                let sy = y - top + u64::from(src.rect.y);
+                let count = if gob && x + 64 <= right && y + 8 <= bottom {
+                    let sh = 8u64 << src.storage.block_shape_log2().0;
+                    let dh = 8u64 << dst.storage.block_shape_log2().0;
+                    (bottom - y).min(sh - sy % sh).min(dh - y % dh) / 8 * 512
                 } else {
-                    result.ranges.push(start..start + copy.bytes);
+                    let row = linear.min(right - x);
+                    match src.storage {
+                        ImageStorage::Pitch { .. } => row,
+                        _ => row.min(16 - sx % 16),
+                    }
                 }
-                true
-            })?;
-            if let Some(error) = error {
-                return Err(error);
+                .min(end - at);
+                let (data, rest) = output
+                    .split_at_mut_checked(count as usize)
+                    .ok_or(MemoryError::Invalid("DMA destination exceeds rectangle"))?;
+                read(src.base + src.offset(sx, sy), data)?;
+                output = rest;
+                if let Some(last) = result.ranges.last_mut().filter(|r| r.end == at) {
+                    last.end += count;
+                } else {
+                    result.ranges.push(at..at + count);
+                }
+                at += count;
             }
         }
-        Ok(result)
+        if !output.is_empty() {
+            return Err(MemoryError::Invalid("incomplete DMA destination mapping"));
+        }
+        Ok(())
     }
     pub fn new(
         mapping: Arc<PhysicalMapping>,
@@ -1106,8 +1226,48 @@ impl Footprint {
         }
         // Sparse mappings and separately admitted aspects retain exact-byte
         // reads. No enclosing GOB is captured, so padding need not be admitted.
+        let WriteDomain::Image(mut top) = self.domain else {
+            return self.capture_fragmented(self.domain, reader, native_start, destination);
+        };
+        let bytes =
+            u64::from(top.rect.width) * u64::from(top.rect.height) * u64::from(top.aspect_bytes);
+        if bytes < 1 << 20 || top.rect.height < 8 {
+            return self.capture_fragmented(self.domain, reader, native_start, destination);
+        }
+        // Large fragmented planes spend enough time resolving source spans to
+        // amortize a scoped worker. Each side owns a disjoint range of native rows.
+        let mut bottom = top;
+        top.rect.height /= 2;
+        bottom.rect.y += top.rect.height;
+        bottom.rect.height -= top.rect.height;
+        let split = bottom.native_base
+            + u64::from(bottom.rect.y) * bottom.native_row_pitch
+            + u64::from(bottom.rect.x) * u64::from(bottom.native_element_bytes);
+        let (upper, lower) = destination.split_at_mut((split - native_start) as usize);
+        reader.capture_parallel(
+            |reader| self.capture_fragmented(WriteDomain::Image(top), reader, native_start, upper),
+            |reader| self.capture_fragmented(WriteDomain::Image(bottom), reader, split, lower),
+        )
+    }
+
+    fn capture_fragmented(
+        &self,
+        domain: WriteDomain,
+        reader: &nixe_memory::ResourceReader<'_>,
+        native_start: u64,
+        destination: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        domain.capture(self.mapped_reader(reader), native_start, destination)
+    }
+
+    /// Keep a validated region across all consecutive reads of its physical
+    /// span. Fragmented input and cropped DMA share the same logical offsets.
+    fn mapped_reader<'a>(
+        &'a self,
+        reader: &'a nixe_memory::ResourceReader<'_>,
+    ) -> impl FnMut(u64, &mut [u8]) -> Result<(), MemoryError> + 'a {
         let mut region: Option<(std::ops::Range<u64>, nixe_memory::ResourceRead<'_>)> = None;
-        let read = |mut logical: u64, mut destination: &mut [u8]| {
+        move |mut logical: u64, mut destination: &mut [u8]| {
             while !destination.is_empty() {
                 if let Some((range, read)) = &region
                     && range.contains(&logical)
@@ -1156,8 +1316,7 @@ impl Footprint {
                 ));
             }
             Ok(())
-        };
-        self.domain.capture(read, native_start, destination)
+        }
     }
     /// The index supplies the candidate mapping span. This routine proves only
     /// the actual covered intersection, never the resource's bounding interval.
@@ -1416,6 +1575,7 @@ mod tests {
                     aspect_offset,
                     aspect_bytes,
                     storage: ImageStorage::BlockLinear {
+                        row_alignment_log2: 0,
                         block_height_log2: 1,
                         block_depth_log2: 0,
                     },
@@ -1558,6 +1718,7 @@ mod tests {
                         aspect_offset: 1,
                         aspect_bytes: 3,
                         storage: ImageStorage::BlockLinear {
+                            row_alignment_log2: 0,
                             block_height_log2: bh,
                             block_depth_log2: bd,
                         },
@@ -1623,6 +1784,172 @@ mod tests {
                 assert_eq!(captured, wanted, "capture bh={bh} bd={bd} z={z}");
             }
         }
+    }
+
+    #[test]
+    fn aligned_gob_rows_round_trip_across_padding() {
+        let image = ImageFootprint {
+            depth_slice: 0,
+            base: 0,
+            columns: 36,
+            rows: 16,
+            packed_bytes: 4,
+            aspect_offset: 0,
+            aspect_bytes: 4,
+            storage: ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 1,
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+            native_base: 0,
+            native_element_bytes: 4,
+            native_row_pitch: 144,
+            rect: ByteRect {
+                x: 0,
+                y: 0,
+                width: 36,
+                height: 16,
+            },
+        };
+        assert_eq!(image.offset(0, 8), 2048);
+        assert_eq!(image.coordinates(2048), (0, 8, 16));
+        assert!(image.coordinates(1536).0 >= 144);
+        for y in 0..16 {
+            for x in 0..144 {
+                let (decoded_x, decoded_y, _) = image.coordinates(image.offset(x, y));
+                assert_eq!((decoded_x, decoded_y), (x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_dma_preserves_cropped_edges_across_block_heights() {
+        use nixe_memory::Machine;
+        let memory = Machine::new(1 << 20).unwrap();
+        let allocation = memory.account(1 << 20).unwrap().allocate(1 << 20).unwrap();
+        let range = AllocationRange::new(allocation.pin(), 0, 1 << 20).unwrap();
+        // Split a GOB across physical spans.
+        let mapping = PhysicalMapping::new(&[
+            range.slice(65536, 557).unwrap(),
+            range.slice(0, 65536).unwrap(),
+        ])
+        .unwrap();
+        let layout = |x, y, block_height_log2| {
+            ImageFootprint::packed_rect(
+                [224, 144],
+                0,
+                1,
+                ImageStorage::BlockLinearAmpere {
+                    row_alignment_log2: 0,
+                    block_height_log2,
+                    block_depth_log2: 0,
+                },
+                ByteRect {
+                    x,
+                    y,
+                    width: 137,
+                    height: 101,
+                },
+            )
+        };
+        let plane = |image| Footprint::new(mapping.clone(), WriteDomain::Image(image)).unwrap();
+        let dst = layout(0, 0, 3);
+        let source: Vec<_> = (0..mapping.bytes()).map(|i| (i % 251) as u8).collect();
+        let pins = mapping.pin(0, mapping.bytes()).unwrap();
+        let mut write = PackedWrite::default();
+        for src in [layout(64, 8, 4), layout(7, 3, 2), dst] {
+            memory.write_resolved(&pins, &source).unwrap();
+            let input = plane(src);
+            let bounds = input.bounds();
+            let inputs = mapping
+                .pin(bounds.start, bounds.end - bounds.start)
+                .unwrap();
+            memory
+                .read_resources(&inputs, |reader| {
+                    plane(dst).repack_bytes(&input, reader, &mut write)
+                })
+                .unwrap();
+            let mut expected = vec![255; source.len()];
+            for y in 0..101 {
+                for x in 0..137 {
+                    expected[dst.offset(x, y) as usize] = source
+                        [src.offset(x + u64::from(src.rect.x), y + u64::from(src.rect.y)) as usize];
+                }
+            }
+            let mut actual = vec![255; source.len()];
+            let mut bytes = write.bytes.as_slice();
+            for run in &write.ranges {
+                let target = &mut actual[run.start as usize..run.end as usize];
+                let (data, rest) = bytes.split_at(target.len());
+                target.copy_from_slice(data);
+                bytes = rest;
+            }
+            assert!(bytes.is_empty());
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn parallel_capture_preserves_cropped_rows_and_aspect_padding() {
+        use nixe_memory::{Machine, PAGE_SIZE};
+
+        let image = ImageFootprint {
+            depth_slice: 0,
+            base: 0,
+            columns: 1024,
+            rows: 1024,
+            packed_bytes: 4,
+            aspect_offset: 1,
+            aspect_bytes: 3,
+            storage: ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 0,
+                block_height_log2: 2,
+                block_depth_log2: 0,
+            },
+            native_base: 128,
+            native_element_bytes: 4,
+            native_row_pitch: 4128,
+            rect: ByteRect {
+                x: 5,
+                y: 3,
+                width: 997,
+                height: 999,
+            },
+        };
+        let bytes = image
+            .storage_bytes()
+            .unwrap()
+            .next_multiple_of(2 * PAGE_SIZE);
+        let machine = Machine::new(bytes).unwrap();
+        let allocation = machine.account(bytes).unwrap().allocate(bytes).unwrap();
+        let source = AllocationRange::new(allocation.pin(), 0, bytes).unwrap();
+        let data: Vec<_> = (0..bytes).map(|byte| (byte % 251) as u8).collect();
+        machine
+            .write_resolved(std::slice::from_ref(&source), &data)
+            .unwrap();
+        let mapping = PhysicalMapping::new(&[
+            source.slice(bytes / 2, bytes / 2).unwrap(),
+            source.slice(0, bytes / 2).unwrap(),
+        ])
+        .unwrap();
+        let domain = WriteDomain::Image(image);
+        let footprint = Footprint::new(mapping, domain).unwrap();
+        assert!(
+            footprint
+                .contiguous_region(footprint.mapping.spans())
+                .is_none()
+        );
+        let native_bytes =
+            (image.native_base + u64::from(image.rows) * image.native_row_pitch) as usize;
+        let mut serial = vec![0xcd; native_bytes];
+        let mut parallel = serial.clone();
+        machine
+            .read_resources(&[source], |reader| {
+                footprint.capture_fragmented(domain, reader, 0, &mut serial)?;
+                footprint.capture_resource(reader, 0, &mut parallel)
+            })
+            .unwrap();
+        assert_eq!(parallel, serial);
     }
 
     #[test]
@@ -1857,14 +2184,17 @@ mod submapping_tests {
         for storage in [
             ImageStorage::Pitch { row_pitch: 1024 },
             ImageStorage::BlockLinear {
+                row_alignment_log2: 0,
                 block_height_log2: 1,
                 block_depth_log2: 0,
             },
             ImageStorage::BlockLinear {
+                row_alignment_log2: 0,
                 block_height_log2: 0,
                 block_depth_log2: 3,
             },
             ImageStorage::BlockLinear {
+                row_alignment_log2: 0,
                 block_height_log2: 1,
                 block_depth_log2: 2,
             },

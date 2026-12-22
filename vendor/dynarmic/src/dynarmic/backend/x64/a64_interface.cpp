@@ -4,6 +4,7 @@
  */
 
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #ifdef DYNARMIC_JIT_DIAGNOSTICS
@@ -314,15 +315,52 @@ private:
         }
         block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
 
-        // JIT Compile
+        A64EmitX64::Source source;
+        const auto start_pc = A64::LocationDescriptor{current_location}.PC();
 #ifdef DYNARMIC_JIT_DIAGNOSTICS
         using Clock = std::chrono::steady_clock;
-        Compilation compilation{.descriptor = current_location.Value(),
-                                .fingerprint = 14695981039346656037ULL};
+        Compilation compilation{.descriptor = current_location.Value()};
+        const auto cold_before = block_of_code.GetFarCode().second;
+        const auto duration = [](auto begin, auto end) {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count();
+        };
+        const auto installed = [&](const auto& emitted) {
+            if (!conf.diagnostics)
+                return;
+            compilation.guest_bytes = A64::LocationDescriptor{ir_block.EndLocation()}.PC() - start_pc;
+            compilation.host_address = reinterpret_cast<std::uintptr_t>(emitted.entrypoint);
+            compilation.native_bytes = emitted.size;
+            compilation.cold_bytes = block_of_code.GetFarCode().second - cold_before;
+            compilation.near_bytes = emitted.size - compilation.cold_bytes;
+            conf.diagnostics->install(conf.diagnostics->context, compilation);
+        };
+        const auto lookup_started = Clock::now();
+#endif
+        if (const auto reused = emitter.Reuse(ir_block, current_location, source)) {
+#ifdef DYNARMIC_JIT_DIAGNOSTICS
+            compilation.reused = true;
+            compilation.cache_ns = duration(lookup_started, Clock::now());
+            installed(*reused);
+#endif
+            return reused->entrypoint;
+        }
+#ifdef DYNARMIC_JIT_DIAGNOSTICS
         const auto started = Clock::now();
+        compilation.cache_ns = duration(lookup_started, started);
+        compilation.fingerprint = 14695981039346656037ULL;
 #endif
         const auto get_code = [&](u64 vaddr) {
-            const auto value = conf.callbacks->MemoryReadCode(vaddr);
+            // A64 translates sequentially. Replay the checked prefix after a
+            // mismatch without fetching it twice or walking past a failed read.
+            const auto index = (vaddr - start_pc) / 4;
+            std::optional<u32> value;
+            if (index < source.count) {
+                value = source.words[index];
+            } else if (!source.missing) {
+                value = conf.callbacks->MemoryReadCode(vaddr);
+                if (source.set && value && index == source.count && index < source.words.size())
+                    source.words[source.count++] = *value;
+            }
 #ifdef DYNARMIC_JIT_DIAGNOSTICS
             // A diagnostic input fingerprint, never a code-cache validity key.
             for (const u64 word : {vaddr, value ? u64{*value} : u64{0x100000000ULL}}) {
@@ -332,13 +370,12 @@ private:
 #endif
             return value;
         };
-        A64::Translate(ir_block, A64::LocationDescriptor{current_location}, get_code,
+        A64::Translate(ir_block, A64::LocationDescriptor{current_location}, std::cref(get_code),
                        {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct,
                         conf.hook_hint_instructions, conf.hook_unknown_hint_instructions, conf.enable_lse, conf.enable_rcpc,
                         conf.enable_pauth});
 #ifdef DYNARMIC_JIT_DIAGNOSTICS
         const auto translated = Clock::now();
-        compilation.guest_bytes = A64::LocationDescriptor{ir_block.EndLocation()}.PC() - A64::LocationDescriptor{current_location}.PC();
 #endif
         Optimization::PolyfillPass(ir_block, polyfill_options);
         Optimization::A64CallbackConfigPass(ir_block, conf);
@@ -360,23 +397,13 @@ private:
 #ifdef DYNARMIC_JIT_DIAGNOSTICS
         const auto optimized = Clock::now();
         compilation.ir_instructions = ir_block.size();
-        const auto cold_before = block_of_code.GetFarCode().second;
 #endif
-        const auto emitted = emitter.Emit(ir_block);
+        const auto emitted = emitter.Emit(ir_block, source);
 #ifdef DYNARMIC_JIT_DIAGNOSTICS
-        if (conf.diagnostics) {
-            const auto duration = [](auto begin, auto end) {
-                return std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count();
-            };
-            compilation.host_address = reinterpret_cast<std::uintptr_t>(emitted.entrypoint);
-            compilation.native_bytes = emitted.size;
-            compilation.cold_bytes = block_of_code.GetFarCode().second - cold_before;
-            compilation.near_bytes = emitted.size - compilation.cold_bytes;
-            compilation.translation_ns = duration(started, translated);
-            compilation.optimization_ns = duration(translated, optimized);
-            compilation.emission_ns = duration(optimized, Clock::now());
-            conf.diagnostics->compile(conf.diagnostics->context, compilation);
-        }
+        compilation.translation_ns = duration(started, translated);
+        compilation.optimization_ns = duration(translated, optimized);
+        compilation.emission_ns = duration(optimized, Clock::now());
+        installed(emitted);
 #endif
         return emitted.entrypoint;
     }

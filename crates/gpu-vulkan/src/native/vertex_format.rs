@@ -122,3 +122,13 @@ impl Attribute {
         Ok(format)
     }
 }
+
+pub(in crate::native) fn reject_bgra(word: u32, location: u32) -> Result<(), VulkanError> {
+    if word & 64 == 0 && word >> 31 != 0 {
+        return Err(VulkanError::Compilation(
+            format!("vertex attribute {location}: red/blue exchange is unsupported ({word:#x})")
+                .into(),
+        ));
+    }
+    Ok(())
+}

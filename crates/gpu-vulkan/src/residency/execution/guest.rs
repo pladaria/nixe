@@ -1,15 +1,74 @@
 //! Guest Configure uses the cache's hardware banks and writes native descriptor
-//! entries directly. Host utility captures are independent of this path.
-//! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+//! entries directly. Internal compute passes use their own payload queue.
+//! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp#L1397-L1418
 use super::graphics::ShaderImage;
 use super::*;
-use crate::cache::DescriptorEntry;
-use crate::native::pipeline_resources::{
-    PipelineResources, StageResources, StorageSlot, UniformSlot,
-};
+use crate::cache::{DescriptorEntry, LayoutBinding};
+use crate::native::ImageBindings;
+use crate::native::pipeline_resources::{PipelineResources, StageResources, UniformSlot};
 use crate::residency::bindings::StorageBufferBinding;
+use crate::residency::draw_bindings::DrawBuffers;
 
 impl Residency<'_> {
+    /// As BufferCache::ComputeWritesHoldGpuData: every output byte must already
+    /// have a GPU producer; partial coverage cannot replace initialization.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L2431
+    pub(crate) fn gpu_buffer_result_covers(&self, range: BufferRange) -> bool {
+        self.buffer_cache
+            .get(range.buffer)
+            .device_address
+            .is_some_and(|address| {
+                self.buffer_cache
+                    .gpu_modified_ranges
+                    .contains(address + range.offset, range.size)
+            })
+    }
+
+    pub(crate) fn compute_outputs_hold_results(
+        &self,
+        pipeline: &NativePipeline,
+        resources: &PipelineResources,
+        images: &[ShaderImage],
+    ) -> bool {
+        for image in images {
+            if pipeline.resources[image.descriptor].writes()
+                && image
+                    .view
+                    .is_some_and(|view| !self.storage_view_holds_shader_writes(view))
+            {
+                return false;
+            }
+        }
+        let stage = &resources.stages[5];
+        for slot in &stage.texels {
+            if pipeline.resources[slot.descriptor].writes()
+                && let Some(range) = self.runtime.buffer_bindings.channel.texel_buffers[5]
+                    [slot.slot]
+                    .and_then(|b| b.native)
+                && !self.gpu_buffer_result_covers(range)
+            {
+                return false;
+            }
+        }
+        for slot in &stage.storage {
+            if !pipeline.resources[slot.descriptor].writes() {
+                continue;
+            }
+            let Some(selected) =
+                &self.runtime.buffer_bindings.channel.storage_buffers[5][slot.slot]
+            else {
+                continue;
+            };
+            if matches!(&selected.native, Some(StorageBufferBinding::MultiRange(binding)) if !binding.sparse)
+                || !selected
+                    .write_ranges()
+                    .all(|range| self.gpu_buffer_result_covers(range))
+            {
+                return false;
+            }
+        }
+        true
+    }
     fn guest_uniform<const STAGE: usize>(
         &self,
         slot: &UniformSlot,
@@ -26,15 +85,7 @@ impl Residency<'_> {
         range.size = range.size.min(u64::from(slot.size));
         Some((binding.source.address, range))
     }
-    fn guest_storage(&self, stage: usize, slot: &StorageSlot) -> Option<StorageBufferBinding> {
-        self.runtime.buffer_bindings.channel.storage_buffers[stage][slot.slot]
-            .as_ref()
-            .and_then(|s| s.native.clone())
-    }
-    pub(crate) fn begin_guest_descriptors(
-        &mut self,
-        pipeline: &NativePipeline,
-    ) -> Result<(), VulkanError> {
+    fn begin_guest_descriptors(&mut self, pipeline: &NativePipeline) -> Result<(), VulkanError> {
         self.runtime.descriptor_queue.acquire(
             &mut self.runtime.device.dispatch,
             pipeline.layout.key.bindings.len(),
@@ -44,47 +95,71 @@ impl Residency<'_> {
             .submission
             .statistics
             .descriptor_payload_captures += 1;
-        self.runtime.buffer_bindings.channel.streamed_uniforms = [0; 6];
         Ok(())
     }
-    pub(crate) fn import_guest_stage_storage<const STAGE: usize>(
-        &mut self,
-        resources: &StageResources,
-    ) -> Result<(), VulkanError> {
-        // Finish imports before registering scopes: importing an overlapping
-        // physical resource may replace a cache entry's prior reader scopes.
-        for slot in &resources.storage {
-            match self.guest_storage(STAGE, slot) {
-                Some(StorageBufferBinding::Buffer(range)) => {
-                    self.ensure_buffer_range(range.buffer, range.offset, range.size)?
-                }
-                Some(StorageBufferBinding::PointerTable(binding)) => {
-                    for range in &binding.targets {
-                        self.ensure_buffer_range(range.buffer, range.offset, range.size)?;
-                    }
-                }
-                _ => (),
-            }
-        }
-        for slot in &resources.texels {
-            if let Some(range) = self.runtime.buffer_bindings.channel.texel_buffers[STAGE]
-                [slot.slot]
-                .and_then(|binding| binding.native)
-            {
-                self.ensure_buffer_range(range.buffer, range.offset, range.size)?;
-            }
-        }
-        Ok(())
+    pub(crate) fn finish_guest_uniforms(&mut self, work: WorkTicket) {
+        self.runtime
+            .device
+            .submission
+            .staging
+            .finish_draw(work.tick());
     }
-    pub(crate) fn configure_guest_buffers<const STAGE: usize, const STORAGE: bool>(
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn configure_graphics_buffers<const STORAGE: bool>(
         &mut self,
         pipeline: &NativePipeline,
+        resources: &PipelineResources,
+        groups: [Option<u8>; 5],
+        stages: u8,
+        space: u64,
+        mapping: u64,
+        buffers: &mut DrawBuffers,
+    ) -> Result<(), VulkanError> {
+        self.begin_graphics_uniforms(space, mapping, groups);
+        self.begin_guest_descriptors(pipeline)?;
+        graphics_stages!(stages, |STAGE| {
+            self.configure_guest_buffers::<STAGE, STORAGE>(
+                &pipeline.layout.key.bindings,
+                &resources.stages[STAGE],
+                groups[STAGE],
+                buffers,
+            )?;
+        });
+        Ok(())
+    }
+
+    // Synchronize and register each range when its descriptor is bound.
+    // The usage bitmap orders overlapping copies. Shader writes become
+    // visible only after the draw or dispatch, in finish_guest_writes.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L3030-L3084
+    fn bind_guest_buffer(
+        &mut self,
+        range: BufferRange,
+        buffers: &mut DrawBuffers,
+    ) -> Result<&AllocatedBuffer, VulkanError> {
+        self.ensure_buffer_range(range.buffer, range.offset, range.size)?;
+        self.mark_buffer_usage(range.buffer, range.offset, range.size);
+        let native = &self.buffer_cache.get(range.buffer).native;
+        buffers.retain(native);
+        Ok(native)
+    }
+
+    pub(super) fn configure_guest_buffers<const STAGE: usize, const STORAGE: bool>(
+        &mut self,
+        bindings: &[LayoutBinding],
         resources: &StageResources,
         group: Option<u8>,
+        buffers: &mut DrawBuffers,
     ) -> Result<(), VulkanError> {
+        // UniformSlot is built exclusively from ConstantBuffer descriptors.
+        // Vulkan specifies a power of two for minUniformBufferOffsetAlignment.
+        let limits = &self.runtime.device.profile().limits;
+        let alignment = limits.min_uniform_buffer_offset_alignment.max(4);
+        let max_size = u64::from(limits.max_uniform_buffer_range);
         for slot in &resources.uniforms {
             let Some((address, range)) = self.guest_uniform::<STAGE>(slot, group) else {
-                self.buffer_cache.uniform_streams.forget::<STAGE>(slot.slot);
+                self.runtime.uniform_streams.forget::<STAGE>(slot.slot);
                 if !self.runtime.device.profile().null_descriptor {
                     return Err(VulkanError::InvalidResource(
                         "disabled guest uniform requires nullDescriptor support",
@@ -98,23 +173,12 @@ impl Residency<'_> {
                 );
                 continue;
             };
-            let scope = pipeline.resources[slot.descriptor];
-            if range.size == 0
-                || range.size
-                    > u64::from(
-                        self.runtime
-                            .device
-                            .profile()
-                            .limits
-                            .max_uniform_buffer_range,
-                    )
-            {
+            if range.size == 0 || range.size > max_size {
                 return Err(VulkanError::InvalidResource(
                     "guest uniform descriptor exceeds maxUniformBufferRange",
                 ));
             }
-            let alignment = scope.buffer_alignment(&self.runtime.device.profile().limits);
-            let unaligned = !range.offset.is_multiple_of(alignment);
+            let unaligned = range.offset & (alignment - 1) != 0;
             self.runtime.buffer_bindings.channel.uniform_cache_shots[0] += 1;
             // BindHostGraphicsUniformBuffer consumes the hardware bank's DAddr
             // directly. Guest uniforms never reclassify physical footprints or
@@ -122,8 +186,9 @@ impl Residency<'_> {
             // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/buffer_cache/buffer_cache.h#L931-L980
             let native =
                 if let Some(native) = self.kept_uniform::<STAGE>(slot.slot, address, range.size) {
-                    self.touch(Resource::Buffer(range.buffer));
-                    self.runtime.buffer_bindings.channel.streamed_uniforms[STAGE] |= 1 << slot.slot;
+                    // This draw uses only the retained staging slice. Touch the
+                    // source buffer when reading it, not when rebinding the slice.
+                    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L2790-L2801
                     (native.buffer, native.offset)
                 } else if (unaligned
                     || range.size <= self.runtime.buffer_bindings.channel.uniform_stream_limit)
@@ -132,30 +197,25 @@ impl Residency<'_> {
                         .gpu_modified_ranges
                         .intersects(address, range.size)
                 {
-                    let native = self.stream_guest_uniform::<STAGE>(
-                        slot.slot,
-                        address,
-                        range,
-                        alignment.max(4),
-                    )?;
+                    let binding = self
+                        .stream_guest_uniform::<STAGE>(slot.slot, address, range.size, alignment)?;
                     self.touch(Resource::Buffer(range.buffer));
-                    self.runtime.buffer_bindings.channel.streamed_uniforms[STAGE] |= 1 << slot.slot;
-                    (native.buffer, native.offset)
+                    binding
                 } else if unaligned {
-                    self.runtime.buffer_bindings.channel.streamed_uniforms[STAGE] |= 1 << slot.slot;
                     let copy = self.aligned_uniform_copy(range.buffer, range.offset, range.size)?;
+                    self.runtime
+                        .device
+                        .submission
+                        .staging
+                        .retain_for_draw(&copy);
                     (copy.buffer, copy.offset)
                 } else {
                     let uploaded = self.runtime.statistics.cpu_uploaded_bytes;
-                    self.ensure_buffer_range(range.buffer, range.offset, range.size)?;
-                    self.use_buffer(range.buffer, range.offset, range.size)?;
+                    let handle = self.bind_guest_buffer(range, buffers)?.handle;
                     if self.runtime.statistics.cpu_uploaded_bytes == uploaded {
                         self.runtime.buffer_bindings.channel.uniform_cache_hits[0] += 1;
                     }
-                    (
-                        self.buffer_cache.get(range.buffer).native.handle,
-                        range.offset,
-                    )
+                    (handle, range.offset)
                 };
             self.runtime.descriptor_queue.write(
                 slot.descriptor,
@@ -167,77 +227,65 @@ impl Residency<'_> {
                 },
             );
         }
-        if STORAGE {
-            for slot in &resources.storage {
-                match self.guest_storage(STAGE, slot) {
-                    Some(StorageBufferBinding::Buffer(range)) => {
-                        let limits = &self.runtime.device.profile().limits;
-                        if range.size == 0
-                            || range.size > u64::from(limits.max_storage_buffer_range)
-                            || !range
-                                .offset
-                                .is_multiple_of(limits.min_storage_buffer_offset_alignment.max(1))
-                        {
-                            return Err(VulkanError::InvalidResource(
-                                "guest storage descriptor exceeds host size/alignment support",
-                            ));
-                        }
-                        self.use_buffer(range.buffer, range.offset, range.size)?;
-                        self.runtime.descriptor_queue.write(
-                            slot.descriptor,
-                            DescriptorEntry {
-                                buffer: vk::DescriptorBufferInfo::default()
-                                    .buffer(self.buffer_cache.get(range.buffer).native.handle)
-                                    .offset(range.offset)
-                                    .range(range.size),
-                            },
-                        );
-                    }
-                    Some(StorageBufferBinding::PointerTable(binding)) => {
-                        for range in &binding.targets {
-                            self.use_buffer(range.buffer, range.offset, range.size)?;
-                        }
-                        self.runtime.descriptor_queue.write(
-                            slot.descriptor,
-                            DescriptorEntry {
-                                buffer: vk::DescriptorBufferInfo::default()
-                                    .buffer(binding.table.handle)
-                                    .offset(binding.offset)
-                                    .range(binding.size),
-                            },
-                        );
-                    }
-                    Some(StorageBufferBinding::MultiRange(binding)) => {
-                        if binding.sparse {
-                            for &source in binding.sources.iter() {
-                                self.use_buffer(source.buffer, source.offset, source.size)?;
-                            }
-                        }
-                        self.runtime.descriptor_queue.write(
-                            slot.descriptor,
-                            DescriptorEntry {
-                                buffer: vk::DescriptorBufferInfo::default()
-                                    .buffer(binding.native.handle)
-                                    .offset(binding.offset)
-                                    .range(binding.size),
-                            },
-                        );
-                    }
-                    None if self.runtime.device.profile().null_descriptor => {
-                        self.runtime.descriptor_queue.write(
-                            slot.descriptor,
-                            DescriptorEntry {
-                                buffer: vk::DescriptorBufferInfo::default().range(vk::WHOLE_SIZE),
-                            },
-                        );
-                    }
-                    None => {
+        if !STORAGE {
+            return Ok(());
+        }
+        for slot in &resources.storage {
+            let native = self.runtime.buffer_bindings.channel.storage_buffers[STAGE][slot.slot]
+                .as_ref()
+                .and_then(|binding| binding.native.clone());
+            let buffer = match native {
+                Some(StorageBufferBinding::Buffer(range)) => {
+                    let limits = &self.runtime.device.profile().limits;
+                    if range.size == 0
+                        || range.size > u64::from(limits.max_storage_buffer_range)
+                        || !range
+                            .offset
+                            .is_multiple_of(limits.min_storage_buffer_offset_alignment.max(1))
+                    {
                         return Err(VulkanError::InvalidResource(
-                            "null guest storage requires nullDescriptor support",
+                            "guest storage descriptor exceeds host size/alignment support",
                         ));
                     }
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(self.bind_guest_buffer(range, buffers)?.handle)
+                        .offset(range.offset)
+                        .range(range.size)
                 }
-            }
+                Some(StorageBufferBinding::PointerTable(binding)) => {
+                    for &range in &binding.targets {
+                        self.bind_guest_buffer(range, buffers)?;
+                    }
+                    buffers.retain(&binding.table);
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(binding.table.handle)
+                        .offset(binding.offset)
+                        .range(binding.size)
+                }
+                Some(StorageBufferBinding::MultiRange(binding)) => {
+                    if binding.sparse {
+                        for &source in binding.sources.iter() {
+                            self.bind_guest_buffer(source, buffers)?;
+                        }
+                    }
+                    buffers.retain(&binding.native);
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(binding.native.handle)
+                        .offset(binding.offset)
+                        .range(binding.size)
+                }
+                None if self.runtime.device.profile().null_descriptor => {
+                    vk::DescriptorBufferInfo::default().range(vk::WHOLE_SIZE)
+                }
+                None => {
+                    return Err(VulkanError::InvalidResource(
+                        "null guest storage requires nullDescriptor support",
+                    ));
+                }
+            };
+            self.runtime
+                .descriptor_queue
+                .write(slot.descriptor, DescriptorEntry { buffer });
         }
         for slot in &resources.texels {
             let binding = self.runtime.buffer_bindings.channel.texel_buffers[STAGE][slot.slot];
@@ -246,7 +294,7 @@ impl Residency<'_> {
                     .native
                     .ok_or(VulkanError::InvalidResource("texel buffer not prepared"))?;
                 let limits = &self.runtime.device.profile().limits;
-                let kind = pipeline.layout.key.bindings[slot.descriptor].kind;
+                let kind = bindings[slot.descriptor].kind;
                 let alignment = self
                     .runtime
                     .device
@@ -280,8 +328,7 @@ impl Residency<'_> {
                         self.runtime.device.format_properties(binding.format).buffer_features,
                     ).into()));
                 }
-                self.use_buffer(range.buffer, range.offset, range.size)?;
-                self.buffer_cache.get(range.buffer).native.texel_view(
+                self.bind_guest_buffer(range, buffers)?.texel_view(
                     range.offset,
                     range.size,
                     binding.format,
@@ -299,43 +346,40 @@ impl Residency<'_> {
         }
         Ok(())
     }
-    pub(crate) fn prepare_guest_image(
-        &mut self,
-        pipeline: &NativePipeline,
-        image: &ShaderImage,
-    ) -> Result<(), VulkanError> {
-        if let Some(view) = image.view {
-            let id = self.texture_cache.views[view].image;
-            let scope = pipeline.resources[image.descriptor];
-            if scope.writes() {
-                self.mark_image_modified(id)?;
-            }
-            self.shader_image(id)?;
-        } else if !self.runtime.device.profile().null_descriptor {
-            return Err(VulkanError::InvalidResource(
-                "null guest image requires nullDescriptor support",
-            ));
-        };
-        Ok(())
-    }
     pub(crate) fn configure_guest_images(
         &mut self,
         pipeline: &NativePipeline,
-        images: &[ShaderImage],
+        bindings: &mut ImageBindings,
     ) -> Result<(), VulkanError> {
-        for image in images {
-            self.prepare_guest_image(pipeline, image)?;
-            self.runtime.descriptor_queue.write(
-                image.descriptor,
-                DescriptorEntry {
-                    image: image.native,
-                },
-            );
+        if bindings.images.is_empty() {
+            return Ok(());
         }
+        // A read-only draw can retain the access proof after rechecking
+        // written handles. New selections and dispatches clear it in begin().
+        let now = (
+            self.runtime.device.current_work().tick(),
+            self.runtime.epoch,
+        );
+        let all = bindings.last_use != Some(now)
+            || self.runtime.device.submission.deferred_clear.is_some();
+        for image in bindings.views_for_draw(all) {
+            if let Some(view) = image.view {
+                let id = self.texture_cache.views[view].image;
+                if pipeline.resources[image.descriptor].writes() {
+                    self.mark_storage_view_written(view)?;
+                }
+                self.shader_image(id)?;
+            } else if !self.runtime.device.profile().null_descriptor {
+                return Err(VulkanError::InvalidResource(
+                    "null guest image requires nullDescriptor support",
+                ));
+            }
+        }
+        if all {
+            bindings.last_use = Some(now);
+        }
+        bindings.write_images(&mut self.runtime.descriptor_queue);
         Ok(())
-    }
-    pub(crate) fn replay_image_descriptors(&mut self, first: usize, entries: &[DescriptorEntry]) {
-        self.runtime.descriptor_queue.write_entries(first, entries);
     }
     pub(crate) fn guest_descriptor_update(&self) -> DescriptorQueue {
         DescriptorQueue {
@@ -348,6 +392,7 @@ impl Residency<'_> {
         &mut self,
         pipeline: &NativePipeline,
         resources: &PipelineResources,
+        mut copies: Option<&mut super::super::command_pages::CommandCopyRequests>,
     ) -> Result<(), VulkanError> {
         if !pipeline.shader_writes {
             return Ok(());
@@ -359,7 +404,12 @@ impl Residency<'_> {
                         [slot.slot]
                         .and_then(|binding| binding.native)
                 {
-                    self.finish_buffer_write(range.buffer, range.offset, range.size)?;
+                    self.finish_buffer_write(
+                        range.buffer,
+                        range.offset,
+                        range.size,
+                        copies.as_deref_mut(),
+                    )?;
                 }
             }
             for slot in &resources.storage {
@@ -367,106 +417,85 @@ impl Residency<'_> {
                     continue;
                 }
                 let Some(selected) =
-                    &self.runtime.buffer_bindings.channel.storage_buffers[stage][slot.slot]
+                    self.runtime.buffer_bindings.channel.storage_buffers[stage][slot.slot].clone()
                 else {
                     continue;
                 };
-                let mut remaining = selected.write_bytes;
-                match selected.native.clone() {
-                    Some(StorageBufferBinding::Buffer(range)) => {
-                        let size = remaining.min(range.size);
-                        if size != 0 {
-                            self.finish_buffer_write(range.buffer, range.offset, size)?;
-                        }
-                    }
-                    Some(StorageBufferBinding::PointerTable(binding)) => {
-                        for range in &binding.targets {
-                            self.finish_buffer_write(range.buffer, range.offset, range.size)?;
-                        }
-                    }
-                    Some(StorageBufferBinding::MultiRange(binding)) if binding.sparse => {
-                        for source in binding.sources.iter() {
-                            let size = remaining.min(source.size);
-                            if size == 0 {
-                                break;
-                            }
-                            self.finish_buffer_write(source.buffer, source.offset, size)?;
-                            remaining -= size;
-                        }
-                    }
-                    _ => {}
+                for range in selected.write_ranges() {
+                    self.finish_buffer_write(
+                        range.buffer,
+                        range.offset,
+                        range.size,
+                        copies.as_deref_mut(),
+                    )?;
                 }
             }
         }
         Ok(())
     }
-    pub(crate) fn update_compute_buffers(
-        &mut self,
-        resources: &StageResources,
-        space: &nixe_gpu_maxwell::MaxwellGpuMemory,
-    ) -> Result<(), VulkanError> {
-        self.invalidate_device_mappings()?;
-        loop {
-            self.runtime.buffer_bindings.channel.has_deleted_buffers = false;
-            for uniform in &resources.uniforms {
-                self.compute_uniform(uniform.slot)?;
-            }
-            for storage in &resources.storage {
-                self.update_storage_buffer(5, storage.slot, space)?;
-            }
-            self.update_texel_buffers(5, resources)?;
-            if !self.runtime.buffer_bindings.channel.has_deleted_buffers {
-                return Ok(());
-            }
-        }
-    }
     pub(crate) fn dispatch_guest(
         &mut self,
         pipeline: &NativePipeline,
         resources: &PipelineResources,
-        images: &[ShaderImage],
+        images: &mut ImageBindings,
         groups: [u32; 3],
+        indirect: Option<(vk::Buffer, u64)>,
         push: &[u8],
     ) -> Result<WorkTicket, VulkanError> {
-        if groups
-            .iter()
-            .zip(
-                self.runtime
-                    .device
-                    .profile()
-                    .limits
-                    .max_compute_work_group_count,
-            )
-            .any(|(&n, max)| n > max)
+        if indirect.is_none()
+            && groups
+                .iter()
+                .zip(
+                    self.runtime
+                        .device
+                        .profile()
+                        .limits
+                        .max_compute_work_group_count,
+                )
+                .any(|(&n, max)| n > max)
         {
             return Err(VulkanError::InvalidResource(
                 "dispatch exceeds maxComputeWorkGroupCount",
             ));
         }
-        if groups.contains(&0) {
+        if indirect.is_none() && groups.contains(&0) {
             return Ok(self.runtime.device.current_work());
         }
+        let mut buffers = DrawBuffers::default();
         self.begin_guest_descriptors(pipeline)?;
-        self.import_guest_stage_storage::<5>(&resources.stages[5])?;
-        self.configure_guest_buffers::<5, true>(pipeline, &resources.stages[5], None)?;
+        self.configure_guest_buffers::<5, true>(
+            &pipeline.layout.key.bindings,
+            &resources.stages[5],
+            None,
+            &mut buffers,
+        )?;
         self.configure_guest_images(pipeline, images)?;
         let descriptors = self.guest_descriptor_update();
         self.runtime.barriers.emit(&mut self.runtime.device)?;
+        buffers.play(&mut self.runtime.device);
         self.runtime
             .device
             .configure_pipeline(pipeline, push, None, &[], descriptors.update)?;
         unsafe {
-            self.runtime
-                .device
-                .dispatch
-                .cmd_dispatch(groups[0], groups[1], groups[2]);
+            if let Some((buffer, offset)) = indirect {
+                self.runtime
+                    .device
+                    .dispatch
+                    .cmd_dispatch_indirect(buffer, offset);
+                self.runtime.statistics.indirect_dispatches += 1;
+            } else {
+                self.runtime
+                    .device
+                    .dispatch
+                    .cmd_dispatch(groups, crate::dispatch::DispatchInputs::PriorWrites);
+            }
         }
+        self.runtime.device.submission.compute_writes_pending = true;
         let work = self.runtime.device.current_work();
-        self.buffer_cache.collect_command_copies = true;
-        let writes = self.finish_guest_writes(pipeline, resources);
-        self.buffer_cache.collect_command_copies = false;
-        writes?;
-        self.copy_command_pages()?;
+        self.finish_guest_uniforms(work);
+        let mut copies = super::super::command_pages::CommandCopyRequests::default();
+        self.finish_guest_writes(pipeline, resources, Some(&mut copies))?;
+        self.copy_command_pages(copies)?;
         Ok(work)
     }
 }

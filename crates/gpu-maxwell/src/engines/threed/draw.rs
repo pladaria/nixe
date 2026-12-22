@@ -31,6 +31,7 @@ pub struct MaxwellThreeDDrawState {
     source: Option<MaxwellMethodSource>,
     pub(super) inline_indices: Vec<u8>,
     pub(super) inline_draw_pending: bool,
+    pub(super) primitive_open: bool,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellThreeDDrawIndexBuffer {
@@ -91,28 +92,42 @@ pub(crate) fn before_write<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHo
     Ok(())
 }
 
-pub(super) fn begin(
+pub(super) fn begin<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
     state: &mut MaxwellThreeDEngineState,
     argument: u32,
-    value: MaxwellThreeDBegin,
-    origin: impl FnOnce() -> MaxwellMethodSource,
-) {
-    match value.instance() {
-        MaxwellThreeDBeginInstance::First => {
+    execution: &mut crate::execution::ChannelExecution<'_, L, H>,
+    origin: impl Fn() -> MaxwellMethodSource,
+) -> Result<(), MaxwellEngineStreamError> {
+    if state.has_inline_indices() {
+        return Err(
+            invalid_encoding(origin(), "BEGIN", "a pending inline primitive requires END").into(),
+        );
+    }
+    let instance = (argument >> 26) & 3;
+    if argument & !0x6d00_ffff != 0 || argument & 0xffff > 0x0e || instance == 3 {
+        return Err(
+            invalid_encoding(origin(), "BEGIN", "invalid topology or begin modifier").into(),
+        );
+    }
+    match instance {
+        0 => {
+            flush(state, execution, false)?;
             debug_assert!(!is_pending(state));
             state.draw.instances = 0;
             state.draw.mode = Mode::General;
         }
-        MaxwellThreeDBeginInstance::Subsequent => {
+        1 => {
             state.draw.instances = state.draw.instances.wrapping_add(1);
             state.draw.mode = Mode::Instance;
             state.draw.source = Some(origin());
         }
-        MaxwellThreeDBeginInstance::Unchanged => {}
+        _ => {}
     }
-    state.draw.topology = u32::from(value.topology());
-    state.begin_primitive(argument, value);
+    state.draw.topology = argument & 0xff;
+    state.draw.primitive_open = true;
+    Ok(())
 }
+
 pub(super) fn index_count(state: &mut MaxwellThreeDEngineState) {
     state.draw.indexed = true;
 }
@@ -180,7 +195,7 @@ pub(super) fn end<L: crate::MaxwellFrontend, H: crate::MaxwellCommandHost>(
     if argument > 1 {
         return Err(invalid_encoding(origin(), "END", "expected boolean 0 or 1").into());
     }
-    state.end_primitive(argument);
+    state.draw.primitive_open = false;
     if state.draw.mode == Mode::Instance {
         state.draw.source = Some(origin());
         return Ok(());

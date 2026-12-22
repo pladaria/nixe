@@ -23,6 +23,7 @@ pub(crate) struct Memory {
 
 #[derive(Debug)]
 pub(crate) struct Backing {
+    pub cpu: nixe_memory::GuestVirtualAddress,
     pub ranges: nixe_memory::CapturedMemory,
     pub gpu: Option<GpuBacking>,
 }
@@ -39,6 +40,28 @@ pub(crate) struct Pool {
     pub count: u32,
     pub images: Vec<std::sync::OnceLock<Presentation>>,
     pub backing: Arc<Backing>,
+}
+
+/// A local GameChat pool has process backing even when no camera is connected.
+/// Each imported view retains its GPU address space until the SDK unmaps it.
+#[derive(Debug)]
+pub(crate) struct ChatPool {
+    pub count: u32,
+    pub backing: Arc<Backing>,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bytes: u64,
+    pub mappings: BTreeMap<(u32, u32, u64), Arc<RwLock<super::gpu::GpuAddressSpace>>>,
+}
+
+impl ChatPool {
+    pub fn unmap_all(&mut self) -> Result<(), nixe_memory::MemoryError> {
+        for ((_, _, address), space) in std::mem::take(&mut self.mappings) {
+            space.write().unwrap().unmap(address, self.bytes)?;
+        }
+        Ok(())
+    }
 }
 
 /// @SPECULATIVE: the preference words and alignment policy follow the SDK
@@ -120,7 +143,7 @@ impl Pool {
         };
         for space in spaces.values() {
             let space = space.read().unwrap();
-            for (&start, mapping) in &space.mappings {
+            for (&start, mapping) in space.mappings.iter() {
                 let super::gpu::Backing::Cpu(source) = &mapping.source else {
                     continue;
                 };
@@ -136,14 +159,14 @@ impl Pool {
                     size,
                     extent,
                     row_pitch: p[5] * 64,
-                    layout: nixe_gpu::ImageMemoryLayout::BlockLinearAmpere(
-                        nixe_gpu::BlockLinearLayout {
-                            block_width_log2: 0,
+                    layout: nixe_gpu::ImageMemoryLayout {
+                        storage: nixe_gpu::ImageStorage::BlockLinearAmpere {
+                            row_alignment_log2: 0,
                             block_height_log2: (p[4] - 3) as u8,
                             block_depth_log2: 0,
-                            layer_stride: size,
                         },
-                    ),
+                        layer_stride: size,
+                    },
                     crop: nixe_gpu::FrameCrop {
                         left: 0,
                         top: 0,

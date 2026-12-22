@@ -4,8 +4,7 @@
 use super::pipeline_resources::PipelineResources;
 use super::*;
 use maxwell::fixed_state::FixedPipelineState;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::AtomicBool;
 pub(super) type ConfigureGraphics = fn(
     &GraphicsPipeline,
     &mut NativeExecution<'_>,
@@ -16,11 +15,7 @@ pub(super) type ConfigureGraphics = fn(
     Draw,
     u128,
 ) -> Result<(), VulkanError>;
-// Native Vulkan pipelines may be shared by distinct guest preparations. This
-// identity names the latter and survives movement of the owner vector.
-static NEXT_GRAPHICS_PIPELINE_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) struct GraphicsPipeline {
-    pub(super) identity: u64,
     pub(super) key: FixedPipelineState,
     transition_keys: Vec<FixedPipelineState>,
     transitions: Vec<usize>,
@@ -28,8 +23,7 @@ pub(super) struct GraphicsPipeline {
     pub(super) resources: PipelineResources,
     pub(super) vertex_attributes: u32,
     pub(super) configure: ConfigureGraphics,
-    pub(super) sampled_reuse: bool,
-    pub(super) textures: std::cell::RefCell<maxwell::reuse::SampledTextures>,
+    pub(super) textures: std::cell::RefCell<maxwell::sampled::SampledTextures>,
 }
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct ComputeKey {
@@ -65,7 +59,7 @@ pub(super) struct ComputePipeline {
     key: ComputeKey,
     pub(super) pipeline: NativePipeline,
     pub(super) resources: PipelineResources,
-    pub(super) textures: std::cell::RefCell<maxwell::reuse::SampledTextures>,
+    pub(super) textures: std::cell::RefCell<maxwell::sampled::SampledTextures>,
 }
 // Disk jobs move complete metadata to its owner; boxing would add an allocation
 // to every loaded graphics pipeline just to shrink this temporary message.
@@ -84,7 +78,6 @@ pub(super) struct PipelineCache {
     pub(super) pipeline_state: Option<FixedPipelineState>,
     last_draw_kind: Option<(u32, bool)>,
     configuration: Arc<nixe_gpu::shader_compilation::Configuration>,
-    main_compiler: Option<nixe_shader_recompiler::Compiler>,
     archive: Option<crate::cache::archive::EnvironmentArchive>,
 }
 impl PipelineCache {
@@ -102,7 +95,6 @@ impl PipelineCache {
             pipeline_state: None,
             last_draw_kind: None,
             configuration: Arc::new(configuration.clone()),
-            main_compiler: None,
             archive: None,
         }
     }
@@ -119,113 +111,91 @@ impl PipelineCache {
     }
     pub(super) fn load_disk_resources(
         &mut self,
-        directory: &std::path::Path,
         profile: &Arc<DeviceProfile>,
         stop: &Arc<AtomicBool>,
         service: impl FnMut(),
     ) {
-        let mut ui = crate::cache::archive::WarmupUi::new(service);
-        let started = Instant::now();
-        log::info!("loading shader and pipeline cache: {}", directory.display());
-        let mut archive = match crate::cache::archive::EnvironmentArchive::open(
-            directory,
-            Arc::clone(&self.compiler),
-            profile,
-        ) {
-            Ok(archive) => archive,
-            Err(error) => {
-                log::warn!("shader environment cache load: {error}");
-                return;
-            }
+        let Some(directory) = self
+            .compiler
+            .disk_directory()
+            .map(|path| path.to_path_buf())
+        else {
+            return;
         };
-        let mut total = 0;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        archive.load(stop, self.scale_key(), |environment| {
-            ui.poll();
-            let graphics = FixedPipelineState::from_environment_key(environment.key())
-                .filter(|key| key.matches_profile(profile));
-            let compute = ComputeKey::from_environment_key(environment.key());
-            if graphics.is_none() && compute.is_none() {
-                return;
-            }
-            total += 1;
-            let compiler = Arc::clone(&self.compiler);
-            let profile = Arc::clone(profile);
-            let configuration = Arc::clone(&self.configuration);
-            let sender = sender.clone();
-            let stop = Arc::clone(stop);
-            let pipeline_job = compiler.queued_guest_pipeline();
-            if let Err(error) = self.compiler.queue(move |worker| {
-                let _pipeline_job = pipeline_job;
-                if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
+        let scale = self.scale_key();
+        let build_profile = Arc::clone(profile);
+        self.archive = crate::cache::archive::EnvironmentArchive::warmup(
+            &directory,
+            self.compiler.clone(),
+            profile,
+            self.configuration.clone(),
+            stop,
+            service,
+            self,
+            |_, environment| {
+                let graphics = FixedPipelineState::from_environment_key(environment.key())
+                    .filter(|key| key.matches_profile(profile));
+                let compute = ComputeKey::from_environment_key(environment.key());
+                (graphics.is_some() || compute.is_some())
+                    .then_some(((graphics, compute), environment))
+            },
+            move |(graphics, compute), environment, compiler, configuration, worker| {
+                let runtime = graphics
+                    .as_ref()
+                    .map(|key| key.runtime())
+                    .transpose()
+                    .map_err(compilation)?;
+                let (shader, linked) = if let Some(shader) = environment.linked_shader() {
+                    (shader, None)
+                } else {
+                    let inputs = environment.inputs(false).map_err(compilation)?;
+                    let (shader, entry) = environment
+                        .translate(
+                            compiler,
+                            configuration,
+                            runtime.as_ref(),
+                            inputs,
+                            Vec::new(),
+                        )
+                        .map_err(compilation)?;
+                    (shader, Some(entry))
+                };
+                let saved = shader.clone();
+                let result = if let Some(key) = graphics {
+                    Self::build_graphics(compiler, &build_profile, key, shader, Some(worker))
+                        .map(DiskPipeline::Graphics)
+                } else {
+                    Self::build_compute(compiler, compute.unwrap(), shader, Some(worker))
+                        .map(DiskPipeline::Compute)
+                }?;
+                if let Some(linked) = linked {
+                    compiler.store_linked(linked, saved);
                 }
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || -> Result<DiskPipeline, VulkanError> {
-                        let runtime = graphics
-                            .as_ref()
-                            .map(|k| k.runtime())
-                            .transpose()
-                            .map_err(compilation)?;
-                        let shader = environment
-                            .shader(&compiler, &configuration, runtime.as_ref(), None)
-                            .map_err(compilation)?;
-                        if let Some(key) = graphics {
-                            Self::build_graphics(&compiler, &profile, key, shader, Some(worker))
-                                .map(DiskPipeline::Graphics)
-                        } else {
-                            Self::build_compute(&compiler, compute.unwrap(), shader, Some(worker))
-                                .map(DiskPipeline::Compute)
-                        }
-                    },
-                ))
-                .unwrap_or_else(|_| Err(compilation("cached pipeline construction panicked")));
-                let _ = sender.send(result);
-            }) {
-                log::warn!("cached pipeline queue: {error}");
-            }
-        });
-        log::info!(
-            "read and queued {total} pipeline environments in {:?}",
-            started.elapsed()
-        );
-        drop(sender);
-        let mut loaded = 0;
-        while let Some(result) = ui.receive(&receiver) {
-            match result {
-                Ok(DiskPipeline::Graphics(pipeline)) => {
-                    if !self
-                        .graphics
-                        .contains_key(&(self.scale_key(), pipeline.key))
-                    {
-                        let slot = self.graphics_pipelines.len();
-                        self.graphics.insert((self.scale_key(), pipeline.key), slot);
-                        self.graphics_pipelines.push(pipeline);
-                        loaded += 1;
+                Ok(result)
+            },
+            |cache, pipeline| match pipeline {
+                DiskPipeline::Graphics(pipeline) => {
+                    let key = (scale, pipeline.key);
+                    if cache.graphics.contains_key(&key) {
+                        return false;
                     }
+                    cache.graphics.insert(key, cache.graphics_pipelines.len());
+                    cache.graphics_pipelines.push(pipeline);
+                    true
                 }
-                Ok(DiskPipeline::Compute(pipeline)) => {
-                    if !self.compute.contains_key(&(self.scale_key(), pipeline.key)) {
-                        let slot = self.compute_pipelines.len();
-                        self.compute.insert((self.scale_key(), pipeline.key), slot);
-                        self.compute_pipelines.push(pipeline);
-                        loaded += 1;
+                DiskPipeline::Compute(pipeline) => {
+                    let key = (scale, pipeline.key);
+                    if cache.compute.contains_key(&key) {
+                        return false;
                     }
+                    cache.compute.insert(key, cache.compute_pipelines.len());
+                    cache.compute_pipelines.push(pipeline);
+                    true
                 }
-                Err(error) => log::warn!("cached pipeline construction: {error}"),
-            }
-        }
-        archive.checkpoint();
-        log::info!(
-            "restored linked SPIR-V for {} of {total} cached pipeline recipes",
-            archive.restored()
-        );
-        self.archive = Some(archive);
-        log::info!(
-            "loaded {loaded}/{total} native pipeline environments before guest execution in {:?}",
-            started.elapsed()
+            },
         );
     }
+
     fn serialize(
         &mut self,
         key: Vec<u8>,
@@ -249,13 +219,22 @@ impl PipelineCache {
             nixe_gpu_maxwell::recompiler::CaptureRequest,
             usize,
         )>,
-    ) -> Result<(Arc<GuestShaderCode>, Vec<nixe_shader_recompiler::ProgramId>), VulkanError> {
-        if self.main_compiler.is_none() {
-            self.main_compiler =
-                Some(nixe_shader_recompiler::Compiler::new().map_err(compilation)?);
-        }
+    ) -> Result<
+        (
+            Arc<GuestShaderCode>,
+            Vec<nixe_shader_recompiler::TranslatedStage>,
+        ),
+        VulkanError,
+    > {
         let inputs = nixe_gpu_maxwell::recompiler::capture_program(
-            self.main_compiler.as_mut().unwrap(),
+            || {
+                self.compiler.shader_compiler().map_err(|e| {
+                    nixe_shader_recompiler::CompileError::new(
+                        nixe_shader_recompiler::diagnostics::FailureCategory::Internal,
+                        e.to_string(),
+                    )
+                })
+            },
             space,
             requests,
             &self.configuration,
@@ -354,14 +333,7 @@ impl PipelineCache {
                     info.as_ref().map(|info| {
                         nixe_gpu_maxwell::recompiler::graphics_request(registers, index)
                             .map(|request| {
-                                (
-                                    registers
-                                        .shader_bindings()
-                                        .pipeline(index)
-                                        .effective_group(),
-                                    request,
-                                    info.size_bytes,
-                                )
+                                (registers.program_group(index), request, info.size_bytes)
                             })
                             .map_err(|e| VulkanError::Compilation(e.to_string().into()))
                     })
@@ -370,13 +342,13 @@ impl PipelineCache {
             let shader_job = self.compiler.compiling_shaders(requests.len());
             let (inputs, programs) = self.capture_inputs(space, access, statistics, requests)?;
             let shader = crate::cache::compile_guest(
-                self.main_compiler.as_mut().unwrap(),
-                &programs,
+                &self.compiler,
+                programs,
                 &self.configuration,
                 Some(&id.runtime().map_err(compilation)?),
+                shader_job,
             )
             .map_err(compilation)?;
-            drop(shader_job);
             let pipeline = Self::build_graphics(&self.compiler, profile, id, shader.clone(), None)?;
 
             let index = self.graphics_pipelines.len();
@@ -394,27 +366,26 @@ impl PipelineCache {
         profile: &DeviceProfile,
         key: FixedPipelineState,
         shader: Arc<ShaderArtifact>,
-        worker: Option<usize>,
+        worker: Option<&mut crate::cache::CpuContext>,
     ) -> Result<GraphicsPipeline, VulkanError> {
         let shader = Self::graphics_shader(&key, profile, shader)?;
         let vertex_attributes = shader.vertex_input_mask().unwrap_or(0);
         let state = key.graphics(profile, vertex_attributes)?;
+        compiler.validate_graphics(&state).map_err(compilation)?;
+        let state = compiler.normalize_graphics(&state);
         let recipe = PipelineRecipe::Graphics {
             shader: Arc::clone(&shader),
             state,
         };
         let pipeline = match worker {
-            Some(worker) => compiler.build_immediate(recipe, worker),
-            None => compiler.request(recipe),
+            Some(worker) => compiler.prepare_for_job(recipe, worker),
+            None => compiler.request_with_layout(recipe, false),
         }
         .map_err(compilation)?;
-        let resources =
-            PipelineResources::new(&shader, &pipeline.layout.key, [18, 18, 18, 18, 18, 8])?;
+        let resources = PipelineResources::new(&shader, [18, 18, 18, 18, 18, 8])?;
         let configure = GraphicsPipeline::configure_func(&shader, &resources);
-        let sampled_reuse = maxwell::reuse::SampledTextures::eligible(&resources);
-        let textures = std::cell::RefCell::new(maxwell::reuse::SampledTextures::new(&resources));
+        let textures = std::cell::RefCell::new(maxwell::sampled::SampledTextures::new(&resources));
         Ok(GraphicsPipeline {
-            identity: NEXT_GRAPHICS_PIPELINE_ID.fetch_add(1, Ordering::Relaxed),
             key,
             transition_keys: Vec::new(),
             transitions: Vec::new(),
@@ -423,7 +394,6 @@ impl PipelineCache {
             vertex_attributes,
             configure,
             textures,
-            sampled_reuse,
         })
     }
     fn graphics_shader(
@@ -460,7 +430,7 @@ impl PipelineCache {
                 .map_err(|error| VulkanError::Compilation(error.to_string().into()))?;
             let mut stages = shader.stages.to_vec();
             stages.insert(1, Arc::new(control));
-            shader = Arc::new(ShaderArtifact::new(stages.into_boxed_slice()));
+            shader = shader.with_stages(stages.into_boxed_slice());
         }
         Ok(shader)
     }
@@ -493,13 +463,13 @@ impl PipelineCache {
                 vec![(None, launch.capture_request(), shader.size_bytes)],
             )?;
             let shader = crate::cache::compile_guest(
-                self.main_compiler.as_mut().unwrap(),
-                &programs,
+                &self.compiler,
+                programs,
                 &self.configuration,
                 None,
+                shader_job,
             )
             .map_err(compilation)?;
-            drop(shader_job);
             let pipeline = Self::build_compute(&self.compiler, key, shader.clone(), None)?;
 
             let slot = self.compute_pipelines.len();
@@ -514,17 +484,16 @@ impl PipelineCache {
         compiler: &PipelineCompiler,
         key: ComputeKey,
         shader: Arc<ShaderArtifact>,
-        worker: Option<usize>,
+        worker: Option<&mut crate::cache::CpuContext>,
     ) -> Result<ComputePipeline, VulkanError> {
         let recipe = PipelineRecipe::Compute(Arc::clone(&shader));
         let pipeline = match worker {
-            Some(worker) => compiler.build_immediate(recipe, worker),
-            None => compiler.request(recipe),
+            Some(worker) => compiler.prepare_for_job(recipe, worker),
+            None => compiler.request_with_layout(recipe, false),
         }
         .map_err(compilation)?;
-        let resources =
-            PipelineResources::new(&shader, &pipeline.layout.key, [18, 18, 18, 18, 18, 8])?;
-        let textures = std::cell::RefCell::new(maxwell::reuse::SampledTextures::new(&resources));
+        let resources = PipelineResources::new(&shader, [18, 18, 18, 18, 18, 8])?;
+        let textures = std::cell::RefCell::new(maxwell::sampled::SampledTextures::new(&resources));
         Ok(ComputePipeline {
             key,
             pipeline,

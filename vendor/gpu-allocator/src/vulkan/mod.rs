@@ -460,6 +460,8 @@ pub(crate) struct MemoryType {
     pub(crate) heap_index: usize,
     pub(crate) mappable: bool,
     pub(crate) active_general_blocks: usize,
+    block_bytes: u64,
+    allocation_bytes: u64,
     pub(crate) buffer_device_address: bool,
 }
 
@@ -502,6 +504,7 @@ impl MemoryType {
                 requires_personal_block,
             )?;
 
+            self.block_bytes += mem_block.size;
             let mut block_index = None;
             for (i, block) in self.memory_blocks.iter().enumerate() {
                 if block.is_none() {
@@ -535,6 +538,7 @@ impl MemoryType {
                 backtrace,
             )?;
 
+            self.allocation_bytes += mem_block.sub_allocator.allocated();
             return Ok(Allocation {
                 chunk_id: Some(chunk_id),
                 offset,
@@ -552,6 +556,7 @@ impl MemoryType {
         let mut empty_block_index = None;
         for (mem_block_i, mem_block) in self.memory_blocks.iter_mut().enumerate().rev() {
             if let Some(mem_block) = mem_block {
+                let before = mem_block.sub_allocator.allocated();
                 let allocation = mem_block.sub_allocator.allocate(
                     size,
                     alignment,
@@ -571,6 +576,7 @@ impl MemoryType {
                         } else {
                             None
                         };
+                        self.allocation_bytes += mem_block.sub_allocator.allocated() - before;
                         return Ok(Allocation {
                             chunk_id: Some(chunk_id),
                             offset,
@@ -604,6 +610,7 @@ impl MemoryType {
             false,
         )?;
 
+        self.block_bytes += new_memory_block.size;
         let new_block_index = if let Some(block_index) = empty_block_index {
             self.memory_blocks[block_index] = Some(new_memory_block);
             block_index
@@ -646,6 +653,7 @@ impl MemoryType {
             None
         };
 
+        self.allocation_bytes += mem_block.sub_allocator.allocated();
         Ok(Allocation {
             chunk_id: Some(chunk_id),
             offset,
@@ -668,7 +676,9 @@ impl MemoryType {
             .as_mut()
             .ok_or_else(|| AllocationError::Internal("Memory block must be Some.".into()))?;
 
+        let before = mem_block.sub_allocator.allocated();
         mem_block.sub_allocator.free(allocation.chunk_id)?;
+        self.allocation_bytes -= before - mem_block.sub_allocator.allocated();
 
         // We only want to destroy this now-empty block if it is either a dedicated/personal
         // allocation, or a block supporting sub-allocations that is not the last one (ensuring
@@ -685,11 +695,20 @@ impl MemoryType {
                 self.active_general_blocks -= 1;
             }
 
+            self.block_bytes -= block.size;
             block.destroy(device);
         }
 
         Ok(())
     }
+}
+
+/// Actual allocator occupancy for one Vulkan heap. Updated at allocation and
+/// free, without walking allocations or generating a diagnostic report.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeapUsage {
+    pub block_bytes: u64,
+    pub allocation_bytes: u64,
 }
 
 pub struct Allocator {
@@ -758,6 +777,8 @@ impl Allocator {
                     .property_flags
                     .contains(vk::MemoryPropertyFlags::HOST_VISIBLE),
                 active_general_blocks: 0,
+                block_bytes: 0,
+                allocation_bytes: 0,
                 buffer_device_address: desc.buffer_device_address,
             })
             .collect::<Vec<_>>();
@@ -977,17 +998,20 @@ impl Allocator {
         }
     }
 
+    pub fn heap_usage(&self, heap_index: usize) -> HeapUsage {
+        self.memory_types
+            .iter()
+            .filter(|m| m.heap_index == heap_index)
+            .fold(HeapUsage::default(), |mut usage, m| {
+                usage.block_bytes += m.block_bytes;
+                usage.allocation_bytes += m.allocation_bytes;
+                usage
+            })
+    }
+
     /// Current total capacity of memory blocks allocated on the device, in bytes
     pub fn capacity(&self) -> u64 {
-        let mut total_capacity_bytes = 0;
-
-        for memory_type in &self.memory_types {
-            for block in memory_type.memory_blocks.iter().flatten() {
-                total_capacity_bytes += block.size;
-            }
-        }
-
-        total_capacity_bytes
+        self.memory_types.iter().map(|m| m.block_bytes).sum()
     }
 }
 

@@ -28,6 +28,8 @@ impl FeatureSet {
             (Stage::Geometry, vk::ShaderStageFlags::GEOMETRY),
             (Stage::Fragment, vk::ShaderStageFlags::FRAGMENT),
             (Stage::Compute, vk::ShaderStageFlags::COMPUTE),
+            (Stage::Task, vk::ShaderStageFlags::TASK_EXT),
+            (Stage::Mesh, vk::ShaderStageFlags::MESH_EXT),
         ] {
             if subgroup.supported_stages.contains(flag) {
                 stages |= 1 << stage as u32;
@@ -175,6 +177,7 @@ impl FeatureSet {
             support_float16: self.v12.shader_float16 != 0,
             support_int64: self.core.shader_int64 != 0,
             support_buffer_device_address: self.v12.buffer_device_address != 0,
+            nvidia_vertex_workarounds: driver == vk::DriverId::NVIDIA_PROPRIETARY,
             needs_demote_reorder: matches!(
                 driver,
                 vk::DriverId::AMD_PROPRIETARY

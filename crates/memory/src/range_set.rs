@@ -1,19 +1,17 @@
-//! Normalized byte intervals. Local changes visit only overlapping tree nodes;
-//! fragmented image/buffer aliases never shift an unrelated interval tail.
-//! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/common/range_sets.inc
-use std::collections::BTreeMap;
-
+//! Sorted disjoint byte ranges. Merge or erase a complete run in one operation.
+//! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/common/range_sets.inc
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RangeSet {
-    // Half-open intervals, indexed by their start and storing their end.
-    ranges: BTreeMap<u64, u64>,
+    // Half-open intervals, ordered, disjoint and nonadjacent. Both endpoints
+    // are strictly increasing, so we can binary-search either one.
+    ranges: Vec<(u64, u64)>,
 }
 
 impl RangeSet {
     pub fn from_range(start: u64, bytes: u64) -> Self {
-        let mut ranges = Self::default();
-        ranges.insert(start, bytes);
-        ranges
+        let mut result = Self::default();
+        result.insert(start, bytes);
+        result
     }
 
     pub fn is_empty(&self) -> bool {
@@ -25,66 +23,63 @@ impl RangeSet {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + Clone + '_ {
-        self.ranges
-            .iter()
-            .map(|(&start, &end)| (start, end - start))
+        self.ranges.iter().map(|&(s, e)| (s, e - s))
+    }
+
+    fn ending_after(&self, start: u64) -> &[(u64, u64)] {
+        &self.ranges[self.ranges.partition_point(|&(_, end)| end <= start)..]
     }
 
     pub fn contains(&self, start: u64, bytes: u64) -> bool {
         bytes == 0
             || self
-                .ranges
-                .range(..=start)
-                .next_back()
-                .is_some_and(|(_, &end)| end >= start + bytes)
+                .ending_after(start)
+                .first()
+                .is_some_and(|&(s, e)| s <= start && e >= start + bytes)
     }
 
     pub fn intersects(&self, start: u64, bytes: u64) -> bool {
         bytes != 0
             && self
-                .ranges
-                .range(..start + bytes)
-                .next_back()
-                .is_some_and(|(_, &end)| end > start)
+                .ending_after(start)
+                .first()
+                .is_some_and(|&(s, _)| s < start + bytes)
     }
 
     pub fn intersections(&self, start: u64, bytes: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
         let end = start + bytes;
-        let first = self
-            .ranges
-            .range(..=start)
-            .next_back()
-            .filter(|(_, stop)| **stop > start)
-            .map_or(start, |(&begin, _)| begin);
-        self.ranges
-            .range(first..end)
-            .filter_map(move |(&begin, &stop)| {
-                let begin = begin.max(start);
-                let stop = stop.min(end);
-                (begin < stop).then_some((begin, stop.saturating_sub(begin)))
+        self.ending_after(start)
+            .iter()
+            .take_while(move |&&(s, _)| bytes != 0 && s < end)
+            .map(move |&(s, e)| {
+                let begin = start.max(s);
+                (begin, end.min(e) - begin)
             })
     }
 
-    pub fn insert(&mut self, mut start: u64, bytes: u64) {
+    pub fn insert(&mut self, start: u64, bytes: u64) {
         if bytes == 0 {
             return;
         }
-        let mut end = start + bytes;
-        if let Some((&begin, &stop)) = self.ranges.range(..=start).next_back()
-            && stop >= start
-        {
-            if stop >= end {
-                return;
-            }
-            start = begin;
-            end = end.max(stop);
+        let end = start + bytes;
+        let ranges = &mut self.ranges;
+        if ranges.last().is_none_or(|&(_, e)| e < start) {
+            ranges.push((start, end));
+            return;
         }
-        // Existing intervals are disjoint and nonadjacent. Once an extracted
-        // interval extends end, its successor necessarily starts beyond it.
-        for (_, stop) in self.ranges.extract_if(start..=end, |_, _| true) {
-            end = end.max(stop);
+        let first = ranges.partition_point(|&(_, e)| e < start);
+        if ranges[first].0 > end {
+            ranges.insert(first, (start, end));
+            return;
         }
-        self.ranges.insert(start, end);
+        if ranges[first].1 >= end {
+            ranges[first].0 = ranges[first].0.min(start);
+            return;
+        }
+        // Extending to the last overlap cannot reach its nonadjacent successor.
+        let last = first + 1 + ranges[first + 1..].partition_point(|&(s, _)| s <= end);
+        ranges[first] = (ranges[first].0.min(start), ranges[last - 1].1.max(end));
+        ranges.drain(first + 1..last);
     }
 
     pub fn subtract(&mut self, start: u64, bytes: u64) {
@@ -92,24 +87,25 @@ impl RangeSet {
             return;
         }
         let end = start + bytes;
-        if let Some((&begin, &stop)) = self.ranges.range(..start).next_back()
-            && stop > start
-        {
-            *self.ranges.get_mut(&begin).unwrap() = start;
+        let ranges = &mut self.ranges;
+        let mut first = ranges.partition_point(|&(_, e)| e <= start);
+        if first == ranges.len() || ranges[first].0 >= end {
+            return;
+        }
+        if ranges[first].0 < start {
+            let stop = ranges[first].1;
+            ranges[first].1 = start;
+            first += 1;
             if stop > end {
-                self.ranges.insert(end, stop);
+                ranges.insert(first, (end, stop));
                 return;
             }
         }
-        let mut right = None;
-        for (_, stop) in self.ranges.extract_if(start..end, |_, _| true) {
-            if stop > end {
-                right = Some(stop);
-            }
+        let last = first + ranges[first..].partition_point(|&(_, e)| e <= end);
+        if let Some((s, _)) = ranges.get_mut(last) {
+            *s = (*s).max(end);
         }
-        if let Some(stop) = right {
-            self.ranges.insert(end, stop);
-        }
+        ranges.drain(first..last);
     }
 
     pub fn append(&mut self, other: &mut Self) {

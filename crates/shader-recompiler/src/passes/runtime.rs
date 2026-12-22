@@ -4,6 +4,8 @@ use crate::{RuntimeInfo, ir::Program, profile::TransformFeedbackVarying, types::
 /// and attribute types have already been converted from device register formats.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphicsRuntimeState {
+    pub primitive_shading_rate_palette: bool,
+    pub fragment_shading_rate_image: bool,
     pub instance_offset: bool,
     pub vertex_input_types: [AttributeType; 32],
     pub input_topology: InputTopology,
@@ -27,6 +29,8 @@ pub struct GraphicsRuntimeState {
 impl Default for GraphicsRuntimeState {
     fn default() -> Self {
         Self {
+            primitive_shading_rate_palette: false,
+            fragment_shading_rate_image: false,
             instance_offset: false,
             vertex_input_types: [AttributeType::Float; 32],
             input_topology: InputTopology::Points,
@@ -64,6 +68,23 @@ pub fn make_runtime_info(
     if let Some(previous) = previous {
         info.previous_stage_stores = previous.info.stores.clone();
         info.previous_stage_legacy_stores_mapping = previous.info.legacy_stores_mapping.clone();
+        if previous.stage == Stage::Mesh
+            && let Some(mesh) = &previous.mesh
+        {
+            for slot in 0..32 {
+                let vertex = mesh.vertex_header.output_generic(slot);
+                let primitive = mesh.primitive_header.output_generic(slot);
+                if primitive.iter().any(|&v| v) {
+                    info.per_primitive_inputs |= 1 << slot;
+                }
+                for component in 0..4 {
+                    let index = crate::ir::Attribute::Generic0X.index() + slot * 4 + component;
+                    let attribute = crate::ir::Attribute::from_index(index as u16).unwrap();
+                    info.previous_stage_stores
+                        .set(attribute, vertex[component] || primitive[component]);
+                }
+            }
+        }
         if previous.execution.is_geometry_passthrough {
             for i in 0..8 {
                 info.previous_stage_stores.mask[i] |= previous.info.passthrough.mask[i];
@@ -102,6 +123,7 @@ pub fn make_runtime_info(
             capture(&mut info);
             info.convert_depth_mode = state.ndc_minus_one_to_one;
         }
+        Stage::Mesh => info.convert_depth_mode = state.ndc_minus_one_to_one,
         Stage::Fragment => {
             info.alpha_test_func = Some(state.alpha_test_func);
             info.alpha_test_reference = state.alpha_test_reference;

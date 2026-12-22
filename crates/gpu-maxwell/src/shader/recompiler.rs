@@ -75,6 +75,11 @@ impl<'a, 'm> CaptureEnvironment<'a, 'm> {
         size: Option<usize>,
         access: &'a mut nixe_gpu::MemoryAccess<'m>,
     ) -> Result<Self> {
+        if request.metadata.stage.uses_mesh_pipeline() {
+            return Err(invalid(
+                "Maxwell shader capture does not support task/mesh stages",
+            ));
+        }
         let mut memory = ShaderMemory::new(space, access);
         let code = if let Some(size) = size {
             memory.read_code(request.address, size)?
@@ -127,6 +132,7 @@ impl<'a, 'm> CaptureEnvironment<'a, 'm> {
             Stage::Geometry => MaxwellShaderStage::Geometry,
             Stage::Fragment => MaxwellShaderStage::Pixel,
             Stage::Compute => MaxwellShaderStage::Compute,
+            Stage::Task | Stage::Mesh => unreachable!("Maxwell capture checks its stage"),
         }
     }
 

@@ -34,29 +34,30 @@ impl Residency<'_> {
         space: &MaxwellGpuMemory,
         index: usize,
     ) -> Result<Option<VertexBuffer>, V> {
-        let vertex = state.vertex_input().streams(index);
-        if !vertex
-            .format()
-            .value()
-            .is_some_and(|format| format.enabled())
-        {
+        let r = state.register_words();
+        let stream = 0x1c00 / 4 + index * 4;
+        let format = r[stream];
+        if format & !0x1fff != 0 || format & 0x1000 == 0 {
             return Ok(None);
         }
-        let (Some(base), Some(limit)) = (vertex.address(), vertex.limit()) else {
+        let limit_slot = 0x1f00 / 4 + index * 2;
+        if r[stream + 1] > 0xff || r[limit_slot] > 0xff {
             return Ok(None);
-        };
-        let end = limit.get() + 1;
-        let mut size = u64::from(end.wrapping_sub(base.get()) as u32);
+        }
+        let base = (u64::from(r[stream + 1]) << 32) | u64::from(r[stream + 2]);
+        let limit = (u64::from(r[limit_slot]) << 32) | u64::from(r[limit_slot + 1]);
+        let end = limit + 1;
+        let mut size = u64::from(end.wrapping_sub(base) as u32);
         if size >= 64 * 1024 * 1024 || space.address(end).is_err() {
             let address = space
-                .address(base.get())
+                .address(base)
                 .map_err(|e| V::Compilation(e.to_string().into()))?;
             size = space
                 .max_continuous_range(address, size)
                 .map_err(|e| V::Compilation(e.to_string().into()))?;
         }
         Ok(self
-            .geometry_buffer(space, base.get(), size, vk::BufferUsageFlags::VERTEX_BUFFER)?
+            .geometry_buffer(space, base, size, vk::BufferUsageFlags::VERTEX_BUFFER)?
             .map(|buffer| VertexBuffer {
                 binding: index as u32,
                 buffer: buffer.buffer,

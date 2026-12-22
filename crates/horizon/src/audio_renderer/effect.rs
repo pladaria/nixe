@@ -1,6 +1,7 @@
 //! Stateful renderer effects. Parameter updates are separate from DSP execution.
 mod aux;
 mod biquad;
+mod capture;
 mod compressor;
 mod delay;
 mod fixed;
@@ -22,6 +23,7 @@ pub(super) enum Effect {
     I3dl2(Box<I3dl2>),
     Biquad(Box<biquad::Biquad>),
     Aux(Box<aux::Aux>),
+    Capture(Box<capture::Capture>),
     Limiter(Box<limiter::Limiter>),
     Delay(Box<delay::Delay>),
     Compressor(Box<compressor::Compressor>),
@@ -60,6 +62,7 @@ impl Effect {
             Self::I3dl2(effect) => effect.enabled && effect.work.pool == Some(pool),
             Self::Biquad(_) | Self::Mix(_) | Self::Compressor(_) => false,
             Self::Aux(effect) => effect.uses_pool(pool),
+            Self::Capture(effect) => effect.uses_pool(pool),
             Self::Limiter(effect) => effect.uses_pool(pool),
             Self::Delay(effect) => effect.uses_pool(pool),
         }
@@ -72,6 +75,7 @@ impl Effect {
             Self::Biquad(e) => Some((e.mix, e.order)),
             Self::Mix(e) => Some((e.mix, e.order)),
             Self::Aux(e) => Some((e.mix, e.order)),
+            Self::Capture(e) => Some((e.mix, e.order)),
             Self::Limiter(e) => Some((e.mix, e.order)),
             Self::Delay(e) => Some((e.mix, e.order)),
             Self::Compressor(e) => Some((e.mix, e.order)),
@@ -138,6 +142,17 @@ impl Effect {
                 *self = Self::Aux(Box::new(aux::Aux::new(raw, pools, force, translate)?));
             }
             let Self::Aux(effect) = self else {
+                unreachable!()
+            };
+            return effect.update(raw, started);
+        }
+        if raw[0] == 8 {
+            if raw[1] != 0 || !matches!(self, Self::Capture(_)) {
+                *self = Self::Capture(Box::new(capture::Capture::new(
+                    raw, pools, force, translate,
+                )?));
+            }
+            let Self::Capture(effect) = self else {
                 unreachable!()
             };
             return effect.update(raw, started);
@@ -264,6 +279,9 @@ impl Effect {
             return effect.process(buffers, samples, count).map_err(Into::into);
         }
         if let Self::Aux(effect) = self {
+            return effect.process(memory, buffers, samples, count);
+        }
+        if let Self::Capture(effect) = self {
             return effect.process(memory, buffers, samples, count);
         }
         if let Self::Biquad(effect) = self {

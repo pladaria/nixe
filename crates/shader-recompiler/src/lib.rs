@@ -32,6 +32,6 @@ pub struct CompilationInputs<'a, E: Environment> {
 }
 mod compiler;
 pub mod spirv;
-pub use compiler::{Compiler, PreparedStage};
+pub use compiler::{Compiler, PreparedStage, TranslatedStage};
 
 pub mod host_abi;

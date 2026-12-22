@@ -112,16 +112,22 @@ pub(super) async fn submit(
         };
         (completion, t.latest_reserved_point())
     };
-    let submission = executor
-        .submission(space, decoded, timeline, completion, publication)
-        .map_err(IpcWireError::GraphicsService)?;
-    executor.submit(submission).map_err(|error| {
-        if executor.stopped() {
-            IpcWireError::Cancelled
-        } else {
-            IpcWireError::GraphicsService(error)
-        }
-    })?;
+    executor
+        .submit(
+            space,
+            decoded,
+            channel.suspensions.clone(),
+            timeline,
+            completion,
+            publication,
+        )
+        .map_err(|error| {
+            if executor.stopped() {
+                IpcWireError::Cancelled
+            } else {
+                IpcWireError::GraphicsService(error)
+            }
+        })?;
     drop(owner);
     output.copy_from_slice(input);
     output[12..16].fill(0);

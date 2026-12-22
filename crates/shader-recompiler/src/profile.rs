@@ -20,6 +20,7 @@ pub struct HostTranslateInfo {
     pub support_int64: bool,
     pub support_buffer_device_address: bool,
     pub needs_demote_reorder: bool,
+    pub nvidia_vertex_workarounds: bool,
     pub support_snorm_render_buffer: bool,
     pub support_viewport_index_layer: bool,
     pub support_viewport_mask: bool,
@@ -250,9 +251,14 @@ pub struct TransformFeedbackVarying {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeInfo {
+    pub primitive_shading_rate_palette: bool,
+    pub fragment_shading_rate_image: bool,
+    pub shading_rate_table_input: Option<u32>,
+    pub shading_rate_table_output: Option<u32>,
     pub instance_offset: bool,
     pub generic_input_types: [AttributeType; 32],
     pub previous_stage_stores: VaryingState,
+    pub per_primitive_inputs: u32,
     pub previous_stage_legacy_stores_mapping: BTreeMap<Attribute, Attribute>,
     pub convert_depth_mode: bool,
     pub force_early_z: bool,
@@ -275,9 +281,14 @@ pub struct RuntimeInfo {
 impl Default for RuntimeInfo {
     fn default() -> Self {
         Self {
+            primitive_shading_rate_palette: false,
+            fragment_shading_rate_image: false,
+            shading_rate_table_input: None,
+            shading_rate_table_output: None,
             instance_offset: false,
             generic_input_types: [AttributeType::Float; 32],
             previous_stage_stores: VaryingState::default(),
+            per_primitive_inputs: 0,
             previous_stage_legacy_stores_mapping: BTreeMap::new(),
             convert_depth_mode: false,
             force_early_z: false,

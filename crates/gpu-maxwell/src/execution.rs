@@ -3,20 +3,16 @@ mod lowerer;
 mod methods;
 mod unavailable;
 use crate::{
-    MaxwellComputeSynchronizationPlan, MaxwellGpuAccessError, MaxwellGpuMemory,
-    MaxwellHostSynchronizationKind, MaxwellLoweringError, MaxwellMemoryCopyError,
-    MaxwellMemoryCopyOperation, MaxwellMethodSource, MaxwellResolvedRange,
+    MaxwellGpuAccessError, MaxwellGpuMemory, MaxwellHostSynchronizationKind, MaxwellLoweringError,
+    MaxwellMemoryCopyError, MaxwellMemoryCopyOperation, MaxwellMethodSource, MaxwellResolvedRange,
     MaxwellThreeDResourceError, MaxwellThreeDSynchronizationError,
-    MaxwellThreeDSynchronizationPlan, lower_maxwell_compute_synchronization,
-    lower_maxwell_three_d_synchronization,
 };
 pub use lowerer::MaxwellFrontend;
-use nixe_gpu::native::NativeNv12Conversion;
 use nixe_gpu::{
     CacheMaintenanceOperation, FrontendSubmissionId, GuestSyncpointId, GuestTimelinePoint,
     ReservedTimelinePoint,
 };
-use nixe_memory::{AllocationRange, MemoryError};
+use nixe_memory::MemoryError;
 use std::{
     fmt::{Display, Formatter},
     sync::Arc,
@@ -168,7 +164,7 @@ pub trait MaxwellCommandHost: nixe_gpu::OwnerMemory + Sized {
     fn report_memory(
         &mut self,
         frontend: FrontendSubmissionId,
-        target: Vec<AllocationRange>,
+        target: nixe_gpu::ReportTarget,
         bytes: Arc<[u8]>,
         fence: bool,
     ) -> Result<(), MaxwellSubmissionExecutionError>;
@@ -247,15 +243,6 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'a, L, H> {
             .write_inline_words(address, words, byte_count, self.host)
             .map_err(|error| MaxwellSubmissionExecutionError::InlineAddress { source, error })
     }
-    fn push_inline_write(
-        &mut self,
-        base: u64,
-        offset: u32,
-        value: u32,
-        source: MaxwellMethodSource,
-    ) -> Result<(), MaxwellSubmissionExecutionError> {
-        self.write(base, offset, &value.to_le_bytes(), source)
-    }
     fn write(
         &mut self,
         base: u64,
@@ -311,7 +298,7 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'a, L, H> {
             }
         }
         let bytes = &bytes[..if short { 4 } else { 16 }];
-        let target = physical_subrange(target, 0, bytes.len()).map_err(|error| {
+        let target = report_target(target, bytes.len() as u64).map_err(|error| {
             canonical(MaxwellCanonicalExecutionError::InlineWrite { source, error })
         })?;
         self.host
@@ -337,19 +324,19 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'a, L, H> {
             error,
         };
         let src = space
-            .address(operation.source_address())
+            .address(operation.copy.source.address)
             .map_err(MaxwellGpuAccessError::Address)
             .map_err(address_error)?;
         let dst = space
-            .address(operation.destination_address())
+            .address(operation.copy.destination.address)
             .map_err(MaxwellGpuAccessError::Address)
             .map_err(address_error)?;
-        let mut source = memory_copy_buffer(operation.source_range_size(), operation.source())
+        let mut source = memory_copy_buffer(operation.copy.source.bytes, operation.source())
             .map_err(canonical)?;
         space
             .read_into(src, &mut source, self.host)
             .map_err(address_error)?;
-        let mut bytes = memory_copy_buffer(operation.destination_range_size(), operation.source())
+        let mut bytes = memory_copy_buffer(operation.copy.destination.bytes, operation.source())
             .map_err(canonical)?;
         // Padding and NoWrite components retain their previous destination bytes.
         space
@@ -451,71 +438,37 @@ impl<'a, L: MaxwellFrontend, H: MaxwellCommandHost> ChannelExecution<'a, L, H> {
 fn canonical(error: MaxwellCanonicalExecutionError) -> MaxwellSubmissionExecutionError {
     MaxwellSubmissionExecutionError::Canonical(Box::new(error))
 }
-fn three_d_synchronization_operation(
-    plan: MaxwellThreeDSynchronizationPlan,
-) -> Option<CacheMaintenanceOperation> {
-    let maintenance = match plan {
-        MaxwellThreeDSynchronizationPlan::InvalidateShaderCaches { maintenance, .. }
-        | MaxwellThreeDSynchronizationPlan::InvalidateShaderCachesNoWfi { maintenance, .. }
-        | MaxwellThreeDSynchronizationPlan::InvalidateTextureCacheNoWfi { maintenance, .. }
-        | MaxwellThreeDSynchronizationPlan::InvalidateTextureCache { maintenance, .. }
-        | MaxwellThreeDSynchronizationPlan::TiledCacheFlush { maintenance, .. } => maintenance,
-        MaxwellThreeDSynchronizationPlan::PixelShaderBarrier { .. }
-        | MaxwellThreeDSynchronizationPlan::TiledCacheBarrier
-        | MaxwellThreeDSynchronizationPlan::FlushPendingWrites { .. } => {
-            // The neutral ordered-write boundary also covers fragment outputs.
-            // Conservatively expose writes for both SYSMEMBAR modes: backends
-            // own coherent device storage and materialize CPU reads on demand.
-            // This is GPU ordering, not a CPU wait or a syncpoint completion;
-            // in particular a fragment barrier does not drain unrelated stages.
-            // Tile-local ordering is satisfied by this stronger whole-pass
-            // boundary: host backends do not replay draws per Maxwell tile.
-            CacheMaintenanceOperation::FlushDirtyDeviceWrites
+fn report_target(
+    range: &MaxwellResolvedRange,
+    size: u64,
+) -> Result<nixe_gpu::ReportTarget, Arc<MemoryError>> {
+    let mut target = nixe_gpu::ReportTarget::physical(Vec::new());
+    let mut covered = 0;
+    for segment in range.segments() {
+        let bytes = segment.size().min(size - covered);
+        if bytes == 0 {
+            break;
         }
-        MaxwellThreeDSynchronizationPlan::DecompressUncompressedSurface { .. }
-        | MaxwellThreeDSynchronizationPlan::WaitForIdle { .. }
-        | MaxwellThreeDSynchronizationPlan::IncrementSyncpoint { .. }
-        | MaxwellThreeDSynchronizationPlan::ReportSemaphoreWrite(_) => return None,
-    };
-    Some(maintenance)
-}
-
-fn memory_copy_segments(
-    range: &MaxwellResolvedRange,
-    offset: usize,
-    size: usize,
-) -> impl Iterator<Item = (&crate::MaxwellResolvedMapping, u64, std::ops::Range<usize>)> {
-    let begin = offset as u64;
-    let end = begin + size as u64;
-    range.segments().iter().filter_map(move |segment| {
-        let segment_begin = segment.gpu_offset().get() - range.offset().get();
-        let start = begin.max(segment_begin);
-        let stop = end.min(segment_begin + segment.size());
-        (start < stop).then(|| {
-            (
-                segment,
-                segment.backing_offset() + start - segment_begin,
-                (start - begin) as usize..(stop - begin) as usize,
-            )
-        })
-    })
-}
-
-fn physical_subrange(
-    range: &MaxwellResolvedRange,
-    offset: usize,
-    size: usize,
-) -> Result<Vec<AllocationRange>, Arc<MemoryError>> {
-    let mut ranges = Vec::new();
-    for (segment, backing_offset, indices) in memory_copy_segments(range, offset, size) {
-        ranges.extend(
-            segment
-                .mapping()
-                .capture(backing_offset, indices.len() as u64)
-                .map_err(Arc::new)?,
-        );
+        let address = segment
+            .mapping()
+            .capture_into(segment.backing_offset(), bytes, &mut target.ranges)
+            .map_err(Arc::new)?;
+        if covered == 0 {
+            target.device_address = Some(address);
+        } else if target
+            .device_address
+            .is_some_and(|first| first + covered != address)
+        {
+            target.device_address = None;
+        }
+        covered += bytes;
     }
-    Ok(ranges)
+    if covered != size {
+        return Err(Arc::new(MemoryError::Invalid(
+            "report destination is incomplete",
+        )));
+    }
+    Ok(target)
 }
 
 fn memory_copy_buffer(

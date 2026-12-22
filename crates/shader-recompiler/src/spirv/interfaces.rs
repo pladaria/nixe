@@ -157,6 +157,17 @@ impl EmitContext<'_> {
             input!(sample_id, self.types.u32[0], false, SampleId);
             flat!(sample_id);
         }
+        if self.runtime.fragment_shading_rate_image && loads.get(Attribute::FragmentShadingRate) {
+            self.builder.extension("SPV_NV_shading_rate")?;
+            self.builder.capability(C::ShadingRateNV)?;
+            input!(fragment_size, self.types.u32[1], false, FragmentSizeNV);
+            flat!(fragment_size);
+        }
+        if let Some(location) = self.runtime.shading_rate_table_input {
+            let input = self.input(self.types.u32[0], true, None)?;
+            self.builder.decorate(input, D::Location, &[location])?;
+            self.objects.shading_rate_table_input = input;
+        }
         if info.uses_is_helper_invocation {
             input!(
                 is_helper_invocation,
@@ -297,16 +308,23 @@ impl EmitContext<'_> {
                 self.builder.decorate(id, D::PassthroughNV, &[])?;
             }
             if self.stage == Stage::Fragment {
-                let decoration =
-                    if matches!(ty, AttributeType::SignedInt | AttributeType::UnsignedInt) {
-                        Some(D::Flat)
-                    } else {
-                        match info.interpolation[index] {
-                            Interpolation::Smooth => None,
-                            Interpolation::Flat => Some(D::Flat),
-                            Interpolation::NoPerspective => Some(D::NoPerspective),
-                        }
-                    };
+                let primitive = self.runtime.per_primitive_inputs & (1 << index) != 0;
+                if primitive {
+                    self.builder.extension("SPV_EXT_mesh_shader")?;
+                    self.builder.capability(C::MeshShadingEXT)?;
+                    self.builder.decorate(id, D::PerPrimitiveEXT, &[])?;
+                }
+                let decoration = if primitive
+                    || matches!(ty, AttributeType::SignedInt | AttributeType::UnsignedInt)
+                {
+                    Some(D::Flat)
+                } else {
+                    match info.interpolation[index] {
+                        Interpolation::Smooth => None,
+                        Interpolation::Flat => Some(D::Flat),
+                        Interpolation::NoPerspective => Some(D::NoPerspective),
+                    }
+                };
                 if let Some(decoration) = decoration {
                     self.builder.decorate(id, decoration, &[])?;
                 }
@@ -361,6 +379,10 @@ impl EmitContext<'_> {
         Ok(())
     }
     pub(super) fn define_outputs(&mut self, p: &Program) -> Result<()> {
+        if p.stage.uses_mesh_pipeline() {
+            // Mesh outputs are arrays written by the workgroup epilogue.
+            return Ok(());
+        }
         let info = &p.info;
         let invocations = Some(p.execution.invocations);
         if self.runtime.convert_depth_mode
@@ -394,16 +416,37 @@ impl EmitContext<'_> {
                 self.objects.layer =
                     self.output(self.types.u32[0], invocations, Some(B::Layer), None)?;
             }
-            if info.stores.get(Attribute::ViewportIndex) {
+            let primitive_palette = self.runtime.primitive_shading_rate_palette;
+            if (primitive_palette && info.stores.get(Attribute::ShadingRateTableIndex))
+                || (!primitive_palette && info.stores.get(Attribute::ViewportIndex))
+            {
+                // Vulkan selects the rate palette by viewport. The Ampere
+                // renderer duplicates guest viewport zero for this mode.
+                // https://docs.vulkan.org/spec/latest/chapters/primsrast.html#primsrast-fragment-shading-rate-image
                 self.reject_fragment_output("ViewportIndex")?;
-                self.objects.viewport_index =
-                    self.output(self.types.u32[0], invocations, Some(B::ViewportIndex), None)?;
+                let initial = primitive_palette.then_some(self.constants.u32_zero);
+                self.objects.viewport_index = self.output(
+                    self.types.u32[0],
+                    invocations,
+                    Some(B::ViewportIndex),
+                    initial,
+                )?;
             }
         }
         if info.stores.get(Attribute::ViewportMask) && self.profile.support_viewport_mask {
             let count = self.const_u32(1)?;
             let ty = self.builder.type_array(self.types.u32[0], count)?;
             self.objects.viewport_mask = self.output(ty, None, Some(B::ViewportMaskNV), None)?;
+        }
+        if let Some(location) = self.runtime.shading_rate_table_output {
+            let output = self.output(
+                self.types.u32[0],
+                invocations,
+                None,
+                Some(self.constants.u32_zero),
+            )?;
+            self.builder.decorate(output, D::Location, &[location])?;
+            self.objects.shading_rate_table_output = output;
         }
         for index in 0..32 {
             if info.stores.generic(index) {

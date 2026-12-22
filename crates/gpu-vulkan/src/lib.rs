@@ -1,6 +1,32 @@
 //! Independent Vulkan instance/device ownership, capability selection and memory.
 //! No wgpu objects, HAL assumptions, or guest decoder dependencies cross this crate.
 
+// Instantiate stage-specific buffer paths without runtime stage dispatch.
+macro_rules! graphics_stages {
+    ($mask:ident, |$stage:ident| $body:block) => {
+        if $mask & 1 != 0 {
+            const $stage: usize = 0;
+            $body
+        }
+        if $mask & 2 != 0 {
+            const $stage: usize = 1;
+            $body
+        }
+        if $mask & 4 != 0 {
+            const $stage: usize = 2;
+            $body
+        }
+        if $mask & 8 != 0 {
+            const $stage: usize = 3;
+            $body
+        }
+        if $mask & 16 != 0 {
+            const $stage: usize = 4;
+            $body
+        }
+    };
+}
+
 pub mod cache;
 mod device;
 mod dispatch;
@@ -29,12 +55,13 @@ pub use device::{DeviceOptions, QueueSelection, SurfaceProfile, VulkanDevice};
 pub use error::VulkanError;
 pub use instance::{NativeWindow, SurfaceTarget};
 pub use nixe_shader_recompiler::profile::ResolutionScaling;
-pub(crate) const RESOLUTION_SCALES: [ResolutionScaling; 4] = [
+pub const RESOLUTION_SCALES: [ResolutionScaling; 4] = [
     ResolutionScaling::new(1, 0),
     ResolutionScaling::new(3, 1),
     ResolutionScaling::new(2, 0),
     ResolutionScaling::new(3, 0),
 ];
+pub(crate) const SWITCH2_RESOLUTION_SCALES: &[ResolutionScaling] = RESOLUTION_SCALES.split_at(3).0;
 pub use profile::{
     ApiPath, ApiPreference, DeviceProfile, DynamicStateSupport, FloatControls, PortabilitySupport,
     SubgroupSupport,

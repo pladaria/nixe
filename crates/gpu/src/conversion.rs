@@ -1,11 +1,14 @@
 //! Exact integer conversion of an 8-bit, 4:2:0 semiplanar image.
-use crate::{ImageDescription, ImageView};
+use crate::{ImageDescription, ImageMemoryLayout};
+use nixe_memory::PhysicalMapping;
+use std::sync::Arc;
 
 /// A canonical image interpretation supplied by a non-raster producer.
 #[derive(Clone, Debug)]
 pub struct ConversionImage {
     pub description: ImageDescription,
-    pub view: ImageView,
+    pub layout: ImageMemoryLayout,
+    pub mapping: Arc<PhysicalMapping>,
 }
 
 /// Owned, tightly packed host pixels retained until their native upload.

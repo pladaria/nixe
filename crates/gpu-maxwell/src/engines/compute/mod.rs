@@ -8,25 +8,11 @@ mod qmd;
 mod state;
 
 pub use launch::resolve_compute_launch;
-pub use launch::{MaxwellComputeLaunch, MaxwellComputeLaunchError, MaxwellResolvedComputeLaunch};
+pub use launch::{MaxwellComputeLaunchError, MaxwellResolvedComputeLaunch};
 
-pub use operations::{
-    MaxwellComputeOperationTrigger, MaxwellComputeShaderCacheInvalidation,
-    MaxwellComputeSynchronizationPlan, MaxwellShaderCacheInvalidation,
-    lower_maxwell_compute_synchronization,
-};
+pub use operations::MaxwellShaderCacheInvalidation;
 
-pub use state::{
-    MAXWELL_COMPUTE_CWD_REF_COUNTER_COUNT, MaxwellComputeAddress,
-    MaxwellComputeBindlessTextureConstantBufferSlot, MaxwellComputeCwdRefCounterIndex,
-    MaxwellComputeCwdRefCounterState, MaxwellComputeCwdRefCounterValue,
-    MaxwellComputeDescriptorPoolState, MaxwellComputeInlineToMemoryLaunch,
-    MaxwellComputeInlineToMemoryLayout, MaxwellComputeInlineToMemoryPendingTransfer,
-    MaxwellComputeInlineToMemoryState, MaxwellComputeInlineToMemoryUpload,
-    MaxwellComputeLocalMemoryAllocation, MaxwellComputeLocalMemoryState,
-    MaxwellComputeProgramState, MaxwellComputeRegister, MaxwellComputeRegisterOrigin,
-    MaxwellComputeSmCount, MaxwellComputeSpaVersion, MaxwellComputeState, MaxwellComputeStateWrite,
-};
+pub use state::MaxwellComputeState;
 
 use nixe_gpu::GpuClassId;
 

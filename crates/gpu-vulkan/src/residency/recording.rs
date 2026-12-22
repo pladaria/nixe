@@ -7,10 +7,15 @@ impl Residency<'_> {
         &mut self,
         id: BufferId,
         slice: crate::queue::Slice,
-        mut regions: smallvec::SmallVec<[vk::BufferCopy; 8]>,
+        regions: &mut [vk::BufferCopy],
     ) -> Result<(), VulkanError> {
+        let source = self.runtime.device.submission.staging_buffer(&slice).handle;
+        let stream = self.runtime.device.submission.staging.is_stream(&slice);
+        for region in regions.iter_mut() {
+            region.src_offset += slice.offset;
+        }
         let entry = self.buffer_cache.get(id);
-        let reorder = self.runtime.device.submission.staging.is_stream(&slice)
+        let reorder = stream
             && regions
                 .iter()
                 .all(|r| !entry.used.used(r.dst_offset, r.size));
@@ -21,41 +26,36 @@ impl Residency<'_> {
             // Uploads also write their destination. Later overlapping copies
             // must retain command order and the corresponding dependencies.
             // https://docs.vulkan.org/guide/latest/synchronization_examples.html
-            for region in &regions {
+            for region in regions.iter() {
                 entry.used.mark(region.dst_offset, region.size);
             }
             self.touch(Resource::Buffer(id));
         } else {
-            for region in &regions {
+            for region in regions.iter() {
                 self.use_buffer(id, region.dst_offset, region.size)?;
             }
             self.runtime.barriers.emit(&mut self.runtime.device)?;
         }
-        let source = self.runtime.device.submission.staging_buffer(&slice).handle;
         let destination = self.buffer_cache.get(id).native.handle;
-        for region in &mut regions {
-            region.src_offset += slice.offset;
+        let device = &mut self.runtime.device;
+        if !reorder {
+            device.end_rendering()?;
         }
-        {
-            let device = &mut self.runtime.device;
-            unsafe {
-                if reorder {
-                    device
-                        .dispatch
-                        .cmd_upload_buffer(source, destination, &regions);
-                } else {
-                    device
-                        .dispatch
-                        .cmd_copy_buffer(source, destination, &regions, true);
-                }
+        unsafe {
+            if reorder {
+                device
+                    .dispatch
+                    .cmd_upload_buffer(source, destination, regions);
+            } else {
+                device
+                    .dispatch
+                    .cmd_copy_buffer(source, destination, regions, true);
             }
-        };
-        self.buffer_cache.get_mut(id).write_tick = self.runtime.device.current_work().tick();
-        for region in regions {
-            self.buffer_cache
-                .get_mut(id)
-                .invalid
-                .subtract(region.dst_offset, region.size);
+        }
+        let entry = self.buffer_cache.get_mut(id);
+        entry.write_tick = self.runtime.device.current_work().tick();
+        for region in regions.iter() {
+            entry.invalid.subtract(region.dst_offset, region.size);
         }
         Ok(())
     }
@@ -91,50 +91,11 @@ impl Residency<'_> {
         self.record_buffer_upload(
             id,
             slice,
-            smallvec::smallvec![
-                vk::BufferCopy::default()
-                    .dst_offset(offset)
-                    .size(bytes.len() as u64),
-            ],
+            &mut [vk::BufferCopy::default()
+                .dst_offset(offset)
+                .size(bytes.len() as u64)],
         )?;
         self.runtime.statistics.cpu_uploaded_bytes += bytes.len() as u64;
-        Ok(())
-    }
-    pub(super) fn copy_buffer(
-        &mut self,
-        source: BufferId,
-        offset: u64,
-        destination: BufferId,
-        destination_offset: u64,
-        size: u64,
-    ) -> Result<(), VulkanError> {
-        self.check_buffer_range(destination, destination_offset, size)?;
-        self.check_buffer_range(source, offset, size)?;
-        self.check_buffer_range(source, offset, size)?;
-        // Merges copy distinct entries; self aliases are snapshotted by refresh_buffer.
-        debug_assert_ne!(source, destination);
-        let src = self.use_buffer(source, offset, size)?;
-        let dst = self.use_buffer(destination, destination_offset, size)?;
-
-        let work = self.runtime.device.current_work();
-        self.contents_mut(Resource::Buffer(source)).last_use = Some(work);
-        self.contents_mut(Resource::Buffer(destination)).last_use = Some(work);
-        self.runtime.barriers.emit(&mut self.runtime.device)?;
-        unsafe {
-            self.runtime.device.dispatch.cmd_copy_buffer(
-                src,
-                dst,
-                &[vk::BufferCopy::default()
-                    .src_offset(offset)
-                    .dst_offset(destination_offset)
-                    .size(size)],
-                true,
-            );
-        }
-        self.runtime.statistics.gpu_copied_bytes += size;
-        self.buffer_cache.get_mut(destination).write_tick =
-            self.runtime.device.current_work().tick();
-
         Ok(())
     }
     pub(super) fn read_buffer_native(

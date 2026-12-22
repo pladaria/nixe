@@ -1,4 +1,7 @@
-use crate::{ComponentSwizzle, ImageFormat, Swizzle, native::GuestImageAspect};
+use crate::{
+    ComponentSwizzle, ImageFormat, Swizzle,
+    native::{GuestImageAspect, ImagePacking},
+};
 /// Decodes verified Maxwell TIC format/component/swizzle tuples into their
 /// neutral storage and sampling semantics. Numeric component and swizzle values are
 /// defined by deko3d's pinned public Maxwell tables:
@@ -83,7 +86,8 @@ pub(super) fn decode_sampled_texture_format(
         (0x15, [2, 2, 2, 2], _, false) => Some(ImageFormat::Rgb565Unorm),
         // Z24S8 uses unsigned stencil R and normalized depth G. Selecting G
         // for RGB samples the depth aspect, with alpha forced to one.
-        (0x29, [4, 2, 2, 2] | [4, 2, 4, 4], _, false) => {
+        (0x29 | 0x0e, [4, 2, 2, 2] | [4, 2, 4, 4], _, false)
+        | (0x2b | 0x0d, [2, 4, 2, 2] | [2, 4, 4, 4], _, false) => {
             Some(ImageFormat::Depth24UnormStencil8Uint)
         }
         // https://github.com/eden-emulator/mirror/blob/master/src/video_core/texture_cache/format_lookup_table.cpp
@@ -155,6 +159,7 @@ pub(super) fn decode_sampled_texture_format(
 pub fn sampled_aspect(
     format: ImageFormat,
     swizzle: Swizzle,
+    packing: ImagePacking,
 ) -> Result<GuestImageAspect, &'static str> {
     use ComponentSwizzle as C;
     match format {
@@ -164,7 +169,7 @@ pub fn sampled_aspect(
             if (red && green) || swizzle.0.iter().any(|c| matches!(c, C::Blue | C::Alpha)) {
                 return Err("mixed or padding depth/stencil channels require separate image views");
             }
-            let depth = if format == ImageFormat::Depth24UnormStencil8Uint {
+            let depth = if packing == ImagePacking::Depth24High {
                 !red
             } else {
                 red
@@ -203,5 +208,63 @@ pub(super) fn decode_swizzle(format: ImageFormat, swizzle: [u8; 4]) -> Option<Sw
     } else {
         // These packed color formats already include their native mapping.
         Some(Swizzle::IDENTITY)
+    }
+}
+
+/// Render-target and Fermi 2D format codes shared by both GPU generations.
+pub fn render_target_format(format: u32) -> Option<ImageFormat> {
+    match format {
+        0xc1 => Some(ImageFormat::Rgba32Sint),
+        0xc2 => Some(ImageFormat::Rgba32Uint),
+        0xc4 => Some(ImageFormat::Rgba32Sint),
+        0xc5 => Some(ImageFormat::Rgba32Uint),
+        0xc8 => Some(ImageFormat::Rgba16Sint),
+        0xc9 => Some(ImageFormat::Rgba16Uint),
+        0xcc => Some(ImageFormat::Rg32Sint),
+        0xcd => Some(ImageFormat::Rg32Uint),
+        0xd8 => Some(ImageFormat::Rgba8Sint),
+        0xd9 => Some(ImageFormat::Rgba8Uint),
+        0xdc => Some(ImageFormat::Rg16Sint),
+        0xdd => Some(ImageFormat::Rg16Uint),
+        0xe3 => Some(ImageFormat::R32Sint),
+        0xe4 => Some(ImageFormat::R32Uint),
+        0xec => Some(ImageFormat::Rg8Sint),
+        0xed => Some(ImageFormat::Rg8Uint),
+        0xf0 => Some(ImageFormat::R16Sint),
+        0xf1 => Some(ImageFormat::R16Uint),
+        0xf5 => Some(ImageFormat::R8Sint),
+        0xf6 => Some(ImageFormat::R8Uint),
+        0xc6 => Some(ImageFormat::Rgba16Unorm),
+        0xc7 => Some(ImageFormat::Rgba16Snorm),
+        0xd7 => Some(ImageFormat::Rgba8Snorm),
+        0xda => Some(ImageFormat::Rg16Unorm),
+        0xdb => Some(ImageFormat::Rg16Snorm),
+        0xdf => Some(ImageFormat::Bgr10a2Unorm),
+        0xe9 | 0xf8 => Some(ImageFormat::A1Rgb5Unorm),
+        0xeb => Some(ImageFormat::Rg8Snorm),
+        0xee => Some(ImageFormat::R16Unorm),
+        0xef => Some(ImageFormat::R16Snorm),
+        0xf4 => Some(ImageFormat::R8Snorm),
+        0xc0 | 0xc3 => Some(ImageFormat::Rgba32Float),
+        0xca => Some(ImageFormat::Rgba16Float),
+        0xcb => Some(ImageFormat::Rg32Float),
+        0xce => Some(ImageFormat::Rgba16Float),
+        0xcf => Some(ImageFormat::Bgra8Unorm),
+        0xd0 => Some(ImageFormat::Bgra8Srgb),
+        0xd1 => Some(ImageFormat::Rgb10a2Unorm),
+        0xd5 => Some(ImageFormat::Rgba8Unorm),
+        0xd6 => Some(ImageFormat::Rgba8Srgb),
+        0xde => Some(ImageFormat::Rg16Float),
+        0xe0 => Some(ImageFormat::Rg11b10Ufloat),
+        0xe5 => Some(ImageFormat::R32Float),
+        0xe6 => Some(ImageFormat::Bgra8Unorm),
+        0xe7 => Some(ImageFormat::Bgra8Srgb),
+        0xe8 => Some(ImageFormat::Rgb565Unorm),
+        0xea => Some(ImageFormat::Rg8Unorm),
+        0xf2 => Some(ImageFormat::R16Float),
+        0xf3 => Some(ImageFormat::R8Unorm),
+        0xf9 => Some(ImageFormat::Rgba8Unorm),
+        0xfa => Some(ImageFormat::Rgba8Srgb),
+        _ => None,
     }
 }

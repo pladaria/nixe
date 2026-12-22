@@ -20,6 +20,8 @@ use std::sync::{
 };
 
 pub struct Process {
+    #[cfg(target_arch = "x86_64")]
+    block_cache: crate::ffi::BlockCache,
     cpu: ProcessCpuContext,
     space: Arc<AddressSpace>,
     frequency: u32,
@@ -95,6 +97,8 @@ impl Process {
                 JitError::Failure("architectural timer frequency must fit a nonzero u32".into())
             })?;
         Ok(Arc::new(Self {
+            #[cfg(target_arch = "x86_64")]
+            block_cache: crate::ffi::BlockCache::new()?,
             cpu,
             space,
             frequency,
@@ -111,6 +115,8 @@ impl Process {
         }
         let core = Core::new(
             Arc::clone(&self.space),
+            #[cfg(target_arch = "x86_64")]
+            &self.block_cache,
             Configuration {
                 cpu: self.cpu,
                 timer_frequency: self.frequency,

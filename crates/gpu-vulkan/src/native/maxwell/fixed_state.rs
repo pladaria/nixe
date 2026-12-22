@@ -33,10 +33,6 @@ pub(in crate::native) struct FixedPipelineState {
 // No padding may be observed by the byte comparisons or hashing below.
 const _: () = assert!(std::mem::size_of::<FixedPipelineState>() == 480);
 impl FixedPipelineState {
-    pub(in crate::native) fn dynamic_vertex_input(&self) -> bool {
-        self.raw1 & (1 << 5) != 0
-    }
-
     pub(in crate::native) fn same_vertex_types(
         &self,
         registers: &MaxwellThreeDState,
@@ -264,7 +260,7 @@ impl crate::native::pipeline_cache::PipelineCache {
                 fixed.attribute_types = 0;
                 for (location, attribute) in fixed.attributes.iter_mut().enumerate() {
                     let word = r[0x1160 / 4 + location];
-                    super::vertex_input::reject_bgra(word, location as u32)?;
+                    crate::native::vertex_format::reject_bgra(word, location as u32)?;
                     *attribute = Attribute::from_guest(word);
                 }
                 for (binding, divisor) in fixed.divisors.iter_mut().enumerate() {

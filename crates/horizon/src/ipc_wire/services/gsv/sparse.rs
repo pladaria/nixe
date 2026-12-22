@@ -104,7 +104,7 @@ pub(super) async fn dispatch(
                     .map_err(IpcWireError::GraphicsService)?,
             )
         } else {
-            job.apply(|_, _, _, _| Ok(()))
+            job.apply(|_, _| Ok(()))
                 .map_err(IpcWireError::GraphicsService)?;
             None
         };

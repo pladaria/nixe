@@ -1,4 +1,4 @@
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::str::FromStr;
 
 use log::{Level, LevelFilter, Log, Metadata, Record, SetLoggerError};
@@ -85,6 +85,9 @@ impl Log for NixeLogger {
             }
             (Level::Warn, true) => {
                 eprintln!("\x1b[33m[nixe] warning: {}\x1b[0m", record.args());
+            }
+            (Level::Info, _) if record.target() == "nixe::agl::compaction" => {
+                let _ = writeln!(io::stdout().lock(), "[nixe] info: {}", record.args());
             }
             (Level::Info, _) => eprintln!("[nixe] info: {}", record.args()),
             (Level::Error, false) => eprintln!("[nixe] error: {}", record.args()),

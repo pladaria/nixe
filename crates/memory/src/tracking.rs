@@ -1,6 +1,7 @@
 //! Physical device coverage and ordered CPU/device RAM access.
 use crate::device_memory::CpuBinding;
 use crate::{AddressSpace, AllocationRange, ArenaOffset, Extent, Machine, MemoryError, PAGE_SIZE};
+use std::borrow::Cow;
 use std::sync::{
     Arc, RwLock, Weak,
     atomic::{AtomicU64, Ordering},
@@ -51,7 +52,7 @@ impl<'a> WriteSource<'a> {
 /// as a Rust slice; other guest accesses can use mixed widths concurrently.
 pub struct ResourceReader<'a> {
     machine: &'a Machine,
-    retained: Vec<Extent>,
+    retained: Cow<'a, [Extent]>,
     #[cfg(any(test, feature = "performance-counters"))]
     captured: std::cell::Cell<u64>,
 }
@@ -171,7 +172,7 @@ impl ResourceReader<'_> {
         }
         Ok(ResourceReader {
             machine,
-            retained,
+            retained: Cow::Owned(retained),
             #[cfg(any(test, feature = "performance-counters"))]
             captured: std::cell::Cell::new(0),
         })
@@ -182,6 +183,67 @@ impl ResourceReader<'_> {
     pub fn regions(&self) -> &[Extent] {
         &self.retained
     }
+
+    /// True only when the entire admitted input is a hole in the RAM memfd.
+    /// Reading such pages through MAP_SHARED would allocate them. Recheck on
+    /// every capture so a later write through any alias is immediately visible.
+    pub fn is_unbacked(&self) -> bool {
+        let fd = self.machine.arena().descriptor();
+        self.retained.iter().all(|region| {
+            let start = region.start.get();
+            // SAFETY: the live arena owns this fd. All other uses are mappings
+            // with explicit offsets. No caller relies on its file position.
+            // https://man7.org/linux/man-pages/man2/lseek.2.html
+            let next = unsafe { libc::lseek(fd, start as libc::off_t, libc::SEEK_DATA) };
+            if next < 0 {
+                std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO)
+            } else {
+                next as u64 >= start + region.bytes
+            }
+        })
+    }
+
+    /// Capture disjoint native output regions while the caller retains both
+    /// readers' physical inputs. Each reader accumulates its own copy count.
+    pub fn capture_parallel(
+        &self,
+        first: impl FnOnce(&Self) -> Result<(), MemoryError>,
+        second: impl FnOnce(&ResourceReader<'_>) -> Result<(), MemoryError> + Send,
+    ) -> Result<(), MemoryError> {
+        let mut second = Some(second);
+        let result = std::thread::scope(|scope| {
+            let reader = ResourceReader {
+                machine: self.machine,
+                retained: Cow::Borrowed(self.regions()),
+                #[cfg(any(test, feature = "performance-counters"))]
+                captured: std::cell::Cell::new(0),
+            };
+            let task = &mut second;
+            let Ok(worker) = std::thread::Builder::new()
+                .name("nixe-gpu-copy".into())
+                .spawn_scoped(scope, move || {
+                    let result = task.take().expect("pending graphics capture")(&reader);
+                    (result, reader)
+                })
+            else {
+                return Err(first);
+            };
+            let result = first(self);
+            let (other, _reader) = worker.join().expect("graphics capture worker panicked");
+            #[cfg(any(test, feature = "performance-counters"))]
+            self.captured
+                .set(self.captured.get() + _reader.captured.get());
+            Ok(result.and(other))
+        });
+        match result {
+            Ok(result) => result,
+            Err(first) => {
+                first(self)?;
+                second.expect("pending graphics capture")(self)
+            }
+        }
+    }
+
     fn validate(&self, extent: Extent) -> Result<(), MemoryError> {
         let index = self
             .retained
@@ -315,6 +377,8 @@ impl crate::NativeAdmission<'_> {
                 | crate::AccessOperation::Write(_)
                 | crate::AccessOperation::Publish { .. }
         );
+        let _publication =
+            (notify && binding.is_some()).then(|| machine.begin_gpu_memory_change(true));
         let collect = notify
             && binding.is_some_and(|binding| {
                 binding.notify_cached_write(
@@ -396,42 +460,43 @@ impl Machine {
             .and_then(Weak::upgrade)
             .map(crate::device_memory::DeviceMemory)
     }
-    pub(crate) fn refresh_cached_cpu_region(
+    pub(crate) fn refresh_cached_physical_regions(
         &self,
-        source: &AddressSpace,
-        start: crate::GuestVirtualAddress,
-        bytes: u64,
+        changed: &crate::RangeSet,
         device: &crate::device_memory::DeviceMemory,
     ) -> Result<(), MemoryError> {
-        let mut spaces = Vec::new();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let mut selected = smallvec::SmallVec::<[(Arc<AddressSpace>, crate::RangeSet); 1]>::new();
         let aliases = self.aliases();
-        let changed = source.cached_physical_regions(start, bytes)?;
         for (physical, bytes) in changed.iter() {
-            let mut selected = Vec::new();
             aliases
                 .index
                 .overlapping(physical, physical + bytes, |alias| {
                     if let Some(space) = alias.space.upgrade() {
                         let begin = physical.max(alias.physical);
                         let end = (physical + bytes).min(alias.physical + alias.bytes);
-                        selected.push((
-                            space,
-                            alias.virtual_address + begin - alias.physical,
-                            end - begin,
-                        ));
+                        let address = alias.virtual_address + begin - alias.physical;
+                        if let Some((_, ranges)) = selected
+                            .iter_mut()
+                            .find(|(owner, _)| Arc::ptr_eq(owner, &space))
+                        {
+                            ranges.insert(address, end - begin);
+                        } else {
+                            selected
+                                .push((space, crate::RangeSet::from_range(address, end - begin)));
+                        }
                     }
                 });
-            for (space, address, bytes) in selected {
-                space.publish_cached_region(
-                    crate::GuestVirtualAddress::new(address),
-                    bytes,
-                    device,
-                )?;
-                spaces.push(space);
-            }
+        }
+        // Coalesce in CPU coordinates as well; physically fragmented backing
+        // does not require one host-protection operation per page.
+        for (space, ranges) in &selected {
+            space.publish_cached_regions(ranges, device)?;
         }
         drop(aliases);
-        drop(spaces);
+        drop(selected);
         Ok(())
     }
 }
@@ -523,6 +588,13 @@ impl Machine {
         ranges: &[AllocationRange],
         operation: &mut crate::AccessOperation,
     ) -> Result<crate::AccessResult, MemoryError> {
+        let _publication = matches!(
+            operation,
+            crate::AccessOperation::Write(_)
+                | crate::AccessOperation::Publish { .. }
+                | crate::AccessOperation::Atomic(_)
+        )
+        .then(|| self.begin_gpu_memory_change(true));
         match operation {
             crate::AccessOperation::PrepareRead(_) => Err(MemoryError::Invalid(
                 "rasterizer flush requires the graphics owner",
@@ -555,13 +627,16 @@ impl Machine {
         }
     }
     /// Invalidate cached aliases of a retained word before ordered device publication.
-    pub fn notify_resolved_write(&self, range: &AllocationRange) {
+    #[must_use = "retain until the resolved write has landed"]
+    pub fn notify_resolved_write(&self, range: &AllocationRange) -> impl Drop + '_ {
+        let publication = self.begin_gpu_memory_change(true);
         if let Some(binding) = CpuBinding::resolve(self) {
             binding.notify_cached_write(
                 range.physical_extents(),
                 &std::cell::RefCell::new(Vec::new()),
             );
         }
+        publication
     }
     /// Complete an old captured operation after native admission ends. Physical
     /// protection may have changed since capture; routing and RAM execution are
@@ -572,13 +647,15 @@ impl Machine {
         operation: crate::AccessOperation,
     ) -> Result<crate::Access<crate::AccessResult>, MemoryError> {
         let binding = CpuBinding::resolve(self);
-        if matches!(
+        let writes = matches!(
             operation,
             crate::AccessOperation::Write(_)
                 | crate::AccessOperation::Publish { .. }
                 | crate::AccessOperation::Atomic(_)
-        ) && let Some(binding) = &binding
-        {
+        );
+        let _publication =
+            (writes && binding.is_some()).then(|| self.begin_gpu_memory_change(true));
+        if writes && let Some(binding) = &binding {
             binding.notify_write(
                 ranges.iter().flat_map(AllocationRange::physical_extents),
                 &std::cell::RefCell::new(Vec::new()),
@@ -816,7 +893,7 @@ impl Machine {
         inputs: &[AllocationRange],
         publish: impl FnOnce(&ResourceWriter<'_>) -> Result<T, MemoryError>,
     ) -> Result<T, MemoryError> {
-        let retained = ResourceReader::new(self, inputs)?.retained;
+        let retained = ResourceReader::new(self, inputs)?.retained.into_owned();
         publish(&ResourceWriter {
             machine: self,
             retained,
@@ -841,6 +918,19 @@ impl Machine {
                 destination,
             )
         }
+    }
+    /// Consume a subrange of an already retained input after its GPU owner has
+    /// resolved coherence. No new leases or temporary byte allocation is needed.
+    pub fn capture_stream_range(
+        &self,
+        ranges: &crate::CapturedMemory,
+        offset: u64,
+        destination: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        self.validate_capture(ranges)?;
+        let extents = ranges.physical_extents(offset, destination.len() as u64)?;
+        // SAFETY: ranges pins these checked extents throughout the synchronous copy.
+        unsafe { self.capture_stream_extents(extents, destination) }
     }
     /// # Safety
     /// Every source extent is retained until this synchronous copy finishes,
@@ -893,51 +983,48 @@ impl Machine {
             .captured_bytes
             .fetch_add(destination.len() as u64, Ordering::Relaxed);
     }
-    /// Select completed download intervals under the actual buffer-cache owner.
-    /// Physical pins retain the destination; only selected bytes are published.
+    /// Publish an ordered, disjoint selection while the caller owns the download
+    /// landing. The pin can span multiple physical extents. Walk both lists once.
     pub fn write_download(
         &self,
         range: &AllocationRange,
         source: &[u8],
-        select: impl FnOnce() -> Result<Vec<std::ops::Range<usize>>, MemoryError>,
+        selected: impl Iterator<Item = std::ops::Range<usize>>,
     ) -> Result<(), MemoryError> {
         if range.bytes() != source.len() as u64 {
             return Err(MemoryError::Invalid("download payload size mismatch"));
         }
         self.validate_ranges(std::slice::from_ref(range))?;
-        let extents: Vec<_> = range.physical_extents().collect();
-        let apply = || {
-            let selected = select()?;
-            if selected
-                .iter()
-                .any(|part| part.start > part.end || part.end > source.len())
-            {
-                return Err(MemoryError::Invalid(
-                    "download selection exceeds its destination",
-                ));
+        let mut extents = range.physical_extents();
+        let mut extent = extents.next();
+        let mut base = 0;
+        let mut previous = 0;
+        for part in selected {
+            if part.start < previous || part.start > part.end || part.end > source.len() {
+                return Err(MemoryError::Invalid("invalid download selection"));
             }
-            let mut base = 0usize;
-            for extent in &extents {
-                let end = base + extent.bytes as usize;
-                for part in &selected {
-                    let begin = base.max(part.start);
+            previous = part.end;
+            let mut begin = part.start;
+            while begin < part.end {
+                let current = extent.ok_or(MemoryError::Invalid("missing download destination"))?;
+                let end = base + current.bytes as usize;
+                if begin < end {
                     let stop = end.min(part.end);
-                    if begin < stop {
-                        let target = Extent {
-                            start: ArenaOffset::new(extent.start.get() + (begin - base) as u64),
-                            bytes: (stop - begin) as u64,
-                        };
-                        // The input retains this exact physical destination.
-                        unsafe {
-                            self.write_admitted(target, &source[begin..stop]);
-                        }
-                    }
+                    let target = Extent {
+                        start: ArenaOffset::new(current.start.get() + (begin - base) as u64),
+                        bytes: (stop - begin) as u64,
+                    };
+                    // SAFETY: the pin retains this exact physical destination.
+                    unsafe { self.write_admitted(target, &source[begin..stop]) };
+                    begin = stop;
                 }
-                base = end;
+                if begin >= end {
+                    base = end;
+                    extent = extents.next();
+                }
             }
-            Ok(())
-        };
-        apply()
+        }
+        Ok(())
     }
     /// The graphics owner has already resolved exact authority/dependencies.
     /// Apply the owned write before releasing its interval dependency. This
@@ -1005,6 +1092,7 @@ impl Machine {
                 .ok_or(MemoryError::Invalid("publication size overflows"))?;
         }
         let binding = CpuBinding::resolve(self);
+        let _publication = binding.as_ref().map(|_| self.begin_gpu_memory_change(true));
         if let Some(binding) = &binding {
             binding.notify_write(
                 extents.iter().copied(),
@@ -1055,6 +1143,7 @@ impl Machine {
             .physical_extents(offset, source.len() as u64)?
             .collect();
         let binding = CpuBinding::resolve(self);
+        let _publication = binding.as_ref().map(|_| self.begin_gpu_memory_change(true));
         if let Some(binding) = &binding {
             binding.notify_write(
                 extents.iter().copied(),
@@ -1164,6 +1253,9 @@ impl crate::Allocation {
             .collect();
         let machine = self.machine();
         let binding = CpuBinding::resolve(machine);
+        let _publication = binding
+            .as_ref()
+            .map(|_| machine.begin_gpu_memory_change(true));
         if let Some(binding) = &binding {
             binding.notify_write(
                 extents.iter().copied(),
@@ -1183,4 +1275,27 @@ impl crate::Allocation {
             .request_device_access(vec![range], crate::AccessOperation::Write(source.into()))
             .map(crate::Access::Pending)
     }
+}
+
+#[test]
+fn empty_capture_does_not_allocate_pages_or_hide_future_writes() -> Result<(), MemoryError> {
+    let machine = Machine::new(4 * PAGE_SIZE)?;
+    let allocation = machine.account(4 * PAGE_SIZE)?.allocate(4 * PAGE_SIZE)?;
+    let range = |offset| AllocationRange::new(allocation.pin(), offset, PAGE_SIZE);
+    let inputs = [range(0)?, range(3 * PAGE_SIZE)?];
+    let unbacked = |ranges: &[AllocationRange]| {
+        machine.read_resources(ranges, |reader| Ok(reader.is_unbacked()))
+    };
+    let before = machine.arena().committed_bytes()?;
+    assert!(unbacked(&inputs)?);
+    assert_eq!(before, machine.arena().committed_bytes()?);
+    let alias = range(3 * PAGE_SIZE)?;
+    let extent = alias.physical_extents().next().unwrap();
+    machine.write_resources(&[alias], |writer| {
+        writer.region(extent)?.write_at(0, &[1]);
+        Ok(())
+    })?;
+    assert!(!unbacked(&inputs)?);
+    assert!(unbacked(&inputs[..1])?);
+    Ok(())
 }

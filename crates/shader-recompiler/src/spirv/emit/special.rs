@@ -126,7 +126,8 @@ impl EmitContext<'_> {
         self.builder.label(merge)
     }
     pub(super) fn special_instruction(&mut self, ir: &Ir, id: InstId) -> Result<Option<Id>> {
-        let opcode = ir.inst(id)?.opcode();
+        let inst = ir.inst(id)?;
+        let opcode = inst.opcode();
         let f = self.types.f32[0];
         let u = self.types.u32[0];
         let value = match opcode {
@@ -226,7 +227,11 @@ impl EmitContext<'_> {
                     Scope::Workgroup
                 } as u32)?;
                 let semantics = if opcode == O::Barrier {
-                    M::ACQUIRE_RELEASE | M::WORKGROUP_MEMORY
+                    let mut semantics = M::ACQUIRE_RELEASE | M::WORKGROUP_MEMORY;
+                    if self.requires_coherent_global_memory {
+                        semantics |= M::UNIFORM_MEMORY;
+                    }
+                    semantics
                 } else {
                     M::ACQUIRE_RELEASE
                         | M::UNIFORM_MEMORY
@@ -245,6 +250,17 @@ impl EmitContext<'_> {
                 Id::NONE
             }
             O::WorkgroupId => self.op(Op::Load, self.types.u32[2], &[self.objects.workgroup_id])?,
+            O::MeshFirstWorkgroup => self.mesh_first_workgroup()?,
+            O::LoadTaskPayload => {
+                let index = self.def(ir, inst.arg(0)?)?;
+                self.load_task_payload(index)?
+            }
+            O::StoreTaskPayload | O::StoreMeshOutput | O::StoreMeshIndex => {
+                let index = self.def(ir, inst.arg(0)?)?;
+                let value = self.def(ir, inst.arg(1)?)?;
+                self.store_mesh_memory(opcode, index, value)?;
+                Id::NONE
+            }
             O::LocalInvocationId => self.op(
                 Op::Load,
                 self.types.u32[2],

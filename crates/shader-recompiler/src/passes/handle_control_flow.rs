@@ -1,4 +1,4 @@
-//! Conditional values and dominance for draw-time texture handle programs.
+//! Conditional values and dominance for resource tracking.
 //! https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/shader_recompiler/ir_opt/texture_pass.cpp
 use crate::{
     Result,

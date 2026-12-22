@@ -49,19 +49,20 @@ impl Residency<'_> {
                     .constructing
                     .push(Resource::Buffer(range.buffer));
             }
+            // Building the table needs stable addresses only. The descriptor
+            // binding synchronizes and marks the targets when they are used.
             let mut ranges = Vec::with_capacity(merged.len());
             for span in &merged {
                 let range = self.device_buffer(
                     span.address,
                     span.size,
                     vk::BufferUsageFlags::STORAGE_BUFFER,
-                    true,
+                    false,
                     false,
                 )?;
                 self.runtime
                     .constructing
                     .push(Resource::Buffer(range.buffer));
-                self.use_buffer(range.buffer, range.offset, range.size)?;
                 ranges.push(range);
             }
             let mut addresses = HashMap::default();
@@ -136,7 +137,7 @@ impl Residency<'_> {
                 "invalid NVN pointer table range",
             ));
         }
-        self.flush_read_span(range.address, range.size)?;
+        self.flush_read_span(range.address, range.size, None)?;
         let mut words = smallvec::SmallVec::<[u64; 32]>::from_elem(0, range.size as usize / 8);
         self.runtime
             .device_reader

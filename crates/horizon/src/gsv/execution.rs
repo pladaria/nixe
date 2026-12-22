@@ -2,7 +2,9 @@
 //! admits retained inputs; neither worker retains an accepted kernel request.
 use super::gpu::{GpuAddressSpace, GpuCapture, GpuMemory};
 use nixe_gpu::native::ImageAddressSpace;
-use nixe_gpu_ampere::{self as ampere, FrontendHost, PreparationHost, Result, Source};
+use nixe_gpu_ampere::{
+    self as ampere, FrontendHost, PreparationHost, RenderMemory as _, Result, Source,
+};
 use nixe_memory::{Access, AccessResult, Machine, PendingAccess};
 use nixe_runtime::RunnableProcess;
 use std::{
@@ -18,10 +20,12 @@ use std::{
 mod commands;
 mod control;
 mod dependencies;
-mod dma;
 mod frontend;
-mod nvn;
+mod qmd;
+mod renderer;
 mod semaphore;
+mod snapshot;
+pub(super) use control::Presentation;
 
 /// One physical cache and native owner are selected for the application. The
 /// startup closure erases its type once; command preparation stays monomorphic.
@@ -84,20 +88,23 @@ impl AmpereGraphics {
         session.attach(nixe_nvn::Graphics {
             heap: self.heap.clone(),
             surfaces: None,
-            backend: nvn::client(&executor.endpoint, display.clone()),
+            backend: crate::nvn_backend::Client::new(&executor.endpoint, display.clone()),
             display: Some(display),
         })
     }
 }
 
+const MAX_INGRESS: usize = 128;
 const MAX_INPUT: usize = 64 * 1024 * 1024;
 
-pub(crate) struct Submission {
+struct Submission {
     pub id: u64,
     pub channel: u64,
     pub space_id: u64,
+    qmd: Arc<Mutex<ampere::compute::Scheduler>>,
     pub space: Arc<RwLock<GpuAddressSpace>>,
-    pub entries: Vec<ampere::GpfifoEntry>,
+    entries: Vec<ampere::GpfifoEntry>,
+    suspensions: Arc<std::sync::atomic::AtomicU64>,
     pub timeline: Arc<Mutex<crate::gsv::syncpt::Counter>>,
     pub completion: Option<nixe_gpu::ReservedTimelinePoint>,
     pub(crate) publication: Option<Publication>,
@@ -114,11 +121,13 @@ impl Drop for Permit {
 }
 #[derive(Debug)]
 pub(crate) struct Stopped;
+#[derive(Debug)]
 struct ReplyState {
     result: Option<std::result::Result<(), Stopped>>,
     wake: Option<Waker>,
     finished: bool,
 }
+#[derive(Debug)]
 pub(crate) struct Completion(Arc<Mutex<ReplyState>>);
 impl Completion {
     fn new() -> (Reply, Self) {
@@ -169,7 +178,7 @@ impl Drop for Reply {
     }
 }
 enum Ingress {
-    Submit(Arc<Submission>),
+    Submit(Arc<Submission>, snapshot::Snapshot),
     Memory(MemoryJob, Reply),
     Retire(u64, Reply),
     Stop,
@@ -177,18 +186,37 @@ enum Ingress {
 enum Control {
     InstallChannel(u64, ampere::BackState),
     InstallMacro(ampere::MacroProgram),
+    Transfer(Source, Box<ampere::Transfer>),
+    CaptureIndirect(Source, Arc<ampere::IndirectSnapshot>, Box<GpuCapture>),
+    ReadIndirect(
+        Arc<ampere::IndirectSnapshot>,
+        mpsc::SyncSender<Result<[u32; 3]>>,
+    ),
+    DeferredMethod(Source, ampere::IndirectWord),
+    Qmd(Source, Arc<ampere::compute::Command>),
     Failure(Box<str>),
     Begin(Arc<Submission>, std::time::Instant),
     End,
-    Memory(MemoryJob, Reply),
+    // A guest publication is global and can precede activation of the next
+    // submission (e.g. a sync-wait GPFIFO entry before its command fetch).
+    GuestSync,
+    FlushCommandPages(smallvec::SmallVec<[u64; 2]>),
+    ReleaseFences,
+    Memory(MemoryJob, mpsc::SyncSender<Result<qmd::Invalidations>>),
     Retire(u64, Reply),
+}
+// SAFETY: the only data producer is Ampere's ordered Writer.
+unsafe impl nixe_gpu::ordered::WordEncoding for Control {
+    fn record_words(header: u64) -> usize {
+        ampere::ordered::record_words(header)
+    }
 }
 #[derive(Debug)]
 pub(crate) struct Executor {
     input: mpsc::SyncSender<Ingress>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
-    frontend_thread: thread::Thread,
+    waiters: Arc<semaphore::Waiters>,
     budget: Arc<AtomicUsize>,
     next: std::sync::atomic::AtomicU64,
     endpoint: Arc<control::Endpoint>,
@@ -217,8 +245,9 @@ impl Executor {
         + Send
         + 'static,
     ) -> Result<Arc<Self>> {
-        let (input, receive) = mpsc::sync_channel(128);
+        let (input, receive) = mpsc::sync_channel(MAX_INGRESS);
         let (send, mut recv) = nixe_gpu::ordered::channel(1 << 17);
+        let frontend_wake = send.producer_wake();
         let stop = Arc::new(AtomicBool::new(false));
         let machine = process.memory().space().machine().clone();
         let clock = process.scheduler().clock().clone();
@@ -227,8 +256,12 @@ impl Executor {
         let route: Arc<dyn nixe_memory::DeviceAccessEndpoint> = endpoint.clone();
         machine.set_device_endpoint(&route);
         let back_endpoint = endpoint.clone();
-        let waiters = Arc::new(semaphore::Waiters::default());
+        let waiters = Arc::new(semaphore::Waiters::new(
+            machine.arena().capacity().next_power_of_two().ilog2(),
+            frontend_wake,
+        ));
         let front_waiters = waiters.clone();
+        let back_waiters = waiters.clone();
         let front_stop = stop.clone();
         let front_machine = machine.clone();
         let front_process = weak.clone();
@@ -239,15 +272,16 @@ impl Executor {
                 let result = command_receive
                     .recv()
                     .map_err(|_| "GPU initialization failed".into())
-                    .and_then(|commands| {
+                    .and_then(|(ready, affinity)| {
                         frontend::run(
                             receive,
                             send,
                             front_machine,
                             &front_stop,
                             &front_waiters,
-                            commands,
+                            ready,
                             mme_jit,
+                            affinity,
                         )
                     });
                 if let Err(e) = result
@@ -266,18 +300,22 @@ impl Executor {
             .name("nixe-ampere-gpu".into())
             .spawn(move || {
                 let result = (|| {
-                    let mut renderer = initialize().map_err(|e| e.to_string().into_boxed_str())?;
+                    let (mut renderer, ready) =
+                        renderer::Renderer::new(initialize, back_endpoint.clone(), back_waiters)?;
+                    let affinity = weak
+                        .upgrade()
+                        .map(|process| process.bind_graphics_workers())
+                        .unwrap_or_default();
+                    let uuid = ready.uuid;
                     command_send
-                        .send(renderer.command_memory())
+                        .send((ready, affinity))
                         .map_err(|_| "GPU command owner stopped")?;
-                    let _ = back_uuid.set(renderer.device_uuid());
-                    back_endpoint.bind(&mut renderer)?;
+                    let _ = back_uuid.set(uuid);
                     let result = preparation(
                         &mut recv,
                         machine,
                         clock,
                         &back_stop,
-                        &waiters,
                         &back_endpoint,
                         &mut renderer,
                     );
@@ -289,10 +327,9 @@ impl Executor {
                             process.report_device_failure(error.clone());
                         }
                     }
+                    recv.cancel(drop);
                     back_endpoint.stop();
-                    let teardown = renderer
-                        .teardown()
-                        .map_err(|e| e.to_string().into_boxed_str());
+                    let teardown = renderer.finish();
                     result.and(teardown)
                 })();
                 back_endpoint.stop();
@@ -315,7 +352,7 @@ impl Executor {
         Ok(Arc::new(Self {
             input,
             stop,
-            frontend_thread: front.thread().clone(),
+            waiters,
             threads: vec![back, front],
             budget: Arc::new(AtomicUsize::new(0)),
             next: std::sync::atomic::AtomicU64::new(1),
@@ -323,16 +360,23 @@ impl Executor {
             device_uuid,
         }))
     }
-    pub fn submission(
+    pub fn submit(
         &self,
         space: Arc<RwLock<GpuAddressSpace>>,
         entries: Vec<ampere::GpfifoEntry>,
+        suspensions: Arc<std::sync::atomic::AtomicU64>,
         timeline: Arc<Mutex<crate::gsv::syncpt::Counter>>,
         completion: Option<nixe_gpu::ReservedTimelinePoint>,
         publication: Option<Publication>,
-    ) -> Result<Submission> {
+    ) -> Result<()> {
+        if self.stopped() {
+            return Err("native GPU owner is stopping".into());
+        }
         let channel = timeline.lock().unwrap().timeline.instance().get();
-        let space_id = space.read().unwrap().image_space_id();
+        let (space_id, qmd) = {
+            let space = space.read().unwrap();
+            (space.image_space_id(), space.qmd.clone())
+        };
         let bytes = entries
             .iter()
             .try_fold(0_usize, |sum, e| sum.checked_add(e.words as usize * 4))
@@ -346,43 +390,59 @@ impl Executor {
             bytes,
             budget: self.budget.clone(),
         };
-        Ok(Submission {
+        let job = Arc::new(Submission {
             id: self.next.fetch_add(1, Ordering::Relaxed),
             channel,
             space_id,
+            qmd,
             space,
             entries,
+            suspensions,
             timeline,
             completion,
             publication,
             _permit: permit,
-        })
+        });
+        let snapshot = snapshot::Snapshot::submitted(&job, bytes, &self.waiters.wake)?;
+        self.input
+            .try_send(Ingress::Submit(job, snapshot))
+            .map_err(|e| format!("native GPU ingress: {e}").into_boxed_str())?;
+        self.waiters.wake.notify();
+        Ok(())
     }
-    pub fn present(&self, frame: crate::gsv::display::Frame) -> Result<Completion> {
+    pub fn suspended_channels(&self) -> bool {
+        self.waiters.active()
+    }
+    pub fn present(
+        &self,
+        frame: crate::gsv::display::Frame,
+        producer: Option<super::syncpt::CounterWait>,
+    ) -> Result<Completion> {
         if self.stopped() {
             return Err("native GPU owner is stopping".into());
         }
-        Ok(self.endpoint.present(frame))
+        let (reply, completion) = Completion::new();
+        let present = Box::new(Presentation {
+            endpoint: Arc::downgrade(&self.endpoint),
+            frame,
+            reply,
+        });
+        if let Some(wait) = producer {
+            wait.enqueue(present);
+        } else {
+            present.enqueue();
+        }
+        Ok(completion)
     }
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
-    }
-    pub fn submit(&self, submission: Submission) -> Result<()> {
-        if self.stopped() {
-            return Err("native GPU owner is stopping".into());
-        }
-        self.input
-            .try_send(Ingress::Submit(Arc::new(submission)))
-            .map_err(|e| format!("native GPU ingress: {e}").into_boxed_str())?;
-        self.frontend_thread.unpark();
-        Ok(())
     }
     pub fn memory(&self, job: MemoryJob) -> Result<Completion> {
         let (reply, completion) = Completion::new();
         self.input
             .try_send(Ingress::Memory(job, reply))
             .map_err(|e| format!("native GPU memory admission: {e}").into_boxed_str())?;
-        self.frontend_thread.unpark();
+        self.waiters.wake.notify();
         Ok(completion)
     }
     pub fn retire(&self, channel: u64) -> Result<Completion> {
@@ -390,7 +450,7 @@ impl Executor {
         self.input
             .try_send(Ingress::Retire(channel, reply))
             .map_err(|e| format!("native GPU retirement admission: {e}").into_boxed_str())?;
-        self.frontend_thread.unpark();
+        self.waiters.wake.notify();
         Ok(completion)
     }
 }
@@ -399,6 +459,7 @@ impl Drop for Executor {
         self.stop.store(true, Ordering::Release);
         self.endpoint.stop();
         let _ = self.input.try_send(Ingress::Stop);
+        self.waiters.wake.notify();
         for t in &self.threads {
             t.thread().unpark();
         }
@@ -413,7 +474,6 @@ struct Memory<'a> {
     machine: &'a Machine,
     space: &'a Arc<RwLock<GpuAddressSpace>>,
     stop: &'a AtomicBool,
-    waiters: &'a semaphore::Waiters,
 }
 impl Memory<'_> {
     fn pending(&self, mut pending: PendingAccess) -> Result<AccessResult> {
@@ -429,22 +489,6 @@ impl Memory<'_> {
             thread::park();
         }
     }
-    fn captured_read(&self, source: &Arc<GpuCapture>, bytes: Vec<u8>) -> Result<Vec<u8>> {
-        match self
-            .machine
-            .read_captured_owned(&source.ranges, 0, bytes)
-            .map_err(|e| e.to_string().into_boxed_str())?
-        {
-            Access::Ready(b) => Ok(b),
-            Access::Pending(p) => {
-                p.retain_owner(source.clone());
-                match self.pending(p)? {
-                    AccessResult::Read(b) => Ok(b),
-                    _ => Err("invalid command read completion".into()),
-                }
-            }
-        }
-    }
     fn read(&self, address: u64, bytes: usize) -> Result<Vec<u8>> {
         if bytes == 0 {
             return Ok(Vec::new());
@@ -456,48 +500,150 @@ impl Memory<'_> {
                     format!("GPU read address={address:#x} bytes={bytes:#x}: {e}").into_boxed_str()
                 })?,
         );
-        self.captured_read(&capture, vec![0; bytes])
+        match self
+            .machine
+            .read_captured_owned(&capture.ranges, 0, vec![0; bytes])
+            .map_err(|e| e.to_string().into_boxed_str())?
+        {
+            Access::Ready(bytes) => Ok(bytes),
+            Access::Pending(p) => {
+                p.retain_owner(capture);
+                match self.pending(p)? {
+                    AccessResult::Read(bytes) => Ok(bytes),
+                    _ => Err("invalid command read completion".into()),
+                }
+            }
+        }
     }
 }
 struct Front<'a> {
     writer: &'a mut ampere::ordered::Writer<Control>,
     memory: Memory<'a>,
     dependencies: &'a mut dependencies::Dependencies,
-    pending_write: Option<(u64, u64, u64)>,
+    pending_writes: smallvec::SmallVec<[(u64, u64, u64); 16]>,
     commands: &'a dyn nixe_gpu::command_memory::CommandMemory,
+    indirect_grid: bool,
+    qmd: &'a mut qmd::Mirror,
+    space_id: u64,
+    qmd_back: &'a Mutex<ampere::compute::Scheduler>,
 }
 impl Front<'_> {
+    fn indirect_source(&self, source: Source) -> Result<bool> {
+        if !self.indirect_grid {
+            return Ok(false);
+        }
+        let address = source.pushbuffer + u64::from(source.offset) * 4;
+        let memory = GpuMemory::new(self.memory.space);
+        Ok(memory
+            .mapped_read_span(address, 12)?
+            .and_then(|span| span.at(address, 12))
+            .is_some_and(|(device, _)| memory.memory.may_be_gpu_written(device, 12)))
+    }
     fn finish_writes(&mut self) {
-        if let Some((address, bytes, position)) = self.pending_write.take() {
-            self.dependencies
-                .note(&self.memory.space.read().unwrap(), address, bytes, position);
+        if !self.pending_writes.is_empty() {
+            let space = self.memory.space.read().unwrap();
+            self.place_writes(&space);
         }
     }
-    fn finish_draws(&mut self) -> Result<()> {
-        self.finish_writes();
-        self.writer.flush_state()?;
-        if self.dependencies.pending_draw {
+    fn place_writes(&mut self, space: &GpuAddressSpace) {
+        for (address, bytes, position) in self.pending_writes.drain(..) {
+            self.dependencies.note(space, address, bytes, position);
+        }
+    }
+    fn finish_draws(&mut self, boundary: Option<Control>) -> Result<()> {
+        // An ordered control already settles the active channel on the back.
+        // Only a boundary without a control needs an explicit draw record.
+        let settle = boundary.is_some() || self.dependencies.pending_draw;
+        if let Some(control) = boundary {
+            self.writer.append_control(control)?;
+        } else if self.dependencies.pending_draw {
             self.writer
                 .draw_boundary()
                 .map_err(|_| "native preparation stopped before draw boundary")?;
-            self.dependencies.any(self.writer.position());
+        } else {
+            self.writer.flush_state()?;
+        }
+        if settle {
+            self.dependencies.cache(self.writer.position());
             self.dependencies.pending_draw = false;
         }
+        self.finish_writes();
         Ok(())
+    }
+}
+impl Front<'_> {
+    fn note_effect(&mut self, writes: ampere::MemoryWrites, position: u64) {
+        use ampere::MemoryWrites::*;
+        match writes {
+            None => (),
+            Sync => {
+                self.finish_writes();
+                if self.dependencies.pending_draw {
+                    self.dependencies.cache(position);
+                }
+                self.dependencies.sync(position);
+                self.dependencies.pending_draw = false;
+            }
+            Unplaced => {
+                // Keep placed ranges: clean command-list fetches use the
+                // synchronized unknown-writer prefix, not every later write.
+                self.dependencies.unplaced(position);
+            }
+            Cache => self.dependencies.cache(position),
+            Draw => {
+                self.dependencies.cache(position);
+                self.dependencies.pending_draw = true;
+            }
+            Range { address, bytes } => self.note_write_range(address, bytes, position),
+            Pair { first, second } => {
+                self.note_write_range(first.0, first.1, position);
+                self.note_write_range(second.0, second.1, position);
+            }
+        }
+    }
+    fn note_write_range(&mut self, address: u64, bytes: u64, position: u64) {
+        if let Some((start, size, old_position)) = self.pending_writes.last_mut()
+            && address >= *start
+            && address <= start.saturating_add(*size)
+            && let Some(end) = address.checked_add(bytes)
+            && end.saturating_sub(*start) <= 0x4000
+        {
+            *size = (*size).max(end - *start);
+            *old_position = position;
+        } else {
+            // Delay physical translation until a consumer needs these
+            // positions or the bounded journal fills. Mapping changes are
+            // ordered after the current submission's admitted prefix.
+            if self.pending_writes.len() == self.pending_writes.inline_size() {
+                self.finish_writes();
+            }
+            self.pending_writes.push((address, bytes, position));
+        }
     }
 }
 impl FrontendHost for Front<'_> {
     fn install_macro(&mut self, _source: Source, program: ampere::MacroProgram) -> Result<()> {
-        self.finish_draws()?;
+        self.finish_draws(None)?;
         self.writer.send(Control::InstallMacro(program))
     }
-    fn run_macro(&mut self, source: Source, start: u32, parameters: &[u8]) -> Result<u64> {
-        // Complete prior primitives before the macro's coherent reads. FIFO
-        // reads and executable methods can publish cache contents anywhere;
-        // subsequent frontend reads must also include this ordered position.
-        self.finish_draws()?;
+    fn run_macro(
+        &mut self,
+        source: Source,
+        start: u32,
+        parameters: &[u8],
+        writes: ampere::MemoryWrites,
+    ) -> Result<u64> {
+        if writes == ampere::MemoryWrites::Draw {
+            // This program never reads memory or writes a frontend-owned
+            // address register. Its primitive effects may remain deferred,
+            // just like directly admitted draws, until the next consumer.
+            self.writer.flush_state()?;
+        } else {
+            // Complete prior primitives before the macro's coherent reads.
+            self.finish_draws(None)?;
+        }
         let position = self.writer.run_macro(source, start, parameters)?;
-        self.dependencies.any(position);
+        self.note_effect(writes, position);
         Ok(position)
     }
     fn wait_until(&mut self, position: u64) -> Result<()> {
@@ -506,63 +652,62 @@ impl FrontendHost for Front<'_> {
     fn reconcile(&mut self, source: Source) -> Result<()> {
         self.writer.reconcile(source)
     }
-    fn state(&mut self, source: Source, dirty: ampere::DirtyFlags) -> Result<()> {
-        self.writer.state(source, dirty)
+    fn state(
+        &mut self,
+        class: ampere::Class,
+        method: u32,
+        value: u32,
+        dirty: ampere::DirtyFlags,
+    ) -> Result<()> {
+        self.writer.state(class, method, value, dirty)
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn graphics_state(&mut self) -> Option<&mut ampere::ordered::StateBlock> {
+        self.writer.graphics_state()
+    }
+    fn constant_words(
+        &mut self,
+        source: Source,
+        words: &[u64],
+        address: u64,
+        sequential: bool,
+    ) -> Result<()> {
+        self.writer.constant_words(source, words, sequential)?;
+        self.note_write_range(address, words.len() as u64 * 4, self.writer.position());
+        Ok(())
+    }
+    fn transfer(&mut self, source: Source, transfer: ampere::Transfer) -> Result<()> {
+        let writes = transfer.writes();
+        self.writer
+            .send(Control::Transfer(source, Box::new(transfer)))?;
+        self.note_effect(writes, self.writer.position());
+        Ok(())
     }
     fn method(&mut self, source: Source, writes: ampere::MemoryWrites) -> Result<()> {
         self.writer.method(source)?;
         let position = self.writer.position();
-        if !matches!(
-            writes,
-            ampere::MemoryWrites::None | ampere::MemoryWrites::Sync
-        ) && (source.class != ampere::Class::ThreeD as u32 || source.method == 0x1b4)
-        {
-            self.dependencies.writer = position;
-        }
-        match writes {
-            ampere::MemoryWrites::None => (),
-            ampere::MemoryWrites::Sync => {
-                self.finish_writes();
-                self.dependencies.sync(position);
-                // The host operation itself flushes deferred draws on the back.
-                self.dependencies.pending_draw = false;
-            }
-            ampere::MemoryWrites::Any => {
-                self.pending_write = None;
-                self.dependencies.any(position);
-            }
-            ampere::MemoryWrites::Draw => {
-                self.pending_write = None;
-                self.dependencies.any(position);
-                self.dependencies.pending_draw = true;
-            }
-            ampere::MemoryWrites::Range { address, bytes } => {
-                if let Some((start, size, old_position)) = self.pending_write.as_mut()
-                    && address >= *start
-                    && address <= start.saturating_add(*size)
-                    && let Some(end) = address.checked_add(bytes)
-                    && end.saturating_sub(*start) <= 0x4000
-                {
-                    *size = (*size).max(end - *start);
-                    *old_position = position;
-                } else {
-                    self.finish_writes();
-                    self.pending_write = Some((address, bytes, position));
-                }
-            }
-        }
+        self.note_effect(writes, position);
         Ok(())
     }
+    fn inline_upload(
+        &mut self,
+        source: Source,
+        writes: ampere::MemoryWrites,
+        address: u64,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.keep_inline_upload(source, writes, address, bytes)
+    }
     fn barrier(&mut self) -> Result<()> {
-        self.finish_draws()?;
+        self.finish_draws(Some(Control::GuestSync))?;
         self.writer
-            .wait_until(self.writer.position())
+            .drain()
             .map_err(|_| "native preparation stopped before coherent dependency")?;
         self.dependencies.sync(self.writer.position());
         Ok(())
     }
     fn read(&mut self, address: u64, bytes: usize) -> Result<Vec<u8>> {
-        self.finish_draws()?;
+        self.finish_draws(None)?;
         let target =
             self.dependencies
                 .target(&self.memory.space.read().unwrap(), address, bytes as u64);
@@ -574,50 +719,79 @@ impl FrontendHost for Front<'_> {
     fn stopped(&self) -> bool {
         self.memory.stop.load(Ordering::Acquire)
     }
+    fn snapshot_indirect(
+        &mut self,
+        source: Source,
+        snapshot: Arc<ampere::IndirectSnapshot>,
+    ) -> Result<bool> {
+        if !self.indirect_source(source)? {
+            return Ok(false);
+        }
+        let address = source.pushbuffer + u64::from(source.offset) * 4;
+        let capture = GpuMemory::new(self.memory.space)
+            .capture_mapped(address, 12)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        self.finish_draws(None)?;
+        self.writer.send(Control::CaptureIndirect(
+            source,
+            snapshot,
+            Box::new(capture),
+        ))?;
+        Ok(true)
+    }
+    fn read_indirect(&mut self, snapshot: Arc<ampere::IndirectSnapshot>) -> Result<[u32; 3]> {
+        self.finish_draws(None)?;
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.writer.send(Control::ReadIndirect(snapshot, reply))?;
+        self.writer.flush()?;
+        self.writer.wait_until(self.writer.position())?;
+        receive
+            .recv()
+            .map_err(|_| Box::<str>::from("indirect snapshot reader stopped"))?
+    }
+    fn deferred_method(
+        &mut self,
+        source: Source,
+        word: ampere::IndirectWord,
+        writes: ampere::MemoryWrites,
+    ) -> Result<()> {
+        self.finish_draws(None)?;
+        self.writer.send(Control::DeferredMethod(source, word))?;
+        self.note_effect(writes, self.writer.position());
+        Ok(())
+    }
+    fn compute(&mut self, source: Source, command: ampere::compute::Command) -> Result<()> {
+        self.submit_qmd(source, command)
+    }
 }
-struct Back<'a, E> {
-    renderer: &'a mut E,
+struct Back<'a, E: ampere::Rasterizer> {
+    renderer: &'a mut renderer::Renderer<E>,
     source: Source,
     memory: Memory<'a>,
     clock: &'a nixe_scheduler::VirtualClock,
+    qmd: &'a Mutex<ampere::compute::Scheduler>,
 }
-impl<E: ampere::Rasterizer> PreparationHost for Back<'_, E> {
-    fn constants(
-        &mut self,
-        registers: &ampere::Registers,
-        offset: u32,
-        bytes: &[u8],
-    ) -> Result<()> {
-        self.renderer.write_constants(
-            self.source,
-            registers,
-            offset,
-            bytes,
-            &mut GpuMemory::new(self.memory.space),
-        )?;
-        if self.memory.waiters.active() {
-            self.renderer.flush_constants()?;
-            let address = registers
-                .address(0x2384, 0x2388)
-                .checked_add(u64::from(offset))
-                .ok_or("constant-buffer address overflow")?;
-            let capture = GpuMemory::new(self.memory.space)
-                .capture(address, bytes.len() as u64)
-                .map_err(|e| e.to_string().into_boxed_str())?;
-            self.memory
-                .waiters
-                .written(&capture.ranges, 0, bytes, |source| {
-                    read_owned(self.renderer, &source.ranges, 4)
-                })?;
-        }
-        Ok(())
+impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back<'_, E> {
+    fn set_source(&mut self, source: Source) {
+        self.source = source;
     }
-    fn flush_constants(&mut self) -> Result<()> {
-        self.renderer.flush_constants()
+    fn invalidate_draw_reuse(&mut self) {
+        self.renderer.gpu.invalidate_draw_reuse(false);
+    }
+    fn constant_writer<'b>(
+        &'b mut self,
+        target: &'b mut ampere::ConstantBinding,
+    ) -> impl FnMut(Source, u32, &[u8]) -> Result<()> + 'b {
+        self.renderer
+            .constant_writer(target, self.memory.space, &mut self.source)
+    }
+    fn flush_writes(&mut self) -> Result<()> {
+        self.renderer.gpu.flush_writes()
     }
 
     fn copy(&mut self, operation: &nixe_gpu::native::MemoryCopy) -> Result<()> {
-        self.copy_memory(operation)
+        self.renderer
+            .copy(self.source, self.memory.space, operation)
     }
     fn reduce_report(
         &mut self,
@@ -626,27 +800,19 @@ impl<E: ampere::Rasterizer> PreparationHost for Back<'_, E> {
         operation: u32,
         signed: bool,
     ) -> Result<()> {
-        if address & 3 != 0 {
-            return Err("unaligned native semaphore reduction".into());
-        }
-        let capture = GpuMemory::new(self.memory.space)
-            .capture(address, 4)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        let ranges = capture
-            .ranges
-            .capture(0, 4)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        self.renderer
-            .reduce_report(self.source, &ranges, payload, operation, signed)?;
-        self.renderer
-            .signal_fence(Some(Box::new(move |result| {
-                drop(capture);
-                result
-            })))
-            .map_err(|e| e.to_string().into())
+        self.renderer.report(
+            self.source,
+            self.memory.space,
+            address,
+            renderer::ReportValue::Reduction {
+                payload,
+                operation,
+                signed,
+            },
+        )
     }
     fn reset_samples_passed(&mut self) -> Result<()> {
-        self.renderer.reset_samples_passed(self.source)
+        self.renderer.gpu.reset_samples_passed(self.source)
     }
     fn report_samples_passed(&mut self, address: u64, short: bool) -> Result<()> {
         let bytes = if short { 4 } else { 16 };
@@ -657,9 +823,11 @@ impl<E: ampere::Rasterizer> PreparationHost for Back<'_, E> {
             .ranges
             .capture(0, bytes)
             .map_err(|e| e.to_string().into_boxed_str())?;
-        self.renderer
-            .report_samples_passed(self.source, &ranges, short, self.timestamp())?;
-        self.renderer
+        let source = self.source;
+        let timestamp = self.timestamp();
+        let renderer = &mut self.renderer.gpu;
+        renderer.report_samples_passed(source, &ranges, short, timestamp)?;
+        renderer
             .signal_fence(Some(Box::new(move |result| {
                 drop(capture);
                 result
@@ -667,86 +835,86 @@ impl<E: ampere::Rasterizer> PreparationHost for Back<'_, E> {
             .map_err(|e| e.to_string().into())
     }
     fn blit(&mut self, source: Source, operation: &ampere::blit::Blit) -> Result<()> {
-        let accelerated =
-            self.renderer
-                .blit(source, operation, &mut GpuMemory::new(self.memory.space))?;
-        if accelerated {
-            return Ok(());
-        }
-        let copy = operation
-            .byte_copy()?
-            .ok_or("unsupported byte-copy fallback")?;
-        self.copy_memory(&copy)
-    }
-    fn read(&mut self, address: u64, bytes: usize) -> Result<Vec<u8>> {
-        if bytes == 0 {
-            return Ok(Vec::new());
-        }
-        let capture = GpuMemory::new(self.memory.space)
-            .capture(address, bytes as u64)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        read_owned(self.renderer, &capture.ranges, bytes)
+        self.renderer.blit(source, self.memory.space, operation)
     }
     fn read_into(&mut self, address: u64, destination: &mut [u8]) -> Result<()> {
         if destination.is_empty() {
             return Ok(());
         }
-        let capture = GpuMemory::new(self.memory.space)
-            .capture(address, destination.len() as u64)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        self.renderer.read_memory_into(&capture.ranges, destination)
+        self.renderer.gpu.read_memory_into(
+            &mut GpuMemory::new(self.memory.space),
+            address,
+            destination,
+        )
     }
-    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<()> {
-        if bytes.is_empty() {
-            return Ok(());
+    fn read_qmd(&mut self, address: u64) -> Result<ampere::compute::Descriptor> {
+        self.renderer
+            .gpu
+            .read_qmd(&mut GpuMemory::new(self.memory.space), address)
+    }
+    fn write(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        grid: Option<&Arc<ampere::IndirectSnapshot>>,
+    ) -> Result<()> {
+        self.renderer.write(self.memory.space, address, bytes, grid)
+    }
+    fn read_indirect(&mut self, snapshot: &ampere::IndirectSnapshot) -> Result<[u32; 3]> {
+        self.renderer.gpu.read_indirect(snapshot)
+    }
+    fn write_deferred(
+        &mut self,
+        address: u64,
+        bytes: &[u8],
+        words: &[(usize, ampere::IndirectWord)],
+    ) -> Result<()> {
+        let mut offset = 0;
+        for (at, word) in words {
+            if *at < offset || *at + 4 > bytes.len() {
+                return Err("invalid deferred write ranges".into());
+            }
+            self.write(address + offset as u64, &bytes[offset..*at], None)?;
+            let capture = GpuMemory::new(self.memory.space)
+                .capture(address + *at as u64, 4)
+                .map_err(|e| e.to_string().into_boxed_str())?;
+            self.renderer.transfer_indirect(
+                self.source,
+                ampere::IndirectTransfer::Store(word.clone()),
+                capture,
+            )?;
+            offset = *at + 4;
         }
-        let capture = GpuMemory::new(self.memory.space)
-            .capture(address, bytes.len() as u64)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        self.renderer.write_memory(&capture.ranges, bytes)?;
-        self.memory
-            .waiters
-            .written(&capture.ranges, 0, bytes, |source| {
-                read_owned(self.renderer, &source.ranges, 4)
-            })
+        self.write(address + offset as u64, &bytes[offset..], None)
     }
     fn report(&mut self, address: u64, bytes: Vec<u8>) -> Result<()> {
-        let capture = GpuMemory::new(self.memory.space)
-            .capture(address, bytes.len() as u64)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        let ranges = capture
-            .ranges
-            .capture(0, bytes.len() as u64)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        self.renderer
-            .report_memory(
-                nixe_gpu::FrontendSubmissionId::new(self.source.submission),
-                ranges,
-                bytes.into(),
-                false,
-            )
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        // Physical pins alone do not retain the client's CPU sharing lease.
-        self.renderer
-            .signal_fence(Some(Box::new(move |result| {
-                drop(capture);
-                result
-            })))
-            .map_err(|e| e.to_string().into())
+        self.renderer.report(
+            self.source,
+            self.memory.space,
+            address,
+            renderer::ReportValue::Payload(bytes.into()),
+        )
     }
     fn barrier(&mut self) -> Result<()> {
         self.renderer
+            .gpu
             .order_device(nixe_gpu::FrontendSubmissionId::new(self.source.submission))
             .map_err(|e| e.to_string().into())
     }
     fn fragment_barrier(&mut self, before_depth: bool) -> Result<()> {
-        self.renderer.fragment_barrier(self.source, before_depth)
-    }
-    fn invalidate_texture_data(&mut self) -> Result<()> {
         self.renderer
+            .gpu
+            .fragment_barrier(self.source, before_depth)
+    }
+    fn invalidate_caches(&mut self, wait_for_idle: bool) -> Result<()> {
+        self.renderer
+            .gpu
             .invalidate_gpu_cache()
             .map_err(|e| e.to_string().into_boxed_str())?;
-        self.barrier()
+        if wait_for_idle {
+            self.barrier()?;
+        }
+        Ok(())
     }
     fn timestamp(&self) -> u64 {
         // @SPECULATIVE: retain the current report-clock scale until GA10F's
@@ -761,7 +929,7 @@ impl<E: ampere::Rasterizer> PreparationHost for Back<'_, E> {
         launch: &ampere::compute::Launch,
         registers: &ampere::Registers,
     ) -> Result<()> {
-        self.renderer.dispatch(
+        self.renderer.gpu.dispatch(
             self.source,
             launch,
             registers,
@@ -775,6 +943,7 @@ impl<E: ampere::Rasterizer> PreparationHost for Back<'_, E> {
         state: &mut ampere::GraphicsState,
     ) -> Result<()> {
         self.renderer
+            .gpu
             .clear(source, regs, state, &mut GpuMemory::new(self.memory.space))
     }
     fn draw(
@@ -784,10 +953,12 @@ impl<E: ampere::Rasterizer> PreparationHost for Back<'_, E> {
         state: &mut ampere::GraphicsState,
     ) -> Result<()> {
         self.renderer
+            .gpu
             .draw(draw, regs, state, &mut GpuMemory::new(self.memory.space))
+            .map_err(|error| draw.source.error(error))
     }
 }
-fn read_owned(
+fn read_owner(
     renderer: &mut impl nixe_gpu::OwnerMemory,
     capture: &nixe_memory::CapturedMemory,
     bytes: usize,
@@ -795,6 +966,13 @@ fn read_owned(
     let ranges = capture
         .capture(0, bytes as u64)
         .map_err(|e| e.to_string().into_boxed_str())?;
+    read_ranges(renderer, ranges, bytes)
+}
+fn read_ranges(
+    renderer: &mut impl nixe_gpu::OwnerMemory,
+    ranges: Vec<nixe_memory::AllocationRange>,
+    bytes: usize,
+) -> Result<Vec<u8>> {
     match renderer
         .access_memory(ranges, nixe_memory::AccessOperation::Read(vec![0; bytes]))
         .map_err(|e| e.to_string().into_boxed_str())?
@@ -803,214 +981,221 @@ fn read_owned(
         _ => Err("invalid owner memory read completion".into()),
     }
 }
+/// A channel is owned by the active submission until a genuine context
+/// switch. Its inactive slot is empty, never a duplicate render state.
+type Channels = BTreeMap<u64, Option<Box<ampere::Preparation>>>;
+struct Active {
+    job: Arc<Submission>,
+    channel: Box<ampere::Preparation>,
+}
+impl Active {
+    fn suspend(self, channels: &mut Channels) {
+        *channels.get_mut(&self.job.channel).unwrap() = Some(self.channel);
+    }
+    fn host<'a, E: ampere::Rasterizer>(
+        &'a mut self,
+        renderer: &'a mut renderer::Renderer<E>,
+        machine: &'a Machine,
+        clock: &'a nixe_scheduler::VirtualClock,
+        stop: &'a AtomicBool,
+        source: Source,
+    ) -> (&'a mut ampere::Preparation, Back<'a, E>) {
+        (
+            &mut self.channel,
+            Back {
+                renderer,
+                source,
+                memory: Memory {
+                    machine,
+                    space: &self.job.space,
+                    stop,
+                },
+                clock,
+                qmd: &self.job.qmd,
+            },
+        )
+    }
+}
 fn preparation<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
     input: &mut nixe_gpu::ordered::Receiver<Control>,
     machine: Machine,
     clock: nixe_scheduler::VirtualClock,
     stop: &AtomicBool,
-    waiters: &semaphore::Waiters,
-    endpoint: &control::Endpoint,
-    renderer: &mut E,
+    endpoint: &Arc<control::Endpoint>,
+    renderer: &mut renderer::Renderer<E>,
 ) -> Result<()> {
-    let mut current = None::<Arc<Submission>>;
-    let mut channels = BTreeMap::<u64, ampere::Preparation>::new();
-    let mut schedulers = BTreeMap::<u64, ampere::compute::Scheduler>::new();
+    let mut active = None::<Active>;
+    let mut channels = Channels::new();
     let mut source = Source::default();
     while !stop.load(Ordering::Acquire) {
         while let Some(message) = input.try_recv() {
-            if matches!(&message, nixe_gpu::ordered::Read::Control(_))
-                && let Some(job) = &current
+            // Transfer consumes its own pending draws/constants. Pure
+            // installation controls don't observe them. All observable
+            // external boundaries settle the current channel once.
+            if let nixe_gpu::ordered::Read::Control(control) = &message
+                && !matches!(
+                    control,
+                    Control::Transfer(..) | Control::InstallChannel(..) | Control::Qmd(..)
+                )
             {
-                channels.get_mut(&job.channel).unwrap().flush(&mut Back {
-                    renderer,
-                    source,
-                    memory: Memory {
-                        machine: &machine,
-                        space: &job.space,
-                        stop,
-                        waiters,
-                    },
-                    clock: &clock,
-                })?;
+                let sync = matches!(control, Control::GuestSync);
+                if let Some(active) = &mut active {
+                    let (channel, mut host) = active.host(renderer, &machine, &clock, stop, source);
+                    channel.flush(&mut host)?;
+                }
+                if sync || active.is_some() {
+                    renderer.gpu.invalidate_draw_reuse(sync);
+                }
             }
             match message {
                 nixe_gpu::ordered::Read::Control(Control::Failure(error)) => return Err(error),
+                // The common ordered boundary above has already settled any
+                // active channel and published this global synchronization.
+                nixe_gpu::ordered::Read::Control(Control::GuestSync) => {}
+                nixe_gpu::ordered::Read::Control(Control::FlushCommandPages(pages)) => {
+                    renderer.gpu.flush_command_pages(&pages)?;
+                }
+                nixe_gpu::ordered::Read::Control(Control::ReleaseFences) => {
+                    renderer
+                        .gpu
+                        .release_fences()
+                        .map_err(|e| e.to_string().into_boxed_str())?;
+                }
                 nixe_gpu::ordered::Read::Control(Control::InstallChannel(id, state)) => {
-                    renderer.create_channel(id);
-                    if channels
-                        .insert(id, ampere::Preparation::new(state))
-                        .is_some()
-                    {
+                    renderer.gpu.create_channel(id);
+                    let channel = Box::new(ampere::Preparation::new(state));
+                    if channels.insert(id, Some(channel)).is_some() {
                         return Err("duplicate native channel installation".into());
                     }
                 }
                 nixe_gpu::ordered::Read::Control(Control::InstallMacro(program)) => {
-                    let job = current.as_ref().ok_or("macro program outside submission")?;
-                    channels
-                        .get_mut(&job.channel)
-                        .unwrap()
+                    active
+                        .as_mut()
+                        .ok_or("macro program outside submission")?
+                        .channel
                         .install_macro(program);
+                }
+                nixe_gpu::ordered::Read::Control(Control::Transfer(at, transfer)) => {
+                    let (channel, mut host) = active
+                        .as_mut()
+                        .ok_or("transfer outside submission")?
+                        .host(renderer, &machine, &clock, stop, at);
+                    channel
+                        .transfer(at, &transfer, &mut host)
+                        .map_err(|e| at.error(e))?;
+                }
+                nixe_gpu::ordered::Read::Control(Control::CaptureIndirect(
+                    at,
+                    snapshot,
+                    capture,
+                )) => {
+                    renderer.transfer_indirect(
+                        at,
+                        ampere::IndirectTransfer::Capture(snapshot),
+                        *capture,
+                    )?;
+                }
+                nixe_gpu::ordered::Read::Control(Control::ReadIndirect(snapshot, reply)) => {
+                    let result = renderer.gpu.read_indirect(&snapshot);
+                    let _ = reply.send(result.clone());
+                    result?;
+                }
+                nixe_gpu::ordered::Read::Control(Control::DeferredMethod(at, word)) => {
+                    let (channel, mut host) = active
+                        .as_mut()
+                        .ok_or("deferred method outside submission")?
+                        .host(renderer, &machine, &clock, stop, at);
+                    channel.deferred_method(at, word, &mut host)?;
+                }
+                nixe_gpu::ordered::Read::Control(Control::Qmd(at, command)) => {
+                    let current = active.as_mut().ok_or("QMD outside submission")?;
+                    let (channel, mut host) = current.host(renderer, &machine, &clock, stop, at);
+                    let qmd = host.qmd;
+                    host.renderer.gpu.invalidate_draw_reuse(false);
+                    channel
+                        .qmd(&command, &mut qmd.lock().unwrap(), &mut host)
+                        .map_err(|e| at.error(e))?;
                 }
                 nixe_gpu::ordered::Read::Control(Control::Begin(job, started)) => {
                     source.channel = job.channel;
                     source.submission = job.id;
-                    renderer.bind_channel(job.channel);
-                    renderer.begin_frame_work_at(started);
-                    current = Some(job);
-                }
-                nixe_gpu::ordered::Read::Control(Control::End) => {
-                    let job = current.take().ok_or("submission end without beginning")?;
-                    // A PCAS request with unresolved dependencies remains in
-                    // the address-space scheduler; it is not a running dispatch.
-                    // Retiring this command stream must not retire that QMD or
-                    // publish its releases. Subsequent PCAS can make it runnable.
-                    renderer
-                        .end_command_list()
-                        .map_err(|e| e.to_string().into_boxed_str())?;
-                    if let Some(point) = &job.completion {
-                        for _ in 0..point.increments() {
-                            let (value, wide_value) = {
-                                let mut timeline = job.timeline.lock().unwrap();
-                                let value = timeline
-                                    .timeline
-                                    .consume_increment(point.owner(), point)
-                                    .map_err(|e| e.to_string().into_boxed_str())?;
-                                timeline.consumed_value = timeline
-                                    .consumed_value
-                                    .checked_add(1)
-                                    .ok_or("native counter overflow")?;
-                                (value, timeline.consumed_value)
-                            };
-                            if let Some(publication) = &job.publication {
-                                let id = u64::from(value.syncpoint().get());
-                                if let Some(gpu) = &publication.gpu {
-                                    renderer
-                                        .report_memory(
-                                            nixe_gpu::FrontendSubmissionId::new(job.id),
-                                            gpu.capture(id * 4, 4)
-                                                .map_err(|e| e.to_string().into_boxed_str())?,
-                                            Arc::from(value.value().get().to_le_bytes()),
-                                            false,
-                                        )
-                                        .map_err(|e| e.to_string().into_boxed_str())?;
-                                }
-                                if let Some((cpu, _, _)) = &publication.cpu {
-                                    renderer
-                                        .report_memory(
-                                            nixe_gpu::FrontendSubmissionId::new(job.id),
-                                            cpu.ranges()
-                                                .capture(0x40 + id * 8, 8)
-                                                .map_err(|e| e.to_string().into_boxed_str())?,
-                                            Arc::from(wide_value.to_le_bytes()),
-                                            false,
-                                        )
-                                        .map_err(|e| e.to_string().into_boxed_str())?;
-                                }
-                            }
-                            let job = job.clone();
-                            renderer
-                                .signal_fence(Some(Box::new(move |result| {
-                                    result?;
-                                    let point = job.completion.as_ref().unwrap();
-                                    let mut timeline = job.timeline.lock().unwrap();
-                                    timeline
-                                        .timeline
-                                        .increment_reserved(point.owner(), point)
-                                        .map_err(|e| {
-                                            Arc::new(nixe_memory::MemoryError::Execution(
-                                                e.to_string().into(),
-                                            ))
-                                        })?;
-                                    timeline.value = wide_value;
-                                    timeline.notify();
-                                    drop(timeline);
-                                    if let Some((_, notify, _)) =
-                                        job.publication.as_ref().and_then(|p| p.cpu.as_ref())
-                                    {
-                                        notify.signal();
-                                    }
-                                    Ok(())
-                                })))
-                                .map_err(|e| e.to_string().into_boxed_str())?;
+                    renderer.gpu.bind_channel(job.channel);
+                    renderer.gpu.begin_frame_work_at(started);
+                    if let Some(current) = &mut active
+                        && current.job.channel == job.channel
+                        && current.job.space_id == job.space_id
+                    {
+                        current.job = job;
+                    } else {
+                        if let Some(previous) = active.take() {
+                            previous.suspend(&mut channels);
                         }
+                        let channel = channels
+                            .get_mut(&job.channel)
+                            .and_then(Option::take)
+                            .ok_or("uninstalled native channel")?;
+                        active = Some(Active { job, channel });
                     }
                 }
+                nixe_gpu::ordered::Read::Control(Control::End) => {
+                    let current = active.take().ok_or("submission end without beginning")?;
+                    renderer.end(current.job.clone())?;
+                    current.suspend(&mut channels);
+                }
                 nixe_gpu::ordered::Read::Control(Control::Memory(job, reply)) => {
-                    job.apply(|space, address, size, compute| {
-                        renderer.invalidate_space(space, address, size);
-                        if compute && let Some(scheduler) = schedulers.get_mut(&space) {
-                            scheduler.invalidate(address, size)?;
-                        }
-                        Ok(())
-                    })?;
-                    reply.finish();
+                    let mut invalidations = qmd::Invalidations::new();
+                    let result = job
+                        .apply(|space, change| {
+                            match change {
+                                MemoryChange::Invalidate {
+                                    address,
+                                    size,
+                                    compute,
+                                } => {
+                                    renderer.gpu.invalidate_space(
+                                        space.image_space_id(),
+                                        address,
+                                        size,
+                                    );
+                                    if compute {
+                                        space.qmd.lock().unwrap().invalidate(address, size)?;
+                                        invalidations.push((space.image_space_id(), address, size));
+                                    }
+                                }
+                                MemoryChange::Added(ranges) => {
+                                    renderer.gpu.add_space_mappings(space, ranges)?;
+                                    for (address, size) in ranges.iter() {
+                                        space.qmd.lock().unwrap().invalidate(address, size)?;
+                                        invalidations.push((space.image_space_id(), address, size));
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })
+                        .map(|()| invalidations);
+                    let _ = reply.send(result.clone());
+                    result?;
                 }
                 nixe_gpu::ordered::Read::Control(Control::Retire(channel, reply)) => {
                     channels.remove(&channel);
-                    renderer.close_channel(channel);
+                    renderer.gpu.close_channel(channel);
                     reply.finish();
                 }
                 nixe_gpu::ordered::Read::Words(mut words) => {
-                    let job = current.as_ref().ok_or("methods outside submission")?;
-                    let channel = channels
-                        .get_mut(&job.channel)
-                        .ok_or("uninstalled native channel")?;
-                    let scheduler = schedulers.entry(job.space_id).or_default();
-                    let mut host = Back {
-                        renderer,
-                        source,
-                        memory: Memory {
-                            machine: &machine,
-                            space: &job.space,
-                            stop,
-                            waiters,
-                        },
-                        clock: &clock,
-                    };
-                    ampere::ordered::consume(
-                        &mut words,
-                        &mut source,
-                        |operation| match operation {
-                            ampere::ordered::Operation::Reconcile(source) => {
-                                host.source = source;
-                                channel.reconcile(source, &mut host)
-                            }
-                            ampere::ordered::Operation::Macro(source, start, parameters) => {
-                                host.source = source;
-                                channel.run_macro(source, start, parameters, scheduler, &mut host)
-                            }
-                            ampere::ordered::Operation::Method(source) => {
-                                host.source = source;
-                                channel.execute(source, scheduler, &mut host)
-                            }
-                            ampere::ordered::Operation::Constants(source, constants) => {
-                                host.source = source;
-                                channel.constants(source, constants, &mut host)
-                            }
-                            ampere::ordered::Operation::State(source, dirty, writes) => {
-                                host.source = source;
-                                channel.state(source, dirty, writes, &mut host)
-                            }
-                            ampere::ordered::Operation::Flush => channel.flush(&mut host),
-                        },
-                    )?;
+                    let (channel, mut host) = active
+                        .as_mut()
+                        .ok_or("methods outside submission")?
+                        .host(renderer, &machine, &clock, stop, source);
+                    channel.consume(&mut words, &mut source, &mut host)?;
                 }
             }
-            if endpoint.requested.load(Ordering::Acquire) {
-                if let Some(job) = &current {
-                    channels.get_mut(&job.channel).unwrap().flush(&mut Back {
-                        renderer,
-                        source,
-                        memory: Memory {
-                            machine: &machine,
-                            space: &job.space,
-                            stop,
-                            waiters,
-                        },
-                        clock: &clock,
-                    })?;
+            input.complete();
+            if endpoint.take_request() {
+                if let Some(active) = &mut active {
+                    let (channel, mut host) = active.host(renderer, &machine, &clock, stop, source);
+                    channel.flush(&mut host)?;
                 }
-                endpoint.progress(renderer)?;
+                endpoint.progress(&mut renderer.gpu)?;
             }
             if stop.load(Ordering::Acquire) {
                 return Ok(());
@@ -1018,26 +1203,13 @@ fn preparation<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
         }
         if !input.wait(
             || stop.load(Ordering::Acquire),
-            || endpoint.requested.load(Ordering::Acquire),
+            || endpoint.requested(),
             || {
-                if let Some(job) = &current {
-                    channels.get_mut(&job.channel).unwrap().flush(&mut Back {
-                        renderer,
-                        source,
-                        memory: Memory {
-                            machine: &machine,
-                            space: &job.space,
-                            stop,
-                            waiters,
-                        },
-                        clock: &clock,
-                    })?;
+                if let Some(active) = &mut active {
+                    let (channel, mut host) = active.host(renderer, &machine, &clock, stop, source);
+                    channel.flush(&mut host)?;
                 }
-                renderer
-                    .flush_deferred()
-                    .map_err(|e| e.to_string().into_boxed_str())?;
-                endpoint.progress(renderer)?;
-                Ok::<_, Box<str>>(renderer.nvn_poll_interval())
+                renderer.idle(endpoint)
             },
         )? {
             break;
@@ -1057,7 +1229,7 @@ pub(crate) enum MemoryJob {
         space: Arc<RwLock<GpuAddressSpace>>,
         address: u64,
         bytes: u64,
-        account: Option<nixe_memory::MemoryAccount>,
+        create: Option<(nixe_memory::MemoryAccount, super::gpu::RegionKind)>,
     },
     Unmap {
         space: Arc<RwLock<GpuAddressSpace>>,
@@ -1085,19 +1257,56 @@ pub(crate) enum MemoryJob {
         _source: Arc<nixe_runtime::memory::GpuMemoryLease>,
     },
 }
+pub(crate) enum MemoryChange<'a> {
+    Invalidate {
+        address: u64,
+        size: u64,
+        compute: bool,
+    },
+    Added(&'a nixe_memory::RangeSet),
+}
 impl MemoryJob {
     pub fn apply(
         self,
-        mut invalidate: impl FnMut(u64, u64, u64, bool) -> Result<()>,
+        mut invalidate: impl FnMut(&GpuAddressSpace, MemoryChange<'_>) -> Result<()>,
     ) -> Result<()> {
         match self {
             Self::Remap { space, tiles } => {
                 let mut space = space.write().unwrap();
+                let mut additions = nixe_memory::RangeSet::default();
                 for tile in tiles {
-                    invalidate(space.image_space_id(), tile.address, tile.bytes, true)?;
+                    let Some(range) = space
+                        .client_tile_range(&tile)
+                        .map_err(|e| e.to_string().into_boxed_str())?
+                    else {
+                        continue;
+                    };
+                    let (address, end, size) = (range.start, range.end, tile.bytes);
+                    let mapped = space
+                        .mappings
+                        .range(..end)
+                        .next_back()
+                        .is_some_and(|(_, old)| old.end > address);
+                    let added = tile.source.is_some() && !mapped;
+                    if mapped {
+                        invalidate(
+                            &space,
+                            MemoryChange::Invalidate {
+                                address,
+                                size,
+                                compute: true,
+                            },
+                        )?;
+                    }
                     space
                         .remap(tile)
                         .map_err(|e| e.to_string().into_boxed_str())?;
+                    if added {
+                        additions.insert(address, size);
+                    }
+                }
+                if !additions.is_empty() {
+                    invalidate(&space, MemoryChange::Added(&additions))?;
                 }
                 Ok(())
             }
@@ -1105,12 +1314,19 @@ impl MemoryJob {
                 space,
                 address,
                 bytes,
-                account,
+                create,
             } => {
                 let mut space = space.write().unwrap();
-                invalidate(space.image_space_id(), address, bytes, true)?;
-                if let Some(account) = account {
-                    space.create_region(address, bytes, account)
+                invalidate(
+                    &space,
+                    MemoryChange::Invalidate {
+                        address,
+                        size: bytes,
+                        compute: true,
+                    },
+                )?;
+                if let Some((account, kind)) = create {
+                    space.create_region(address, bytes, account, kind)
                 } else {
                     space.destroy_region(address, bytes)
                 }
@@ -1122,7 +1338,14 @@ impl MemoryJob {
                 bytes,
             } => {
                 let mut space = space.write().unwrap();
-                invalidate(space.image_space_id(), address, bytes, true)?;
+                invalidate(
+                    &space,
+                    MemoryChange::Invalidate {
+                        address,
+                        size: bytes,
+                        compute: true,
+                    },
+                )?;
                 space
                     .unmap(address, bytes)
                     .map_err(|e| e.to_string().into())
@@ -1135,7 +1358,14 @@ impl MemoryJob {
             } => {
                 let mut space = space.write().unwrap();
                 // Kind has no compute scheduler effect; invalidate image selection.
-                invalidate(space.image_space_id(), address, bytes, false)?;
+                invalidate(
+                    &space,
+                    MemoryChange::Invalidate {
+                        address,
+                        size: bytes,
+                        compute: false,
+                    },
+                )?;
                 space
                     .modify_kind(address, bytes, kind)
                     .map_err(|e| e.to_string().into())
@@ -1150,7 +1380,14 @@ impl MemoryJob {
                 kind,
             } => {
                 let mut space = space.write().unwrap();
-                invalidate(space.image_space_id(), address, bytes, true)?;
+                invalidate(
+                    &space,
+                    MemoryChange::Invalidate {
+                        address,
+                        size: bytes,
+                        compute: true,
+                    },
+                )?;
                 space
                     .map(address, bytes, handle, source, offset, kind)
                     .map_err(|e| e.to_string().into())
@@ -1165,7 +1402,14 @@ impl MemoryJob {
                         .map(|(&a, m)| (a, m.end - a))
                         .collect();
                     for (address, bytes) in ranges {
-                        invalidate(space.image_space_id(), address, bytes, true)?;
+                        invalidate(
+                            &space,
+                            MemoryChange::Invalidate {
+                                address,
+                                size: bytes,
+                                compute: true,
+                            },
+                        )?;
                         space
                             .unmap(address, bytes)
                             .map_err(|e| e.to_string().into_boxed_str())?;

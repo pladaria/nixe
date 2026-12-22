@@ -1,9 +1,9 @@
 use super::{EmitContext, Id, ImageDefinition};
 use crate::{
     CompileError, Result,
-    artifact::{ResourceAccess, ResourceBinding, ResourceSource, ShaderInfo},
+    artifact::ShaderInfo,
     diagnostics::FailureCategory,
-    types::{DescriptorBinding, DescriptorSet, ImageFormat, ResourceIndex, TextureType as T},
+    types::{ImageFormat, TextureType as T},
 };
 use spirv::{Dim, ImageFormat as F, StorageClass as S};
 fn format(format: ImageFormat) -> F {
@@ -16,15 +16,6 @@ fn format(format: ImageFormat) -> F {
         ImageFormat::R32_UINT => F::R32ui,
         ImageFormat::R32G32_UINT => F::Rg32ui,
         ImageFormat::R32G32B32A32_UINT => F::Rgba32ui,
-    }
-}
-fn access(read: bool, write: bool) -> ResourceAccess {
-    if read && write {
-        ResourceAccess::ReadWrite
-    } else if write {
-        ResourceAccess::Write
-    } else {
-        ResourceAccess::Read
     }
 }
 impl EmitContext<'_> {
@@ -129,13 +120,12 @@ impl EmitContext<'_> {
             C::Sint => self.types.s32[0],
         }
     }
-    pub(super) fn define_texture_buffers(
-        &mut self,
-        info: &ShaderInfo,
-        binding: &mut u32,
-    ) -> Result<()> {
+    pub(super) fn define_texture_buffers(&mut self, info: &ShaderInfo) -> Result<()> {
         use crate::types::TextureComponentType as C;
         for (index, d) in info.texture_buffer_descriptors.iter().enumerate() {
+            let binding = self
+                .layout
+                .binding(crate::artifact::Category::TextureBuffer, index);
             let image = self.builder.type_image(
                 self.texel_scalar_type(d.component_type),
                 Dim::DimBuffer,
@@ -146,7 +136,7 @@ impl EmitContext<'_> {
                 F::Unknown,
             )?;
             let (id, pointer) = self.image_variable(image, d.count)?;
-            self.bind(id, *binding)?;
+            self.bind(id, binding)?;
             self.texture_buffers.push(ImageDefinition {
                 id,
                 image_type: image,
@@ -156,25 +146,15 @@ impl EmitContext<'_> {
                 is_signed: d.component_type == C::Sint,
                 ..Default::default()
             });
-            self.resource_bindings.push(ResourceBinding {
-                set: DescriptorSet(0),
-                binding: DescriptorBinding(*binding),
-                count: d.count.max(1),
-                resource_index: ResourceIndex(index as u32),
-                source: ResourceSource::TextureBuffer(d.clone()),
-                access: ResourceAccess::Read,
-            });
-            *binding = binding.wrapping_add(1);
         }
         Ok(())
     }
-    pub(super) fn define_image_buffers(
-        &mut self,
-        info: &ShaderInfo,
-        binding: &mut u32,
-    ) -> Result<()> {
+    pub(super) fn define_image_buffers(&mut self, info: &ShaderInfo) -> Result<()> {
         use crate::types::TextureComponentType as C;
         for (index, d) in info.image_buffer_descriptors.iter().enumerate() {
+            let binding = self
+                .layout
+                .binding(crate::artifact::Category::ImageBuffer, index);
             let image = self.builder.type_image(
                 self.texel_scalar_type(d.component_type),
                 Dim::DimBuffer,
@@ -185,7 +165,7 @@ impl EmitContext<'_> {
                 format(d.format),
             )?;
             let (id, pointer) = self.image_variable(image, d.count)?;
-            self.bind(id, *binding)?;
+            self.bind(id, binding)?;
             self.image_buffers.push(ImageDefinition {
                 id,
                 image_type: image,
@@ -195,25 +175,14 @@ impl EmitContext<'_> {
                 is_signed: d.component_type == C::Sint,
                 ..Default::default()
             });
-            self.resource_bindings.push(ResourceBinding {
-                set: DescriptorSet(0),
-                binding: DescriptorBinding(*binding),
-                count: d.count.max(1),
-                resource_index: ResourceIndex(index as u32),
-                source: ResourceSource::ImageBuffer(d.clone()),
-                access: access(d.is_read, d.is_written),
-            });
-            *binding = binding.wrapping_add(1);
         }
         Ok(())
     }
-    pub(super) fn define_textures(
-        &mut self,
-        info: &ShaderInfo,
-        binding: &mut u32,
-        scaling: &mut u32,
-    ) -> Result<()> {
+    pub(super) fn define_textures(&mut self, info: &ShaderInfo) -> Result<()> {
         for (index, d) in info.texture_descriptors.iter().enumerate() {
+            let binding = self
+                .layout
+                .binding(crate::artifact::Category::Texture, index);
             let image = self.sampled_image_type(
                 d.texture_type,
                 d.is_integer,
@@ -232,7 +201,7 @@ impl EmitContext<'_> {
             let id = self
                 .builder
                 .variable(declaration_pointer, S::UniformConstant, None)?;
-            self.bind(id, *binding)?;
+            self.bind(id, binding)?;
             self.textures.push(ImageDefinition {
                 id,
                 image_type: image,
@@ -243,32 +212,18 @@ impl EmitContext<'_> {
                 is_multisample: d.is_multisample,
                 is_signed: false,
             });
-            self.resource_bindings.push(ResourceBinding {
-                set: DescriptorSet(0),
-                binding: DescriptorBinding(*binding),
-                count: d.count.max(1),
-                resource_index: ResourceIndex(index as u32),
-                source: ResourceSource::Texture(d.clone()),
-                access: ResourceAccess::Read,
-            });
-            *binding = binding.wrapping_add(1);
-            *scaling = scaling.wrapping_add(1);
         }
         if info.uses_atomic_image_u32 {
             self.objects.image_u32 = self.builder.type_pointer(S::Image, self.types.u32[0])?;
         }
         Ok(())
     }
-    pub(super) fn define_images(
-        &mut self,
-        info: &ShaderInfo,
-        binding: &mut u32,
-        scaling: &mut u32,
-    ) -> Result<()> {
+    pub(super) fn define_images(&mut self, info: &ShaderInfo) -> Result<()> {
         for (index, d) in info.image_descriptors.iter().enumerate() {
+            let binding = self.layout.binding(crate::artifact::Category::Image, index);
             let image = self.storage_image_type(d.texture_type, d.is_integer, d.format)?;
             let (id, pointer) = self.image_variable(image, d.count)?;
-            self.bind(id, *binding)?;
+            self.bind(id, binding)?;
             self.images.push(ImageDefinition {
                 id,
                 image_type: image,
@@ -277,16 +232,6 @@ impl EmitContext<'_> {
                 is_integer: d.is_integer,
                 ..Default::default()
             });
-            self.resource_bindings.push(ResourceBinding {
-                set: DescriptorSet(0),
-                binding: DescriptorBinding(*binding),
-                count: d.count.max(1),
-                resource_index: ResourceIndex(index as u32),
-                source: ResourceSource::Image(d.clone()),
-                access: access(d.is_read, d.is_written),
-            });
-            *binding = binding.wrapping_add(1);
-            *scaling = scaling.wrapping_add(1);
         }
         Ok(())
     }

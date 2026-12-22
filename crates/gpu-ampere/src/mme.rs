@@ -8,6 +8,7 @@ use std::sync::Arc;
 #[cfg(feature = "performance-counters")]
 mod diagnostics;
 mod effects;
+pub(crate) mod tagged;
 pub(crate) use effects::Effects;
 #[cfg(target_arch = "x86_64")]
 mod jit;
@@ -82,6 +83,15 @@ pub(crate) enum Emission {
     Dma,
 }
 
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct Admission {
+    pub shadow: *mut u32,
+    pub owned: *const u32,
+    pub pending: *mut crate::ordered::StateBlock,
+}
+
 pub(crate) trait Host {
     const TRACK_OWNERSHIP: bool = false;
     fn state(&mut self, method: u32) -> Result<u32>;
@@ -89,6 +99,44 @@ pub(crate) trait Host {
     /// state and other effects retain the invocation's stable backing pointers.
     fn emit(&mut self, method: u32, value: u32) -> Result<Emission>;
     fn dma(&mut self, method: u32, dram: &mut [u32], fifo: &mut Fifo<'_>) -> Result<()>;
+    /// The host's admission bitmap selects effects that can share the native
+    /// emission arena. Replay in source order before a register read, DMA,
+    /// a non-batchable effect or invocation completion. Backend draw macros
+    /// may batch primitives locally. Frontend effects go directly to the ring.
+    #[cfg(target_arch = "x86_64")]
+    fn emit_batch(&mut self, words: &[u64]) -> Result<()> {
+        for &word in words {
+            let pc = (word as u32) >> 16;
+            let method = word as u16 as u32;
+            if self
+                .emit(method, (word >> 32) as u32)
+                .map_err(|error| format!("MME batched output pc={pc:#x}: {error}"))?
+                != Emission::Complete
+            {
+                return Err("MME emission batch contains a DMA effect".into());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn ordinary_bank(&self) -> *const u32 {
+        static NONE: [u32; 0xe00 / 32] = [0; 0xe00 / 32];
+        NONE.as_ptr()
+    }
+    /// Ordinary register assignments have no implicit effect on another
+    /// method. Native STATE may inspect/forward that queued prefix without
+    /// invoking the Rust host. Effectful methods remain full barriers.
+    #[cfg(target_arch = "x86_64")]
+    fn pure_bank(&self) -> *const u32 {
+        static NONE: [u32; 0xe00 / 32] = [0; 0xe00 / 32];
+        NONE.as_ptr()
+    }
+    /// The JIT may mutate these banks and the current graphics block only
+    /// until the next callback. A null block requires a primitive or engine boundary.
+    #[cfg(target_arch = "x86_64")]
+    fn native_admission(&mut self) -> Admission {
+        Admission::default()
+    }
     fn stopped(&self) -> bool;
     /// Stable shared cell storage for the entire invocation. Methods may update
     /// cells, but cannot replace these retained banks or ownership arrays.
@@ -132,6 +180,8 @@ impl Entry {
 pub(crate) struct Mme {
     context: Context,
     proofs: Vec<Option<Proof>>,
+    draw_macros_with_state: u64,
+    draw_macros: u64,
     entries: [Entry; 256],
     upload_word: usize,
     bind: usize,
@@ -186,6 +236,8 @@ impl Mme {
                 mme_jit,
             ),
             proofs: Vec::new(),
+            draw_macros: 0,
+            draw_macros_with_state: 0,
             entries: [Entry::Unbound; 256],
             upload_word: 0,
             bind: 0,
@@ -292,7 +344,9 @@ impl Mme {
                 installed: false,
             }
         });
-        let entry = if proof.effects.eligible {
+        let entry = if proof.effects.eligible
+            || (proof.effects.draw_program && proof.effects.parameter_only)
+        {
             Entry::Back(start)
         } else {
             Entry::Front(start)
@@ -309,6 +363,38 @@ impl Mme {
     ) -> Result<()> {
         self.context.execute_start(start, fifo, dram, host)
     }
+    pub(crate) fn tagged_plan(
+        &self,
+        start: u32,
+        parameters: &[tagged::Word],
+        read_register: impl FnMut(u32) -> Option<tagged::Word>,
+        read_data: impl FnMut(usize) -> Option<tagged::Word>,
+        allow_emit: impl FnMut(u32, tagged::Word) -> bool,
+    ) -> Option<tagged::Plan> {
+        tagged::evaluate(
+            &self.context.code,
+            start,
+            parameters,
+            read_register,
+            read_data,
+            allow_emit,
+        )
+    }
+    pub(crate) fn may_use_data_ram(&mut self, slot: usize) -> Result<bool> {
+        let start = self
+            .entries
+            .get(slot)
+            .and_then(|entry| entry.start())
+            .ok_or("unbound MME macro")?;
+        if start as usize >= self.proofs.len() || self.proofs[start as usize].is_none() {
+            self.classify(slot, start);
+        }
+        Ok(self.proofs[start as usize]
+            .as_ref()
+            .unwrap()
+            .effects
+            .data_ram)
+    }
     pub(crate) fn back_program(&mut self, start: u32) -> (&Effects, Option<MacroProgram>) {
         let proof = self.proofs[start as usize]
             .as_mut()
@@ -317,7 +403,11 @@ impl Mme {
         {
             self.context.statistics.scheduled_calls += 1;
         }
-        let install = if proof.effects.eligible && !proof.installed {
+        self.draw_macros += u64::from(proof.effects.draw_program);
+        self.draw_macros_with_state +=
+            u64::from(proof.effects.draw_program && !proof.effects.parameter_only);
+        let install = if (proof.effects.eligible || proof.effects.draw_program) && !proof.installed
+        {
             proof.installed = true;
             Some(MacroProgram {
                 code: self.context.code.clone(),
@@ -330,6 +420,16 @@ impl Mme {
         (&proof.effects, install)
     }
 }
+impl Drop for Mme {
+    fn drop(&mut self) {
+        log::info!(
+            "Ampere preparation-owned draw macros: {} (with STATE={})",
+            self.draw_macros,
+            self.draw_macros_with_state
+        );
+    }
+}
+
 impl Context {
     pub(crate) fn execute_start(
         &mut self,

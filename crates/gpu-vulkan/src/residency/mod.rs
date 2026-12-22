@@ -1,11 +1,16 @@
 //! Buffer and texture caches own DAddr coherence and native resource lifetimes.
-mod color_blit;
-pub use color_blit::color_blit_pipeline;
+mod sampled_blit;
+pub(crate) use sampled_blit::sampled_blit_pipeline;
 mod buffer;
+pub(crate) mod draw_bindings;
 pub use buffer::BufferRange;
 mod buffer_download;
 pub(crate) mod cache_owners;
+mod channel_banks;
+pub(crate) use channel_banks::ChannelBanks;
 mod command_pages;
+pub(crate) mod completion;
+use command_pages::CommandCopyRequests;
 mod multi_range;
 mod nvn_samples;
 mod pointer_table;
@@ -13,11 +18,17 @@ pub(crate) mod predicate;
 mod quad_indices;
 pub(crate) mod query;
 mod uniform_stream;
+pub(crate) use uniform_stream::DrawWrites;
 mod virtual_range_cache;
 use cache_owners::{BufferCache, CacheOwners, TextureCache};
 pub(crate) mod commands;
 mod conversion;
 pub(crate) use conversion::stage as helper_stage;
+mod astc_gpu;
+mod astc_mips;
+mod astc_plan;
+#[cfg(test)]
+mod astc_tests;
 mod budget;
 mod cpu_readback;
 mod decoded_texture;
@@ -29,14 +40,17 @@ mod dma_upload_tests;
 pub(crate) mod execution;
 mod format;
 mod image;
+mod indirect_pool;
 pub(crate) mod presentation;
 mod raster_transfer;
 mod recording;
 mod retirement;
 mod sample_readback;
 mod semaphore;
+use indirect_pool::IndirectPool;
 pub(crate) use semaphore::semaphore_pipeline;
 mod scaling;
+mod sparse_image;
 mod texture_cache;
 mod texture_download;
 mod transfers;
@@ -69,7 +83,15 @@ pub(crate) enum Resource {
     Image(ImageId),
 }
 pub type ImageViewId = SlotId;
+/// A descriptor's logical selection survives unrelated cache eviction. Slot
+/// indices can be reused; the revision changes only when this backing changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ViewSelection {
+    pub(crate) id: ImageViewId,
+    pub(crate) revision: u64,
+}
 pub(crate) struct ImageView {
+    pub(crate) revision: u64,
     pub(crate) image: ImageId,
     pub(crate) description: ImageViewDescription,
     pub(crate) native: Arc<crate::AllocatedImageView>,
@@ -91,10 +113,12 @@ struct Contents {
     touched: u64,
 }
 struct BufferEntry {
+    has_indirect_grid: bool,
     invalid: RangeSet,
     growth: u32,
     sparse_compatible: bool,
     write_tick: u64,
+    multi_range_alias: bool,
     binding_valid: bool,
     device_address: Option<u64>,
     picked: bool,
@@ -104,6 +128,11 @@ struct BufferEntry {
     used: sync::UsageTracker,
 }
 pub(crate) struct ImageEntry {
+    first_draw_frame: Option<u64>,
+    storage_written_levels: u32,
+    sparse: Option<sparse_image::SparseImage>,
+    // Unknown write coverage leaves every resident tile potentially dirty.
+    sparse_written: Option<Vec<bool>>,
     command_free: Option<[u64; 2]>,
     synchronized: bool,
     aliases_current: bool,
@@ -195,6 +224,21 @@ impl ImagePlane {
             .checked_add(self.row_pitch.checked_mul(u64::from(self.rows() - 1))?)
             .and_then(|v| v.checked_add(self.row_bytes()))
     }
+    fn copy_rect(self, rect: vk::Rect2D, offset: u64) -> vk::BufferImageCopy {
+        vk::BufferImageCopy::default()
+            .buffer_offset(offset)
+            .image_subresource(self.layers())
+            .image_offset(vk::Offset3D {
+                x: rect.offset.x,
+                y: rect.offset.y,
+                z: self.depth_slice as i32,
+            })
+            .image_extent(vk::Extent3D {
+                width: rect.extent.width,
+                height: rect.extent.height,
+                depth: 1,
+            })
+    }
     fn layers(self) -> vk::ImageSubresourceLayers {
         vk::ImageSubresourceLayers::default()
             .aspect_mask(self.aspect)
@@ -220,25 +264,72 @@ pub struct ResidencyStatistics {
     pub cpu_uploaded_bytes: u64,
     pub cpu_streamed_bytes: u64,
     pub uniform_keeps: u64,
+    pub ampere_constant_cache_publications: u64,
+    pub ampere_constant_stream_publications: u64,
     pub uniform_reuses: u64,
     pub uniform_uploads: u64,
     pub uniform_read_bytes: u64,
+    pub adaptive_uniform_uploads: u64,
     pub gpu_copied_bytes: u64,
+    pub indirect_snapshots: u64,
+    pub indirect_dispatches: u64,
+    pub indirect_word_copies: u64,
+    pub indirect_grids_retained: u64,
+    pub indirect_grids_materialized: u64,
+    pub indirect_readbacks: u64,
+    pub host_semaphore_reductions: u64,
+    pub native_semaphore_reductions: u64,
     pub dma_buffer_copies: u64,
     pub dma_image_uploads: u64,
     pub dma_image_copies: u64,
     pub dma_image_downloads: u64,
     pub dma_cpu_fallbacks: u64,
+    pub dma_mapped_uploads: u64,
+    pub dma_mapped_upload_bytes: u64,
     pub alias_copy_commands: u64,
     pub alias_copy_regions: u64,
     pub decoded_upload_commands: u64,
+    pub astc_bc3_upload_commands: u64,
+    pub astc_bc3_uploaded_bytes: u64,
+    pub astc_bc1_upload_commands: u64,
+    pub astc_bc1_uploaded_bytes: u64,
+    pub astc_converted_images: u64,
+    pub astc_raw_upload_bytes: u64,
+    pub astc_decode_dispatches: u64,
+    pub astc_encode_dispatches: u64,
+    pub astc_rgba_upload_commands: u64,
+    pub astc_rgba_uploaded_bytes: u64,
+    pub astc_scratch_allocations: u64,
+    pub astc_scratch_reuses: u64,
+    pub astc_output_allocations: u64,
+    pub astc_output_copy_calls: u64,
+    pub astc_output_copy_regions: u64,
+    pub astc_trimmed_images: u64,
+    pub astc_omitted_mips: u64,
+    /// Dense host backing estimate, independent of sparse tile placement.
+    pub astc_host_bytes_avoided: u64,
     /// Exact bytes transferred to host memory, excluding GPU-only realignment.
     pub native_readback_bytes: u64,
     pub canonical_readback_bytes: u64,
     pub cache_hits: u64,
     pub buffer_allocations: u64,
     pub image_allocations: u64,
+    pub canonical_joined_images: u64,
+    pub canonical_rebound_views: u64,
+    pub canonical_join_avoided_upload_planes: u64,
+    pub canonical_join_avoided_upload_bytes: u64,
     pub gpu_only_image_allocations: u64,
+    pub sparse_color_allocations: u64,
+    pub sparse_mapping_updates: u64,
+    pub sparse_tiles_added: u64,
+    pub sparse_remap_upload_tiles: u64,
+    pub sparse_cpu_upload_tiles: u64,
+    pub sparse_uploaded_tiles: u64,
+    pub sparse_upload_rects: u64,
+    pub sparse_native_remap_retirements: u64,
+    pub sparse_native_remap_retired_bytes: u64,
+    pub sparse_color_guest_bytes: u64,
+    pub sparse_color_bound_bytes: u64,
     pub image_layout_plans: u64,
     pub image_view_allocations: u64,
     pub buffer_merges: u64,
@@ -293,7 +384,10 @@ pub struct ResidencyStatistics {
 /// handle registry, virtual resource dispatch or guest-ISA branch in its hot path.
 mod bindings;
 mod texels;
-pub(crate) use bindings::{StorageBuffer, StorageBufferBinding, StorageBufferKey};
+pub(crate) use bindings::{
+    MAX_UNSIZED_STORAGE_BYTES, StorageBuffer, StorageBufferBinding, StorageBufferKey,
+    UniformSelection, aligned_storage_pointer, storage_binding_size,
+};
 pub(crate) mod texture_bindings;
 pub struct VulkanResidency {
     pub(crate) caches: Arc<CacheOwners>,
@@ -304,27 +398,36 @@ pub struct VulkanResidency {
 pub enum BufferDownloadPolicy {
     AtFence,
     OnRead,
+    /// Ampere LLE can copy recurrent CPU inputs just after their producers.
+    ReadAhead,
 }
 
-/// Resource access scoped to one graphics-owner operation. Both actual caches
-/// stay locked while preparation selects resources and records their native use.
+/// Resource access scoped to a native operation. The buffer cache is locked
+/// only by buffer consumers and alias/coherence operations.
 /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L236-L258
 pub struct Residency<'a> {
     caches: &'a Arc<CacheOwners>,
     pub(crate) shader_cache: &'a nixe_gpu::shader_memory::ShaderCache,
-    pub(crate) buffer_cache: std::sync::MutexGuard<'a, BufferCache>,
-    pub(crate) texture_cache: std::sync::MutexGuard<'a, TextureCache>,
+    pub(crate) buffer_cache: cache_owners::BufferGuard<'a>,
+    pub(crate) texture_cache: cache_owners::CacheGuard<'a, TextureCache>,
     pub(crate) runtime: &'a mut ResidencyRuntime,
 }
 pub(crate) struct ResidencyRuntime {
+    // One completion owner for guest fences and retained command-page copies.
+    pub(crate) fences: completion::FenceManager,
+    pub(crate) uniform_streams: uniform_stream::UniformStreams,
+    pub(crate) descriptor_observation_epoch: u64,
+    indirect: IndirectPool,
+    inline_writes: smallvec::SmallVec<[(u64, u64); 8]>,
     quad_indices: quad_indices::QuadIndices,
+    astc: astc_gpu::AstcTranscode,
     pub(crate) buffer_bindings: bindings::BufferBindings,
     pub(crate) device: VulkanDevice,
-    device_memory: nixe_memory::device_memory::DeviceMemory,
+    pub(crate) device_memory: nixe_memory::device_memory::DeviceMemory,
+    device_mapping_generation: u64,
     pub(crate) device_reader: nixe_memory::device_memory::DeviceMemoryReader,
     epoch: u64,
-    budget_ceiling: u64,
-    collection_target: u64,
+    pressure: budget::MemoryPressure,
     maintenance_at: std::time::Instant,
     memory: Machine,
     budget: AllocationBudget,
@@ -338,7 +441,9 @@ pub(crate) struct ResidencyRuntime {
     descriptor_resources: Vec<crate::cache::DescriptorResource>,
     descriptor_queue: crate::cache::UpdateDescriptorQueue,
     compute_pass_descriptor_queue: crate::cache::UpdateDescriptorQueue,
+    upload_copies: Vec<vk::BufferCopy>,
     dma_copy_regions: Vec<vk::BufferImageCopy>,
+    dma_scratch: nixe_gpu::physical::PackedWrite,
     descriptor_offsets: Vec<u32>,
     streamed_uses: Vec<usize>,
 }
@@ -348,11 +453,13 @@ impl VulkanResidency {
     }
 
     pub fn access(&mut self) -> Residency<'_> {
+        let texture_cache = self.caches.texture_cache.lock();
+        let buffers = cache_owners::BufferGuard::new(&self.caches.buffer_cache);
         Residency {
             caches: &self.caches,
             shader_cache: &self.caches.shader_cache,
-            buffer_cache: self.caches.buffer_cache.lock().unwrap(),
-            texture_cache: self.caches.texture_cache.lock().unwrap(),
+            buffer_cache: buffers,
+            texture_cache,
             runtime: &mut self.runtime,
         }
     }
@@ -368,27 +475,37 @@ impl VulkanResidency {
         }
         let descriptors = crate::cache::DescriptorCache::new(&device);
         let multi_range = multi_range::MultiRangeCache::new(&device);
+        let budget = AllocationBudget::default();
+        let caches = Arc::new(CacheOwners::new(
+            device_memory.clone(),
+            Arc::clone(&device.submission.progress),
+            Arc::clone(&device.submission.timeline),
+            crate::cache::SamplerCache::new(&device),
+            downloads,
+        ));
+        let fences = completion::FenceManager::new(&device, Arc::clone(&caches))?;
+        let uniform_streams = uniform_stream::UniformStreams::new(caches.guest_memory_sync());
         let mut cache = Self {
-            caches: Arc::new(CacheOwners::new(
-                device_memory.clone(),
-                Arc::clone(&device.submission.progress),
-                Arc::clone(&device.submission.timeline),
-                crate::cache::SamplerCache::new(&device),
-                downloads,
-            )),
+            caches,
             runtime: ResidencyRuntime {
+                fences,
+                uniform_streams,
+                descriptor_observation_epoch: 0,
+                indirect: Default::default(),
                 quad_indices: Default::default(),
+                astc: Default::default(),
                 buffer_bindings: Default::default(),
                 device,
                 descriptors,
                 device_reader: device_memory.reader(),
+                device_mapping_generation: 0,
+                inline_writes: Default::default(),
                 device_memory,
                 epoch: 0,
-                budget_ceiling: bytes,
-                collection_target: bytes / 8 * 7,
+                pressure: budget::MemoryPressure::new(bytes),
                 maintenance_at: std::time::Instant::now(),
                 memory,
-                budget: AllocationBudget::new(bytes),
+                budget,
                 statistics: ResidencyStatistics::default(),
                 barriers: sync::Barriers::default(),
                 multi_range,
@@ -405,7 +522,9 @@ impl VulkanResidency {
                 compute_pass_descriptor_queue: crate::cache::UpdateDescriptorQueue::new(
                     crate::cache::UpdateDescriptorQueue::COMPUTE_FRAME_PAYLOAD_SIZE,
                 ),
+                upload_copies: Vec::new(),
                 dma_copy_regions: Vec::new(),
+                dma_scratch: Default::default(),
                 descriptor_offsets: Vec::new(),
                 streamed_uses: Vec::new(),
             },
@@ -432,9 +551,13 @@ impl VulkanResidency {
         self.runtime.descriptors.cache_counters()
     }
     pub fn statistics(&self) -> ResidencyStatistics {
-        let buffer = self.caches.buffer_cache.lock().unwrap();
-        let texture = self.caches.texture_cache.lock().unwrap();
+        let texture = self.caches.texture_cache.lock();
+        let buffer = self.caches.buffer_cache.lock();
         let mut statistics = self.runtime.statistics;
+        statistics.buffer_allocations += buffer.buffer_allocations;
+        statistics.buffer_merges += buffer.buffer_merges;
+        statistics.sparse_native_remap_retirements = texture.sparse_native_remap_retirements;
+        statistics.sparse_native_remap_retired_bytes = texture.sparse_native_remap_retired_bytes;
         statistics.native_readback_bytes +=
             buffer.native_readback_bytes + texture.native_readback_bytes;
         statistics.canonical_readback_bytes += buffer.canonical_readback_bytes
@@ -452,7 +575,9 @@ impl VulkanResidency {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RamWrite {
     Cpu,
-    Constant,
+    Engine,
+    // The actual physical store was already published to the owner journal.
+    BoundConstant,
     MirroredImage,
 }
 
@@ -460,9 +585,6 @@ impl Residency<'_> {
     /// Apply a completed RAM store without discarding GPU-owned bytes elsewhere
     /// on its pages. Partial uploads keep those pages resident on the GPU.
     /// https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/buffer_cache/buffer_cache.h#L225-L296
-    pub(crate) fn write_memory(&mut self, address: u64, bytes: u64) -> Result<(), VulkanError> {
-        self.write_cpu_ranges(std::iter::once((address, bytes)))
-    }
     pub(crate) fn write_cpu_ranges(
         &mut self,
         ranges: impl Iterator<Item = (u64, u64)> + Clone,
@@ -479,13 +601,17 @@ impl Residency<'_> {
         // ownership. Several CPU stores can together replace all dirty bytes.
         // https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L2640-L2650
         for (address, bytes) in ranges.clone() {
+            if kind != RamWrite::BoundConstant {
+                self.buffer_cache.note_uniform_write(address, bytes);
+            }
             self.buffer_cache.claim_cpu_write(address, bytes);
         }
         for (address, bytes) in ranges {
-            // Streamed uniforms do not clean buffer-tracker pages. Their RAM
-            // writes only need the uniform/command versions claimed above until
-            // a resident buffer has actually synchronized those pages.
-            let reaches_buffers = kind != RamWrite::Constant
+            // Ordered engine stores cannot require another CPU watch for a
+            // buffer that has never synchronized these pages. Keep existing
+            // watches, as the reference's MarkRegionAsWrittenTracked does.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L260-L280
+            let reaches_buffers = !matches!(kind, RamWrite::Engine | RamWrite::BoundConstant)
                 || self
                     .buffer_cache
                     .memory_tracker
@@ -495,40 +621,36 @@ impl Residency<'_> {
                     .device_memory
                     .may_be_gpu_written(address, bytes);
             if reaches_buffers && !self.upload_partial_write(address, bytes)? {
-                self.buffer_cache.memory_tracker.cpu_write(address, bytes);
+                if kind == RamWrite::Cpu {
+                    drop(self.buffer_cache.memory_tracker.cpu_write(address, bytes));
+                } else {
+                    self.buffer_cache
+                        .memory_tracker
+                        .engine_write(address, bytes);
+                }
             }
             if kind != RamWrite::MirroredImage {
                 self.texture_cache.write_memory(address, bytes);
             }
-            if self.caches.query_pages.any(address, bytes) {
-                self.caches
-                    .query_cache
-                    .lock()
-                    .unwrap()
-                    .invalidate_region(address, bytes);
-            }
+            self.caches.invalidate_queries([(address, bytes)]);
             self.shader_cache.invalidate_region(address, bytes);
         }
         Ok(())
     }
-    pub(crate) fn write_regions(
+    pub(crate) fn write_engine_regions(
         &mut self,
         regions: &[nixe_gpu::native::GuestBufferRange],
     ) -> Result<(), VulkanError> {
-        let device = self.runtime.device_memory.clone();
+        let mut ranges = RangeSet::default();
         for range in regions {
-            self.write_memory(range.address, range.size)?;
-            // GPU virtual stores name one device mapping. Other mappings of
-            // the same RAM must receive the same content invalidation.
-            let mut result = Ok(());
-            device.apply_device_aliases(range.address, range.size, |alias, bytes| {
-                if result.is_ok() {
-                    result = self.write_memory(alias, bytes);
-                }
-            });
-            result?;
+            ranges.insert(range.address, range.size);
+            self.runtime.device_memory.apply_device_aliases(
+                range.address,
+                range.size,
+                |address, bytes| ranges.insert(address, bytes),
+            );
         }
-        Ok(())
+        self.invalidate_cpu_ranges(ranges.iter(), RamWrite::Engine)
     }
     pub fn device_memory(&self) -> &nixe_memory::device_memory::DeviceMemory {
         &self.runtime.device_memory
@@ -541,6 +663,12 @@ impl Residency<'_> {
     }
     pub fn statistics(&self) -> ResidencyStatistics {
         let mut statistics = self.runtime.statistics;
+        statistics.buffer_allocations += self.buffer_cache.buffer_allocations;
+        statistics.buffer_merges += self.buffer_cache.buffer_merges;
+        statistics.sparse_native_remap_retirements =
+            self.texture_cache.sparse_native_remap_retirements;
+        statistics.sparse_native_remap_retired_bytes =
+            self.texture_cache.sparse_native_remap_retired_bytes;
         statistics.native_readback_bytes +=
             self.buffer_cache.native_readback_bytes + self.texture_cache.native_readback_bytes;
         statistics.canonical_readback_bytes += self.buffer_cache.canonical_readback_bytes
@@ -582,17 +710,14 @@ impl Residency<'_> {
             Resource::Image(id) => &mut self.texture_cache.images[id].contents,
         }
     }
-    // Allocation accounting cannot run cache deletion inside a draw's resource
-    // preparation. Eden collects aged cache entries from TickFrame instead.
-    // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/buffer_cache/buffer_cache.h
-    fn charge(&self, bytes: u64) -> Result<Option<AllocationCharge>, VulkanError> {
-        self.runtime
-            .budget
-            .charge(bytes)
-            .map(Some)
-            .ok_or(VulkanError::InvalidResource(
-                "native allocation accounting overflow",
-            ))
+    // Charge the actual heap after placement. Cache maintenance stays outside
+    // resource construction, where draw bindings may still be in use.
+    fn charge(&self, allocation: &gpu_allocator::vulkan::Allocation) -> Option<AllocationCharge> {
+        Some(
+            self.runtime
+                .budget
+                .charge(allocation, self.runtime.device.owner.main_memory_types),
+        )
     }
     fn invalidate_bindings(&mut self) {
         self.texture_cache.binding_revision = self
@@ -609,7 +734,7 @@ impl Residency<'_> {
         }
         match resource {
             Resource::Buffer(id) => {
-                self.buffer_cache.uniform_streams.invalidate();
+                self.runtime.uniform_streams.invalidate();
                 self.invalidate_bindings();
                 self.unlink_lru(resource);
                 self.drop_multi_range_owner(id)?;
@@ -618,10 +743,14 @@ impl Residency<'_> {
                     && self.buffer_cache.buffer_index.at(address) == Some(id)
                 {
                     let bytes = self.buffer_cache.get(id).native.size();
-                    self.buffer_cache.write_memory(address, bytes);
+                    drop(self.buffer_cache.write_memory(address, bytes));
                     self.buffer_cache.cpu_read_ranges.subtract(address, bytes);
                 }
                 let entry = self.buffer_cache.buffers.erase(id);
+                entry.native.retire_charge();
+                self.buffer_cache
+                    .physical_retirement
+                    .remove(id, &entry.contents.geometry);
                 if let Some(address) = entry.device_address {
                     self.buffer_cache
                         .buffer_index
@@ -652,9 +781,11 @@ impl Residency<'_> {
         extents: &[nixe_memory::Extent],
     ) -> Result<(), VulkanError> {
         self.check_machine(machine)?;
+        #[cfg(feature = "execution-trace")]
+        let started = nixe_gpu::trace::active().then(std::time::Instant::now);
         self.realize_clears_overlapping(extents.iter().copied())?;
-        // Allocation retirement is cold. Accepted downloads retain their own
-        // input pins; cached entries keep weak mappings and can now be deleted.
+        // Accepted downloads retain their own pins. Retire the cached slots
+        // whose physical footprints actually intersect the retired spans.
         let overlaps = |contents: &Contents| {
             contents.geometry.iter().any(|geometry| {
                 geometry.mapping().spans().iter().any(|span| {
@@ -666,19 +797,35 @@ impl Residency<'_> {
                 })
             })
         };
-        let mut retired = Vec::new();
-        for (id, entry) in self.buffer_cache.buffers.iter() {
-            if overlaps(&entry.contents) {
+        let buffers = self.buffer_cache.physical_retirement.candidates(allocation);
+        let images = self
+            .texture_cache
+            .physical_retirement
+            .candidates(allocation);
+        let mut retired = smallvec::SmallVec::<[Resource; 8]>::new();
+        for &id in buffers {
+            if overlaps(&self.buffer_cache.get(id).contents) {
                 retired.push(Resource::Buffer(id));
             }
         }
-        for (id, entry) in self.texture_cache.images.iter() {
-            if overlaps(&entry.contents) {
+        for &id in images {
+            if overlaps(&self.texture_cache.get(id).contents) {
                 retired.push(Resource::Image(id));
             }
         }
+        #[cfg(feature = "execution-trace")]
+        let (candidates, removed) = (buffers.len() + images.len(), retired.len());
         for resource in retired {
             self.retire_entry(resource)?;
+        }
+        #[cfg(feature = "execution-trace")]
+        if let Some(started) = started {
+            nixe_gpu::trace::event(
+                "nvn_physical_retire",
+                candidates as u64,
+                removed as u64,
+                started.elapsed().as_nanos() as u64,
+            );
         }
         Ok(())
     }
@@ -722,7 +869,7 @@ impl Residency<'_> {
             AllocationMode::Managed,
             "resident buffer",
             minimum_alignment,
-            |bytes| self.charge(bytes),
+            |allocation| self.charge(allocation),
         )
     }
     fn finish_buffer_write(
@@ -730,6 +877,7 @@ impl Residency<'_> {
         id: BufferId,
         offset: u64,
         bytes: u64,
+        copies: Option<&mut CommandCopyRequests>,
     ) -> Result<(), VulkanError> {
         let work = self.runtime.device.current_work();
         let entry = &mut self.buffer_cache.buffers[id];
@@ -737,7 +885,7 @@ impl Residency<'_> {
         entry.write_tick = work.tick();
         entry.invalid.subtract(offset, bytes);
         entry.contents.last_use = Some(work);
-        self.buffer_cache.mark_written(id, offset, bytes)?;
+        self.buffer_cache.mark_written(id, offset, bytes, copies)?;
         Ok(())
     }
     pub fn write_buffer(
@@ -757,9 +905,9 @@ impl Residency<'_> {
         self.record_buffer_upload(
             id,
             slice,
-            smallvec::smallvec![vk::BufferCopy::default().dst_offset(offset).size(size)],
+            &mut [vk::BufferCopy::default().dst_offset(offset).size(size)],
         )?;
-        self.finish_buffer_write(id, offset, size)?;
+        self.finish_buffer_write(id, offset, size, None)?;
         Ok(self.runtime.device.current_work())
     }
 
@@ -786,7 +934,7 @@ impl Residency<'_> {
     ) -> Result<(), VulkanError> {
         let size = if short { 4 } else { 16 };
         self.ensure_buffer_range(range.buffer, range.offset, size)?;
-        let output = self.use_buffer(range.buffer, range.offset, size)?;
+        let output = self.mark_buffer_usage(range.buffer, range.offset, size);
         self.runtime.barriers.emit(&mut self.runtime.device)?;
         let source = self.runtime.device.sample_report_buffer()?;
         unsafe {
@@ -799,7 +947,7 @@ impl Residency<'_> {
                 true,
             )
         };
-        self.finish_buffer_write(range.buffer, range.offset, size)?;
+        self.finish_buffer_write(range.buffer, range.offset, size, None)?;
         if !short {
             self.write_buffer(range.buffer, range.offset + 8, &timestamp.to_le_bytes())?;
         }
@@ -832,13 +980,15 @@ impl Residency<'_> {
                 .device
                 .defer_sample_report(output, range.offset, timestamp)
         {
-            return self.finish_buffer_write(range.buffer, range.offset, size);
+            return self.finish_buffer_write(range.buffer, range.offset, size, None);
         }
         self.write_sample_report(range, false, timestamp)
     }
     pub(crate) fn has_recorded_work(&self) -> bool {
         let device = &self.runtime.device;
-        self.buffer_cache.nvn_samples.has_events()
+        self.caches
+            .nvn_sample_events
+            .load(std::sync::atomic::Ordering::Acquire)
             || !self.runtime.barriers.is_empty()
             || device.submission.has_recorded_work(&device.dispatch)
     }
@@ -877,6 +1027,7 @@ impl Residency<'_> {
 }
 impl Drop for VulkanResidency {
     fn drop(&mut self) {
+        self.runtime.fences.stop();
         // Drain accepted native uses before entries destroy their objects. The
         // queue's fatal/device-lost teardown policy remains the single authority.
         if let Err(error) = self.runtime.device.shutdown()

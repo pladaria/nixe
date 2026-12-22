@@ -1,9 +1,10 @@
 //! Ampere state consumption uses the common physical caches and native recorder.
+mod bindings;
 mod compute;
 mod constants;
 pub(super) mod graphics;
+mod inputs;
 mod reads;
-mod sampled;
 mod shader;
 mod state;
 mod storage;
@@ -12,108 +13,320 @@ use super::*;
 use nixe_gpu_ampere::{self as model, Registers, RenderMemory};
 
 impl NativeGpuExecution {
-    pub fn load_ampere_disk_resources(
+    /// Index speculative programs separately from the verified disk recipes.
+    pub fn precompile_ampere(
         &mut self,
-        directory: &std::path::Path,
         stop: &Arc<std::sync::atomic::AtomicBool>,
+        scan: impl FnOnce(
+            &mut dyn FnMut(&[u8], [u32; 3], u32, u32),
+            &mut dyn FnMut(&[u8], &[u8]),
+        ) -> bool,
     ) {
+        use crate::cache::Precompiled;
+        let compiler = self.compiler.clone();
         let mut configuration = self.residency.device().profile().shader_compiler.clone();
         configuration.settings.resolution_info = self.residency.access().resolution();
-        let mut cache = std::mem::take(&mut self.state.ampere);
-        let compiler = self.compiler.clone();
         let profile = self.residency.device().profile_handle();
-        cache.load(directory, &compiler, &profile, configuration, stop, || {
-            self.service_warmup_ui()
-        });
-        self.state.ampere = cache;
+        let template = graphics::PipelineCache::library_template(&compiler, &profile);
+        let resolution = configuration.settings.resolution_info;
+        let scale = [resolution.up_scale, resolution.down_shift];
+        let cache = &mut self.ampere.pipelines;
+        let loaded = cache
+            .compute
+            .pipelines
+            .keys()
+            .filter_map(|&(id, up, down)| ([up, down] == scale).then_some(id))
+            .collect();
+        compiler.precompile_romfs(
+            stop,
+            configuration,
+            loaded,
+            &profile,
+            template,
+            scan,
+            |candidate| match candidate {
+                Precompiled::Graphics(ids, pair) => cache.add_pair(ids, scale, pair),
+                Precompiled::Compute(id, candidate) => {
+                    cache
+                        .compute
+                        .candidates
+                        .insert((id, scale[0], scale[1]), candidate);
+                }
+            },
+            || self.state.service_warmup_ui(&compiler, &mut self.residency),
+        );
+    }
+
+    pub fn load_ampere_disk_resources(
+        &mut self,
+        stop: &Arc<std::sync::atomic::AtomicBool>,
+        precompile: bool,
+    ) {
+        let compiler = self.compiler.clone();
+        let mut configuration = self.residency.device().profile().shader_compiler.clone();
+        configuration.settings.resolution_info = self.residency.access().resolution();
+        let profile = self.residency.device().profile_handle();
+        self.ampere
+            .pipelines
+            .load(&compiler, &profile, configuration, precompile, stop, || {
+                self.state.service_warmup_ui(&compiler, &mut self.residency)
+            });
     }
 }
 
 impl model::Rasterizer for NativeGpuExecution {
+    fn bind_report_publication(&mut self, observer: model::ReportPublication) {
+        self.residency
+            .caches
+            .query_cache
+            .lock()
+            .unwrap()
+            .bind_report_publication(observer);
+    }
     fn command_memory(&self) -> Arc<dyn nixe_gpu::command_memory::CommandMemory> {
         self.residency.caches.clone()
     }
-    fn write_constants(
-        &mut self,
-        source: model::Source,
-        registers: &Registers,
-        offset: u32,
-        bytes: &[u8],
-        memory: &mut impl RenderMemory,
-    ) -> model::Result<()> {
-        self.write_ampere_constants(source, registers, offset, bytes, memory)
+    fn flush_command_pages(&mut self, pages: &[u64]) -> model::Result<()> {
+        self.flush_ampere_writes()
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        self.residency
+            .access()
+            .flush_command_pages(pages)
             .map_err(|e| e.to_string().into())
     }
-    fn flush_constants(&mut self) -> model::Result<()> {
-        self.flush_ampere_constants()
+    fn supports_indirect_grid(&self) -> bool {
+        let limits = self
+            .residency
+            .device()
+            .profile()
+            .limits
+            .max_compute_work_group_count;
+        limits[0] >= 0x7fff_ffff && limits[1] >= 0xffff && limits[2] >= 0xffff
+    }
+    fn transfer_indirect(
+        &mut self,
+        source: model::Source,
+        operation: &model::IndirectTransfer,
+        backing: &Arc<nixe_memory::PhysicalMapping>,
+    ) -> model::Result<()> {
+        self.ampere.delta.invalidate();
+        nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        self.execution()
+            .record(FrontendSubmissionId::new(source.submission), |native| {
+                native.residency.flush_inline_writes();
+                native.residency.transfer_indirect(operation, backing)
+            })
             .map_err(|e| e.to_string().into())
+    }
+    fn read_indirect(&mut self, snapshot: &model::IndirectSnapshot) -> model::Result<[u32; 3]> {
+        self.residency
+            .access()
+            .read_indirect(snapshot)
+            .map_err(|e| e.to_string().into())
+    }
+    fn invalidate_draw_reuse(&mut self, guest_sync: bool) {
+        self.ampere.delta.invalidate();
+        if guest_sync {
+            self.residency.caches.sync_guest_memory();
+        }
+    }
+    fn service_host_requests(&mut self) -> model::Result<()> {
+        self.service_video_settings()
+            .map(|_| ())
+            .map_err(|e| e.to_string().into())
+    }
+    unsafe fn write_bound_constants(
+        &mut self,
+        source: model::Source,
+        device: u64,
+        physical: u64,
+        bytes: &[u8],
+    ) -> model::Result<()> {
+        // SAFETY: the owner holds the translation guard for this store.
+        unsafe { self.write_ampere_constants(source, device, physical, bytes) }
+            .map_err(|e| e.to_string().into())
+    }
+    fn flush_writes(&mut self) -> model::Result<()> {
+        self.flush_ampere_writes().map_err(|e| e.to_string().into())
     }
     fn read_memory_into(
         &mut self,
-        capture: &nixe_memory::CapturedMemory,
+        memory: &mut impl RenderMemory,
+        address: u64,
         destination: &mut [u8],
     ) -> model::Result<()> {
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
             .map_err(|e| e.to_string().into_boxed_str())?;
         let mut residency = self.residency.access();
+        residency.flush_inline_writes();
         residency
             .invalidate_device_mappings()
             .map_err(|e| e.to_string().into_boxed_str())?;
-        residency
-            .read_captured_memory(capture, destination)
+        shader::read_into(&mut residency, memory, address, destination)
             .map_err(|e| e.to_string().into_boxed_str())
+    }
+    fn read_qmd(
+        &mut self,
+        memory: &mut impl RenderMemory,
+        address: u64,
+    ) -> model::Result<model::compute::Descriptor> {
+        let (device, host) = memory
+            .read_span(address, 256)?
+            .and_then(|span| span.at(address, 256))
+            .ok_or("QMD descriptor is not fully mapped")?;
+        let grid_address = device + model::compute::GRID_OFFSET;
+        let grid = if self
+            .residency
+            .device_memory()
+            .may_be_gpu_written(grid_address, 12)
+        {
+            nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
+                .map_err(|e| e.to_string().into_boxed_str())?;
+            let mut r = self.residency.access();
+            r.flush_inline_writes();
+            r.invalidate_device_mappings()
+                .and_then(|()| r.read_qmd_grid(grid_address))
+                .map_err(|e| e.to_string().into_boxed_str())?
+        } else {
+            None
+        };
+        // @SIMPLIFICATION PCAS reads published command RAM outside the grid.
+        // GPU-written descriptor fields require guest synchronization.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/kepler_compute.cpp#L373-L375
+        // SAFETY: the RenderMemory guard leases the entire mapped descriptor.
+        let bytes: [u8; 256] = unsafe { host.read_array() };
+        let mut descriptor = model::compute::Descriptor::from_ram(address, &bytes)?;
+        if let Some(snapshot) = grid {
+            descriptor.grid = std::array::from_fn(|i| {
+                Some(model::IndirectWord {
+                    snapshot: snapshot.clone(),
+                    index: i as u8,
+                })
+            });
+        }
+        Ok(descriptor)
     }
     fn write_memory(
         &mut self,
-        capture: &nixe_memory::CapturedMemory,
+        memory: &mut impl RenderMemory,
+        address: u64,
         bytes: &[u8],
-    ) -> model::Result<()> {
+        grid: Option<&Arc<model::IndirectSnapshot>>,
+    ) -> model::Result<Option<u64>> {
+        self.ampere.delta.invalidate();
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
             .map_err(|e| e.to_string().into_boxed_str())?;
-        self.residency
-            .access()
-            .write_captured_memory(capture, bytes)
-            .map_err(|e| e.to_string().into())
+        let mut residency = self.residency.access();
+        let span = memory
+            .read_span(address, bytes.len() as u64)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        if let Some((device, _)) = span.and_then(|span| span.at(address, bytes.len() as u64)) {
+            if grid.is_some() && (bytes.len() != 256 || device % 256 != 0) {
+                return Err("invalid indirect QMD upload".into());
+            }
+            let physical = residency
+                .device_memory()
+                .physical_address(device)
+                .map(|p| p.get());
+            residency
+                .write_direct_memory(device, bytes)
+                .map_err(|e| e.to_string().into_boxed_str())?;
+            if let Some(snapshot) = grid {
+                residency
+                    .retain_grid(device + model::compute::GRID_OFFSET, snapshot)
+                    .map_err(|e| e.to_string().into_boxed_str())?;
+            }
+            Ok(physical)
+        } else {
+            if grid.is_some() {
+                return Err("indirect QMD descriptor is not fully mapped".into());
+            }
+            let capture = memory.capture_memory(address, bytes.len() as u64)?;
+            residency
+                .write_captured_memory(&capture, bytes)
+                .map_err(|e| e.to_string().into_boxed_str())?;
+            Ok(None)
+        }
     }
     fn copy_memory(
         &mut self,
         source: model::Source,
         copy: &nixe_gpu::native::MemoryCopy,
         memory: &mut impl RenderMemory,
-    ) -> model::Result<bool> {
+    ) -> model::Result<()> {
+        self.ampere.delta.invalidate();
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
             .map_err(|e| e.to_string().into_boxed_str())?;
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.residency.runtime.device.realize_deferred_clear()?;
-                native.residency.accelerate_dma(copy, memory)
+                if native.residency.accelerate_dma(copy, memory)? {
+                    return Ok(());
+                }
+                let capture = |surface: &nixe_gpu::native::MemoryCopySurface| {
+                    memory
+                        .capture_mapped_memory(surface.address, surface.bytes)
+                        .ok_or(VulkanError::InvalidResource("unmapped Ampere DMA surface"))
+                };
+                native.residency.copy_dma_ram(
+                    copy,
+                    capture(&copy.source)?,
+                    capture(&copy.destination)?,
+                )
             })
             .map_err(|e| e.to_string().into())
     }
     fn reduce_report(
         &mut self,
         source: model::Source,
-        target: &[nixe_memory::AllocationRange],
+        mut target: nixe_gpu::ReportTarget,
         payload: u32,
         operation: u32,
         signed: bool,
     ) -> model::Result<()> {
-        self.execution()
+        self.ampere.delta.invalidate();
+        nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        let signal = self
+            .state
+            .execution(&self.compiler, &mut self.residency)
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                native.flush_work()?;
-                if native.state.ampere.semaphore.is_none() {
-                    native.state.ampere.semaphore =
+                if let Some(value) =
+                    native
+                        .residency
+                        .reduce_query_value(&mut target, payload, operation, signed)?
+                {
+                    return native
+                        .residency
+                        .report_query(target, Arc::from(value.to_le_bytes()))
+                        .map(FenceSignal::ResolvedReduction);
+                }
+                // A device-produced operand needs the native atomic path.
+                // Only that path requires a physical mapping.
+                let mapping = nixe_memory::PhysicalMapping::new(&target.ranges)?;
+                native.flush_ampere_work()?;
+                if self.ampere.semaphore.is_none() {
+                    self.ampere.semaphore =
                         Some(crate::residency::semaphore_pipeline(native.compiler)?);
                 }
                 native.residency.reduce_semaphore(
-                    native.state.ampere.semaphore.as_ref().unwrap(),
-                    nixe_memory::PhysicalMapping::new(target)?,
+                    self.ampere.semaphore.as_ref().unwrap(),
+                    mapping,
                     payload,
                     operation,
                     signed,
-                )
+                )?;
+                Ok(FenceSignal::Deferred(Some(Box::new(move |result| {
+                    drop(target);
+                    result
+                }))))
             })
-            .map_err(|e| e.to_string().into())
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        self.fence_caches(signal)
+            .map_err(|e| e.to_string().into_boxed_str())
     }
     fn dispatch(
         &mut self,
@@ -122,16 +335,35 @@ impl model::Rasterizer for NativeGpuExecution {
         registers: &Registers,
         memory: &mut impl RenderMemory,
     ) -> model::Result<()> {
-        self.execution()
+        self.ampere.delta.invalidate();
+        if !self.ampere.constant_writes.is_empty() {
+            self.flush_writes()?;
+        }
+        self.state
+            .execution(&self.compiler, &mut self.residency)
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                native.dispatch_ampere(launch, registers, memory)
+                native.residency.flush_inline_writes();
+                if !launch.grid.contains(&0) || launch.indirect_grid.is_some() {
+                    native.dispatch_ampere(
+                        &mut self.ampere.pipelines,
+                        launch,
+                        registers,
+                        memory,
+                    )?;
+                    native.residency.record_early_downloads()?;
+                    native.residency.poll_early_downloads()?;
+                }
+                // Preserve publication of earlier query values at the QMD
+                // boundary without issuing a device-wide WFI.
+                native.residency.sync_query_values()
             })
             .map_err(|e| e.to_string().into())
     }
     fn reset_samples_passed(&mut self, source: model::Source) -> model::Result<()> {
+        self.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                native.flush_work()?;
+                native.flush_ampere_work()?;
                 native.residency.device_mut().reset_samples_passed()
             })
             .map_err(|e| e.to_string().into())
@@ -143,9 +375,10 @@ impl model::Rasterizer for NativeGpuExecution {
         short: bool,
         timestamp: u64,
     ) -> model::Result<()> {
+        self.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                native.flush_work()?;
+                native.flush_ampere_work()?;
                 native
                     .residency
                     .report_samples_passed(target, short, timestamp)
@@ -153,9 +386,10 @@ impl model::Rasterizer for NativeGpuExecution {
             .map_err(|e| e.to_string().into())
     }
     fn fragment_barrier(&mut self, source: model::Source, before_depth: bool) -> model::Result<()> {
+        self.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
-                native.flush_work()?;
+                native.flush_ampere_work()?;
                 native.residency.order_fragments(before_depth)
             })
             .map_err(|e| e.to_string().into())
@@ -167,10 +401,17 @@ impl model::Rasterizer for NativeGpuExecution {
         state: &mut model::GraphicsState,
         memory: &mut impl RenderMemory,
     ) -> model::Result<()> {
-        self.execution()
+        self.state
+            .execution(&self.compiler, &mut self.residency)
             .record(
                 FrontendSubmissionId::new(draw.source.submission),
-                |native| native.draw_ampere(draw, registers, state, memory),
+                |native| {
+                    native.draw_ampere(&mut self.ampere, draw, registers, state, memory)?;
+                    if native.state.statistics.draws.is_multiple_of(32) {
+                        native.residency.poll_early_downloads()?;
+                    }
+                    Ok(())
+                },
             )
             .map_err(|e| e.to_string().into())
     }
@@ -178,11 +419,14 @@ impl model::Rasterizer for NativeGpuExecution {
     fn create_channel(&mut self, channel: u64) {
         // C797 has 32 vertex streams and five graphics constant-buffer stages.
         self.create_channel(channel, 32, 5, 32);
+        self.ampere.channels.insert_channel(channel, None);
     }
     fn bind_channel(&mut self, channel: u64) {
         self.bind_channel(channel);
+        self.ampere.channels.bind_channel(channel);
     }
     fn close_channel(&mut self, channel: u64) {
+        self.ampere.close(channel);
         self.close_channel(channel);
     }
     fn blit(
@@ -191,6 +435,7 @@ impl model::Rasterizer for NativeGpuExecution {
         operation: &model::blit::Blit,
         memory: &mut impl RenderMemory,
     ) -> model::Result<bool> {
+        self.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.blit_ampere(operation, memory)
@@ -198,18 +443,30 @@ impl model::Rasterizer for NativeGpuExecution {
             .map_err(|e| e.to_string().into())
     }
     fn invalidate_space(&mut self, space: u64, address: u64, bytes: u64) {
+        self.ampere.delta.invalidate();
         self.residency
             .caches
             .texture_cache
             .lock()
-            .unwrap()
             .modify_gpu_memory(space, address, bytes);
+    }
+    fn add_space_mappings(
+        &mut self,
+        space: &impl nixe_gpu::native::ImageAddressSpace,
+        ranges: &nixe_memory::RangeSet,
+    ) -> model::Result<()> {
+        self.ampere.delta.invalidate();
+        self.residency
+            .access()
+            .refresh_image_mappings(space, ranges)
+            .map_err(|error| error.to_string().into())
     }
     fn composite(
         &mut self,
         image: nixe_gpu::native::NativePresentationImage,
         swap_interval: u32,
     ) -> model::Result<nixe_gpu::ResidentImage> {
+        self.ampere.delta.invalidate();
         // Display pacing starts after composition, outside the CPU measurement.
         self.composite_image(image, swap_interval, None)
             .map_err(|e| e.to_string().into())
@@ -221,6 +478,7 @@ impl model::Rasterizer for NativeGpuExecution {
         state: &mut model::GraphicsState,
         memory: &mut impl RenderMemory,
     ) -> model::Result<()> {
+        self.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.clear_ampere(registers, state, memory)
@@ -233,39 +491,163 @@ fn compilation(e: impl std::fmt::Display) -> VulkanError {
 }
 
 impl NativeExecution<'_> {
+    fn prepare_ampere_surface(
+        &mut self,
+        memory: &mut impl RenderMemory,
+        info: &nixe_gpu::native::ImageInfo,
+    ) -> Result<(), VulkanError> {
+        let before = memory.mapping_generation();
+        memory
+            .prepare_image(info.address, info.size)
+            .map_err(|e| compilation(format!("native surface {info:?}: {e}")))?;
+        if before != memory.mapping_generation() {
+            self.residency.texture_cache.modify_gpu_memory(
+                memory.image_space_id(),
+                info.address,
+                info.size,
+            );
+        }
+        Ok(())
+    }
+
     fn blit_ampere(
         &mut self,
         operation: &model::blit::Blit,
         memory: &mut impl RenderMemory,
     ) -> Result<bool, VulkanError> {
-        let [source, destination] = &operation.images;
         let copy_rect = operation.copy_source_rect();
-        if copy_rect.is_some() {
-            // Raw uploads should update encoded storage directly. Retain native
-            // copies when a compatible surface already owns GPU-produced pixels.
-            // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/texture_cache/texture_cache.h
-            let mut native = false;
-            for info in &operation.images {
-                if let Some((image, _)) = self.residency.find_image(info, memory)? {
-                    native |= self.residency.texture_cache.get(image).gpu_modified();
-                }
+        let widths = operation.padded_widths();
+        let [source, destination] = &operation.images;
+        // A point-filtered copy may name a depth target by its scalar
+        // color encoding. Only accept an equivalent sampled representation.
+        // Raw copies preserve the declared texel bits without sampling.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L5081-L5155
+        let depth = if copy_rect.is_none()
+            && !operation.geometry.linear
+            && source.description.format() == destination.description.format()
+            && source.address != destination.address
+        {
+            images::depth_alias(destination.description)
+        } else {
+            None
+        };
+        let lookup = |this: &mut Self, memory: &_| {
+            let src = this.residency.find_surface(
+                source,
+                memory,
+                widths[0],
+                depth.map(|d| d.format()),
+            )?;
+            let mut target = depth
+                .filter(|d| {
+                    src.is_some_and(|(id, _)| {
+                        this.residency.texture_cache.get(id).description.format
+                            == images::format(d.format())
+                    })
+                })
+                .map(|description| nixe_gpu::native::ImageInfo {
+                    description,
+                    ..destination.clone()
+                });
+            let dst = this.residency.find_surface(
+                target.as_ref().unwrap_or(destination),
+                memory,
+                widths[1],
+                None,
+            )?;
+            // A new full-height scaled target can use the written width from
+            // the start. Keep its GOB pitch, physical size and layer stride.
+            let rect = operation.geometry.destination;
+            if dst.is_none()
+                && copy_rect.is_none()
+                && widths[1].is_some()
+                && rect.x == 0
+                && rect.y == 0
+                && rect.height == destination.description.extent().height
+            {
+                let info = target.get_or_insert_with(|| destination.clone());
+                let d = info.description;
+                info.description = nixe_gpu::ImageDescription::new(
+                    d.dimension(),
+                    nixe_gpu::ImageExtent {
+                        width: rect.width,
+                        ..d.extent()
+                    },
+                    d.format(),
+                    d.kind(),
+                    d.mip_levels(),
+                    d.array_layers(),
+                    d.samples(),
+                )
+                .map_err(|error| compilation(error.to_string()))?;
             }
-            if !native {
+            Ok::<_, VulkanError>(([src, dst], target))
+        };
+        // Raw uploads stay in encoded storage unless a native image owns
+        // GPU-produced pixels. Do not commit memory for a rejected copy.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L5098-L5126
+        let admitted = if copy_rect.is_some() {
+            let (pair, _) = lookup(self, memory)?;
+            if !pair
+                .iter()
+                .flatten()
+                .any(|&(image, _)| self.residency.texture_cache.get(image).gpu_modified())
+            {
                 return Ok(false);
             }
+            Some(pair)
         } else {
-            self.ensure_blit_pipeline(images::format(destination.description.format()))?;
-        }
-        self.flush_work()?;
+            None
+        };
+        self.flush_ampere_work()?;
         self.residency.runtime.device.realize_deferred_clear()?;
         let retained = self.residency.runtime.constructing.len();
         let result = (|| {
-            let mut views = [ImageViewId::default(); 2];
-            for (index, info) in operation.images.iter().enumerate() {
-                memory
-                    .prepare_image(info.address, info.size)
-                    .map_err(compilation)?;
-                let (image, [mip, layer]) = self.find_or_insert_image(info, memory)?;
+            // Commit both ranges before allocating either image. Preserve raw
+            // copy selections across admission unless backing changed.
+            let generation = memory.mapping_generation();
+            for info in &operation.images {
+                self.prepare_ampere_surface(memory, info)?;
+            }
+            let (selected, target) = match admitted {
+                Some(pair) if generation == memory.mapping_generation() => (pair, None),
+                _ => lookup(self, memory)?,
+            };
+            // Both selections must survive allocation of a missing peer.
+            for &(image, _) in selected.iter().flatten() {
+                self.residency
+                    .runtime
+                    .constructing
+                    .push(Resource::Image(image));
+            }
+            let destination = target.as_ref().unwrap_or(destination);
+            let aspect = if destination.description.format().is_depth_stencil() {
+                vk::ImageAspectFlags::DEPTH
+            } else {
+                vk::ImageAspectFlags::COLOR
+            };
+            let surfaces = [source, destination];
+            let mut plane_for = |index: usize| {
+                let info = surfaces[index];
+                let (image, [mip, layer]) = match selected[index] {
+                    Some(found) => found,
+                    None => {
+                        // An in-place transfer can see the source we just inserted.
+                        let found = if index == 1
+                            && selected[0].is_none()
+                            && source.address == destination.address
+                        {
+                            self.find_or_insert_image(info, memory)?
+                        } else {
+                            (self.residency.insert_guest_image(info, memory)?, [0, 0])
+                        };
+                        self.residency
+                            .runtime
+                            .constructing
+                            .push(Resource::Image(found.0));
+                        found
+                    }
+                };
                 let plane = self
                     .residency
                     .texture_cache
@@ -275,57 +657,44 @@ impl NativeExecution<'_> {
                     .position(|p| {
                         p.mip_level == mip
                             && p.array_layer + p.depth_slice == layer
-                            && p.aspect == vk::ImageAspectFlags::COLOR
+                            && p.aspect == aspect
                     })
-                    .ok_or_else(|| compilation("2D copy color slice is absent"))?;
-                // Both raster blits and raw copies select one 2D slice, even
-                // when its storage belongs to a resident 3D image.
-                let view = self.residency.attachment_view(image, plane)?;
-                self.residency
-                    .runtime
-                    .constructing
-                    .push(Resource::Image(image));
-                views[index] = view;
-            }
+                    .ok_or_else(|| compilation("2D copy slice is absent"))?;
+                Ok::<_, VulkanError>((image, plane))
+            };
+            let (src, src_plane) = plane_for(0)?;
+            let (dst, dst_plane) = plane_for(1)?;
             if let Some(rect) = copy_rect {
-                let src = self.residency.texture_cache.views[views[0]].image;
-                let dst = self.residency.texture_cache.views[views[1]].image;
-                let src_plane = self
-                    .residency
-                    .image_view_plane(views[0], vk::ImageAspectFlags::COLOR)?;
-                let dst_plane = self
-                    .residency
-                    .image_view_plane(views[1], vk::ImageAspectFlags::COLOR)?;
                 self.residency.copy_image_regions(
                     src,
                     dst,
                     &[(src_plane, dst_plane)],
                     images::rect(rect),
-                    images::rect(operation.destination).offset,
+                    images::rect(operation.geometry.destination).offset,
                 )?;
                 return Ok(true);
             }
-            if self.residency.texture_cache.views[views[0]].image
-                == self.residency.texture_cache.views[views[1]].image
-            {
+            if src == dst {
                 return Err(compilation(
                     "overlapping 2D blit requires a separate source snapshot",
                 ));
             }
-            let extent = source.description.extent();
+            let src_view = self.residency.attachment_view(src, src_plane)?;
+            let dst_view = self.residency.attachment_view(dst, dst_plane)?;
+            let extent = self.residency.image_view_description(src_view)?.size;
             self.blit_native(
-                views[0],
-                views[1],
+                src_view,
+                dst_view,
                 nixe_gpu::ScissorRect {
                     x: 0,
                     y: 0,
                     width: extent.width,
                     height: extent.height,
                 },
-                operation.destination,
-                operation.linear,
+                operation.geometry.destination,
+                operation.geometry.linear,
                 false,
-                Some((operation.first, operation.step)),
+                Some((operation.geometry.first, operation.geometry.step)),
                 [false; 2],
             )?;
             Ok(true)
@@ -339,56 +708,22 @@ impl NativeExecution<'_> {
         state: &mut model::GraphicsState,
         memory: &mut impl RenderMemory,
     ) -> Result<(), VulkanError> {
-        let bank = &mut self.residency.texture_cache.bindings.channel;
-        if bank.address_space != Some(memory.image_space_id()) {
-            bank.address_space = Some(memory.image_space_id());
-            bank.invalidated_targets = 0x1ff;
-        }
-        loop {
-            let bank = &mut self.residency.texture_cache.bindings.channel;
-            let mut dirty = std::mem::take(&mut state.targets_dirty)
-                | std::mem::take(&mut bank.invalidated_targets);
-            if dirty == 0 {
-                break;
-            }
-            while dirty != 0 {
-                let slot = dirty.trailing_zeros() as usize;
-                dirty &= dirty - 1;
-                let view =
+        self.resolve_target_slots(
+            memory.image_space_id(),
+            (state.dirty.take(nixe_gpu::native::GraphicsDirty::TARGETS)
+                >> nixe_gpu::native::GraphicsDirty::COLOR_SHIFT) as u16,
+            |execution, slot| {
+                Ok(
                     if let Some(info) = model::targets::target(r, slot).map_err(compilation)? {
-                        memory.prepare_image(info.address, info.size).map_err(|e| {
-                            compilation(format!("native attachment slot={slot} {info:?}: {e}"))
-                        })?;
-                        Some(self.image_target_view(&info, memory)?)
+                        execution.prepare_ampere_surface(memory, &info)?;
+                        Some(execution.image_target_view(&info, memory)?)
                     } else {
                         None
-                    };
-                self.residency.bind_render_target(slot, view);
-            }
-            for view in self
-                .residency
-                .texture_cache
-                .bindings
-                .channel
-                .render_targets
-                .views
-                .into_iter()
-                .flatten()
-            {
-                self.residency.runtime.constructing.push(Resource::Image(
-                    self.residency.texture_cache.views[view].image,
-                ));
-            }
-            self.residency.rescale_render_targets()?;
-        }
-        let size = [r.get(0xff4) >> 16, r.get(0xff8) >> 16];
-        let draw_buffers = std::array::from_fn(|i| ((r.get(0x121c) >> (4 + i * 3)) & 7) as u8);
-        let bank = &mut self.residency.texture_cache.bindings.channel;
-        if bank.render_targets.size != size || bank.render_targets.draw_buffers != draw_buffers {
-            bank.render_targets.size = size;
-            bank.render_targets.draw_buffers = draw_buffers;
-            bank.render_targets_changed();
-        }
+                    },
+                )
+            },
+        )?;
+        self.configure_target_slots([r.get(0xff4) >> 16, r.get(0xff8) >> 16], r.get(0x121c));
         Ok(())
     }
     fn clear_ampere(
@@ -427,70 +762,27 @@ impl NativeExecution<'_> {
         if stencil_mask == 0 {
             aspects &= !vk::ImageAspectFlags::STENCIL;
         }
-        self.flush_work()?;
+        self.flush_ampere_work()?;
         let retained = self.residency.runtime.constructing.len();
         let result = (|| {
-            loop {
-                self.resolve_ampere_targets(r, state, memory)?;
-                let bank = &self.residency.texture_cache.bindings.channel;
-                let mut size = bank.render_targets.size;
-                let images = bank.render_targets.views.map(|view| {
-                    view.map(|id| {
-                        let view = &self.residency.texture_cache.views[id];
-                        size[0] = size[0].min(view.description.size.width);
-                        size[1] = size[1].min(view.description.size.height);
-                        view.image
-                    })
-                });
-                self.residency
-                    .runtime
-                    .constructing
-                    .extend(images.into_iter().flatten().map(Resource::Image));
-                let mut rect = clear_rect(r, size)?;
-                if self.residency.is_rescaling() {
-                    rect = self.residency.scale_rect(rect);
-                }
-                for (slot, image) in images.into_iter().enumerate() {
-                    let Some(image) = image else {
-                        continue;
-                    };
-                    let affected = if slot == 8 {
-                        aspects
-                            & self
-                                .residency
-                                .texture_cache
-                                .get(image)
-                                .planes
-                                .iter()
-                                .fold(vk::ImageAspectFlags::empty(), |mask, plane| {
-                                    mask | plane.aspect
-                                })
-                    } else if slot == color_slot && color_mask == 15 {
-                        vk::ImageAspectFlags::COLOR
-                    } else {
-                        vk::ImageAspectFlags::empty()
-                    };
-                    let plane = self.residency.texture_cache.get(image).planes[0];
-                    let discard = !affected.is_empty()
-                        && (!affected.contains(vk::ImageAspectFlags::STENCIL)
-                            || stencil_mask == 0xff)
-                        && self
-                            .residency
-                            .is_full_image_clear(image, plane, rect, affected);
-                    self.residency.prepare_image(image, true, discard)?;
-                }
-                if self
-                    .residency
-                    .texture_cache
-                    .bindings
-                    .channel
-                    .invalidated_targets
-                    == 0
-                {
-                    break;
-                }
-                self.residency.runtime.constructing.truncate(retained);
-            }
+            self.prepare_bound_target_writes(
+                |execution| execution.resolve_ampere_targets(r, state, memory),
+                |execution, size| {
+                    let mut rect = clear_rect(r, size)?;
+                    if execution.residency.is_rescaling() {
+                        rect = execution.residency.scale_rect(rect);
+                    }
+                    let mut discard_aspects = aspects;
+                    if stencil_mask != 0xff {
+                        discard_aspects &= !vk::ImageAspectFlags::STENCIL;
+                    }
+                    Ok((
+                        rect,
+                        (color_mask == 15).then_some(color_slot),
+                        discard_aspects,
+                    ))
+                },
+            )?;
             let targets = self.residency.current_framebuffer()?;
             aspects &= targets.depth_stencil_aspects();
             let masked_stencil =
@@ -512,24 +804,7 @@ impl NativeExecution<'_> {
             if color_mask != 0 && targets.has_color(color_slot) {
                 let format = r.get(0x810 + color_slot as u32 * 64);
                 let values = std::array::from_fn(|i| f32::from_bits(r.get(0xd80 + i as u32 * 4)));
-                let integer = match format {
-                    0xc2 | 0xc5 | 0xcd | 0xe4 => Some((32, false)),
-                    0xc1 | 0xc4 | 0xcc | 0xe3 => Some((32, true)),
-                    0xc9 | 0xdd | 0xf1 => Some((16, false)),
-                    0xc8 | 0xdc | 0xf0 => Some((16, true)),
-                    0xd9 | 0xed | 0xf6 => Some((8, false)),
-                    0xd8 | 0xec | 0xf5 => Some((8, true)),
-                    _ => None,
-                };
-                let color = match integer {
-                    Some((bits, false)) => vk::ClearColorValue {
-                        uint32: values.map(|v| ((bits << 1) as f32 * v) as u32),
-                    },
-                    Some((bits, true)) => vk::ClearColorValue {
-                        int32: values.map(|v| (((bits - 1) << 1) as f32 * (v - 0.5)) as i32),
-                    },
-                    None => vk::ClearColorValue { float32: values },
-                };
+                let color = super::targets::clear_color_value(format, values);
                 clears.push(
                     vk::ClearAttachment::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)

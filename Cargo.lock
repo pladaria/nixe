@@ -1325,6 +1325,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nixe-ampere-lowering"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "nixe-applets"
 version = "0.1.0"
 dependencies = [
@@ -1347,6 +1354,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "ctrlc",
+ "libc",
  "log",
  "mimalloc",
  "nixe-applets",
@@ -1420,6 +1428,7 @@ dependencies = [
  "ctt-astcenc",
  "half",
  "hashbrown",
+ "libc",
  "nixe-memory",
  "nixe-nvn",
  "nixe-shader-recompiler",
@@ -1432,10 +1441,12 @@ dependencies = [
 name = "nixe-gpu-ampere"
 version = "0.1.0"
 dependencies = [
+ "arrayvec",
  "log",
  "nixe-gpu",
  "nixe-memory",
  "nixe-mme-jit",
+ "smallvec",
 ]
 
 [[package]]
@@ -1462,6 +1473,7 @@ dependencies = [
  "cc",
  "egui",
  "gpu-allocator",
+ "indexmap",
  "libc",
  "libloading",
  "log",
@@ -1472,6 +1484,7 @@ dependencies = [
  "nixe-nvn",
  "nixe-shader-recompiler",
  "nixe-video",
+ "parking_lot",
  "raw-window-handle",
  "rspirv",
  "rustc-hash",
@@ -1479,7 +1492,9 @@ dependencies = [
  "sha2",
  "smallvec",
  "tempfile",
+ "toml",
  "x11-dl",
+ "zstd",
 ]
 
 [[package]]
@@ -1540,6 +1555,7 @@ dependencies = [
  "aes",
  "flate2",
  "log",
+ "memchr",
  "nixe-loader-storage",
  "sha2",
  "tempfile",
@@ -1598,6 +1614,7 @@ dependencies = [
  "nixe-cpu",
  "nixe-memory",
  "nixe-scheduler",
+ "rustc-hash",
  "smallvec",
 ]
 
@@ -1605,9 +1622,11 @@ dependencies = [
 name = "nixe-runtime"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "corosensei",
  "getrandom 0.4.3",
  "log",
+ "memchr",
  "nixe-cpu",
  "nixe-cpu-direct-memory",
  "nixe-cpu-jit",
@@ -1618,6 +1637,7 @@ dependencies = [
  "nixe-memory",
  "nixe-nvn",
  "nixe-scheduler",
+ "rustix 1.1.4",
  "tempfile",
 ]
 
@@ -1632,7 +1652,9 @@ dependencies = [
 name = "nixe-shader-recompiler"
 version = "0.1.0"
 dependencies = [
+ "nixe-ampere-lowering",
  "serde",
+ "sha2",
  "spirv",
 ]
 

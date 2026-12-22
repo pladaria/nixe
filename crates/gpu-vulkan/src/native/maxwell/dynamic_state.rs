@@ -6,7 +6,6 @@ use ash::vk;
 
 #[derive(Default)]
 pub(crate) struct DynamicState {
-    vertex_input: super::vertex_input::VertexInput,
     blending: super::blending::Blending,
 }
 
@@ -15,7 +14,7 @@ pub(crate) struct DynamicState {
 #[derive(Default)]
 pub(crate) struct CommandState {
     pub(crate) nvn: Option<(u64, crate::residency::execution::DynamicValues)>,
-    pub(crate) parameters_id: Option<u64>,
+    pub(crate) ampere: Option<(u32, usize, bool)>,
     rescaled: bool,
     initialized: bool,
     topology: Option<u32>,
@@ -26,9 +25,17 @@ pub(crate) struct CommandState {
     stencil_compare_mask: [u32; 2],
 }
 impl CommandState {
+    pub(crate) fn begin_ampere(&mut self, contract: (u32, usize, bool)) -> bool {
+        let reset = self.ampere != Some(contract);
+        self.ampere = Some(contract);
+        self.nvn = None;
+        self.initialized = false;
+        reset
+    }
     pub(crate) fn invalidate(&mut self) {
         self.nvn = None;
-        self.parameters_id = None;
+        self.ampere = None;
+        self.initialized = false;
         self.topology = None;
         self.stencil_reset = true;
     }
@@ -38,6 +45,7 @@ impl CommandState {
 pub(in crate::native) fn record(
     residency: &mut crate::residency::Residency<'_>,
     channel_state: &mut DynamicState,
+    vertex_inputs: &mut crate::native::vertex_input::VertexInputs,
     state: &MaxwellThreeDState,
     draw: &MaxwellThreeDDrawState,
     pipeline: &NativePipeline,
@@ -52,7 +60,7 @@ pub(in crate::native) fn record(
     let device = &mut residency.runtime.device;
     let command = &mut device.submission.slots[index].graphics_state;
     command.nvn = None;
-    command.parameters_id = None;
+    command.ampere = None;
     let first = !command.initialized;
     let topology_changed = first || command.topology != Some(draw.topology);
     let vertex_buffers = if device.profile.dynamic_state.vertex_input {
@@ -301,11 +309,12 @@ pub(in crate::native) fn record(
             }
         }
         if profile.dynamic_state.vertex_input && needs(D::VERTEX_INPUT | D::VERTEX_BUFFERS) {
-            channel_state.vertex_input.refresh(state, profile)?;
-            raw.cmd_set_vertex_input(
-                &channel_state.vertex_input.bindings,
-                &channel_state.vertex_input.attributes,
-            );
+            let input = vertex_inputs.get(
+                crate::native::vertex_input::Platform::Maxwell,
+                |m| state.register_words()[m as usize / 4],
+                profile,
+            )?;
+            raw.cmd_set_vertex_input(input);
         }
         if profile.dynamic_state.blending() && needs(D::COLOR_OUTPUT | D::TARGET_FORMAT) {
             channel_state.blending.refresh(
@@ -314,25 +323,7 @@ pub(in crate::native) fn record(
                 dirty,
                 profile,
             )?;
-            let blend = &channel_state.blending;
-            if needs(D::BLEND_ENABLE) {
-                raw.cmd_set_color_blend_enable(&blend.attachments.map(|b| u32::from(b.enabled)));
-            }
-            if needs(D::COLOR_MASK) {
-                raw.cmd_set_color_write_mask(&blend.attachments.map(|b| b.write_mask));
-            }
-            if needs(D::BLEND_EQUATIONS) {
-                raw.cmd_set_color_blend_equation(&blend.attachments.map(|b| {
-                    vk::ColorBlendEquationEXT {
-                        src_color_blend_factor: b.src_color,
-                        dst_color_blend_factor: b.dst_color,
-                        color_blend_op: b.color_op,
-                        src_alpha_blend_factor: b.src_alpha,
-                        dst_alpha_blend_factor: b.dst_alpha,
-                        alpha_blend_op: b.alpha_op,
-                    }
-                }));
-            }
+            channel_state.blending.record(raw, dirty);
         }
     }
     statistics.dynamic_state_refreshes += 1;

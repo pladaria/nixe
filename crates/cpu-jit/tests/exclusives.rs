@@ -160,6 +160,33 @@ fn paired_exclusives_preserve_both_lanes() {
 }
 
 #[test]
+fn deferred_load_before_an_exclusive_read_recovers_at_the_right_site() {
+    // LDR X6, [X1, #8], LDXP X2, X3, [X1], SVC. The exclusive site is
+    // registered before the cold fallback for the earlier load.
+    let (memory, process) = fixture(&[0xf9400426, 0xc87f0c22, 0xd4000001]);
+    let mut jit = process.create_thread().unwrap();
+    memory
+        .write_value(DATA, 16, (43_u128 << 64) | 31)
+        .unwrap()
+        .into_ready()
+        .unwrap();
+    for (address, low, high) in [(0x7000, 0, 0), (ALIAS.get(), 31, 43)] {
+        let mut registers = state();
+        registers.write_x(x(1), address);
+        registers.write_x(x(6), u64::MAX);
+        assert!(matches!(
+            run(&mut jit, &mut registers),
+            CpuExit::SupervisorCall { .. }
+        ));
+        assert_eq!(registers.read_x(x(1)), address);
+        assert_eq!(registers.read_x(x(6)), high);
+        assert_eq!(registers.read_x(x(2)), low);
+        assert_eq!(registers.read_x(x(3)), high);
+        registers.materialize();
+    }
+}
+
+#[test]
 fn page_table_exclusives_and_reads_follow_permissions_after_fastmem_faults() {
     // LDXP X2,X3,[X1]; STXP W4,X0,X5,[X1]; LDR X6,[X1]; SVC.
     let (memory, process) = fixture(&[0xc87f0c22, 0xc8241420, 0xf9400026, 0xd4000001]);

@@ -146,7 +146,7 @@ impl Residency<'_> {
                     binding,
                 ))
             }
-            Draw::Indirect { .. } => Err(VulkanError::InvalidResource(
+            Draw::Indirect { .. } | Draw::Mesh { .. } => Err(VulkanError::InvalidResource(
                 "quad indirect assembly requires the native indirect conversion pass",
             )),
         }
@@ -300,7 +300,7 @@ impl Residency<'_> {
                 let read_begin = (index.offset + offset) & !3;
                 let read_end = (index.offset + offset + size).div_ceil(4) * 4;
                 self.ensure_buffer_range(index.buffer, read_begin, read_end - read_begin)?;
-                self.use_buffer(index.buffer, read_begin, read_end - read_begin)?;
+                self.mark_buffer_usage(index.buffer, read_begin, read_end - read_begin);
                 (
                     Arc::clone(&self.buffer_cache.get(index.buffer).native),
                     index.offset + offset,
@@ -412,7 +412,10 @@ impl Residency<'_> {
         )?;
         let device = &mut self.runtime.device;
         unsafe {
-            device.dispatch.cmd_dispatch(indices.div_ceil(1024), 1, 1);
+            device.dispatch.cmd_dispatch(
+                [indices.div_ceil(1024), 1, 1],
+                crate::dispatch::DispatchInputs::PriorWrites,
+            );
         }
         // Physical source storage stays alive through this compute command even
         // if a subsequent cache merge replaces its logical buffer slot.

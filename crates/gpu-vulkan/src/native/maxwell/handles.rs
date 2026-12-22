@@ -25,13 +25,8 @@ impl HandleBuffers<'_> {
     ) -> Result<Option<GpuVirtualAddress>, VulkanError> {
         let binding = match *self {
             Self::Graphics(state, group) => state
-                .shader_bindings()
-                .groups()
-                .get(group as usize)
-                .and_then(|g| g.constant_buffers().get(index as usize))
-                .copied()
-                .flatten()
-                .map(|b| (b.address().get(), u64::from(b.size()))),
+                .constant_buffer(group, index as usize)
+                .map(|b| (b.address(), u64::from(b.size()))),
             Self::Compute(launch) => {
                 if index >= 8 {
                     return Err(VulkanError::InvalidResource(
@@ -113,14 +108,14 @@ fn coherent_word(
 ) -> Result<u32, VulkanError> {
     if address.get() % nixe_memory::PAGE_SIZE + 4 <= nixe_memory::PAGE_SIZE {
         let device = space.device_address(address).map_err(failed)?;
-        execution.residency.flush_read_span(device, 4)?;
+        execution.residency.flush_read_span(device, 4, None)?;
         return space.read_u32(address).map_err(failed);
     }
     // A word straddling GPU mappings uses their actual physical spans.
     for range in space.get_submapped_range(address, 4).map_err(failed)? {
         execution
             .residency
-            .flush_read_span(range.device, range.size)?;
+            .flush_read_span(range.device, range.size, None)?;
     }
     let mut bytes = [0; 4];
     space

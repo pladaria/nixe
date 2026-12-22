@@ -1,5 +1,6 @@
 //! Image storage facts after generation-specific register/descriptor decoding.
 use super::*;
+use std::sync::Arc;
 
 /// Packed depth/stencil byte order, independently of the host view format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub struct ImageInfo {
     pub maybe_unaligned_layer_stride: u64,
     pub size: u64,
     pub packing: ImagePacking,
+    /// Storage can have unmapped tiles in its guest virtual address range.
+    pub sparse: bool,
     /// Image instructions can write coordinates in the native guest grid.
     pub storage: bool,
     pub sample_grid: [u32; 2],

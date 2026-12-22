@@ -1,9 +1,52 @@
 //! Channel-owned descriptor bytes and translations shared across pipeline users.
 use super::*;
 use texture_bindings::{
-    BoundDescriptor, DescriptorMapping, DescriptorSource, DescriptorTable, TextureChannel,
+    BoundDescriptor, DescriptorMapping, DescriptorRecord, DescriptorSource, DescriptorTable,
 };
 
+impl<T: BoundDescriptor> DescriptorTable<T> {
+    /// Both live reads and retained input packets publish into the same
+    /// channel-owned slot. Keep native selections for unchanged records.
+    #[inline]
+    fn observe(
+        &mut self,
+        index: u32,
+        bytes: [u8; 32],
+        relocated: bool,
+        _statistics: &mut ResidencyStatistics,
+    ) -> &mut DescriptorRecord<T> {
+        let changes = self.changes;
+        let entry = self.entries.record_mut(index);
+        let changed = entry.revision == 0 || bytes != entry.bytes;
+        if changed {
+            #[cfg(feature = "performance-counters")]
+            {
+                _statistics.descriptor_changes += 1;
+                _statistics.descriptor_kind_changes[T::DIAGNOSTIC_INDEX] += 1;
+            }
+            entry.bytes = bytes;
+            entry.value = None;
+        } else if (relocated || entry.changes != changes)
+            && let Some(value) = &mut entry.value
+        {
+            #[cfg(feature = "performance-counters")]
+            {
+                _statistics.descriptor_selection_invalidations += 1;
+            }
+            value.invalidate_selection();
+        }
+        if changed || relocated || entry.changes != changes {
+            self.next_revision = self
+                .next_revision
+                .checked_add(1)
+                .expect("descriptor revision exhausted");
+            entry.revision = self.next_revision;
+        }
+        entry.changes = changes;
+        entry.observation_epoch = 0;
+        entry
+    }
+}
 impl Residency<'_> {
     #[cfg(feature = "performance-counters")]
     pub(crate) fn note_input_read(&mut self) {
@@ -32,7 +75,7 @@ impl Residency<'_> {
         &'r mut self,
         memory: &mut M,
         index: u32,
-        table: impl for<'b> Fn(&'b mut TextureChannel) -> &'b mut DescriptorTable<T>,
+        compute: bool,
         identity: impl Fn(&M, &nixe_memory::device_memory::DeviceMemory) -> DescriptorMapping,
         mut locate: impl FnMut(
             &mut M,
@@ -40,7 +83,7 @@ impl Residency<'_> {
             u64,
         ) -> Result<DescriptorSource, VulkanError>,
         mut read_virtual: impl FnMut(&mut Self, &mut M, u64, &mut [u8; 32]) -> Result<(), VulkanError>,
-    ) -> Result<(&'r [u8; 32], u64), VulkanError> {
+    ) -> Result<&'r mut DescriptorRecord<T>, VulkanError> {
         #[cfg(feature = "performance-counters")]
         {
             self.runtime.statistics.descriptor_reads += 1;
@@ -48,12 +91,12 @@ impl Residency<'_> {
         }
         loop {
             let mut mapping = identity(memory, &self.runtime.device_memory);
-            let table_ref = table(&mut self.texture_cache.bindings.channel);
+            let table_ref = T::table(&mut self.texture_cache.bindings.channel, compute);
             // Pool/base/limit changes clear the records. Every populated slot
             // has already passed admission at this index.
             let cached = table_ref
                 .entries
-                .get(index as usize)
+                .get(index)
                 .filter(|entry| entry.mapping == mapping)
                 .and_then(|entry| entry.source.clone());
             let relocated = cached.is_none();
@@ -82,12 +125,7 @@ impl Residency<'_> {
                         // Locating lazy native backing can replace the address-space guard.
                         mapping = identity(memory, &self.runtime.device_memory);
                     }
-                    if table_ref.entries.len() <= index as usize {
-                        table_ref
-                            .entries
-                            .resize_with(index as usize + 1, Default::default);
-                    }
-                    let entry = &mut table_ref.entries[index as usize];
+                    let entry = table_ref.entries.install(index);
                     entry.mapping = mapping;
                     entry.source = Some(source.clone());
                     source
@@ -103,7 +141,7 @@ impl Residency<'_> {
                     let sample = self.runtime.statistics.descriptor_kind_reads[T::DIAGNOSTIC_INDEX]
                         .is_multiple_of(256)
                         .then(std::time::Instant::now);
-                    self.flush_read_span(device, 32)?;
+                    self.flush_read_span(device, 32, Some(host))?;
                     #[cfg(feature = "performance-counters")]
                     if let Some(start) = sample {
                         self.runtime.statistics.descriptor_coherence_samples
@@ -145,36 +183,13 @@ impl Residency<'_> {
                 }
                 continue;
             }
-            let table = table(&mut self.texture_cache.bindings.channel);
-            let changes = table.changes;
-            let entry = &mut table.entries[index as usize];
-            let changed = entry.revision == 0 || bytes != entry.bytes;
-            if changed {
-                #[cfg(feature = "performance-counters")]
-                {
-                    self.runtime.statistics.descriptor_changes += 1;
-                    self.runtime.statistics.descriptor_kind_changes[T::DIAGNOSTIC_INDEX] += 1;
-                }
-                entry.bytes = bytes;
-                entry.value = None;
-            } else if (relocated || entry.changes != changes)
-                && let Some(value) = &mut entry.value
-            {
-                #[cfg(feature = "performance-counters")]
-                {
-                    self.runtime.statistics.descriptor_selection_invalidations += 1;
-                }
-                value.invalidate_selection();
-            }
-            if changed || relocated || entry.changes != changes {
-                table.next_revision = table
-                    .next_revision
-                    .checked_add(1)
-                    .expect("descriptor revision exhausted");
-                entry.revision = table.next_revision;
-            }
-            entry.changes = changes;
-            return Ok((&entry.bytes, entry.revision));
+            let entry = T::table(&mut self.texture_cache.bindings.channel, compute).observe(
+                index,
+                bytes,
+                relocated,
+                &mut self.runtime.statistics,
+            );
+            return Ok(entry);
         }
     }
 }

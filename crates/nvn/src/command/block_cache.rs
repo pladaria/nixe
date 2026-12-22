@@ -1,5 +1,6 @@
 use super::{CommandBlock, ControlEntry, Result};
-use std::{collections::HashMap, sync::Arc};
+use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 #[derive(Default)]
 struct Slot {
@@ -11,7 +12,7 @@ struct Slot {
 /// An eviction removes only the queue's reference. Submitted lists retain their
 /// own immutable words and capture offsets while the same guest range is reused.
 pub(super) struct Blocks {
-    indices: HashMap<ControlEntry, usize>,
+    indices: FxHashMap<ControlEntry, usize>,
     slots: Vec<Slot>,
     oldest: Option<usize>,
     newest: Option<usize>,
@@ -29,7 +30,7 @@ impl Default for Blocks {
 impl Blocks {
     fn new(budget: usize) -> Self {
         Self {
-            indices: HashMap::new(),
+            indices: FxHashMap::default(),
             slots: Vec::new(),
             oldest: None,
             newest: None,

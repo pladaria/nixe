@@ -8,8 +8,9 @@ license.workspace = true
 aes.workspace = true
 flate2.workspace = true
 log.workspace = true
+memchr = "2"
 sha2.workspace = true
 nixe-loader-storage.workspace = true
 tempfile.workspace = true
 trash.workspace = true
-zstd.workspace = true
+zstd = { workspace = true, features = ["experimental"] }

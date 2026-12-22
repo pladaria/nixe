@@ -5,6 +5,7 @@ use super::*;
 pub(crate) struct RenderPassState {
     targets: Arc<PreparedTargets>,
     render_pass: vk::RenderPass,
+    pub(crate) deferred_fragment_barrier: bool,
 }
 
 impl RenderPassState {
@@ -57,6 +58,22 @@ impl VulkanDevice {
         pass: crate::render_pass::Key,
         values: &[vk::ClearValue],
     ) -> Result<(), VulkanError> {
+        // Match the native scheduler's compute-to-graphics transition.
+        // Copies and later compute dispatches own their own dependencies.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_scheduler.cpp#L452-L478
+        if std::mem::take(&mut self.submission.compute_writes_pending) {
+            let barrier = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::DRAW_INDIRECT,
+                )
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
+            unsafe {
+                self.dispatch
+                    .barrier(&vk::DependencyInfo::default().memory_barriers(&[barrier]));
+            }
+        }
         self.prepare_samples(self.submission.samples.enabled)?;
         self.prepare_nvn_render_pass_samples()?;
         let render_pass =
@@ -70,6 +87,7 @@ impl VulkanDevice {
         slot.active_render_pass = Some(RenderPassState {
             targets: Arc::clone(targets),
             render_pass,
+            deferred_fragment_barrier: false,
         });
         Ok(())
     }
@@ -282,7 +300,7 @@ impl Residency<'_> {
             } else {
                 self.runtime.device.request_render_pass(targets)?;
                 if let Some(buffer) = predicate {
-                    self.runtime.device.submission.retain_predicate(buffer);
+                    self.runtime.device.submission.retain_buffer(buffer);
                     self.runtime.device.dispatch.begin_predicate(buffer.handle);
                 }
                 unsafe {

@@ -83,6 +83,11 @@ opcodes! {
     SetCFlag: Void, [U1], false;
     SetOFlag: Void, [U1], false;
     WorkgroupId: U32x3, [], false;
+    MeshFirstWorkgroup: U32, [], false;
+    LoadTaskPayload: U32, [U32], false;
+    StoreTaskPayload: Void, [U32, U32], true;
+    StoreMeshOutput: Void, [U32, U32], true;
+    StoreMeshIndex: Void, [U32, U32], true;
     LocalInvocationId: U32x3, [], false;
     InvocationId: U32, [], false;
     InvocationInfo: U32, [], false;

@@ -1,7 +1,8 @@
 //! Stencil replacement through the stencil write mask preserves untouched bits.
 //! https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/renderer_vulkan/blit_image.cpp
 use super::*;
-use crate::cache::{BlendState, PipelineCompiler, PipelineRecipe, StencilState};
+use crate::cache::ShaderArtifact;
+use crate::cache::{BlendState, PipelineCompiler, StencilState};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
@@ -121,10 +122,7 @@ impl Residency<'_> {
                     ),
                 ])));
                 let pipeline = compiler
-                    .request(PipelineRecipe::Graphics {
-                        shader,
-                        state: state.clone(),
-                    })
+                    .request_graphics(shader, &state)
                     .map_err(|e| VulkanError::Compilation(e.to_string().into()))?;
                 let program = self.prepare_host_program(pipeline, &[])?;
                 entry.insert(self.prepare_host_pipeline(

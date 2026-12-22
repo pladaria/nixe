@@ -1,4 +1,5 @@
 use super::*;
+use crate::ir::{GLOBAL_COHERENT, Opcode as O};
 
 impl Visitor<'_> {
     pub(super) fn local_memory(&mut self) -> Result<()> {
@@ -389,9 +390,10 @@ impl Visitor<'_> {
         let words = if size <= 4 { 1 } else { 1 << (size - 4) };
         let data = i.bits(32, 8);
         let uniform = i.opcode() == 0x986;
+        let uniform_mask = 0x04000e3f | if self.strong_gpu() { 0x4000 } else { 0 };
         if size > 6
             || (data != 255 && (!data.is_multiple_of(words) || data + words > 255))
-            || i.bits(64, 32) & !(if uniform { 0x04000e3f } else { 0xe00 })
+            || i.bits(64, 32) & !(if uniform { uniform_mask } else { 0xe00 })
                 != if uniform { 0x0810a100 } else { 0x0010a100 }
         {
             return Err(unsupported("Native global store size/addressing mode"));
@@ -412,17 +414,29 @@ impl Visitor<'_> {
         } else {
             self.emit.composite_construct(&values[..words as usize])?
         };
-        match size {
-            0 => self.emit.write_global_u8(address, value)?,
-            1 => self.emit.write_global_s8(address, value)?,
-            2 => self.emit.write_global_u16(address, value)?,
-            3 => self.emit.write_global_s16(address, value)?,
-            4 => self.emit.write_global32(address, value)?,
-            5 => self.emit.write_global64(address, value)?,
-            6 => self.emit.write_global128(address, value)?,
+        let op = match size {
+            0 => O::WriteGlobalU8,
+            1 => O::WriteGlobalS8,
+            2 => O::WriteGlobalU16,
+            3 => O::WriteGlobalS16,
+            4 => O::WriteGlobal32,
+            5 => O::WriteGlobal64,
+            6 => O::WriteGlobal128,
             _ => unreachable!(),
         };
+        let policy = if self.strong_gpu() {
+            GLOBAL_COHERENT
+        } else {
+            0
+        };
+        self.emit.emit(op, &[address, value], policy)?;
         Ok(())
+    }
+    // LDG.E.STRONG.GPU is memory order 7. MKW also uses this order for
+    // STG.E (0x0c10e906). Bit 78 is otherwise reserved in these forms.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L2066-L2095
+    fn strong_gpu(&self) -> bool {
+        matches!(self.instruction.opcode(), 0x981 | 0x986) && self.instruction.bits(77, 4) == 7
     }
     pub(super) fn global_load(&mut self) -> Result<()> {
         let address = self.global_load_address()?;
@@ -435,9 +449,10 @@ impl Visitor<'_> {
         let dest = Reg(i.bits(16, 8) as u8);
         let words = if size <= 4 { 1 } else { 1 << (size - 4) };
         let uniform = i.opcode() == 0x981;
+        let uniform_mask = 0x04002e0f | if self.strong_gpu() { 0x4000 } else { 0 };
         if size > 6
             || (!uniform && (i.bits(32, 8) != 0 || i.bits(64, 32) & !0x2e0f != 0x001e8100))
-            || (uniform && (i.bits(38, 2) != 0 || i.bits(64, 32) & !0x04002e0f != 0x081e8100))
+            || (uniform && (i.bits(38, 2) != 0 || i.bits(64, 32) & !uniform_mask != 0x081e8100))
             || (dest != Reg::RZ
                 && (u32::from(dest.0) % words != 0 || u32::from(dest.0) + words > 255))
         {
@@ -460,16 +475,22 @@ impl Visitor<'_> {
         let size = i.bits(73, 3);
         let words = if size <= 4 { 1 } else { 1 << (size - 4) };
         let dest = Reg(i.bits(16, 8) as u8);
-        let value = match size {
-            0 => self.emit.load_global_u8(address)?,
-            1 => self.emit.load_global_s8(address)?,
-            2 => self.emit.load_global_u16(address)?,
-            3 => self.emit.load_global_s16(address)?,
-            4 => self.emit.load_global32(address)?,
-            5 => self.emit.load_global64(address)?,
-            6 => self.emit.load_global128(address)?,
+        let op = match size {
+            0 => O::LoadGlobalU8,
+            1 => O::LoadGlobalS8,
+            2 => O::LoadGlobalU16,
+            3 => O::LoadGlobalS16,
+            4 => O::LoadGlobal32,
+            5 => O::LoadGlobal64,
+            6 => O::LoadGlobal128,
             _ => unreachable!(),
         };
+        let policy = if self.strong_gpu() {
+            GLOBAL_COHERENT
+        } else {
+            0
+        };
+        let value = self.emit.emit(op, &[address], policy)?;
         if words == 1 {
             return self.write(value);
         }

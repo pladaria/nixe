@@ -1,11 +1,13 @@
 use super::{
     fold::{arg, node},
+    handle_control_flow::{Dominance, conditional_phi},
+    storage_extent::StoreExtentAnalysis,
     storage_table::storage_opcode,
 };
 use crate::{
     Environment, HostTranslateInfo, Result,
-    arena::InstId,
-    artifact::{ShaderInfo, StorageBufferDescriptor},
+    arena::{BlockId, InstId},
+    artifact::{ShaderInfo, StorageAddress, StorageBufferDescriptor},
     environment::{CbufWordKey, ShaderIsa},
     ir::{Emitter, Ir, Opcode as O, Program, Value},
     types::{ByteOffset, CbufIndex},
@@ -92,6 +94,39 @@ fn paired_pointers(ir: &Ir, low: Value, high: Value) -> Result<Vec<(u32, u32)>> 
         .filter(|&(bank, offset)| offset.is_multiple_of(8) && high.contains(&(bank, offset + 4)))
         .collect())
 }
+
+// Predicated pointer loads and the two halves of their address arithmetic
+// often live in separate ifs. Follow only the incoming edge proved by the
+// access predicate. Keep the original SSA value for use outside that if.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp#L1320-L1458
+fn loaded_word(
+    ir: &Ir,
+    block: BlockId,
+    value: Value,
+    component: u32,
+) -> Result<Option<(InstId, Value)>> {
+    let active = conditional_phi(ir, value, block)?;
+    let operands = if let Some(add) = node(ir, active, O::IAdd32)? {
+        [arg(ir, add, 0)?, arg(ir, add, 1)?]
+    } else {
+        [value, Value::None]
+    };
+    let mut found = None;
+    for operand in operands {
+        let word = conditional_phi(ir, operand, block)?;
+        if let Some(extract) = node(ir, word, O::CompositeExtractU32x2)?
+            && arg(ir, extract, 1)? == Value::U32(component)
+            && let Some(load) = node(ir, arg(ir, extract, 0)?, O::LoadGlobal64)?
+        {
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some((load, operand));
+        }
+    }
+    Ok(found)
+}
+
 fn track(ir: &Ir, value: Value, bias: bool) -> Result<Option<(u32, u32)>> {
     ir.breadth_first_search(value, |id, inst| {
         if !matches!(inst.opcode(), O::GetCbufU32 | O::GetCbufU32x2) {
@@ -119,6 +154,7 @@ pub fn global_memory_to_storage(
     let isa = env.metadata().isa;
     let mut descriptors = BTreeMap::new();
     let mut replacements = Vec::new();
+    let mut indirect = Vec::new();
     let mut global_stores = 0;
     // Atomics use their address as a pointer even while the binding is null.
     // Preserve that identity for loads/stores sharing the same append buffer;
@@ -147,6 +183,14 @@ pub fn global_memory_to_storage(
             let Some(op) = storage_opcode(inst.opcode()) else {
                 continue;
             };
+            // Capture the load/store policy before global addresses become
+            // descriptor indices and the original instruction is replaced.
+            if inst.flags == crate::ir::GLOBAL_COHERENT
+                && (inst.num_args() == 1
+                    || inst.opcode().signature().result == crate::ir::Type::Void)
+            {
+                program.info.requires_coherent_global_memory = true;
+            }
             global_stores += usize::from(inst.may_have_side_effects());
             let Some((low, high, _)) = low_address(ir, id)? else {
                 continue;
@@ -173,7 +217,18 @@ pub fn global_memory_to_storage(
                     None => track(ir, low, false)?,
                 },
             };
-            let Some(address) = address else { continue };
+            let Some(address) = address else {
+                if isa == ShaderIsa::Ampere
+                    && program.stage == crate::Stage::Compute
+                    && matches!(op, O::LoadStorage32 | O::LoadStorage64 | O::LoadStorage128)
+                    && let Some((load, base)) = loaded_word(ir, block, low, 0)?
+                    && let Some((upper, _)) = loaded_word(ir, block, high, 1)?
+                    && load == upper
+                {
+                    indirect.push((block, id, op, load, base));
+                }
+                continue;
+            };
             *descriptors.entry(address).or_insert(false) |= inst.may_have_side_effects();
             replacements.push((block, id, address, op));
         }
@@ -192,11 +247,7 @@ pub fn global_memory_to_storage(
                 continue;
             }
             let analysis = analyses.entry(pointer).or_insert_with(|| {
-                super::storage_extent::StoreExtentAnalysis::new(
-                    ir,
-                    pointer,
-                    program.execution.workgroup_size,
-                )
+                StoreExtentAnalysis::new(ir, pointer, program.execution.workgroup_size)
             });
             let extent = analysis.store(id).unwrap_or_default();
             extents
@@ -214,7 +265,7 @@ pub fn global_memory_to_storage(
                 cbuf_offset: ByteOffset(offset),
                 count: 1,
                 is_written,
-                pointer_table: None,
+                address: StorageAddress::Direct,
                 write_extent: extents.get(&(bank, offset)).copied().unwrap_or_default(),
             })?;
     }
@@ -224,48 +275,103 @@ pub fn global_memory_to_storage(
         .enumerate()
         .map(|(index, &address)| (address, index as u32))
         .collect();
+    if !indirect.is_empty() {
+        let dominance = Dominance::new(ir, program)?;
+        let mut fields = BTreeMap::new();
+        let mut pointers = BTreeMap::new();
+        for &(_, load, holder, op) in &replacements {
+            if op != O::LoadStorage64 {
+                continue;
+            }
+            let (low, _, immediate) = low_address(ir, load)?.unwrap();
+            let mut analysis =
+                StoreExtentAnalysis::new(ir, holder, program.execution.workgroup_size);
+            if let Some(field) = analysis
+                .fixed_offset(low)
+                .and_then(|at| at.checked_add_signed(immediate as i32))
+                .filter(|at| at.is_multiple_of(8))
+            {
+                pointers.insert(load, (holder, field));
+            }
+        }
+        let buffers = &mut program.info.storage_buffers_descriptors;
+        for (block, id, op, load, base) in indirect {
+            let (Some(&(holder, field)), Value::Inst(def)) = (pointers.get(&load), base) else {
+                continue;
+            };
+            if !dominance.dominates(def, id) {
+                continue;
+            }
+            let index = *fields
+                .entry((holder, field))
+                .or_insert(buffers.len() as u32);
+            if index as usize == buffers.len() {
+                buffers.push(StorageBufferDescriptor {
+                    cbuf_index: CbufIndex(holder.0),
+                    cbuf_offset: ByteOffset(holder.1),
+                    count: 1,
+                    address: StorageAddress::Field(field),
+                    ..Default::default()
+                })?;
+            }
+            replace_access(Emitter::before(ir, block, id)?, id, op, index, base, host)?;
+        }
+    }
     for (block, id, (bank, base), op) in replacements {
-        let (low, _, immediate) =
-            low_address(ir, id)?.expect("Collected global address remains intact");
-        let input = if ir.inst(id)?.num_args() > 1 {
-            ir.inst(id)?.arg(1)?
-        } else {
-            Value::None
-        };
-        let store = op.signature().result == crate::ir::Type::Void;
         let mut e = Emitter::before(ir, block, id)?;
-        let mut offset = low;
-        if immediate != 0 {
-            offset = e.i_add(offset, Value::U32(immediate))?;
-        }
         let base_value = e.get_cbuf(Value::U32(bank), Value::U32(base), 32, false)?;
-        let aligned = e.bitwise_and(
-            base_value,
-            Value::U32(!((host.min_ssbo_alignment as u32).wrapping_sub(1))),
-        )?;
-        let offset = e.i_sub(offset, aligned)?;
-        let index = Value::U32(indices[&(bank, base)]);
-        let result = if op.signature().arguments.len() == 2 {
-            e.emit(op, &[index, offset], 0)?
-        } else {
-            e.emit(op, &[index, offset, input], 0)?
-        };
-        if store {
-            e.ir.invalidate(id)?;
-        } else {
-            e.ir.replace_uses_with(id, result)?;
-        }
+        replace_access(e, id, op, indices[&(bank, base)], base_value, host)?;
+    }
+    Ok(())
+}
+
+fn replace_access(
+    mut e: Emitter<'_>,
+    id: InstId,
+    op: O,
+    index: u32,
+    base_value: Value,
+    host: &HostTranslateInfo,
+) -> Result<()> {
+    let (low, _, immediate) =
+        low_address(e.ir, id)?.expect("Collected global address remains intact");
+    let input = if e.ir.inst(id)?.num_args() > 1 {
+        e.ir.inst(id)?.arg(1)?
+    } else {
+        Value::None
+    };
+    let store = op.signature().result == crate::ir::Type::Void;
+    let mut offset = low;
+    if immediate != 0 {
+        offset = e.i_add(offset, Value::U32(immediate))?;
+    }
+    let aligned = e.bitwise_and(
+        base_value,
+        Value::U32(!((host.min_ssbo_alignment as u32).wrapping_sub(1))),
+    )?;
+    let offset = e.i_sub(offset, aligned)?;
+    let index = Value::U32(index);
+    let result = if op.signature().arguments.len() == 2 {
+        e.emit(op, &[index, offset], 0)?
+    } else {
+        e.emit(op, &[index, offset, input], 0)?
+    };
+    if store {
+        e.ir.invalidate(id)?;
+    } else {
+        e.ir.replace_uses_with(id, result)?;
     }
     Ok(())
 }
 pub(super) fn join_storage_info(base: &mut ShaderInfo, source: &ShaderInfo) -> Result<Vec<u32>> {
+    base.requires_coherent_global_memory |= source.requires_coherent_global_memory;
     let mut indices = Vec::with_capacity(source.storage_buffers_descriptors.len());
     for descriptor in source.storage_buffers_descriptors.iter() {
         let index = base.storage_buffers_descriptors.iter().position(|d| {
             d.cbuf_index == descriptor.cbuf_index
                 && d.cbuf_offset == descriptor.cbuf_offset
                 && d.count == descriptor.count
-                && d.pointer_table == descriptor.pointer_table
+                && d.address == descriptor.address
         });
         indices.push(if let Some(index) = index {
             let existing = &mut base.storage_buffers_descriptors[index];
@@ -302,7 +408,9 @@ pub fn add_nvn_storage_buffers(program: &mut Program) -> Result<()> {
             .storage_buffers_descriptors
             .iter_mut()
             .find(|d| {
-                d.pointer_table.is_none() && d.cbuf_index == CbufIndex(0) && d.cbuf_offset == offset
+                d.address == StorageAddress::Direct
+                    && d.cbuf_index == CbufIndex(0)
+                    && d.cbuf_offset == offset
             })
         {
             if program.info.stores_global_memory {
@@ -318,7 +426,7 @@ pub fn add_nvn_storage_buffers(program: &mut Program) -> Result<()> {
                     cbuf_offset: offset,
                     count: 1,
                     is_written: program.info.stores_global_memory,
-                    pointer_table: None,
+                    address: StorageAddress::Direct,
                     write_extent: Default::default(),
                 })?;
         }

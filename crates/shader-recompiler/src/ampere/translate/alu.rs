@@ -242,15 +242,17 @@ impl Visitor<'_> {
     }
     pub(super) fn hadd2_float(&mut self) -> Result<()> {
         let i = self.instruction;
-        if i.bits(24, 8) != 255
-            || i.bits(64, 32) != 0x4100
-            || i.bits(60, 2) < 2
-            || i.bits(40, 20) != 0
-        {
+        if i.bits(24, 8) != 255 || i.bits(64, 32) != 0x4100 || i.bits(60, 2) < 2 {
             return Err(unsupported("Native half addition mode"));
         }
-        // HADD2.F32 with -RZ converts the selected half without a packed result.
-        let packed = self.reg(i.bits(32, 8))?;
+        // HADD2.F32 with -RZ widens the selected half of a register or cbuf word.
+        // Confirmed with nvdisasm -b SM87. See the Ampere instruction set:
+        // https://docs.nvidia.com/cuda/cuda-binary-utilities/index.html#nvidia-ampere-gpu-and-ada-instruction-set
+        let packed = match i.opcode() {
+            0x230 if i.bits(40, 20) == 0 => self.reg(i.bits(32, 8))?,
+            0x630 => self.constant()?,
+            _ => return Err(unsupported("Native half addition operand")),
+        };
         let pair = self.emit.unpack_half2x16(packed)?;
         let value = self
             .emit
@@ -470,18 +472,30 @@ impl Visitor<'_> {
     }
     pub(super) fn interpolate(&mut self) -> Result<()> {
         let i = self.instruction;
-        if i.bits(32, 8) != 255 || i.bits(76, 2) != 0 || i.bits(79, 1) != 0 || i.bits(81, 3) != 7 {
+        let location = i.bits(76, 2);
+        if i.bits(32, 8) != 255 || location > 1 || i.bits(79, 1) != 0 || i.bits(81, 3) != 7 {
             return Err(unsupported("Native interpolation mode/sample location"));
         }
         let attribute = Attribute::from_index(i.bits(64, 8) as u16)
             .ok_or_else(|| unsupported("Native interpolated attribute"))?;
         let mut value = if i.opcode() == 0x526 && i.bits(24, 8) != 63 {
+            if location != 0 {
+                return Err(unsupported("Native indexed centroid interpolation"));
+            }
             // The uniform source is a byte offset; the immediate selects a
             // component. Keep the indexed load in IR, with its actual inputs.
             let offset = self.ureg(i.bits(24, 8))?;
             let offset = self.emit.i_add(offset, Value::U32(i.bits(64, 8) * 4))?;
             self.emit.get_attribute_indexed(offset)?
+        } else if location == 1 && attribute.is_generic() {
+            self.emit.emit(
+                crate::ir::Opcode::GetAttribute,
+                &[Value::Attribute(attribute), Value::U32(0)],
+                1,
+            )?
         } else {
+            // Window-position components use the host fixed-function FragCoord.
+            // https://github.com/scarletnx/ScarletNX/blob/6930e50f7902c879886860c9aa7bda49857ec23b/src/nx/gpu/shader/sm86_translate.c#L4735-L4761
             self.emit.get_attribute(attribute)?
         };
         if attribute.is_generic() {

@@ -21,6 +21,18 @@ const fn emulates_scaled_formats(driver: vk::DriverId) -> bool {
     driver.as_raw() == vk::DriverId::QUALCOMM_PROPRIETARY.as_raw()
 }
 
+// NVIDIA uses a vendor-packed driver release, not VK_MAKE_API_VERSION.
+const fn nvidia_driver_version(major: u32, minor: u32, secondary: u32) -> u32 {
+    (major << 22) | (minor << 14) | (secondary << 6)
+}
+fn broken_vertex_input(driver: vk::DriverId, driver_version: u32) -> bool {
+    let intel_version = (driver_version << 3) >> 3;
+    (driver == vk::DriverId::INTEL_PROPRIETARY_WINDOWS
+        && intel_version < vk::make_api_version(27, 20, 100, 0))
+        || (driver == vk::DriverId::NVIDIA_PROPRIETARY
+            && driver_version < nvidia_driver_version(580, 119, 2))
+}
+
 #[derive(Debug)]
 pub struct DeviceProfile {
     pub shader_compiler: nixe_gpu::shader_compilation::Configuration,
@@ -35,12 +47,14 @@ pub struct DeviceProfile {
     pub device_uuid: [u8; 16],
     pub pipeline_cache_uuid: [u8; 16],
     pub pipeline_creation_feedback: bool,
+    pub fast_graphics_link: bool,
     pub emulate_scaled_formats: bool,
     pub limits: vk::PhysicalDeviceLimits,
     pub texel_buffer_alignment: TexelBufferAlignment,
     pub core: vk::PhysicalDeviceFeatures,
     pub formats: [vk::FormatProperties; 185],
     pub null_descriptor: bool,
+    pub sparse_image_zero: bool,
     pub float_controls: FloatControls,
     pub subgroup: SubgroupSupport,
     pub dynamic_state: DynamicStateSupport,
@@ -54,6 +68,10 @@ pub struct DeviceProfile {
     pub transform_feedback: bool,
     pub provoking_vertex_last: bool,
     pub conditional_rendering: bool,
+    pub draw_indirect_count: bool,
+    pub shader_draw_parameters: bool,
+    pub mesh: Option<MeshSupport>,
+    pub shading_rate_image: bool,
     pub index_uint8: bool,
     pub primitive_restart: [bool; 2], // list, patch list
     pub fill_rectangle: bool,
@@ -69,6 +87,15 @@ pub struct DeviceProfile {
     pub swapchain_mutable_format: bool,
     pub portability: Option<PortabilitySupport>,
     pub enabled_extensions: Vec<String>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct MeshSupport {
+    pub task: bool,
+    pub groups: [u32; 2],
+    pub threads: [u32; 2],
+    pub payload_bytes: u32,
+    pub mesh_output_vertices: u32,
+    pub mesh_output_primitives: u32,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct TexelBufferAlignment {
@@ -301,6 +328,11 @@ macro_rules! fixed {
     };
 }
 optional_features! {
+    graphics_library: vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT<'static> => |_, e: &ExtensionSet| {
+        supported(e, ash::khr::pipeline_library::NAME)?;
+        supported(e, ash::ext::graphics_pipeline_library::NAME)
+    },
+    fault: vk::PhysicalDeviceFaultFeaturesEXT<'static> => fixed!(ash::ext::device_fault::NAME),
     texel_alignment: vk::PhysicalDeviceTexelBufferAlignmentFeaturesEXT<'static> => |version, e: &ExtensionSet| {
         if version < vk::API_VERSION_1_3 { supported(e, ash::ext::texel_buffer_alignment::NAME) } else { None }
     },
@@ -317,6 +349,8 @@ optional_features! {
     feedback_layout: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static> => fixed!(ash::ext::attachment_feedback_loop_layout::NAME),
     feedback_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static> => fixed!(ash::ext::attachment_feedback_loop_dynamic_state::NAME),
     conditional: vk::PhysicalDeviceConditionalRenderingFeaturesEXT<'static> => |_, e: &ExtensionSet| supported(e, ash::ext::conditional_rendering::NAME),
+    mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static> => fixed!(ash::ext::mesh_shader::NAME),
+    shading_rate: vk::PhysicalDeviceShadingRateImageFeaturesNV<'static> => fixed!(ash::nv::shading_rate_image::NAME),
     index8: vk::PhysicalDeviceIndexTypeUint8FeaturesKHR<'static> => |_, e: &ExtensionSet| supported(e, ash::khr::index_type_uint8::NAME).or_else(|| supported(e, ash::ext::index_type_uint8::NAME)),
     list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static> => fixed!(ash::ext::primitive_topology_list_restart::NAME),
     custom_border: vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static> => fixed!(ash::ext::custom_border_color::NAME),
@@ -328,6 +362,11 @@ optional_features! {
 
 impl FeatureSet {
     pub fn finish_enabling(&mut self, ext: &ExtensionSet, version: u32) {
+        // Only request the textual fault report and address/vendor records.
+        self.fault.device_fault_vendor_binary = vk::FALSE;
+        if self.chains.graphics_library {
+            self.names.push(ash::khr::pipeline_library::NAME);
+        }
         if version < vk::API_VERSION_1_3 {
             self.names.push(ash::khr::synchronization2::NAME);
         }
@@ -378,15 +417,20 @@ impl FeatureSet {
             );
         self.descriptors.descriptor_buffer_capture_replay = vk::FALSE;
         self.descriptors.descriptor_buffer_push_descriptors = vk::FALSE;
+        self.mesh.multiview_mesh_shader = vk::FALSE;
+        self.mesh.primitive_fragment_shading_rate_mesh_shader = vk::FALSE;
+        self.mesh.mesh_shader_queries = vk::FALSE;
+        self.shading_rate.shading_rate_coarse_sample_order = vk::FALSE;
         self.core.robust_buffer_access = vk::FALSE;
         self.robustness2.robust_buffer_access2 = vk::FALSE;
         self.robustness2.robust_image_access2 = vk::FALSE;
         // MultiRange buffers alias fully bound storage on the graphics queue.
         // The runtime also checks that queue's SPARSE_BINDING capability.
-        self.core.sparse_binding &= self.core.sparse_residency_aliased;
+        self.core.sparse_binding &=
+            self.core.sparse_residency_aliased | self.core.sparse_residency_image2_d;
         self.core.sparse_residency_aliased &= self.core.sparse_binding;
         self.core.sparse_residency_buffer = vk::FALSE;
-        self.core.sparse_residency_image2_d = vk::FALSE;
+        self.core.sparse_residency_image2_d &= self.core.sparse_binding;
         self.core.sparse_residency_image3_d = vk::FALSE;
         self.core.sparse_residency2_samples = vk::FALSE;
         self.core.sparse_residency4_samples = vk::FALSE;
@@ -413,15 +457,12 @@ impl FeatureSet {
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/vulkan_common/vulkan_device.cpp#L664-L707
     /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/vulkan_common/vulkan_device.cpp#L1283-L1293
     fn apply_desktop_renderer_policy(&mut self, driver: vk::DriverId, driver_version: u32) {
-        // The reference compares these packed values directly. Preserve that
-        // decision, including its variant-bit masking, rather than replacing
-        // it with a comparison of decoded driver release numbers.
-        let version = (driver_version << 3) >> 3;
-        let broken_vertex_input = (driver == vk::DriverId::INTEL_PROPRIETARY_WINDOWS
-            && version < vk::make_api_version(27, 20, 100, 0))
-            || (driver == vk::DriverId::NVIDIA_PROPRIETARY
-                && version < vk::make_api_version(580, 119, 2, 0));
-        if broken_vertex_input && self.vertex_input.vertex_input_dynamic_state != 0 {
+        // Keep the driver workaround for genuinely old releases. A benchmark
+        // can still force the conservative fixed-input path on a recent driver.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/vulkan_common/vulkan_device.cpp#L1928-L1937
+        let disable_vertex_input = broken_vertex_input(driver, driver_version)
+            || std::env::var_os("NIXE_VK_DISABLE_DYNAMIC_VERTEX_INPUT").is_some_and(|v| v == "1");
+        if disable_vertex_input && self.vertex_input.vertex_input_dynamic_state != 0 {
             self.vertex_input = Default::default();
             self.chains.vertex_input = false;
             self.names
@@ -453,6 +494,9 @@ impl FeatureSet {
         let mut id = vk::PhysicalDeviceIDProperties::default();
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut subgroup_control = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let mut mesh = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+        let mut library = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+        let mut shading_rate = vk::PhysicalDeviceShadingRateImagePropertiesNV::default();
         let mut descriptors = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
         let mut push = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
         let mut vertex_divisor = vk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT::default();
@@ -469,6 +513,15 @@ impl FeatureSet {
         }
         if self.chains.subgroup {
             props = props.push_next(&mut subgroup_control);
+        }
+        if self.chains.mesh {
+            props = props.push_next(&mut mesh);
+        }
+        if self.chains.graphics_library {
+            props = props.push_next(&mut library);
+        }
+        if self.chains.shading_rate {
+            props = props.push_next(&mut shading_rate);
         }
         if self.names.contains(&ash::ext::descriptor_buffer::NAME) {
             props = props.push_next(&mut descriptors);
@@ -512,6 +565,8 @@ impl FeatureSet {
             device_id: properties.device_id,
             device_uuid: id.device_uuid,
             pipeline_cache_uuid: properties.pipeline_cache_uuid,
+            fast_graphics_link: self.graphics_library.graphics_pipeline_library != 0
+                && library.graphics_pipeline_library_fast_linking != 0,
             pipeline_creation_feedback: version >= vk::API_VERSION_1_3
                 || self
                     .names
@@ -535,6 +590,14 @@ impl FeatureSet {
                 }
             },
             core: self.core,
+            shading_rate_image: self.shading_rate.shading_rate_image != 0
+                && self.core.multi_viewport != 0
+                && self.v12.shader_output_viewport_index != 0
+                && self.v12.shader_output_layer != 0
+                && properties.limits.max_viewports >= 16
+                && shading_rate.shading_rate_texel_size.width == 16
+                && shading_rate.shading_rate_texel_size.height == 16
+                && shading_rate.shading_rate_palette_size >= 16,
             // Eden Device owns immutable native format capabilities. Query
             // once, including static pipelines and dynamic vertex inputs.
             // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/vulkan_common/vulkan_device.cpp
@@ -545,6 +608,7 @@ impl FeatureSet {
                 )
             }),
             null_descriptor: self.robustness2.null_descriptor != 0,
+            sparse_image_zero: properties.sparse_properties.residency_non_resident_strict != 0,
             float_controls: FloatControls {
                 // Mixed-width repair may need different denormal modes. Select
                 // native half conversion only with independent host guarantees.
@@ -636,6 +700,26 @@ impl FeatureSet {
             transform_feedback: self.feedback.transform_feedback != 0,
             provoking_vertex_last: self.provoking.provoking_vertex_last != 0,
             conditional_rendering: self.conditional.conditional_rendering != 0,
+            draw_indirect_count: self.v12.draw_indirect_count != 0,
+            shader_draw_parameters: self.v11.shader_draw_parameters != 0,
+            mesh: (self.mesh.mesh_shader != 0 && subgroup.subgroup_size == 32).then_some(
+                MeshSupport {
+                    task: self.mesh.task_shader != 0,
+                    groups: [
+                        mesh.max_mesh_work_group_count[0].min(mesh.max_mesh_work_group_total_count),
+                        mesh.max_task_work_group_count[0].min(mesh.max_task_work_group_total_count),
+                    ],
+                    threads: [
+                        mesh.max_mesh_work_group_invocations
+                            .min(mesh.max_mesh_work_group_size[0]),
+                        mesh.max_task_work_group_invocations
+                            .min(mesh.max_task_work_group_size[0]),
+                    ],
+                    payload_bytes: mesh.max_task_payload_size,
+                    mesh_output_vertices: mesh.max_mesh_output_vertices,
+                    mesh_output_primitives: mesh.max_mesh_output_primitives,
+                },
+            ),
             index_uint8: self.index8.index_type_uint8 != 0,
             primitive_restart: [
                 self.list_restart.primitive_topology_list_restart != 0,
@@ -718,3 +802,27 @@ mod tests {
 }
 
 mod shader;
+
+#[cfg(test)]
+mod driver_version_tests {
+    use super::*;
+
+    #[test]
+    fn nvidia_dynamic_vertex_input_uses_vendor_version_boundaries() {
+        let driver = vk::DriverId::NVIDIA_PROPRIETARY;
+        assert!(broken_vertex_input(
+            driver,
+            nvidia_driver_version(535, 154, 5)
+        ));
+        assert!(broken_vertex_input(
+            driver,
+            nvidia_driver_version(580, 119, 1)
+        ));
+        assert!(!broken_vertex_input(
+            driver,
+            nvidia_driver_version(580, 119, 2)
+        ));
+        assert!(!broken_vertex_input(driver, 0x94ce80c0)); // 595.58.03
+        assert_eq!(nvidia_driver_version(595, 58, 3), 0x94ce80c0);
+    }
+}

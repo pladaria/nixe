@@ -18,8 +18,8 @@ pub(crate) enum Usage {
 }
 
 /// Non-owning pool reference, as Eden's StagingBufferRef. The pool keeps
-/// allocations alive by submission tick; only a cross-thread readback takes
-/// ownership of the deferred allocation itself.
+/// allocations alive by submission tick; deferred consumers retain
+/// the allocation until their last command or CPU readback.
 #[derive(Clone, Copy, Debug)]
 enum Source {
     Stream,
@@ -33,15 +33,20 @@ enum Source {
 pub(crate) struct Slice {
     source: Source,
     // Exposed mapped address, not an owning Rust reference. The pool's tick or
-    // deferred readback guard retains it; only the unsafe consumption APIs
+    // deferred allocation guard retains it; only the unsafe consumption APIs
     // below can dereference the accepted span.
     mapped_address: usize,
     pub buffer: vk::Buffer,
     pub offset: u64,
     pub size: u64,
 }
-pub(super) struct ReadbackAllocation(Arc<Entry>);
-impl ReadbackAllocation {
+pub(crate) struct DeferredAllocation(Arc<Entry>);
+impl DeferredAllocation {
+    /// Return a deferred temporary only after its last consumer was recorded.
+    /// Earlier submissions may have completed while that consumer was prepared.
+    pub(crate) fn retire(self, tick: u64) {
+        self.0.tick.fetch_max(tick, Ordering::Relaxed);
+    }
     pub(super) fn valid(&self, tick: u64) -> bool {
         self.0.usage == Usage::Download
             && self.0.deferred.load(Ordering::Acquire)
@@ -65,7 +70,7 @@ impl ReadbackAllocation {
         })
     }
 }
-impl Drop for ReadbackAllocation {
+impl Drop for DeferredAllocation {
     fn drop(&mut self) {
         self.0.deferred.store(false, Ordering::Release);
     }
@@ -99,6 +104,8 @@ pub(crate) struct StagingPool {
     used_cursor: u64,
     free_cursor: u64,
     ticks: [u64; REGIONS],
+    pending_stream: u16,
+    pending_pooled: Vec<Arc<Entry>>,
     next_index: u64,
     uploads: [Level; 64],
     downloads: [Level; 64],
@@ -115,6 +122,8 @@ impl StagingPool {
             used_cursor: 0,
             free_cursor: 0,
             ticks: [0; REGIONS],
+            pending_stream: 0,
+            pending_pooled: Vec::new(),
             next_index: 0,
             uploads: std::array::from_fn(|_| Level::default()),
             downloads: std::array::from_fn(|_| Level::default()),
@@ -127,7 +136,7 @@ impl StagingPool {
         Ok(pool)
     }
     fn active(&self, begin: usize, end: usize, completed: u64) -> bool {
-        (begin..end).any(|i| self.ticks[i] > completed)
+        (begin..end).any(|i| self.pending_stream & (1 << i) != 0 || self.ticks[i] > completed)
     }
     pub fn reserve(
         &mut self,
@@ -351,20 +360,75 @@ impl StagingPool {
         };
         fill(bytes)
     }
-    pub(super) fn retain_readback(&self, slice: &Slice) -> ReadbackAllocation {
+    /// Like Lichii's Request(deferred)/FreeDeferred, retain a pooled allocation
+    /// across any submissions made before its final consuming command.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
+    pub(crate) fn retain_deferred(&self, slice: &Slice) -> DeferredAllocation {
         let entry = self.entry(slice.source);
-        assert_eq!(entry.usage, Usage::Download);
-        ReadbackAllocation(Arc::clone(entry))
+        entry.deferred.store(true, Ordering::Release);
+        DeferredAllocation(Arc::clone(entry))
     }
     pub fn is_stream(&self, slice: &Slice) -> bool {
         matches!(slice.source, Source::Stream)
     }
+    /// A descriptor may consume an upload after preparation has submitted
+    /// earlier work. Protect that exact staging range until the consuming
+    /// command is recorded, rather than creating another upload allocator.
+    pub(crate) fn retain_for_draw(&mut self, slice: &Slice) {
+        match slice.source {
+            Source::Stream => {
+                let first = slice.offset / REGION_BYTES;
+                let end = (slice.offset + slice.size).div_ceil(REGION_BYTES);
+                self.pending_stream |= (((1u32 << end) - 1) ^ ((1u32 << first) - 1)) as u16;
+            }
+            source => {
+                let entry = self.entry(source);
+                assert_ne!(entry.usage, Usage::Download);
+                if !self
+                    .pending_pooled
+                    .iter()
+                    .any(|pending| Arc::ptr_eq(pending, entry))
+                {
+                    self.pending_pooled.push(entry.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish_draw(&mut self, tick: u64) {
+        let mut regions = std::mem::take(&mut self.pending_stream);
+        while regions != 0 {
+            let index = regions.trailing_zeros() as usize;
+            regions &= regions - 1;
+            self.ticks[index] = self.ticks[index].max(tick);
+        }
+        for entry in self.pending_pooled.drain(..) {
+            entry.tick.fetch_max(tick, Ordering::Relaxed);
+        }
+    }
+
     pub fn retained_readbacks(&self) -> usize {
         self.downloads
             .iter()
             .flat_map(|level| &level.entries)
             .filter(|entry| entry.deferred.load(Ordering::Relaxed))
             .count()
+    }
+    /// Allocation pressure may reclaim every idle size class immediately.
+    /// Open-tick, deferred and externally owned buffers remain unavailable.
+    pub(super) fn release_idle(&mut self, completed: u64) {
+        for level in self
+            .uploads
+            .iter_mut()
+            .chain(&mut self.downloads)
+            .chain(&mut self.device_local)
+        {
+            level
+                .entries
+                .retain(|entry| Arc::strong_count(entry) != 1 || !entry.reusable(completed));
+            level.next = 0;
+            level.delete = 0;
+        }
     }
     pub fn tick_frame(&mut self, completed: u64) {
         self.delete_level = (self.delete_level + 1) % 64;
@@ -404,6 +468,8 @@ impl StagingPool {
         self.used_cursor = 0;
         self.free_cursor = 0;
         self.ticks.fill(0);
+        self.pending_stream = 0;
+        self.pending_pooled.clear();
     }
     pub fn stream_capacity(&self) -> u64 {
         self.stream.as_ref().map_or(0, |b| b.size())
@@ -416,5 +482,62 @@ impl StagingPool {
             .flat_map(|level| &level.entries)
             .map(|e| e.buffer.size())
             .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_scratch_retires_at_last_consumer() -> Result<(), VulkanError> {
+        let Some(device) = crate::test_device::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let mut pool = StagingPool::new(device.owner.clone())?;
+        let scratch = pool.reserve(4096, 256, Usage::DeviceLocal, 1, 0)?;
+        let allocation = pool.retain_deferred(&scratch);
+        // Completion of the reservation tick does not release a temporary
+        // whose copy has yet to be recorded in a later command buffer.
+        pool.release_idle(2);
+        let other = pool.reserve(4096, 256, Usage::DeviceLocal, 3, 2)?;
+        assert_ne!(other.buffer, scratch.buffer);
+        allocation.retire(4);
+        assert!(!pool.entry(scratch.source).reusable(3));
+        assert!(pool.entry(scratch.source).reusable(4));
+        pool.release_idle(3);
+        assert_eq!(pool.pooled_capacity(), 4096);
+        let reused = pool.reserve(4096, 256, Usage::DeviceLocal, 5, 4)?;
+        assert_eq!(reused.buffer, scratch.buffer);
+        Ok(())
+    }
+
+    #[test]
+    fn draw_uploads_survive_intervening_tick_completion() -> Result<(), VulkanError> {
+        let Some(device) = crate::test_device::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let mut pool = StagingPool::new(device.owner.clone())?;
+        let first = pool.reserve(256, 256, Usage::Upload, 1, 0)?;
+        assert_eq!(first.offset, 0);
+        pool.retain_for_draw(&first);
+
+        // Earlier work can complete while the draw is still being prepared.
+        // Force the ring to its wrap boundary; its pending first region must
+        // not be recycled even though the reservation's original tick ended.
+        pool.cursor = STREAM_BYTES - 256;
+        pool.used_cursor = pool.cursor;
+        pool.free_cursor = pool.cursor;
+        let pooled = pool.reserve(256, 256, Usage::Upload, 2, 1)?;
+        assert!(!pool.is_stream(&pooled));
+        pool.retain_for_draw(&pooled);
+        let next = pool.reserve_pooled(256, 256, Usage::Upload, 3, 2)?;
+        assert_ne!(next.buffer, pooled.buffer);
+
+        pool.finish_draw(4);
+        assert!(pool.active(0, 1, 3));
+        assert!(!pool.active(0, 1, 4));
+        assert_eq!(pool.entry(pooled.source).tick.load(Ordering::Relaxed), 4);
+        Ok(())
     }
 }

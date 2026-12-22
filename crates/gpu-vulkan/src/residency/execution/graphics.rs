@@ -9,8 +9,8 @@ pub(crate) struct HostDrawState<'a> {
     pub count_samples: bool,
     pub sample_reports_on_cpu: bool,
     pub parameter_owner: Option<u64>,
-    pub geometry_owner: Option<crate::queue::GeometryOwner>,
     pub predicate: Option<&'a Arc<crate::memory::AllocatedBuffer>>,
+    pub quad_topology: Option<u32>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VertexBuffer {
@@ -49,15 +49,27 @@ pub enum Draw {
         vertex_offset: i32,
         first_instance: u32,
     },
+    Mesh {
+        groups: u32,
+    },
     Indirect {
         buffer: BufferId,
         offset: u64,
+        count_buffer: Option<(BufferId, u64)>,
         count: u32,
         stride: u32,
         indexed: bool,
     },
 }
 impl Draw {
+    pub(crate) fn element_count(self) -> Option<u32> {
+        match self {
+            Self::Direct { vertices, .. } => Some(vertices),
+            Self::Indexed { indices, .. } => Some(indices),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_empty(self) -> bool {
         match self {
             Self::Direct {
@@ -69,6 +81,7 @@ impl Draw {
                 indices, instances, ..
             } => indices == 0 || instances == 0,
             Self::Indirect { count, .. } => count == 0,
+            Self::Mesh { groups } => groups == 0,
         }
     }
 }
@@ -267,6 +280,17 @@ impl PreparedTargets {
     pub(crate) fn has_color(&self, slot: usize) -> bool {
         self.colors.get(slot).is_some_and(Option::is_some)
     }
+    /// Depth and stencil share one attachment view.
+    pub(crate) fn canonical_views(&self) -> impl Iterator<Item = ImageViewId> {
+        self.colors
+            .iter()
+            .flatten()
+            .chain(self.depth.as_ref().or(self.stencil.as_ref()))
+            .filter_map(|a| match a.description.source {
+                AttachmentSource::Canonical { view, .. } => Some(view),
+                AttachmentSource::ResidentOnly(_) => None,
+            })
+    }
     pub(crate) fn depth_stencil_aspects(&self) -> vk::ImageAspectFlags {
         let mut aspects = vk::ImageAspectFlags::empty();
         if self.depth.is_some() {
@@ -307,24 +331,63 @@ pub(crate) fn attachment_read_only(aspect: vk::ImageAspectFlags, state: &Graphic
 
 /// Image selections consumed by ConfigureDraw. Buffer selections stay in
 /// BufferCache; this span follows Eden's FillImageViews/CheckFeedbackLoop.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct ShaderImage {
+    pub(crate) view_revision: u64,
     pub(crate) view: Option<ImageViewId>,
     pub(crate) descriptor: usize,
-    // The texture cache owns guest samplers; HostProgram owns utility samplers.
-    // Configure captures native handles after those actual owners retain them.
-    pub(crate) native: vk::DescriptorImageInfo,
-}
-impl ShaderImage {
-    pub(crate) fn same_selection(self, other: Self) -> bool {
-        self.view == other.view
-            && self.descriptor == other.descriptor
-            && self.native.image_view == other.native.image_view
-            && self.native.sampler == other.native.sampler
-            && self.native.image_layout == other.native.image_layout
-    }
 }
 impl Residency<'_> {
+    /// Native async draws need an older rendered image for every color output.
+    /// Clears, blits and uploads do not establish this history.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L2400-L2430
+    pub(crate) fn color_writes_have_history(
+        &self,
+        targets: &PreparedTargets,
+        color_writes: u8,
+    ) -> bool {
+        let mut pending = color_writes;
+        while pending != 0 {
+            let index = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let Some(attachment) = targets.colors.get(index).and_then(Option::as_ref) else {
+                return false;
+            };
+            let AttachmentSource::Canonical { view, .. } = attachment.description.source else {
+                return false;
+            };
+            let image = self.texture_cache.views[view].image;
+            if !self
+                .texture_cache
+                .get(image)
+                .first_draw_frame
+                .is_some_and(|frame| frame < self.texture_cache.frame_tick)
+            {
+                return false;
+            }
+        }
+        color_writes != 0
+    }
+
+    fn note_guest_color_writes(&mut self, pipeline: &NativePipeline, targets: &PreparedTargets) {
+        if !pipeline.guest || !self.runtime.device.async_shaders {
+            return;
+        }
+        let frame = self.texture_cache.frame_tick;
+        let mut colors = pipeline.color_writes;
+        while colors != 0 {
+            let index = colors.trailing_zeros() as usize;
+            colors &= colors - 1;
+            if let Some(attachment) = targets.colors.get(index).and_then(Option::as_ref)
+                && let AttachmentSource::Canonical { view, .. } = attachment.description.source
+            {
+                let image = self.texture_cache.views[view].image;
+                self.texture_cache.images[image]
+                    .first_draw_frame
+                    .get_or_insert(frame);
+            }
+        }
+    }
     pub(crate) fn targets_current(&self, targets: &PreparedTargets) -> bool {
         if targets.binding_revision.load(Ordering::Relaxed) == self.texture_cache.binding_revision {
             return true;
@@ -352,7 +415,7 @@ impl Residency<'_> {
             .store(self.texture_cache.binding_revision, Ordering::Relaxed);
         true
     }
-    fn rendering_matches(&self, targets: &Arc<PreparedTargets>) -> bool {
+    pub(crate) fn rendering_matches(&self, targets: &Arc<PreparedTargets>) -> bool {
         self.runtime.device.render_pass_matches(targets)
     }
 
@@ -695,7 +758,7 @@ impl Residency<'_> {
     }
     fn validate_framebuffer(
         &self,
-        state: &GraphicsState,
+        state: &crate::cache::StaticGraphicsState,
         targets: &PreparedTargets,
     ) -> Result<(), VulkanError> {
         if !self.targets_current(targets) {
@@ -703,26 +766,23 @@ impl Residency<'_> {
                 "framebuffer selects a retired image",
             ));
         }
-        if state.colors.len() != targets.colors.len()
+        if state.color_count() != targets.colors.len()
             || state
-                .colors
-                .iter()
+                .color_formats()
                 .zip(&targets.colors)
-                .any(|((format, _), a)| {
-                    *format != a.as_ref().map_or(vk::Format::UNDEFINED, |a| a.format)
-                })
-            || state.depth_format
+                .any(|(format, a)| format != a.as_ref().map_or(vk::Format::UNDEFINED, |a| a.format))
+            || state.depth_format()
                 != targets
                     .depth
                     .as_ref()
                     .map_or(vk::Format::UNDEFINED, |a| a.format)
-            || state.stencil_format
+            || state.stencil_format()
                 != targets
                     .stencil
                     .as_ref()
                     .map_or(vk::Format::UNDEFINED, |a| a.format)
             || targets.attachments().any(|a| {
-                a.samples != state.samples
+                a.samples != state.samples()
                     || !Arc::ptr_eq(&a.view.image.owner, &self.runtime.device.owner)
             })
         {
@@ -739,8 +799,9 @@ impl Residency<'_> {
         scope: AccessScope,
         targets: &PreparedTargets,
         read_only: &impl Fn(vk::ImageAspectFlags) -> Result<bool, VulkanError>,
-    ) -> Result<vk::ImageAspectFlags, VulkanError> {
+    ) -> Result<(vk::ImageAspectFlags, bool), VulkanError> {
         let mut feedback_aspects = vk::ImageAspectFlags::empty();
+        let mut samples_target = false;
         {
             let overlaps = |a: &Attachment| {
                 let attachment = a.view.range;
@@ -754,6 +815,7 @@ impl Residency<'_> {
                                 < range.base_array_layer + range.layer_count))
             };
             for a in targets.attachments().filter(|a| overlaps(a)) {
+                samples_target = true;
                 // Load/store operations can touch adjacent depth/stencil
                 // aspects too. Both must be read-only before sharing reads.
                 if scope.writes() {
@@ -780,21 +842,14 @@ impl Residency<'_> {
                 }
             }
         }
-        Ok(feedback_aspects)
+        Ok((feedback_aspects, samples_target))
     }
     pub(crate) fn retain_target_resources(&mut self, targets: &PreparedTargets) {
-        self.runtime
-            .constructing
-            .extend(
-                targets
-                    .attachments()
-                    .filter_map(|a| match a.description.source {
-                        AttachmentSource::Canonical { view, .. } => {
-                            Some(Resource::Image(self.texture_cache.views[view].image))
-                        }
-                        AttachmentSource::ResidentOnly(_) => None,
-                    }),
-            );
+        self.runtime.constructing.extend(
+            targets
+                .canonical_views()
+                .map(|view| Resource::Image(self.texture_cache.views[view].image)),
+        );
     }
     /// Consume immediately, synchronizing contents independently of cached bindings.
     pub fn draw(
@@ -826,8 +881,8 @@ impl Residency<'_> {
             count_samples,
             sample_reports_on_cpu,
             parameter_owner,
-            geometry_owner,
             predicate,
+            quad_topology,
         }: HostDrawState<'_>,
     ) -> Result<WorkTicket, VulkanError> {
         // Host utilities accept independently constructed pipeline/framebuffer
@@ -858,20 +913,30 @@ impl Residency<'_> {
                 .constructing
                 .push(Resource::Buffer(index.buffer));
         }
-        self.runtime
-            .constructing
-            .extend(std::iter::once(&draw).filter_map(|draw| match draw {
-                Draw::Indirect { buffer, .. } => Some(Resource::Buffer(*buffer)),
-                _ => None,
-            }));
+        if let Draw::Indirect {
+            buffer,
+            count_buffer,
+            ..
+        } = draw
+        {
+            self.runtime.constructing.push(Resource::Buffer(buffer));
+            if let Some((count, _)) = count_buffer {
+                self.runtime.constructing.push(Resource::Buffer(count));
+            }
+        }
         let result = (|| {
+            let (draw, native_index) = if let Some(topology) = quad_topology {
+                self.assemble_quads(topology, draw, None)?
+            } else {
+                (draw, None)
+            };
             if !draw.is_empty() {
                 let enabled = parameters
                     .state
                     .vertex_bindings
                     .iter()
                     .fold(0u32, |mask, binding| mask | (1 << binding.binding));
-                self.bind_host_geometry_buffers(geometry_owner, enabled, draw, None, |binding| {
+                self.bind_host_geometry_buffers(enabled, draw, native_index.as_ref(), |binding| {
                     parameters
                         .state
                         .vertex_bindings
@@ -888,7 +953,7 @@ impl Residency<'_> {
                     update: None,
                 }
             } else {
-                let descriptors = self.stream_graphics(program, Some(draw))?;
+                let descriptors = self.stream_uniforms(program, UniformSource::Draw(draw))?;
                 self.host_program_access(program, images_prepared)?;
                 descriptors
             };
@@ -939,7 +1004,7 @@ impl Residency<'_> {
                     self.prepare_image(image, true, invalidate)?;
                 }
             }
-            let result = self.record_draw_inner(
+            let (result, _) = self.record_draw_inner(
                 &program.pipeline,
                 targets,
                 images,
@@ -979,15 +1044,16 @@ impl Residency<'_> {
         sample_reports_on_cpu: bool,
         read_only: impl Fn(vk::ImageAspectFlags) -> Result<bool, VulkanError>,
         record_state: impl FnOnce(&mut Self) -> Result<(), VulkanError>,
-    ) -> Result<WorkTicket, VulkanError> {
+    ) -> Result<(WorkTicket, bool), VulkanError> {
         // Configure consumes the current image IDs, as Eden CheckFeedbackLoop
         // does; there is no second draw-owned set of descriptor/geometry slots.
         // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
         let mut feedback_aspects = vk::ImageAspectFlags::empty();
+        let mut samples_target = false;
         for (view, descriptor) in images {
             let range = self.texture_cache.views[view].native.range;
             let scope = pipeline.resources[descriptor];
-            let aspects = self.draw_feedback(
+            let (aspects, samples_attachment) = self.draw_feedback(
                 self.texture_cache.views[view].image,
                 range,
                 scope,
@@ -995,6 +1061,7 @@ impl Residency<'_> {
                 &read_only,
             )?;
             feedback_aspects |= aspects;
+            samples_target |= samples_attachment;
         }
         // Scheduler::RequestRenderpass continues the current framebuffer even
         // when a shader writes storage resources. Guest memory barriers and
@@ -1002,7 +1069,20 @@ impl Residency<'_> {
         // Explicit host attachment loads/stores still execute once per call.
         // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_scheduler.cpp#L204-L223
         let attachment_operations = targets.attachment_operations;
+        let deferred_fragment_dependency = samples_target
+            && self
+                .runtime
+                .device
+                .submission
+                .recording
+                .is_some_and(|index| {
+                    self.runtime.device.submission.slots[index]
+                        .active_render_pass
+                        .as_ref()
+                        .is_some_and(|pass| pass.deferred_fragment_barrier)
+                });
         if attachment_operations
+            || deferred_fragment_dependency
             || !feedback_aspects.is_empty()
             || (!self.rendering_matches(targets)
                 && !self.runtime.device.deferred_clear_matches(targets))
@@ -1019,15 +1099,19 @@ impl Residency<'_> {
             if let Draw::Indirect {
                 buffer,
                 offset,
+                count_buffer,
                 count,
                 stride,
                 indexed,
             } = draw
             {
                 let element = if indexed { 20 } else { 16 };
-                if count > self.runtime.device.profile().limits.max_draw_indirect_count
-                    || count > 1 && self.runtime.device.profile().core.multi_draw_indirect == 0
-                    || count > 1 && (stride < element || !stride.is_multiple_of(4))
+                let profile = self.runtime.device.profile();
+                if count > profile.limits.max_draw_indirect_count
+                    || count > 1 && profile.core.multi_draw_indirect == 0
+                    || (count > 1 || count_buffer.is_some())
+                        && (stride < element || !stride.is_multiple_of(4))
+                    || count_buffer.is_some() && !profile.draw_indirect_count
                 {
                     return Err(VulkanError::InvalidResource(
                         "indirect draw count/stride exceeds enabled native multiDrawIndirect contract",
@@ -1047,11 +1131,18 @@ impl Residency<'_> {
                         "indirect draws require drawIndirectFirstInstance",
                     ));
                 }
-                Some(self.indirect_buffer(
+                let args = self.indirect_buffer(
                     buffer,
                     offset,
                     u64::from(count - 1) * u64::from(stride) + u64::from(element),
-                )?)
+                )?;
+                let count_args = count_buffer
+                    .map(|(buffer, offset)| {
+                        self.indirect_buffer(buffer, offset, 4)
+                            .map(|buffer| (buffer, offset))
+                    })
+                    .transpose()?;
+                Some((args, count_args))
             } else {
                 None
             }
@@ -1119,6 +1210,7 @@ impl Residency<'_> {
                 let raw = &mut device.dispatch;
                 unsafe {
                     if !empty {
+                        device.submission.fragment_shader_writes |= pipeline.shader_writes;
                         device.submission.statistics.draw_calls += 1;
                         #[cfg(feature = "execution-trace")]
                         {
@@ -1134,6 +1226,7 @@ impl Residency<'_> {
                                         indices, instances, ..
                                     } => (1, indices, instances),
                                     Draw::Indirect { count, .. } => (2, count, 0),
+                                    Draw::Mesh { groups } => (3, groups, 1),
                                 };
                                 nixe_gpu::trace::event(
                                     "gpu_draw_sample",
@@ -1144,7 +1237,7 @@ impl Residency<'_> {
                             }
                         }
                         if let Some(buffer) = predicate {
-                            device.submission.retain_predicate(buffer);
+                            device.submission.retain_buffer(buffer);
                             raw.begin_predicate(buffer.handle);
                         }
                         {
@@ -1170,6 +1263,7 @@ impl Residency<'_> {
                                     vertex_offset,
                                     first_instance,
                                 ),
+                                Draw::Mesh { groups } => raw.cmd_draw_mesh_tasks(groups),
                                 Draw::Indirect {
                                     offset,
                                     count,
@@ -1177,20 +1271,19 @@ impl Residency<'_> {
                                     indexed,
                                     ..
                                 } => {
-                                    if indexed {
-                                        raw.cmd_draw_indexed_indirect(
-                                            indirect.unwrap(),
-                                            offset,
+                                    let (args, count_args) = indirect.unwrap();
+                                    if let Some(count_args) = count_args {
+                                        raw.cmd_draw_indirect_count(
+                                            (args, offset),
+                                            count_args,
                                             count,
                                             stride,
+                                            indexed,
                                         );
+                                    } else if indexed {
+                                        raw.cmd_draw_indexed_indirect(args, offset, count, stride);
                                     } else {
-                                        raw.cmd_draw_indirect(
-                                            indirect.unwrap(),
-                                            offset,
-                                            count,
-                                            stride,
-                                        );
+                                        raw.cmd_draw_indirect(args, offset, count, stride);
                                     }
                                 }
                             }
@@ -1205,6 +1298,9 @@ impl Residency<'_> {
         if attachment_operations {
             self.runtime.device.end_rendering()?;
         }
-        Ok(self.runtime.device.current_work())
+        if !empty {
+            self.note_guest_color_writes(pipeline, targets);
+        }
+        Ok((self.runtime.device.current_work(), samples_target))
     }
 }

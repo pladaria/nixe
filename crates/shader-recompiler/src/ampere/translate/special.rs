@@ -114,6 +114,9 @@ impl Visitor<'_> {
             58 => self.emit.subgroup_le_mask()?,
             59 => self.emit.subgroup_gt_mask()?,
             60 => self.emit.subgroup_ge_mask()?,
+            0x84 if self.metadata.stage == crate::Stage::Fragment => self
+                .emit
+                .get_attribute_u32(Attribute::FragmentShadingRate)?,
             _ => return Err(unsupported(format!("Native special register {selector}"))),
         };
         self.write_register(value, i.opcode() == 0x9c3)

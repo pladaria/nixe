@@ -169,10 +169,6 @@ impl PhysicalArena {
         if unsafe { libc::madvise(mapped, bytes, libc::MADV_DONTDUMP) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // Optional large-page advice changes neither allocation nor correctness.
-        unsafe {
-            libc::madvise(mapped, bytes, libc::MADV_HUGEPAGE);
-        }
         Ok(result)
     }
     /// Allocated backing-file pages, distinct from virtual reservation and RSS.

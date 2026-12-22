@@ -141,7 +141,7 @@ impl Residency<'_> {
                     }
                     _ => {
                         let mut words = [0u64; 3];
-                        self.flush_read_span(address, 24)?;
+                        self.flush_read_span(address, 24, None)?;
                         self.runtime
                             .device_reader
                             .read_block_unsafe(address, bytemuck::bytes_of_mut(&mut words))?;
@@ -288,8 +288,10 @@ impl Residency<'_> {
             Some(update),
         )?;
         unsafe {
-            device.submission.retain_predicate(result);
-            device.dispatch.cmd_dispatch(1, 1, 1);
+            device.submission.retain_buffer(result);
+            device
+                .dispatch
+                .cmd_dispatch([1, 1, 1], crate::dispatch::DispatchInputs::PriorWrites);
             device
                 .dispatch
                 .barrier(&vk::DependencyInfo::default().buffer_memory_barriers(&[

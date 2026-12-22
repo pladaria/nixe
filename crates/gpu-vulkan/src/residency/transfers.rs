@@ -122,7 +122,35 @@ impl Residency<'_> {
                     "unaligned buffer/image copy address",
                 ));
             }
-            self.prepare_image(image, UPLOAD, discard_image)?;
+            self.prepare_image(image, false, discard_image)?;
+            if UPLOAD {
+                let entry = self.texture_cache.get(image);
+                if entry.sparse.is_some() {
+                    let rect = vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: x as i32,
+                            y: y as i32,
+                        },
+                        extent: vk::Extent2D {
+                            width: w,
+                            height: h,
+                        },
+                    };
+                    let region_planes: smallvec::SmallVec<[_; 4]> = entry
+                        .planes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, plane)| {
+                            plane.mip_level == mip
+                                && (layer + z..layer + z + d).contains(&plane.array_layer)
+                        })
+                        .map(|(index, _)| (index, rect))
+                        .collect();
+                    self.mark_image_regions_modified(image, region_planes)?;
+                } else {
+                    self.mark_image_modified(image)?;
+                }
+            }
             self.scale_image(image, false, discard_image)?;
             if !UPLOAD && tightly_packed {
                 self.synchronize_buffer_overwrite(buffer.buffer, buffer.offset, bytes)?;
@@ -221,18 +249,19 @@ impl Residency<'_> {
                 // Publish the GPU-written intervals through normal buffer coherency.
                 // Row and slice padding retain their previous producers.
                 if tightly_packed {
-                    self.finish_buffer_write(buffer.buffer, buffer.offset, bytes)?;
+                    self.finish_buffer_write(buffer.buffer, buffer.offset, bytes, None)?;
                 } else {
                     for slice in 0..u64::from(d) {
                         let offset = buffer.offset + slice * image_pitch;
                         if row == tight_row {
-                            self.finish_buffer_write(buffer.buffer, offset, slice_bytes)?;
+                            self.finish_buffer_write(buffer.buffer, offset, slice_bytes, None)?;
                         } else {
                             for y in 0..rows {
                                 self.finish_buffer_write(
                                     buffer.buffer,
                                     offset + y * row,
                                     tight_row,
+                                    None,
                                 )?;
                             }
                         }
@@ -353,7 +382,7 @@ impl Residency<'_> {
                 device.dispatch.cmd_fill_buffer(buffer, offset, size, value);
             }
         };
-        self.finish_buffer_write(id, offset, size)?;
+        self.finish_buffer_write(id, offset, size, None)?;
         Ok(self.runtime.device.current_work())
     }
     pub(super) fn checked_image_rect(
@@ -613,7 +642,11 @@ impl Residency<'_> {
                 "overlapping multisample image copy requires a sample-preserving snapshot",
             ));
         }
-        self.prepare_image(destination, true, false)?;
+        self.prepare_image(destination, false, false)?;
+        self.mark_image_regions_modified(
+            destination,
+            planes.iter().map(|&(_, plane)| (plane, rect)),
+        )?;
         self.match_image_scales(source, destination)?;
         let source_rect = self.image_rect(source, source_rect);
         let rect = self.image_rect(destination, rect);

@@ -1,5 +1,27 @@
 use super::*;
 use nixe_gpu::{ComponentSwizzle, ImageDimension, ImageFormat as F, SampleCount};
+pub(super) fn depth_alias(
+    description: nixe_gpu::ImageDescription,
+) -> Option<nixe_gpu::ImageDescription> {
+    let depth = match description.format() {
+        F::R32Float => F::Depth32Float,
+        F::R16Unorm => F::Depth16Unorm,
+        _ => return None,
+    };
+    Some(
+        nixe_gpu::ImageDescription::new(
+            description.dimension(),
+            description.extent(),
+            depth,
+            nixe_gpu::ImageKind::DepthStencil,
+            description.mip_levels(),
+            description.array_layers(),
+            description.samples(),
+        )
+        .expect("scalar and depth aliases have identical geometry"),
+    )
+}
+
 pub(crate) fn format(value: F) -> vk::Format {
     match value {
         F::R8Uint => vk::Format::R8_UINT,
@@ -142,82 +164,6 @@ pub(crate) fn description(description: nixe_gpu::ImageDescription) -> NativeImag
 }
 
 impl NativeExecution<'_> {
-    pub(in crate::native) fn allocate_guest_image(
-        &mut self,
-        guest: &GuestImage,
-    ) -> Result<ImageId, VulkanError> {
-        let [bw, bh] = guest.description.format().block_extent();
-        let mut geometry = Vec::new();
-        let mut planes = Vec::new();
-        let mut offset = 0;
-        for p in guest.planes.iter() {
-            let nixe_gpu::physical::WriteDomain::Image(mut physical) = p.footprint.domain() else {
-                return Err(VulkanError::InvalidResource(
-                    "native image plane requires physical image geometry",
-                ));
-            };
-            physical.native_base = offset;
-            geometry.push(
-                nixe_gpu::physical::Footprint::new(
-                    Arc::clone(p.footprint.mapping()),
-                    nixe_gpu::physical::WriteDomain::Image(physical),
-                )
-                .map_err(VulkanError::from)?,
-            );
-            let mip = guest.description.mip_extent(p.mip_level as u8).unwrap();
-            planes.push(ImagePlane {
-                depth_slice: p.depth_slice,
-                offset,
-                row_pitch: p.row_pitch,
-                mip_level: p.mip_level,
-                array_layer: p.array_layer,
-                aspect: match p.aspect {
-                    nixe_gpu::native::GuestImageAspect::Color => vk::ImageAspectFlags::COLOR,
-                    nixe_gpu::native::GuestImageAspect::Depth => vk::ImageAspectFlags::DEPTH,
-                    nixe_gpu::native::GuestImageAspect::Stencil => vk::ImageAspectFlags::STENCIL,
-                },
-                extent: vk::Extent3D {
-                    width: mip.width,
-                    height: mip.height,
-                    depth: 1,
-                },
-                block_extent: vk::Extent2D {
-                    width: bw,
-                    height: bh,
-                },
-                bytes_per_block: p.bytes_per_block,
-            });
-            offset = offset
-                .checked_add(
-                    physical
-                        .native_row_pitch
-                        .checked_mul(u64::from(physical.rows))
-                        .ok_or(VulkanError::InvalidResource(
-                            "native image plane size overflows",
-                        ))?,
-                )
-                .ok_or(VulkanError::InvalidResource(
-                    "native image plane offset overflows",
-                ))?;
-        }
-        let description = description(guest.description);
-        let image = if guest.description.samples() != SampleCount::One {
-            self.residency.multisample_image_for(
-                geometry,
-                description,
-                planes.clone(),
-                guest.sample_grid,
-                None,
-            )?
-        } else if guest.description.format().block_extent() == [1, 1] {
-            self.residency
-                .image_for(geometry, description, planes.clone(), None)?
-        } else {
-            self.residency
-                .sampled_image_for(geometry, description, planes.clone(), None)?
-        };
-        Ok(image)
-    }
     pub(in crate::native) fn sampled_view(
         &mut self,
         native: ImageId,
@@ -241,17 +187,21 @@ impl NativeExecution<'_> {
             ComponentSwizzle::Zero => vk::ComponentSwizzle::ZERO,
             ComponentSwizzle::One => vk::ComponentSwizzle::ONE,
         });
+        let e = description.extent();
+        let (base_mip, mip_count, size) =
+            self.residency.texture_cache.get(native).sampled_mip_range(
+                base_mip,
+                u32::from(description.mip_levels()),
+                vk::Extent3D {
+                    width: e.width,
+                    height: e.height,
+                    depth: e.depth,
+                },
+            );
         self.residency.image_view(
             native,
             ImageViewDescription {
-                size: {
-                    let e = description.extent();
-                    vk::Extent3D {
-                        width: e.width,
-                        height: e.height,
-                        depth: e.depth,
-                    }
-                },
+                size,
                 format: self
                     .residency
                     .texture_cache
@@ -287,7 +237,7 @@ impl NativeExecution<'_> {
                     nixe_gpu::native::GuestImageAspect::Stencil => vk::ImageAspectFlags::STENCIL,
                 },
                 base_mip,
-                mip_count: u32::from(description.mip_levels()),
+                mip_count,
                 base_layer,
                 layer_count: if arrayed {
                     u32::from(description.array_layers())
@@ -299,6 +249,31 @@ impl NativeExecution<'_> {
                 swizzle,
             },
         )
+    }
+
+    pub(in crate::native) fn depth_comparison_description(
+        &self,
+        description: nixe_gpu::ImageDescription,
+    ) -> Result<nixe_gpu::ImageDescription, VulkanError> {
+        if self
+            .residency
+            .device()
+            .supports_depth_comparison(format(description.format()))
+        {
+            return Ok(description);
+        }
+        // The guest can compare single-channel color texels. Vulkan needs
+        // a comparison-capable format, so synchronize an equal-bit depth alias.
+        // https://github.com/Lucas-blip-png/dkb-pc-recomp/blob/fac48bcdc5ec0edd6296bc3672bdebb540d5958d/runtime/vk_exec_draw.c#L1993
+        depth_alias(description).ok_or_else(|| {
+            VulkanError::Compilation(
+                format!(
+                    "unsupported comparison image format {:?}",
+                    description.format()
+                )
+                .into(),
+            )
+        })
     }
 
     pub(in crate::native) fn guest_sampler(
@@ -439,16 +414,12 @@ impl NativeExecution<'_> {
                 & !vk::ImageAspectFlags::STENCIL,
         )?;
         let retained = self.residency.runtime.constructing.len();
+        self.residency
+            .runtime
+            .constructing
+            .extend([Resource::Image(source), Resource::Image(destination)]);
         let result = (|| {
             if resolve {
-                self.residency
-                    .runtime
-                    .constructing
-                    .push(Resource::Image(source));
-                self.residency
-                    .runtime
-                    .constructing
-                    .push(Resource::Image(destination));
                 if src.width != dst.width || src.height != dst.height || mirror != [false; 2] {
                     return Err(VulkanError::InvalidResource(
                         "multisample resolve cannot scale or mirror rectangles",
@@ -465,24 +436,26 @@ impl NativeExecution<'_> {
                 return Ok(());
             }
             if let Some((first, step)) = sampling {
-                let view = source_view;
-                self.residency.runtime.constructing.push(Resource::Image(
-                    self.residency.texture_cache.views[view].image,
-                ));
-                self.residency
-                    .runtime
-                    .constructing
-                    .push(Resource::Image(destination));
-                let pipeline = (self.state.blit_pipelines[&self
+                let format = self
                     .residency
                     .image_view_description(destination_view)?
-                    .format])
-                    .clone();
-                self.residency.blit_color(
+                    .format;
+                let pipeline = match self.state.blit_pipelines.entry(format) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let pipeline =
+                            crate::residency::sampled_blit_pipeline(self.compiler, format)
+                                .map_err(|error| {
+                                    VulkanError::Compilation(error.to_string().into())
+                                })?;
+                        e.insert(pipeline)
+                    }
+                };
+                self.residency.sampled_blit(
                     pipeline,
-                    view,
+                    source_view,
                     destination_view,
-                    destination_plane,
+                    [source_plane, destination_plane],
                     rect(src),
                     rect(dst),
                     first,
@@ -491,14 +464,6 @@ impl NativeExecution<'_> {
                 )?;
                 return Ok(());
             }
-            self.residency
-                .runtime
-                .constructing
-                .push(Resource::Image(source));
-            self.residency
-                .runtime
-                .constructing
-                .push(Resource::Image(destination));
             let source_planes = Arc::clone(&self.residency.texture_cache.get(source).planes);
             let destination_planes =
                 Arc::clone(&self.residency.texture_cache.get(destination).planes);

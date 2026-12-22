@@ -2,15 +2,19 @@
 //! texel GOB order remain generation-specific.
 //! https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/video_core/textures/texture.h
 mod format;
+pub mod methods;
 mod sampler;
 pub mod shader;
+mod targets;
 mod texture;
+pub mod twod;
 use crate::native::{ImageInfo, ImagePacking};
 use crate::*;
 use format::decode_sampled_texture_format;
-pub use format::sampled_aspect;
+pub use format::{render_target_format, sampled_aspect};
 pub use sampler::decode_sampler;
-pub use texture::{sampled_image_info, texture_address};
+pub use targets::{TargetStorageError, depth_target_format, target_image};
+pub use texture::{SampledImageInfo, sampled_image_info, texture_address, texture_dimension};
 /// Shader-visible dimensionality required from a sampled image.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum TextureDimension {
@@ -29,10 +33,23 @@ pub enum TextureTiling {
     Ampere,
 }
 impl TextureTiling {
-    fn layout(self, block: BlockLinearLayout) -> ImageMemoryLayout {
+    fn storage(
+        self,
+        row_alignment_log2: u8,
+        block_height_log2: u8,
+        block_depth_log2: u8,
+    ) -> ImageStorage {
         match self {
-            Self::Maxwell => ImageMemoryLayout::BlockLinear(block),
-            Self::Ampere => ImageMemoryLayout::BlockLinearAmpere(block),
+            Self::Maxwell => ImageStorage::BlockLinear {
+                row_alignment_log2,
+                block_height_log2,
+                block_depth_log2,
+            },
+            Self::Ampere => ImageStorage::BlockLinearAmpere {
+                row_alignment_log2,
+                block_height_log2,
+                block_depth_log2,
+            },
         }
     }
 }

@@ -2,9 +2,12 @@
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L614-L664
 use super::*;
 use crate::transfer::host_read_barrier;
+use nixe_gpu::physical::WriteDomain;
 
 const NVN_READBACK_HISTORY: usize = 16;
 const NVN_READBACK_MAX_BYTES: u64 = 1 << 20;
+// Reuse a bounded staging buffer while draining sparse tiles on eviction.
+const SPARSE_READBACK_BATCH_BYTES: u64 = 32 << 20;
 
 pub(super) struct NvnReadback {
     image: ImageId,
@@ -86,6 +89,15 @@ struct PlaneDownload {
     superseded: RangeSet,
     geometry: Arc<Footprint>,
     inputs: Vec<nixe_memory::AllocationRange>,
+}
+struct ReadbackRegion {
+    id: ImageId,
+    plane: ImagePlane,
+    rect: vk::Rect2D,
+    source: u64,
+    size: u64,
+    native_start: u64,
+    geometry: Arc<Footprint>,
 }
 impl Residency<'_> {
     pub(crate) fn bind_render_target(&mut self, slot: usize, selected: Option<ImageViewId>) {
@@ -188,8 +200,7 @@ impl TextureCache {
             }
         }
         if !found && !exact_read {
-            area.start = address / 4096 * 4096;
-            area.end = end.div_ceil(4096) * 4096;
+            area = nixe_memory::NativeReadArea::pages(address, bytes);
         }
         Some(area)
     }
@@ -265,7 +276,15 @@ impl Residency<'_> {
                 total = crate::queue::align_up(total, 64).ok_or(VulkanError::InvalidResource(
                     "image download offset overflows",
                 ))?;
-                descriptions.push((id, index, plane, total, size));
+                descriptions.push(ReadbackRegion {
+                    id,
+                    plane,
+                    rect: super::transfers::full_rect(plane),
+                    source: total,
+                    size,
+                    native_start: plane.offset,
+                    geometry: Arc::clone(&entry.contents.geometry[index]),
+                });
                 total = total.checked_add(size).ok_or(VulkanError::InvalidResource(
                     "image download size overflows",
                 ))?;
@@ -274,12 +293,23 @@ impl Residency<'_> {
         if total == 0 {
             return Ok(None);
         }
-        let mut converted = Vec::new();
-        for &(id, _, plane, _, _) in &descriptions {
-            if self.texture_cache.get(id).description.samples == vk::SampleCountFlags::TYPE_1 {
+        self.record_image_readback_regions(sources, descriptions, total)
+            .map(Some)
+    }
+
+    fn record_image_readback_regions(
+        &mut self,
+        sources: Vec<Arc<AllocatedImage>>,
+        descriptions: Vec<ReadbackRegion>,
+        total: u64,
+    ) -> Result<ImageDownload, VulkanError> {
+        let mut converted = Vec::with_capacity(descriptions.len());
+        for region in &descriptions {
+            if self.texture_cache.get(region.id).description.samples == vk::SampleCountFlags::TYPE_1
+            {
                 converted.push(None);
             } else {
-                converted.push(Some(self.sample_readback_plane(id, plane)?));
+                converted.push(Some(self.sample_readback_plane(region.id, region.plane)?));
             }
         }
         let (slice, ticket) = self
@@ -287,10 +317,29 @@ impl Residency<'_> {
             .device
             .submission
             .reserve_readback_aligned(total, 64)?;
-        let buffer = self.runtime.device.submission.staging_buffer(&slice).handle;
-        let mut planes = Vec::new();
-        for ((id, index, plane, offset, size), converted) in descriptions.into_iter().zip(converted)
+        #[cfg(feature = "performance-counters")]
         {
+            use nixe_gpu::metrics::{Counter, record};
+            record(Counter::TextureReadbackBatches, 1);
+            record(Counter::TextureReadbackRegions, descriptions.len() as u64);
+            record(Counter::TextureReadbackStagingBytes, total);
+            record(
+                Counter::TextureReadbacksOver4GiB,
+                u64::from(total > 4 << 30),
+            );
+        }
+        let buffer = self.runtime.device.submission.staging_buffer(&slice).handle;
+        let mut planes = Vec::with_capacity(descriptions.len());
+        for (description, converted) in descriptions.into_iter().zip(converted) {
+            let ReadbackRegion {
+                id,
+                plane,
+                rect,
+                source,
+                size,
+                native_start,
+                geometry,
+            } = description;
             let (native, layout, aspect, layer, mip, depth) = if let Some(attachment) = converted {
                 let (native, range) = self.transfer_attachment(attachment)?;
                 (native, range, vk::ImageAspectFlags::COLOR, 0, 0, 0)
@@ -308,7 +357,7 @@ impl Residency<'_> {
             let row_length = (plane.row_pitch / u64::from(plane.bytes_per_block)) as u32
                 * plane.block_extent.width;
             let region = vk::BufferImageCopy::default()
-                .buffer_offset(slice.offset + offset)
+                .buffer_offset(slice.offset + source)
                 .buffer_row_length(row_length)
                 .image_subresource(
                     vk::ImageSubresourceLayers::default()
@@ -318,13 +367,13 @@ impl Residency<'_> {
                         .layer_count(1),
                 )
                 .image_offset(vk::Offset3D {
-                    x: 0,
-                    y: 0,
+                    x: rect.offset.x,
+                    y: rect.offset.y,
                     z: depth as i32,
                 })
                 .image_extent(vk::Extent3D {
-                    width: plane.extent.width,
-                    height: plane.extent.height,
+                    width: rect.extent.width,
+                    height: rect.extent.height,
                     depth: 1,
                 });
             self.runtime.barriers.emit(&mut self.runtime.device)?;
@@ -339,51 +388,158 @@ impl Residency<'_> {
             if let Some(attachment) = converted {
                 self.release_attachment(attachment)?;
             }
-            let geometry = Arc::clone(&self.texture_cache.get(id).contents.geometry[index]);
             let bounds = geometry.bounds();
-            let mut inputs = Vec::new();
-            for span in geometry.mapping().spans() {
-                let start = span.logical.max(bounds.start);
-                let end = (span.logical + span.bytes).min(bounds.end);
-                if start < end {
-                    geometry
-                        .mapping()
-                        .pin_into(start, end - start, &mut inputs)?;
-                }
-            }
+            let inputs = geometry
+                .mapping()
+                .pin(bounds.start, bounds.end - bounds.start)?;
             planes.push(PlaneDownload {
-                source: offset,
+                source,
                 size,
-                native_start: plane.offset,
+                native_start,
                 superseded: RangeSet::default(),
                 geometry,
                 inputs,
             });
         }
         host_read_barrier(&mut self.runtime.device, buffer, slice.offset, total);
-        Ok(Some(ImageDownload {
+        Ok(ImageDownload {
             work: ticket.work(),
             ticket,
             planes,
             _sources: sources,
-        }))
+        })
     }
+
+    fn publish_image_readback(&mut self, download: ImageDownload) -> Result<(), VulkanError> {
+        self.flush()?;
+        self.runtime
+            .device
+            .wait_for_work(download.work, std::time::Duration::MAX)?;
+        self.texture_cache.publish_image_download(download)
+    }
+
+    fn download_sparse_image(&mut self, id: ImageId) -> Result<(), VulkanError> {
+        self.runtime.device.realize_deferred_clear()?;
+        self.apply_dma_patches(id, dma_upload::DmaUse::Evict)?;
+        let entry = self.texture_cache.get(id);
+        let tiles = Arc::clone(&entry.sparse.as_ref().unwrap().tiles);
+        let written = entry.sparse_written.clone();
+        let source = Arc::clone(&entry.native);
+        let mut regions = Vec::new();
+        let mut batch_size = 0u64;
+        let mut total_bytes = 0;
+        let mut total_regions = 0;
+        let mut checked_plane = None;
+        let mut preserve_logical_order = false;
+        for (index, tile) in tiles.iter().enumerate() {
+            if written.as_ref().is_some_and(|written| !written[index]) {
+                continue;
+            }
+            let entry = self.texture_cache.get(id);
+            let footprint = &entry.contents.geometry[tile.plane];
+            let mut plane = entry.planes[tile.plane];
+            if checked_plane != Some(tile.plane) {
+                checked_plane = Some(tile.plane);
+                let mapping = footprint.mapping();
+                let bounds = footprint.bounds();
+                preserve_logical_order = !mapping.is_injective()
+                    && !mapping
+                        .slice(bounds.start, bounds.end - bounds.start)?
+                        .is_injective();
+            } else if preserve_logical_order {
+                continue;
+            }
+            let (rect, size, native_start, geometry) = if preserve_logical_order {
+                // Repeated physical mappings can expose different native
+                // texels. Publish their plane in the original logical order.
+                (
+                    super::transfers::full_rect(plane),
+                    plane.end().unwrap() - plane.offset,
+                    plane.offset,
+                    Arc::clone(footprint),
+                )
+            } else {
+                let WriteDomain::Image(mut image) = footprint.domain() else {
+                    unreachable!("sparse image tile footprint");
+                };
+                image.rect = super::sparse_image::block_rect(plane, tile.rect);
+                let element = u64::from(image.native_element_bytes);
+                let row_pitch = u64::from(image.rect.width) * element;
+                image.native_row_pitch = row_pitch;
+                plane.row_pitch = row_pitch;
+                let size = row_pitch * u64::from(image.rect.height);
+                let native_start = image.native_base
+                    + u64::from(image.rect.y) * row_pitch
+                    + u64::from(image.rect.x) * element;
+                let geometry =
+                    Footprint::new(Arc::clone(footprint.mapping()), WriteDomain::Image(image))?;
+                (tile.rect, size, native_start, geometry)
+            };
+            let bounds = geometry.bounds();
+            let spans = geometry.mapping().spans();
+            let first = spans.partition_point(|span| span.logical + span.bytes <= bounds.start);
+            if !spans
+                .get(first)
+                .is_some_and(|span| span.logical < bounds.end)
+            {
+                continue;
+            }
+            let mut offset = batch_size.next_multiple_of(64);
+            if offset + size > SPARSE_READBACK_BATCH_BYTES && !regions.is_empty() {
+                let download = self.record_image_readback_regions(
+                    vec![Arc::clone(&source)],
+                    std::mem::take(&mut regions),
+                    batch_size,
+                )?;
+                self.publish_image_readback(download)?;
+                offset = 0;
+            }
+            regions.push(ReadbackRegion {
+                id,
+                plane,
+                rect,
+                source: offset,
+                size,
+                native_start,
+                geometry,
+            });
+            batch_size = offset + size;
+            total_bytes += size;
+            total_regions += 1;
+        }
+        if !regions.is_empty() {
+            let download = self.record_image_readback_regions(vec![source], regions, batch_size)?;
+            self.publish_image_readback(download)?;
+        }
+        log::debug!(
+            "Sparse image eviction readback: image={} bytes={total_bytes} regions={total_regions} resident_regions={} tracked={}",
+            id.value(),
+            tiles.len(),
+            written.is_some()
+        );
+        Ok(())
+    }
+
     pub(super) fn download_image_memory(&mut self, id: ImageId) -> Result<(), VulkanError> {
         let entry = self.texture_cache.get(id);
         if !entry.gpu_modified || !entry.synchronized {
             return Ok(());
         }
-        if let Some(download) = self.record_texture_downloads(&[id], dma_upload::DmaUse::Evict)? {
-            self.flush()?;
-            self.runtime
-                .device
-                .wait_for_work(download.work, std::time::Duration::MAX)?;
-            self.texture_cache.publish_image_download(download)?;
+        if entry.sparse.is_some() {
+            self.download_sparse_image(id)?;
+            self.texture_cache.images[id].gpu_modified = false;
+        } else if let Some(download) =
+            self.record_texture_downloads(&[id], dma_upload::DmaUse::Evict)?
+        {
+            self.publish_image_readback(download)?;
             self.texture_cache.images[id].gpu_modified = false;
         }
         Ok(())
     }
     pub(crate) fn commit_texture_downloads(&mut self) -> Result<(), VulkanError> {
+        if self.texture_cache.pending_downloads.is_empty() {
+            return Ok(());
+        }
         let mut pending = std::mem::take(&mut self.texture_cache.pending_downloads);
         let ids: Vec<_> = pending
             .iter()
@@ -412,18 +568,44 @@ impl Residency<'_> {
             publications,
         });
         self.texture_cache.pending_downloads = pending;
+        self.texture_cache.unassigned_downloads += 1;
         Ok(())
     }
-    pub(crate) fn visibility_work(&self) -> Option<WorkTicket> {
-        self.buffer_cache
-            .visibility_work()
+    // SignalFence commits only real cache work, including snapshots captured
+    // early by image retirement. The consumer needs neither placeholder
+    // downloads nor a lock on an unrelated cache.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/fence_manager.h
+    pub(crate) fn commit_fence_downloads(
+        &mut self,
+    ) -> Result<(Option<completion::FenceFlushes>, Option<WorkTicket>), VulkanError> {
+        self.commit_texture_downloads()?;
+        let texture_work = self.texture_visibility_work();
+        let textures = std::mem::take(&mut self.texture_cache.unassigned_downloads);
+        let buffer_work = self.commit_buffer_downloads()?;
+        // An empty download prefix can still publish earlier CPU reads or
+        // NVN reports. Check them while the cache owners are locked.
+        use std::sync::atomic::Ordering;
+        let buffers = buffer_work.is_some();
+        let flushes = (textures != 0
+            || buffers
+            || self.buffer_cache.pending_read_count.load(Ordering::Acquire) != 0
+            || self.caches.nvn_report_work.load(Ordering::Acquire))
+        .then_some(completion::FenceFlushes { textures, buffers });
+        let work = texture_work
             .into_iter()
-            .chain(self.texture_visibility_work())
-            .max_by_key(|work| work.tick())
+            .chain(buffer_work)
+            .max_by_key(|work| work.tick());
+        Ok((flushes, work))
     }
 
     pub(crate) fn texture_visibility_work(&self) -> Option<WorkTicket> {
-        self.texture_cache.downloads.back().and_then(Download::work)
+        self.texture_cache
+            .downloads
+            .iter()
+            .rev()
+            .take(self.texture_cache.unassigned_downloads)
+            .filter_map(Download::work)
+            .max_by_key(|work| work.tick())
     }
     pub(super) fn download_texture_memory(
         &mut self,
@@ -689,7 +871,10 @@ impl TextureCache {
 
         Ok(())
     }
-    pub(crate) fn pop_async_flush(&mut self, buffers: &mut BufferCache) -> Result<(), VulkanError> {
+    pub(crate) fn pop_async_flush(
+        &mut self,
+        buffers: &mut cache_owners::BufferGuard<'_>,
+    ) -> Result<(), VulkanError> {
         if let Some(download) = self.downloads.pop_front() {
             // Completed staging is borrowed once and retained through the whole
             // prefix. Publication neither flushes nor waits for another fence.

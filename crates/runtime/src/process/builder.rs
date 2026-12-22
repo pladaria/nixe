@@ -126,6 +126,11 @@ impl ProcessBuilder {
         let random_entropy = generate_process_entropy()?;
         let placements = module_placements(plan, self.config.image_base, address_space)?;
         let mut modules = prepare_modules(plan, &placements, address_space)?;
+        let agl = if plan.platform() == TargetPlatform::Switch2 && !self.nvn_hle {
+            agl::install(plan, &mut modules)
+        } else {
+            None
+        };
         let process_code_start = modules
             .iter()
             .map(PreparedModule::image_base)
@@ -366,6 +371,7 @@ impl ProcessBuilder {
         )
         .map_err(|error| ProcessBuildError::new(ProcessBuildStage::CpuInitialization, error))?;
         let process = RunnableProcess {
+            agl,
             nvn,
             scheduler: self.kernel.clone(),
             generation: std::sync::atomic::AtomicU64::new(1),

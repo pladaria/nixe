@@ -77,6 +77,11 @@ pub const fn emission_route(opcode: O) -> EmissionRoute {
         | O::WorkgroupMemoryBarrier
         | O::DeviceMemoryBarrier
         | O::WorkgroupId
+        | O::MeshFirstWorkgroup
+        | O::LoadTaskPayload
+        | O::StoreTaskPayload
+        | O::StoreMeshOutput
+        | O::StoreMeshIndex
         | O::LocalInvocationId
         | O::InvocationId
         | O::InvocationInfo

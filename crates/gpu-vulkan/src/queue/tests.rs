@@ -2,6 +2,97 @@ use super::*;
 use crate::test_device as support;
 
 #[test]
+fn timeline_timeout_retires_only_the_completed_prefix() {
+    let Some(mut device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return;
+    };
+    let validation = device.validation_monitor();
+    let owner = Arc::clone(&device.owner);
+    let gate = progress::Timeline::new(Arc::clone(&owner)).unwrap();
+    let data = [1, 2, 3, 4];
+    let readback = device.enqueue_buffer_readback(&data).unwrap();
+    let mut submit = |value| {
+        let wait = vk::SemaphoreSubmitInfo::default()
+            .semaphore(gate.handle)
+            .value(value)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        unsafe {
+            device
+                .submission
+                .flush(device.queue, &mut device.dispatch, &[wait], &[])
+        }
+        .unwrap()
+    };
+    let first = submit(1);
+    let second = submit(2);
+    device.dispatch.wait_worker().unwrap();
+    let signal = |value| {
+        let info = vk::SemaphoreSignalInfo::default()
+            .semaphore(gate.handle)
+            .value(value);
+        unsafe { owner.device.signal_semaphore(&info) }.unwrap();
+    };
+    signal(1);
+    let handles = [device.submission.timeline.handle];
+    let ticks = [first.tick()];
+    let wait = vk::SemaphoreWaitInfo::default()
+        .semaphores(&handles)
+        .values(&ticks);
+    unsafe { device.owner.device.wait_semaphores(&wait, u64::MAX) }.unwrap();
+    let result = device.wait_for_work(second, Duration::from_millis(75));
+    let retired = device.completed_tick();
+    let available = readback.completed();
+    signal(2);
+    assert!(device.wait_for_work(second, Duration::MAX).unwrap());
+    assert!(!result.unwrap());
+    assert_eq!(retired, first.tick());
+    assert_eq!(available.unwrap().as_ref(), data);
+    drop(device);
+    validation.check().unwrap();
+}
+
+#[test]
+fn nvn_idle_probe_requires_the_previous_timeline_signal() {
+    let Some(mut device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return;
+    };
+    let validation = device.validation_monitor();
+    let submission = &mut device.submission;
+    assert!(!submission.nvn_previous_batch_done().unwrap());
+
+    let gate = progress::Timeline::new(Arc::clone(&submission.owner)).unwrap();
+    let wait = vk::SemaphoreSubmitInfo::default()
+        .semaphore(gate.handle)
+        .value(1)
+        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+    let work =
+        unsafe { submission.flush(device.queue, &mut device.dispatch, &[wait], &[]) }.unwrap();
+    device.dispatch.wait_worker().unwrap();
+    submission.last_flush = Some(Instant::now() - Duration::from_millis(1));
+    let pending = submission.nvn_previous_batch_done();
+
+    // Release the submitted batch before asserting, so device drop can drain it.
+    let signal = vk::SemaphoreSignalInfo::default()
+        .semaphore(gate.handle)
+        .value(1);
+    unsafe { submission.owner.device.signal_semaphore(&signal) }.unwrap();
+    let semaphores = [submission.timeline.handle];
+    let values = [work.tick()];
+    let wait = vk::SemaphoreWaitInfo::default()
+        .semaphores(&semaphores)
+        .values(&values);
+    unsafe { submission.owner.device.wait_semaphores(&wait, u64::MAX) }.unwrap();
+
+    assert!(!pending.unwrap());
+    assert_eq!(submission.progress.completed(), 0);
+    submission.next_nvn_idle_probe = None;
+    assert!(submission.nvn_previous_batch_done().unwrap());
+    assert_eq!(submission.progress.completed(), work.tick());
+    drop(device);
+    validation.check().unwrap();
+}
+
+#[test]
 fn consuming_an_incomplete_readback_never_submits_or_waits() {
     let Some(mut device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return;

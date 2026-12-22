@@ -147,56 +147,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (name, mut environments) in corpus() {
         for reuse in [false, true] {
             let baseline = LIVE.load(Relaxed);
-            let mut compiler = Compiler::new()?;
+            let mut scratch = Vec::new();
             for sample in 0..samples {
                 if !reuse {
-                    compiler = Compiler::new()?;
+                    scratch.clear();
                 }
-                compiler.reset()?;
                 let live_before = LIVE.load(Relaxed);
                 PEAK.store(live_before, Relaxed);
                 let allocations = ALLOCATIONS.load(Relaxed);
                 let bytes = BYTES.load(Relaxed);
                 let started = Instant::now();
-                let ids = environments
+                let stages = environments
                     .iter_mut()
-                    .map(|env| compiler.translate(env, &host, &settings))
+                    .map(|env| {
+                        let mut compiler = match scratch.pop() {
+                            Some(compiler) => compiler,
+                            None => Compiler::new()?,
+                        };
+                        let id = compiler.translate(env, &host, &settings)?;
+                        compiler.into_stage(id)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let translated = Instant::now();
+                let mut bindings = Bindings::default();
                 let prepared = if environments[0].metadata().stage == Stage::Compute {
-                    vec![compiler.prepare_stage(ids[0], Default::default())?]
+                    vec![stages.into_iter().next().unwrap().prepare(
+                        Default::default(),
+                        &profile,
+                        &mut bindings,
+                    )?]
                 } else {
-                    compiler.prepare_graphics(&ids, &GraphicsRuntimeState::default(), &profile)?
+                    nixe_shader_recompiler::TranslatedStage::prepare_graphics(
+                        stages,
+                        &GraphicsRuntimeState::default(),
+                        &profile,
+                        &mut bindings,
+                    )?
                 };
                 let linked = Instant::now();
-                let mut bindings = Bindings::default();
                 let artifacts = prepared
                     .into_iter()
-                    .map(|stage| compiler.emit_prepared(stage, &profile, &settings, &mut bindings))
+                    .map(|plan| {
+                        let stage = plan.stage;
+                        let (mut compiler, words) = plan.emit_words(&profile, &settings);
+                        compiler.reset()?;
+                        scratch.push(compiler);
+                        words.map(|words| (stage, words))
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let ended = Instant::now();
                 let count = ALLOCATIONS.load(Relaxed) - allocations;
                 let allocated = BYTES.load(Relaxed) - bytes;
                 let peak = PEAK.load(Relaxed).saturating_sub(live_before);
-                let words: usize = artifacts.iter().map(|a| a.words.len()).sum();
+                let words: usize = artifacts.iter().map(|a| a.1.len()).sum();
                 if sample == 0
                     && let Some(path) = &output
                 {
-                    for artifact in &artifacts {
-                        let bytes: Vec<_> = artifact
-                            .words
-                            .iter()
-                            .flat_map(|word| word.to_le_bytes())
-                            .collect();
-                        std::fs::write(
-                            path.join(format!("{name}-{:?}.spv", artifact.stage)),
-                            bytes,
-                        )?;
+                    for (stage, words) in &artifacts {
+                        let bytes: Vec<_> =
+                            words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                        std::fs::write(path.join(format!("{name}-{:?}.spv", stage)), bytes)?;
                     }
                 }
                 black_box(&artifacts);
                 drop(artifacts);
-                compiler.reset()?;
                 let retained = LIVE.load(Relaxed).saturating_sub(baseline);
                 println!(
                     "{name},{},{sample},{},{},{},{count},{allocated},{peak},{retained},{words}",

@@ -22,6 +22,7 @@ pub struct StageSource {
 #[derive(Debug)]
 pub struct ShaderUsage {
     pub stages: Box<[StageSource]>,
+    /// Descriptor dependencies sorted by stage and slot, including unbound slots.
     pub shapes: Arc<[TextureShape]>,
     /// A mapped shader is invalidated by writes or unmaps of its own pages.
     /// Filling an unmapped part of a sparse shader has no unmap notification.

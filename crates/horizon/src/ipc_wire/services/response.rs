@@ -244,16 +244,22 @@ async fn write_storage_read(
     // IStorage transfers can be hundreds of MiB. Keep host memory bounded and
     // copy each source chunk directly into the already validated guest range.
     let buffer_size = size.min(STORAGE_READ_BUFFER_BYTES);
-    process.reserve_payload(buffer_size).await?;
-    let mut buffer = Vec::new();
+    // Keep at most one scratch allocation per file worker. A suspended write
+    // owns its buffer until completion, so another request cannot reuse it.
+    thread_local! {
+        static STORAGE_BUFFER: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut buffer = STORAGE_BUFFER.take();
+    process
+        .reserve_payload(buffer_size.max(buffer.capacity()))
+        .await?;
     buffer
-        .try_reserve_exact(buffer_size)
+        .try_reserve_exact(buffer_size.saturating_sub(buffer.len()))
         .map_err(|_| IpcWireError::HostResourceExhausted("allocating the storage read buffer"))?;
-    buffer.resize(buffer_size, 0);
 
     let mut transferred = 0_usize;
     while transferred < size {
-        let chunk_size = (size - transferred).min(buffer.len());
+        let chunk_size = (size - transferred).min(buffer_size);
         let source_offset = storage_offset
             .checked_add(
                 u64::try_from(transferred)
@@ -270,6 +276,7 @@ async fn write_storage_read(
             .await?;
         transferred += chunk_size;
     }
+    STORAGE_BUFFER.set(buffer);
     Ok(())
 }
 

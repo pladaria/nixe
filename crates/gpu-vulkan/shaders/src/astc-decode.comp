@@ -1,0 +1,56 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Decode one original ASTC block per invocation. Tegra addressing follows
+// ImageFootprint::offset; the two-pass upload follows Lichii's ASTCDecoderPass.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_compute_pass.cpp
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, std430) readonly restrict buffer Source { uvec4 blocks[]; };
+struct Layer { uint input_offset; uint origin; uint pitch; uint rows; uint bh; uint bd; uint slice; uint tiling; };
+layout(binding = 1, std430) readonly restrict buffer Layouts { Layer layers[]; };
+layout(binding = 2, rgba8) writeonly uniform image2DArray decoded;
+layout(push_constant) uniform Parameters {
+    uint width; uint height; uint block_width; uint block_height; uint srgb;
+    uint rect_x; uint rect_y; uint first_x; uint first_y; uint dest_x; uint dest_y;
+};
+#define block_dims uvec2(block_width, block_height)
+#include "astc-decode.inc"
+
+uint storage_offset(Layer p, uint x, uint y) {
+    if (p.tiling == 0u) return (p.slice * p.rows + y) * p.pitch + x;
+    uint h = 8u << p.bh;
+    uint pitch = p.pitch * (512u << (p.bh + p.bd));
+    uint slice_bytes = ((p.rows + h - 1u) / h) * pitch;
+    uint at = (p.slice >> p.bd) * slice_bytes
+        + (p.slice & ((1u << p.bd) - 1u)) * (512u << p.bh)
+        + (y / h) * pitch + (x / 64u) * (512u << (p.bh + p.bd))
+        + (y % h / 8u) * 512u + (x % 64u / 32u) * 256u
+        + (y % 8u / 2u) * 64u + (x % 32u / 16u) * 32u + (y % 2u) * 16u + x % 16u;
+    if (p.tiling == 2u) {
+        uint difference = ((at >> 5u) ^ (at >> 6u)) & 1u;
+        at ^= (difference << 5u) | (difference << 6u);
+    }
+    return at;
+}
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    uvec2 block = id.xy + uvec2(first_x, first_y);
+    uvec2 corner = block * block_dims;
+    uvec2 rect = uvec2(rect_x, rect_y);
+    if (any(greaterThanEqual(corner, rect + uvec2(width, height)))) return;
+    Layer p = layers[id.z];
+    // Address arithmetic is modulo 2^32; the host rebases an admitted span
+    // smaller than maxStorageBufferRange, including large 3D slice origins.
+    uint at = p.input_offset + storage_offset(p, block.x * 16u, block.y) - p.origin;
+    blk = blocks[at / 16u];
+    DecodeBlock();
+    uvec2 steps = (1024u + block_dims / 2u) / (block_dims - 1u);
+    for (uint y = 0u; y < block_height; ++y) {
+        for (uint x = 0u; x < block_width; ++x) {
+            ivec2 pixel = ivec2(corner + uvec2(x, y)) - ivec2(rect);
+            if (all(greaterThanEqual(pixel, ivec2(0))) && all(lessThan(pixel, ivec2(width, height)))) {
+                imageStore(decoded, ivec3(pixel + ivec2(dest_x, dest_y), int(id.z)), unpackUnorm4x8(BlockTexel(x, y, steps.x, steps.y)));
+            }
+        }
+    }
+}

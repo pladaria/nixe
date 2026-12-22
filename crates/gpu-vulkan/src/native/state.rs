@@ -38,6 +38,9 @@ impl ShaderConstants {
     pub(super) fn set_instance_offset(&mut self, offset: u32) {
         self.0[nixe_shader_recompiler::host_abi::INSTANCE_OFFSET as usize / 4] = offset;
     }
+    pub(super) fn set_mesh_first_workgroup(&mut self, base: u32) {
+        self.0[nixe_shader_recompiler::host_abi::MESH_FIRST_WORKGROUP_OFFSET as usize / 4] = base;
+    }
     pub(super) fn resources(
         resources: &super::pipeline_resources::PipelineResources,
         images: &[crate::residency::execution::ShaderImage],

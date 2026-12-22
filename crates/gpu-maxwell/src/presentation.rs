@@ -40,7 +40,7 @@ impl GpuExecution for MissingGpuExecution {
     fn report_memory(
         &mut self,
         _: nixe_gpu::FrontendSubmissionId,
-        _: Vec<nixe_memory::AllocationRange>,
+        _: nixe_gpu::ReportTarget,
         _: Arc<[u8]>,
         _: bool,
     ) -> Result<(), BackendRuntimeError> {
@@ -59,12 +59,6 @@ impl GpuExecution for MissingGpuExecution {
     ) -> Result<(), BackendRuntimeError> {
         match *self {}
     }
-    fn submit(
-        &mut self,
-        _action: Option<nixe_gpu::FenceAction>,
-    ) -> Result<(), BackendRuntimeError> {
-        match *self {}
-    }
     fn signal_fence(
         &mut self,
         _action: Option<nixe_gpu::FenceAction>,
@@ -72,6 +66,9 @@ impl GpuExecution for MissingGpuExecution {
         match *self {}
     }
 
+    fn release_fences(&mut self) -> Result<(), BackendRuntimeError> {
+        match *self {}
+    }
     fn queue_device_access(&mut self, _: DeviceAccessRequest) -> Result<(), BackendRuntimeError> {
         match *self {}
     }
@@ -141,6 +138,13 @@ impl nixe_gpu::OwnerMemory for MissingGpuExecution {
 impl nixe_gpu::GpuPresentation for MissingGpuExecution {
     type Conversion = nixe_gpu::native::NativeNv12Conversion;
     type ImageRequest = crate::PresentationImageRequest;
+    fn nvn_flush(
+        &mut self,
+        _: bool,
+        _: Option<nixe_gpu::FenceAction>,
+    ) -> Result<(), BackendRuntimeError> {
+        match *self {}
+    }
     fn convert_nv12(&mut self, _conversion: &Self::Conversion) -> Result<(), BackendRuntimeError> {
         match *self {}
     }
