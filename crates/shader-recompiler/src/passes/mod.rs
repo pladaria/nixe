@@ -98,6 +98,7 @@ pub use geometry::{
 mod rescaling;
 mod vendor;
 pub use rescaling::rescaling;
+pub(crate) use vendor::guard_feature_rows;
 pub use vendor::vendor_workaround;
 mod runtime;
 pub use runtime::{GraphicsRuntimeState, make_runtime_info};

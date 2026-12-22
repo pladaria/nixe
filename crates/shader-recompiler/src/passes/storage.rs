@@ -86,9 +86,13 @@ fn summed_words(ir: &Ir, value: Value) -> Result<BTreeSet<(u32, u32)>> {
     Ok(words)
 }
 
-fn paired_pointers(ir: &Ir, low: Value, high: Value) -> Result<Vec<(u32, u32)>> {
-    let low = summed_words(ir, low)?;
-    let high = summed_words(ir, high)?;
+fn paired_pointers(ir: &Ir, block: BlockId, low: Value, high: Value) -> Result<Vec<(u32, u32)>> {
+    // A register pair can hold unrelated pointers on opposite sides of a
+    // predicate. Only use the incoming edge proved by this access, keeping
+    // the original address expression when rebasing the actual load/store.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp#L819-L842
+    let low = summed_words(ir, conditional_phi(ir, low, block)?)?;
+    let high = summed_words(ir, conditional_phi(ir, high, block)?)?;
     Ok(low
         .into_iter()
         .filter(|&(bank, offset)| offset.is_multiple_of(8) && high.contains(&(bank, offset + 4)))
@@ -169,7 +173,7 @@ pub fn global_memory_to_storage(
                     && inst.opcode().signature().result != crate::ir::Type::Void
                     && let Some((low, high, _)) = low_address(ir, id)?
                 {
-                    let pointers = paired_pointers(ir, low, high)?;
+                    let pointers = paired_pointers(ir, block, low, high)?;
                     if let [pointer] = pointers.as_slice() {
                         atomic_pointers.insert(*pointer);
                     }
@@ -199,7 +203,7 @@ pub fn global_memory_to_storage(
                 ShaderIsa::Ampere => {
                     let mut selected = None;
                     let mut ambiguous = false;
-                    for (bank, offset) in paired_pointers(ir, low, high)? {
+                    for (bank, offset) in paired_pointers(ir, block, low, high)? {
                         if atomic_pointers.contains(&(bank, offset))
                             || env.is_cbuf_storage_pointer(CbufWordKey {
                                 index: CbufIndex(bank),

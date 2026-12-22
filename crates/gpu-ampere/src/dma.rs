@@ -11,20 +11,28 @@ pub(crate) fn decode(registers: &Registers, flags: u32) -> Result<MemoryCopy> {
     } else {
         1
     };
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 64 * 1024 * 1024 {
-        return Err("invalid DMA copy dimensions".into());
-    }
+    validate_transfer(width, height)?;
     Ok(MemoryCopy {
         source: decode_surface(registers, true, flags & 0x80 != 0, width, height)?,
         destination: decode_surface(registers, false, flags & 0x100 != 0, width, height)?,
     })
 }
+// The repack scratch buffer holds only the copied rectangle. A small
+// update can target a much larger tiled surface, so limit the transfer
+// separately from the enclosing GPU virtual address range.
+pub(crate) fn validate_transfer(width: u32, height: u32) -> Result<()> {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 64 * 1024 * 1024 {
+        return Err("invalid DMA copy dimensions".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn surface(address: u64, layout: ImageFootprint) -> Result<MemoryCopySurface> {
     let bytes = layout
         .storage_bytes()
         .map_err(|e| e.to_string().into_boxed_str())?;
-    if bytes > 64 * 1024 * 1024 || address.checked_add(bytes).is_none_or(|end| end > 1 << 40) {
-        return Err("copy storage range exceeds native address/transfer limits".into());
+    if address.checked_add(bytes).is_none_or(|end| end > 1 << 40) {
+        return Err(format!("invalid GPU surface {address:#x} + {bytes:#x}").into());
     }
     Ok(MemoryCopySurface {
         address,

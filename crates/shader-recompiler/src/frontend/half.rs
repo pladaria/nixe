@@ -19,6 +19,17 @@ pub(crate) fn extract(emit: &mut Emitter<'_>, value: Value, swizzle: u32) -> Res
     Ok([first, second])
 }
 
+pub(crate) fn pack_comparison(
+    emit: &mut Emitter<'_>,
+    results: [Value; 2],
+    floating: bool,
+) -> Result<Value> {
+    let mask = if floating { 0x3c00 } else { 0xffff };
+    let low = emit.select(results[0], Value::U32(mask), Value::U32(0))?;
+    let high = emit.select(results[1], Value::U32(mask << 16), Value::U32(0))?;
+    emit.bitwise_or(low, high)
+}
+
 pub(crate) fn promote<const N: usize>(
     emit: &mut Emitter<'_>,
     operands: &mut [[Value; 2]; N],

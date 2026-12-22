@@ -334,11 +334,6 @@ impl NativeExecution<'_> {
             let constants = &launch.constants;
             let linked = launch.linked;
             self.ampere_image_pools(memory.image_space_id(), registers, true, linked);
-            if launch.high_local_bytes != 0 {
-                return Err(compilation(
-                    "native compute high local-memory region is not implemented",
-                ));
-            }
             let (selection, mut prepared, selection_key) =
                 self.select_ampere_compute(cache, launch, registers, memory, linked)?;
             let pipeline = &selection.pipeline;

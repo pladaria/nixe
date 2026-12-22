@@ -350,7 +350,16 @@ fn run_machine(
         application_display_version: plan.display_version().map(str::to_owned),
         application_pseudo_device_seed: plan
             .application_control()
-            .map(|control| control.seed_for_pseudo_device_id),
+            .map(|control| control.seed_for_pseudo_device_id)
+            .or_else(|| {
+                // @SIMPLIFICATION Packages without a NACP still have a validated
+                // NPDM program ID. It gives offline titles a stable seed across
+                // launches and updates. Preserve any explicit NACP seed, even zero.
+                // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/am/service/application_functions.cpp#L371-L389
+                let program_id = plan.packaged_identity()?.npdm().program_id();
+                log::warn!("control.nacp is missing, using NPDM program ID {program_id:016X} as the pseudo-device seed");
+                Some(program_id)
+            }),
         save_data: plan.packaged_identity().map(|identity| {
             SaveDataSystem::new(
                 config.filesystem.save_data.clone(),

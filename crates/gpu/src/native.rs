@@ -4,6 +4,23 @@ use crate::*;
 mod image;
 pub use image::{ImageAddressSpace, ImageInfo, ImagePacking, MappedGpuRange};
 
+/// Independently resettable graphics counters, in pipeline statistics order.
+/// Occlusion uses its own query stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsCounter {
+    InputVertices,
+    InputPrimitives,
+    VertexInvocations,
+    GeometryInvocations,
+    GeometryPrimitives,
+    ClippingInvocations,
+    ClippingPrimitives,
+    FragmentInvocations,
+    TessellationPatches,
+    TessellationInvocations,
+    SamplesPassed,
+}
+
 /// Numerically described, physically contiguous RAM under the consuming GPU
 /// mapping owner. Retained users validate the identity of the owner that pins
 /// the translation and resolve coherence for the exact consumed subrange.

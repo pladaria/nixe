@@ -80,6 +80,7 @@ impl IpcResultCode {
     pub const NO_SPACE: Self = Self(12);
     pub const WRITE_FILE_NOT_CLOSED: Self = Self(13);
     pub const TARGET_LOCKED: Self = Self(14);
+    pub const NO_PURCHASED_PRODUCT: Self = Self(15);
 
     pub(crate) const fn semantic_id(self) -> u32 {
         self.0
@@ -164,6 +165,10 @@ pub enum IpcRequest {
         mounted: bool,
     },
     CheckAddOnContentMountStatus,
+    CreatePurchaseEventManager,
+    SetDefaultDeliveryTarget,
+    GetPurchasedEvent,
+    PopPurchasedProductInfo,
 }
 
 /// Typed response returned on a successful semantic dispatch.
@@ -202,6 +207,14 @@ pub(crate) fn dispatch_semantic_object(
     request: IpcRequest,
 ) -> Result<IpcResponse, IpcResultCode> {
     match object {
+        SemanticIpcObject::PurchaseEventManager(event) => match request {
+            // @SIMPLIFICATION The default recipient is the caller. In offline
+            // mode there are no receipts to filter or route to it.
+            IpcRequest::SetDefaultDeliveryTarget => Ok(IpcResponse::None),
+            IpcRequest::GetPurchasedEvent => Ok(IpcResponse::Event(event.clone())),
+            IpcRequest::PopPurchasedProductInfo => Err(IpcResultCode::NO_PURCHASED_PRODUCT),
+            _ => Err(IpcResultCode::INVALID_COMMAND),
+        },
         SemanticIpcObject::ReadOnlyFileSystem(filesystem) => {
             dispatch_filesystem(filesystem, request)
         }
@@ -337,6 +350,14 @@ pub(crate) fn dispatch_session(
             // live removal remains unsupported.
             // https://github.com/alula/Ryujinx/blob/master/src/Ryujinx.HLE/HOS/Services/Ns/Aoc/IAddOnContentManager.cs
             Ok(IpcResponse::None)
+        }
+        (IpcService::AddOnContent, IpcRequest::CreatePurchaseEventManager) => {
+            // Offline purchases never arrive. Every copy of the event handle
+            // from this manager observes the same unsignaled event.
+            let (_, event) = EventObject::create_pair(kernel);
+            Ok(IpcResponse::Object(
+                SemanticIpcObject::PurchaseEventManager(event),
+            ))
         }
         (IpcService::AddOnContent, IpcRequest::GetAddOnContentListChangedEvent) => {
             let (_writable, readable) = EventObject::create_pair(kernel);

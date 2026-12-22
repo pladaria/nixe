@@ -63,8 +63,10 @@ impl Blit {
             return Ok(None);
         };
         let [src, dst] = &self.images;
+        let source = copy_surface(src, rect)?;
+        crate::dma::validate_transfer(source.layout.rect.width, source.layout.rect.height)?;
         Ok(Some(nixe_gpu::native::MemoryCopy {
-            source: copy_surface(src, rect)?,
+            source,
             destination: copy_surface(dst, self.geometry.destination)?,
         }))
     }
@@ -220,6 +222,49 @@ fn surface(surface: Surface) -> Result<ImageInfo> {
     )?
     .bytes;
     Ok(info)
+}
+
+#[test]
+fn blit_budget_counts_the_rectangle_inside_a_large_surface() -> Result<()> {
+    let make = |address| {
+        surface(Surface {
+            address,
+            width: 4096,
+            height: 4096,
+            format: 0xca,
+            layout: ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 0,
+                block_height_log2: 4,
+                block_depth_log2: 0,
+            },
+        })
+    };
+    let mut op = Blit {
+        images: [make(0x10000000)?, make(0x20000000)?],
+        geometry: Geometry {
+            destination: ScissorRect {
+                x: 512,
+                y: 0,
+                width: 512,
+                height: 1024,
+            },
+            first: [Geometry::HALF; 2],
+            step: [Geometry::UNIT; 2],
+            linear: false,
+        },
+    };
+    let copy = op.byte_copy()?.unwrap();
+    assert_eq!(copy.destination.bytes, 128 << 20);
+    let rect = copy.destination.layout.rect;
+    assert_eq!((rect.x, rect.width * rect.height), (4096, 4 << 20));
+    op.geometry.destination = ScissorRect {
+        x: 0,
+        y: 0,
+        width: 4096,
+        height: 4096,
+    };
+    assert!(op.byte_copy().is_err());
+    Ok(())
 }
 
 #[test]

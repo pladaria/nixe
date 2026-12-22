@@ -182,9 +182,12 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
             .expect("installed renderer")
             .execution()
             .record(frontend, |native| {
-                native
-                    .residency
-                    .report_samples_passed(&target, short, timestamp)
+                native.residency.report_counter(
+                    nixe_gpu::native::GraphicsCounter::SamplesPassed,
+                    &target,
+                    short,
+                    timestamp,
+                )
             })
             .map_err(compilation)
     }

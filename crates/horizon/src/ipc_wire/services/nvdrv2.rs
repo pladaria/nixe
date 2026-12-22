@@ -29,6 +29,9 @@ pub(in crate::ipc_wire) async fn dispatch_nvdrv2(
             log::debug!("NvDrv2 opening {}", String::from_utf8_lossy(path));
             let device = match path {
                 b"/dev/nvhost-ctrl-gpu" => NvDrv2Device::ControlGpu,
+                // Switch 2 drivers open the profiler during device discovery.
+                // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/nvdrv/nvdrv_interface.cpp#L39-L42
+                b"/dev/nvhost-prof-gpu" => NvDrv2Device::ProfilerGpu,
                 b"/dev/nvhost-as-gpu" => NvDrv2Device::AddressSpaceGpu(std::sync::Arc::default()),
                 b"/dev/nvhost-gpu" => NvDrv2Device::ChannelGpu(std::sync::Arc::new(
                     std::sync::Mutex::new(crate::gsv::channel::Channel::default()),
@@ -249,6 +252,14 @@ pub(in crate::ipc_wire) async fn dispatch_nvdrv2(
                     if !extra.is_empty() {
                         extra.copy_from_slice(&0x3f_u32.to_le_bytes());
                     }
+                }
+                (NvDrv2Device::ControlGpu, 0xc010471c)
+                    if input.len() == 16 && output.len() == 16 =>
+                {
+                    // GET_GPU_TIME is in nanoseconds on the guest timeline.
+                    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/nvdrv/devices/nvhost_ctrl_gpu.cpp#L522-L526
+                    let ns = process.kernel().clock().scheduler_time_ns();
+                    output[..8].copy_from_slice(&ns.to_le_bytes());
                 }
                 (NvDrv2Device::ControlGpu, 0xc010471f)
                     if input.len() == 16 && output.len() == 16 =>

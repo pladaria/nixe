@@ -3,7 +3,7 @@
 mod condition;
 mod macros;
 use crate::{Class, ConstantBinding, DirtyFlags, Registers, Result, Source, compute, registers};
-use nixe_gpu::native::GraphicsDirty as D;
+use nixe_gpu::native::{GraphicsCounter, GraphicsDirty as D};
 use nixe_gpu::ordered::{ENGINE, LOCATION, ORIGIN, WordEncoding, Words};
 use std::sync::Arc;
 
@@ -74,8 +74,9 @@ pub trait PreparationHost {
         operation: u32,
         signed: bool,
     ) -> Result<()>;
-    fn reset_samples_passed(&mut self) -> Result<()>;
-    fn report_samples_passed(&mut self, address: u64, short: bool) -> Result<()>;
+    fn reset_counter(&mut self, counter: GraphicsCounter) -> Result<()>;
+    fn report_counter(&mut self, counter: GraphicsCounter, address: u64, short: bool)
+    -> Result<()>;
     fn barrier(&mut self) -> Result<()>;
     fn fragment_barrier(&mut self, before_depth: bool) -> Result<()>;
     fn invalidate_caches(&mut self, wait_for_idle: bool) -> Result<()>;
@@ -675,20 +676,37 @@ impl Preparation {
                         return Err("unsupported graphics semaphore operation/flags".into());
                     }
                     let report = (value >> 23) & 31;
-                    if report == 21 {
-                        if value & !0x1a80_f007 != 0 || value & 3 != 2 || (value >> 12) & 15 != 15 {
-                            return Err("unsupported sample-count report operation/location".into());
+                    if report != 0 && report != 20 {
+                        use GraphicsCounter::*;
+                        let (counter, location) = match report {
+                            1 => (InputVertices, 1),
+                            3 => (InputPrimitives, 1),
+                            5 => (VertexInvocations, 2),
+                            7 => (GeometryInvocations, 6),
+                            9 => (GeometryPrimitives, 6),
+                            15 => (ClippingInvocations, 4),
+                            17 => (ClippingPrimitives, 4),
+                            19 => (FragmentInvocations, 10),
+                            21 => (SamplesPassed, 15),
+                            27 => (TessellationPatches, 8),
+                            29 => (TessellationInvocations, 9),
+                            _ => {
+                                return Err(format!(
+                                    "graphics query report {report:#x} not implemented"
+                                )
+                                .into());
+                            }
+                        };
+                        let stage = (value >> 12) & 15;
+                        if value & 0x13 != 2 || (stage != location && stage != 15) {
+                            return Err("unsupported counter report operation/location".into());
                         }
-                        // DisableFlush changes cache maintenance, not the query
-                        // result or ordering. The shared query path already
-                        // establishes the result-buffer dependency explicitly.
-                        return host.report_samples_passed(
+                        // DisableFlush does not change the result-buffer dependency.
+                        return host.report_counter(
+                            counter,
                             regs.address(0x1b00, 0x1b04),
                             value & (1 << 28) != 0,
                         );
-                    }
-                    if report != 0 && report != 20 {
-                        return Err("graphics query report not implemented".into());
                     }
                     host.barrier()?;
                     let Some(address) = regs.report_destination(value) else {
@@ -709,14 +727,31 @@ impl Preparation {
                     return host.report(address, bytes);
                 }
                 0x1530 => {
-                    // Clear the actual occlusion accumulator. Z-cull metadata
-                    // has no separate host representation to clear.
+                    // CLEAR_REPORT_VALUE and SET_REPORT_SEMAPHORE_D use
+                    // different selectors for the same accumulators.
                     // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc797.h
-                    return match value {
-                        1 => host.reset_samples_passed(),
-                        2 => Ok(()),
-                        _ => Err(format!("unsupported graphics counter reset {value:#x}").into()),
-                    };
+                    use GraphicsCounter::*;
+                    return host.reset_counter(match value {
+                        1 => SamplesPassed,
+                        0x12 => InputVertices,
+                        0x13 => InputPrimitives,
+                        0x15 => VertexInvocations,
+                        0x16 => TessellationPatches,
+                        0x17 => TessellationInvocations,
+                        0x1a => GeometryInvocations,
+                        0x1b => GeometryPrimitives,
+                        0x1c => ClippingInvocations,
+                        0x1d => ClippingPrimitives,
+                        0x1e => FragmentInvocations,
+                        // The remaining defined counters have no backing
+                        // state to clear. Their reads are still unsupported.
+                        2..=4 | 9 | 0x10 | 0x11 | 0x18 | 0x1f => return Ok(()),
+                        _ => {
+                            return Err(
+                                format!("unsupported graphics counter reset {value:#x}").into()
+                            );
+                        }
+                    });
                 }
                 0x2310 => {
                     validate_firmware_write(value)?;
@@ -1026,10 +1061,10 @@ mod primitive_tests {
         fn reduce_report(&mut self, _: u64, _: u32, _: u32, _: bool) -> Result<()> {
             unreachable!()
         }
-        fn reset_samples_passed(&mut self) -> Result<()> {
+        fn reset_counter(&mut self, _: GraphicsCounter) -> Result<()> {
             unreachable!()
         }
-        fn report_samples_passed(&mut self, _: u64, _: bool) -> Result<()> {
+        fn report_counter(&mut self, _: GraphicsCounter, _: u64, _: bool) -> Result<()> {
             unreachable!()
         }
         fn barrier(&mut self) -> Result<()> {

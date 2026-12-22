@@ -80,6 +80,23 @@ fn environment(stage: Stage) -> SnapshotEnvironment {
 }
 
 #[test]
+fn ampere_converged_branch_skips_only_the_warp_sync_path() {
+    use nixe_shader_recompiler::{ampere::instruction::Instruction, ir::Condition};
+    let conv = Instruction(0x000fea00_0b800000_00000043_06007947);
+    let div = Instruction(conv.0 ^ (1 << 32));
+    for (branch, taken) in [(conv, true), (div, false)] {
+        assert_eq!(
+            branch.branch_target(ProgramOffset(0x3f0)).unwrap(),
+            ProgramOffset(0x440)
+        );
+        assert_eq!(
+            branch.control_predicates().unwrap(),
+            (Condition::always(true), Condition::always(taken))
+        );
+    }
+}
+
+#[test]
 fn ampere_bra_mode_one_preserves_targets_and_predicates() {
     use nixe_shader_recompiler::ampere::instruction::Instruction;
     for delta in [32i64, -48] {
@@ -104,6 +121,127 @@ fn ampere_bra_mode_one_preserves_targets_and_predicates() {
     }
 }
 
+fn guarded_access(
+    ir: &mut Ir,
+    program: &mut Program,
+) -> nixe_shader_recompiler::Result<[nixe_shader_recompiler::arena::BlockId; 4]> {
+    let [head, update, join, access, end] = [
+        ir.new_block()?,
+        ir.new_block()?,
+        ir.new_block()?,
+        ir.new_block()?,
+        ir.new_block()?,
+    ];
+    for (from, to) in [
+        (head, update),
+        (head, join),
+        (update, join),
+        (join, access),
+        (join, end),
+        (access, end),
+    ] {
+        ir.add_branch(from, to)?;
+    }
+    program.post_order = ir.post_order(&N::Block(head))?;
+    Ok([head, update, join, access])
+}
+
+#[test]
+fn ampere_pointer_pair_uses_only_the_proven_predecessor() -> nixe_shader_recompiler::Result<()> {
+    use nixe_shader_recompiler::{
+        environment::{CbufWordKey, ShaderIsa},
+        ir::Emitter,
+        passes::global_memory_to_storage,
+        types::{ByteOffset, CbufIndex},
+    };
+    for (condition, expected) in [
+        (0, Some(16)),
+        (1, Some(8)),
+        (2, None),
+        (3, Some(16)),
+        (4, Some(8)),
+        (5, None),
+    ] {
+        let mut ir = Ir::new()?;
+        let mut program = Program::new(Stage::Compute);
+        let [head, update, join, access] = guarded_access(&mut ir, &mut program)?;
+        let mut e = Emitter::new(&mut ir, head)?;
+        let lane = e.emit(O::LaneId, &[], 0)?;
+        let guard = e.emit(O::INotEqual, &[lane, V::U32(0)], 0)?;
+        let mut words = [V::None; 2];
+        for (index, word) in words.iter_mut().enumerate() {
+            let offset = index as u32 * 4;
+            let a = e.get_cbuf(V::U32(0), V::U32(8 + offset), 32, false)?;
+            let b = e.get_cbuf(V::U32(0), V::U32(16 + offset), 32, false)?;
+            let phi = e.ir.new_phi(join, Type::U32)?;
+            e.ir.add_phi_operand(phi, head, a)?;
+            e.ir.add_phi_operand(phi, update, b)?;
+            *word = V::Inst(phi);
+        }
+        let bit = 1 << 23;
+        let cleared = e.bitwise_and(lane, V::U32(!bit))?;
+        e.condition_ref(guard)?;
+        let set = Emitter::new(&mut ir, update)?.bitwise_or(cleared, V::U32(bit))?;
+        let saved = ir.new_phi(join, Type::U32)?;
+        ir.add_phi_operand(saved, update, set)?;
+        ir.add_phi_operand(saved, head, cleared)?;
+        let mut e = Emitter::new(&mut ir, join)?;
+        let predicate = match condition {
+            0 => guard,
+            1 => e.logical_not(guard)?,
+            3..=5 => {
+                let mask = if condition == 5 { bit | 1 } else { bit };
+                let test = e.bitwise_and(V::Inst(saved), V::U32(mask))?;
+                let op = if condition == 4 {
+                    O::IEqual
+                } else {
+                    O::INotEqual
+                };
+                e.emit(op, &[test, V::U32(0)], 0)?
+            }
+            _ => e.emit(O::IEqual, &[lane, V::U32(4)], 0)?,
+        };
+        e.condition_ref(predicate)?;
+        let mut e = Emitter::new(&mut ir, access)?;
+        let pair = e.composite_construct(&words)?;
+        let address = e.pack_uint2x32(pair)?;
+        e.emit(O::LoadGlobal32, &[address], 0)?;
+        let mut env = SnapshotEnvironment::new(
+            EnvironmentMetadata {
+                isa: ShaderIsa::Ampere,
+                stage: Stage::Compute,
+                ..Default::default()
+            },
+            Observations {
+                storage_pointer_types: [8, 16]
+                    .map(|offset| {
+                        (
+                            CbufWordKey {
+                                index: CbufIndex(0),
+                                offset: ByteOffset(offset),
+                            },
+                            true,
+                        )
+                    })
+                    .into(),
+                ..Default::default()
+            },
+        );
+        global_memory_to_storage(
+            &mut ir,
+            &mut program,
+            &HostTranslateInfo::default(),
+            &mut env,
+        )?;
+        let buffers = &program.info.storage_buffers_descriptors;
+        assert_eq!(buffers.len(), usize::from(expected.is_some()));
+        if let Some(offset) = expected {
+            assert_eq!(buffers[0].cbuf_offset, ByteOffset(offset));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn ampere_pointer_fields_require_a_matching_guard_and_a_fixed_offset()
 -> nixe_shader_recompiler::Result<()> {
@@ -121,22 +259,7 @@ fn ampere_pointer_fields_require_a_matching_guard_and_a_fixed_offset()
     ] {
         let mut ir = Ir::new()?;
         let mut program = Program::new(Stage::Compute);
-        let head = ir.new_block()?;
-        let load = ir.new_block()?;
-        let join = ir.new_block()?;
-        let access = ir.new_block()?;
-        let end = ir.new_block()?;
-        for (from, to) in [
-            (head, load),
-            (head, join),
-            (load, join),
-            (join, access),
-            (join, end),
-            (access, end),
-        ] {
-            ir.add_branch(from, to)?;
-        }
-        program.post_order = ir.post_order(&N::Block(head))?;
+        let [head, load, join, access] = guarded_access(&mut ir, &mut program)?;
         let mut e = Emitter::new(&mut ir, head)?;
         let lane = e.emit(O::LaneId, &[], 0)?;
         let guard = e.emit(O::INotEqual, &[lane, V::U32(0)], 0)?;
@@ -569,6 +692,78 @@ fn ampere_vertex(words: &[u128]) -> SnapshotEnvironment {
     )
 }
 
+fn emit_ampere_alu(instruction: u128) -> StageArtifact {
+    let dest = (instruction >> 16) & 255;
+    let store = 0x322 | 7u128 << 12 | 255u128 << 24 | dest << 32 | 0x70u128 << 40 | 255u128 << 64;
+    let exit = 0x94d | 7u128 << 12 | 7u128 << 87;
+    let mut env = ampere_vertex(&[instruction, store, exit]);
+    let mut compiler = Compiler::new().unwrap();
+    let settings = CompilerSettings::default();
+    let id = compiler
+        .translate(&mut env, &HostTranslateInfo::default(), &settings)
+        .unwrap();
+    compiler
+        .emit(
+            id,
+            &profile(),
+            &RuntimeInfo::default(),
+            &settings,
+            &mut Bindings::default(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn ampere_tanh_and_packed_dot_product_emit_valid_spirv() {
+    validate(
+        &emit_ampere_alu(0x000e3000_00002400_00000022_000e7308),
+        "ampere-tanh",
+    );
+    validate(
+        &emit_ampere_alu(0x000fe400_000010ff_00000008_25097226),
+        "ampere-idp",
+    );
+}
+
+#[test]
+fn ampere_immediate_i2f_preserves_directed_rounding() {
+    for (instruction, expected) in [
+        (0x000e2200_00209000_00000020_00077906, 32.0f32),
+        (0x000e2200_00209000_01000001_00077906, 16777218.0),
+        (0x000e2200_0020d000_01000003_00077845, 16777218.0),
+        (0x000e2200_00205400_feffffff_00077906, -16777218.0),
+    ] {
+        let artifact = emit_ampere_alu(instruction);
+        assert!(
+            operations(&artifact.words)
+                .iter()
+                .any(|(op, args)| *op == Op::Constant && args[2] == expected.to_bits())
+        );
+        validate(&artifact, "ampere-i2f-immediate");
+    }
+}
+
+#[test]
+fn ampere_packed_half_arithmetic_uses_register_literal_and_cbuf_sources() {
+    let add = 0x102fe400_00000000_20000010_11117230u128;
+    for instruction in [
+        add,
+        0x000fe200_00000000_bc003c00_11117430,
+        0x000fe200_00000000_21c03c00_11117630,
+        0x102fe400_03808018_3c003c00_24117831, // HFMA2.RELU
+        0x102fe400_00008018_00000010_24117231, // predicate P0 enables ReLU
+        0x000fe200_00000010_21c03c00_11117631, // cbuf addend
+        0x000fe200_00000000_20000010_11117232, // HMUL2
+        0x000fe200_00000000_bc003c00_11117832,
+        0x000fe200_00000000_21c03c00_11117a32,
+        0x000fe200_0380a200_7c007c00_19197433, // HSET2 mask
+        0x000fe200_0380a280_7c007c00_19197433, // HSET2 floating
+    ] {
+        let artifact = emit_ampere_alu(instruction);
+        validate(&artifact, "ampere-packed-half");
+    }
+}
+
 #[test]
 fn ampere_hadd2_float_reads_the_selected_constant_buffer_half() {
     // HADD2.F32 R9, -RZ, c[0x7][0xf0].H0_H0
@@ -786,18 +981,44 @@ fn ampere_strong_gpu_access_keeps_storage_coherent_through_rebasing() {
         environment::{CbufWordKey, ShaderIsa},
         types::{ByteOffset, CbufIndex},
     };
-    for (load, store, coherent) in [
-        (0x0c1e8900u128, 0x0c10a904u128, false),
-        (0x0c1ee900, 0x0c10a904, true),
-        (0x0c1e8900, 0x0c10e904, true),
+    let pt = 7u128 << 12;
+    let uldc = pt | 0xab9 | 4 << 16 | 0x310 << 38 | 5 << 73; // ULDC.64 UR4, c[0][0x310]
+    let load = pt | 0x981 | 0xff << 24 | 4 << 32;
+    let store = pt | 0x986 | 0xff << 24 | 4 << 40;
+    for (base, read, write, coherent) in [
+        (
+            uldc,
+            load | 0x0c1e8900 << 64,
+            store | 0x0c10a904 << 64,
+            false,
+        ),
+        (
+            uldc,
+            load | 0x0c1ee900 << 64,
+            store | 0x0c10a904 << 64,
+            true,
+        ),
+        (
+            uldc,
+            load | 0x0c1e8900 << 64,
+            store | 0x0c10e904 << 64,
+            true,
+        ),
+        // The pointer is in R2:R3. UR4 is a cache descriptor, and has no
+        // definition here. Adding it to the address would lose provenance.
+        (
+            pt | 0xb82 | 2 << 16 | 255 << 24 | 0x310 << 38 | 5 << 73,
+            pt | 0x981 | 2 << 24 | 4 << 32 | 0x0c1e1900 << 64,
+            pt | 0x986 | 2 << 24 | 4 << 40 | 0x0c101904 << 64,
+            false,
+        ),
     ] {
-        let pt = 7u128 << 12;
         let words = [
-            pt | 0xab9 | 4 << 16 | 0x310 << 38 | 5 << 73, // ULDC.64 UR4, c[0][0x310]
-            pt | 0x981 | 0xff << 24 | 4 << 32 | load << 64, // LDG R0, [UR4]
-            pt | 0xb1d,                                   // BAR.SYNC
-            pt | 0x986 | 0xff << 24 | 4 << 40 | store << 64, // STG [UR4+4], R0
-            pt | 0x94d | 7 << 87,                         // EXIT
+            base,
+            read,
+            pt | 0xb1d, // BAR.SYNC
+            write,
+            pt | 0x94d | 7 << 87, // EXIT
         ];
         let instructions = words
             .into_iter()

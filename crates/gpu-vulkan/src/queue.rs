@@ -248,6 +248,7 @@ pub struct RecordingStatistics {
 }
 pub(crate) struct QueueState {
     pub(crate) samples: queries::Samples,
+    pub(crate) pipeline_stats: Option<Box<queries::PipelineStatistics>>,
     nvn_samples: nvn_queries::NvnSamples,
     pub frame_metrics: frame_metrics::Recorder,
     calibration: Option<timing::Calibration>,
@@ -297,6 +298,9 @@ impl QueueState {
         if let Some(index) = self.recording
             && let Some(active) = self.slots[index].active_render_pass.take()
         {
+            if let Some(stats) = &self.pipeline_stats {
+                stats.end(dispatch);
+            }
             self.nvn_pass_end = self.nvn_operations;
             active.end(dispatch);
         }
@@ -316,6 +320,7 @@ impl QueueState {
         let timeline = Arc::new(progress::Timeline::new(Arc::clone(&owner))?);
         let mut state = Self {
             samples: Default::default(),
+            pipeline_stats: None,
             nvn_samples: Default::default(),
             frame_metrics: frame_metrics::Recorder::new(),
             calibration,

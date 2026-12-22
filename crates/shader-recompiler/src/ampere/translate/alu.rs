@@ -42,28 +42,51 @@ impl Visitor<'_> {
         self.write(value)
     }
 
-    pub(super) fn hsetp(&mut self) -> Result<()> {
+    // The lower source is a register, a packed immediate or a cbuf word.
+    // HFMA2 can place either the multiplier or the addend in that slot.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L634-L730
+    fn half_operands(&mut self) -> Result<[[Value; 2]; 2]> {
         let i = self.instruction;
-        let immediate = i.opcode() == 0x434;
-        if i.bits(64, 5) != 0 || i.bits(91, 1) != 0 || (i.opcode() == 0x234 && i.bits(40, 20) != 0)
-        {
+        let a = self.reg(i.bits(24, 8))?;
+        let mut a = crate::frontend::half::extract(&mut self.emit, a, i.bits(74, 2))?;
+        for lane in &mut a {
+            *lane = self
+                .emit
+                .fp_abs_neg(*lane, i.bits(73, 1) != 0, i.bits(72, 1) != 0)?;
+        }
+        let b = match i.bits(9, 3) {
+            1 if i.bits(40, 20) == 0 => self.reg(i.bits(32, 8))?,
+            2 | 4 => Value::U32(i.bits(32, 32)),
+            3 | 5 => self.constant()?,
+            _ => return Err(unsupported("Native half operand")),
+        };
+        let modifiers = if matches!(i.bits(9, 3), 2 | 4) {
+            0
+        } else {
+            i.bits(60, 4)
+        };
+        Ok([a, self.half_source(b, modifiers)?])
+    }
+
+    fn half_source(&mut self, word: Value, modifiers: u32) -> Result<[Value; 2]> {
+        let mut pair = crate::frontend::half::extract(&mut self.emit, word, modifiers & 3)?;
+        for lane in &mut pair {
+            *lane = self
+                .emit
+                .fp_abs_neg(*lane, modifiers & 4 != 0, modifiers & 8 != 0)?;
+        }
+        Ok(pair)
+    }
+
+    pub(super) fn hset(&mut self) -> Result<()> {
+        let i = self.instruction;
+        let packed = i.opcode() & 0x1ff == 0x33;
+        if i.bits(64, 5) != 0 || i.bits(91, 1) != 0 || (packed && i.bits(81, 6) != 0) {
             return Err(unsupported("Native half comparison mode"));
         }
-        let a = self.reg(i.bits(24, 8))?;
-        let b = match i.opcode() {
-            0x234 => self.reg(i.bits(32, 8))?,
-            0x434 => Value::U32(i.bits(32, 32)),
-            _ => self.constant()?,
-        };
-        let mut operands = [
-            crate::frontend::half::extract(&mut self.emit, a, i.bits(74, 2))?,
-            crate::frontend::half::extract(
-                &mut self.emit,
-                b,
-                if immediate { 0 } else { i.bits(60, 2) },
-            )?,
-        ];
+        let mut operands = self.half_operands()?;
         crate::frontend::half::promote(&mut self.emit, &mut operands)?;
+        let [a, b] = operands;
         let input = self
             .emit
             .get_pred(Pred::new(i.bits(87, 3) as u8)?, i.bits(90, 1) != 0)?;
@@ -77,17 +100,25 @@ impl Visitor<'_> {
         };
         let mut results = [Value::None; 2];
         for (index, result) in results.iter_mut().enumerate() {
-            let a =
-                self.emit
-                    .fp_abs_neg(operands[0][index], i.bits(73, 1) != 0, i.bits(72, 1) != 0)?;
-            let b = self.emit.fp_abs_neg(
-                operands[1][index],
-                !immediate && i.bits(62, 1) != 0,
-                !immediate && i.bits(63, 1) != 0,
+            let comparison = crate::frontend::float_compare(
+                &mut self.emit,
+                a[index],
+                b[index],
+                i.bits(76, 4),
+                control,
             )?;
-            let comparison =
-                crate::frontend::float_compare(&mut self.emit, a, b, i.bits(76, 4), control)?;
             *result = self.combine(comparison, input, i.bits(69, 2))?;
+        }
+        // HSET2 encodes each comparison in a halfword instead of writing
+        // separate predicates like HSETP2.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L739-L750
+        if packed {
+            let value = crate::frontend::half::pack_comparison(
+                &mut self.emit,
+                results,
+                i.bits(71, 1) != 0,
+            )?;
+            return self.write(value);
         }
         if i.bits(71, 1) != 0 {
             results[0] = self.emit.logical_and(results[0], results[1])?;
@@ -240,7 +271,101 @@ impl Visitor<'_> {
         };
         self.write_float(value)
     }
-    pub(super) fn hadd2_float(&mut self) -> Result<()> {
+    pub(super) fn half_arithmetic(&mut self) -> Result<()> {
+        let i = self.instruction;
+        let op = i.opcode() & 0x1ff;
+        if op == 0x30 && i.bits(78, 1) != 0 {
+            return self.hadd2_float();
+        }
+        let relu = i.bits(79, 1) != 0;
+        let saturate = i.bits(77, 1) != 0;
+        let fma = op == 0x31;
+        if i.bits(78, 1) != 0
+            || i.bits(91, 1) != 0
+            || (op == 0x30 && i.bits(76, 1) != 0)
+            || if fma {
+                i.bits(85, 1) != 0 || (relu && saturate) || (!relu && i.bits(87, 4) != 0)
+            } else {
+                relu || i.bits(64, 8) != 0 || i.bits(81, 10) != 0
+            }
+        {
+            return Err(unsupported("Native packed half arithmetic mode"));
+        }
+        let [a, mut b] = self.half_operands()?;
+        let [a, b, c] = if fma {
+            let word = self.reg(i.bits(64, 8))?;
+            let mut c = self.half_source(word, i.bits(81, 4))?;
+            if matches!(i.bits(9, 3), 2 | 3) {
+                std::mem::swap(&mut b, &mut c);
+            }
+            if i.bits(86, 1) != 0 {
+                // H0_NH1 swaps halves and negates the new low half.
+                b = [self.emit.fp_neg(b[1])?, b[0]];
+            }
+            let mut operands = [a, b, c];
+            crate::frontend::half::promote(&mut self.emit, &mut operands)?;
+            operands
+        } else {
+            let mut operands = [a, b];
+            crate::frontend::half::promote(&mut self.emit, &mut operands)?;
+            [operands[0], operands[1], [Value::None; 2]]
+        };
+        let control = FpControl {
+            no_contraction: true,
+            fmz_mode: if i.bits(76, 1) != 0 {
+                FmzMode::FMZ
+            } else if i.bits(80, 1) != 0 {
+                FmzMode::FTZ
+            } else {
+                FmzMode::None
+            },
+            ..Default::default()
+        };
+        let mut result = [Value::None; 2];
+        for lane in 0..2 {
+            let mut value = match op {
+                0x30 => self.emit.fp_add(a[lane], b[lane], control)?,
+                0x31 => self.emit.fp_fma(a[lane], b[lane], c[lane], control)?,
+                0x32 => self.emit.fp_mul(a[lane], b[lane], control)?,
+                _ => unreachable!(),
+            };
+            if saturate {
+                value = self.emit.fp_saturate(value)?;
+            }
+            if self.emit.ir.value_type(value)? == Type::F32 {
+                value = self.emit.fp_convert(16, value, FpControl::default())?;
+            }
+            result[lane] = value;
+        }
+        let pair = self.emit.composite_construct(&result)?;
+        let packed = self.emit.pack_float2x16(pair)?;
+        if !relu {
+            return self.write(packed);
+        }
+        // ReLU acts on each rounded binary16 lane. Canonicalize NaNs,
+        // clear negative zero and preserve positive infinity.
+        let enabled = self
+            .emit
+            .get_pred(Pred::new(i.bits(87, 3) as u8)?, i.bits(90, 1) != 0)?;
+        let mut clamped = Value::U32(0);
+        for shift in [0, 16] {
+            let bits =
+                self.emit
+                    .bit_field_extract(packed, Value::U32(shift), Value::U32(16), false)?;
+            let abs = self.emit.bitwise_and(bits, Value::U32(0x7fff))?;
+            let nan = self.emit.i_greater_than(abs, Value::U32(0x7c00), false)?;
+            let negative = self.emit.i_greater_than(bits, Value::U32(0x7fff), false)?;
+            let positive = self.emit.select(negative, Value::U32(0), bits)?;
+            let lane = self.emit.select(nan, Value::U32(0x7fff), positive)?;
+            clamped =
+                self.emit
+                    .bit_field_insert(clamped, lane, Value::U32(shift), Value::U32(16))?;
+        }
+        let result = self.emit.select(enabled, clamped, packed)?;
+        self.write(result)
+    }
+
+    fn hadd2_float(&mut self) -> Result<()> {
         let i = self.instruction;
         if i.bits(24, 8) != 255 || i.bits(64, 32) != 0x4100 || i.bits(60, 2) < 2 {
             return Err(unsupported("Native half addition mode"));
@@ -419,6 +544,13 @@ impl Visitor<'_> {
     }
     pub(super) fn i2fp(&mut self) -> Result<()> {
         let i = self.instruction;
+        // I2F and I2FP share the immediate F32 format.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L3396-L3429
+        if matches!(i.opcode(), 0x845 | 0x906)
+            && (i.bits(24, 8) != 0 || i.bits(92, 13) != 0 || i.bits(126, 2) != 0)
+        {
+            return Err(unsupported("Native immediate integer-to-float mode"));
+        }
         if i.bits(64, 28) & !0xc400
             != if i.opcode() == 0xc45 {
                 0x08201000
@@ -438,9 +570,27 @@ impl Visitor<'_> {
             },
             ..Default::default()
         };
-        let value = self
-            .emit
-            .convert_i_to_f(32, 32, i.bits(74, 1) != 0, value, control)?;
+        let signed = i.bits(74, 1) != 0;
+        if let Value::U32(bits) = value {
+            // F64 holds any 32-bit integer exactly. Correct the nearest F32
+            // by one ULP for directed rounding before emitting the literal.
+            let exact = if signed {
+                f64::from(bits as i32)
+            } else {
+                f64::from(bits)
+            };
+            let nearest = exact as f32;
+            let rounded = match control.rounding {
+                FpRounding::RP if f64::from(nearest) < exact => nearest.next_up(),
+                FpRounding::RM if f64::from(nearest) > exact => nearest.next_down(),
+                FpRounding::RZ if f64::from(nearest.abs()) > exact.abs() => {
+                    nearest.abs().next_down().copysign(nearest)
+                }
+                _ => nearest,
+            };
+            return self.write(Value::U32(rounded.to_bits()));
+        }
+        let value = self.emit.convert_i_to_f(32, 32, signed, value, control)?;
         self.write_float(value)
     }
     pub(super) fn mufu(&mut self) -> Result<()> {
@@ -466,9 +616,46 @@ impl Visitor<'_> {
             4 => self.emit.fp_recip(value)?,
             5 => self.emit.fp_recip_sqrt(value)?,
             8 => self.emit.fp_sqrt(value)?,
+            9 => self.tanh(value)?,
             _ => return Err(unsupported("Native special-function operation")),
         };
         self.write_float(value)
+    }
+    // MUFU.TANH. A negative exponential avoids overflow for large magnitudes.
+    // Near zero use the odd series to avoid subtracting two nearly equal
+    // numbers. Preserve tiny values (including signed zero) bit for bit.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp#L136-L162
+    fn tanh(&mut self, value: Value) -> Result<Value> {
+        let e = &mut self.emit;
+        let fp = FpControl::default();
+        let abs = e.fp_abs(value)?;
+        let bits = e.bit_cast(Type::U32, abs)?;
+        let square = e.fp_mul(abs, abs, fp)?;
+        let fifth = e.fp_fma(
+            square,
+            Value::f32(-17.0 / 315.0),
+            Value::f32(2.0 / 15.0),
+            fp,
+        )?;
+        let third = e.fp_fma(square, fifth, Value::f32(-1.0 / 3.0), fp)?;
+        let cube = e.fp_mul(abs, square, fp)?;
+        let series = e.fp_fma(cube, third, abs, fp)?;
+        let exponent = e.fp_mul(abs, Value::f32(-2.0 * std::f32::consts::LOG2_E), fp)?;
+        let exp = e.fp_exp2(exponent)?;
+        let negative = e.fp_neg(exp)?;
+        let numerator = e.fp_add(Value::f32(1.0), negative, fp)?;
+        let denominator = e.fp_add(Value::f32(1.0), exp, fp)?;
+        let inverse = e.fp_recip(denominator)?;
+        let ratio = e.fp_mul(numerator, inverse, fp)?;
+        let small = e.i_less_than(bits, Value::U32(0x3d800000), false)?;
+        let result = e.select(small, series, ratio)?;
+        let result = e.bit_cast(Type::U32, result)?;
+        let tiny = e.i_less_than(bits, Value::U32(0x39800000), false)?;
+        let magnitude = e.select(tiny, bits, result)?;
+        let raw = e.bit_cast(Type::U32, value)?;
+        let sign = e.bitwise_and(raw, Value::U32(0x80000000))?;
+        let signed = e.bitwise_or(magnitude, sign)?;
+        e.bit_cast(Type::F32, signed)
     }
     pub(super) fn interpolate(&mut self) -> Result<()> {
         let i = self.instruction;

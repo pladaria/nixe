@@ -911,8 +911,9 @@ impl Residency<'_> {
         Ok(self.runtime.device.current_work())
     }
 
-    pub(crate) fn report_samples_passed(
+    pub(crate) fn report_counter(
         &mut self,
+        counter: nixe_gpu::native::GraphicsCounter,
         target: &[nixe_memory::AllocationRange],
         short: bool,
         timestamp: u64,
@@ -923,11 +924,12 @@ impl Residency<'_> {
             mapping,
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
         )?;
-        self.write_sample_report(range, short, timestamp)
+        self.write_counter_report(counter, range, short, timestamp)
     }
 
-    pub(crate) fn write_sample_report(
+    fn write_counter_report(
         &mut self,
+        counter: nixe_gpu::native::GraphicsCounter,
         range: BufferRange,
         short: bool,
         timestamp: u64,
@@ -936,12 +938,17 @@ impl Residency<'_> {
         self.ensure_buffer_range(range.buffer, range.offset, size)?;
         let output = self.mark_buffer_usage(range.buffer, range.offset, size);
         self.runtime.barriers.emit(&mut self.runtime.device)?;
-        let source = self.runtime.device.sample_report_buffer()?;
+        let (source, offset) = if counter == nixe_gpu::native::GraphicsCounter::SamplesPassed {
+            (self.runtime.device.sample_report_buffer()?, 0)
+        } else {
+            self.runtime.device.statistic_report(counter)?
+        };
         unsafe {
             self.runtime.device.dispatch.cmd_copy_buffer(
                 source.handle,
                 output,
                 &[vk::BufferCopy::default()
+                    .src_offset(offset)
                     .dst_offset(range.offset)
                     .size(if short { 4 } else { 8 })],
                 true,
@@ -982,7 +989,12 @@ impl Residency<'_> {
         {
             return self.finish_buffer_write(range.buffer, range.offset, size, None);
         }
-        self.write_sample_report(range, false, timestamp)
+        self.write_counter_report(
+            nixe_gpu::native::GraphicsCounter::SamplesPassed,
+            range,
+            false,
+            timestamp,
+        )
     }
     pub(crate) fn has_recorded_work(&self) -> bool {
         let device = &self.runtime.device;

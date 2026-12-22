@@ -150,6 +150,7 @@ impl HorizonIpcObject {
             Self::LogManager(_) => "lm",
             Self::Logger(_) => "ILogger",
             Self::ErrorContextWriter(_) => "ectx:aw",
+            Self::RuntimeLoader(_) => "ldr:ro",
             Self::PlayReport(_) => "prepo:u",
             Self::ParentalControl(session) => domain_object
                 .and_then(|object_id| session.object(object_id))
@@ -542,6 +543,9 @@ pub(crate) async fn execute_request(
         }
         HorizonIpcObject::ErrorContextWriter(session) => {
             services::dispatch_error_context_writer(session, request, hipc)?
+        }
+        HorizonIpcObject::RuntimeLoader(session) => {
+            services::dispatch_ro(process, session, request, hipc, resources)?
         }
         HorizonIpcObject::NetworkGeneralService(service) => {
             services::dispatch_network_general_service(process, None, service, request, hipc)?

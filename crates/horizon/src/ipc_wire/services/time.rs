@@ -17,6 +17,7 @@ enum TimeServiceCommand {
     SharedMemoryNativeHandle,
     IsStandardNetworkSystemClockAccuracySufficient,
     CalculateMonotonicSystemClockBaseTimePoint,
+    GetClockSnapshot,
 }
 
 impl TimeServiceCommand {
@@ -30,6 +31,7 @@ impl TimeServiceCommand {
             20 => Some(Self::SharedMemoryNativeHandle),
             200 => Some(Self::IsStandardNetworkSystemClockAccuracySufficient),
             300 => Some(Self::CalculateMonotonicSystemClockBaseTimePoint),
+            400 => Some(Self::GetClockSnapshot),
             _ => None,
         }
     }
@@ -149,7 +151,7 @@ pub(in crate::ipc_wire) async fn dispatch_time(
     };
 
     match target {
-        TimeTarget::Root => dispatch_time_root(process, session, request, hipc),
+        TimeTarget::Root => dispatch_time_root(process, session, request, hipc).await,
         TimeTarget::Object(TimeObject::SystemClock(clock)) => {
             dispatch_system_clock_target(Some(session), &clock, request, hipc).await
         }
@@ -162,7 +164,7 @@ pub(in crate::ipc_wire) async fn dispatch_time(
     }
 }
 
-fn dispatch_time_root(
+async fn dispatch_time_root(
     process: &mut Request,
     session: &TimeServiceSession,
     request: CmifRequest<'_>,
@@ -222,6 +224,34 @@ fn dispatch_time_root(
                 &[],
                 &[],
             );
+        }
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/psc/time/static.h#L35-L36
+        TimeServiceCommand::GetClockSnapshot => {
+            let reply = |result| time_response(session, request.token, result, &[], &[], &[]);
+            let (Some(&time_type), [output]) = (request.data.first(), process.receive_statics())
+            else {
+                return reply(HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+            };
+            if output.size != TimeServiceSession::CLOCK_SNAPSHOT_SIZE as u64
+                || hipc.pid.is_some()
+                || !hipc.copy_handles.is_empty()
+                || !hipc.move_handles.is_empty()
+                || !hipc.send_statics.is_empty()
+                || !hipc.send_buffers.is_empty()
+                || !hipc.receive_buffers.is_empty()
+                || !hipc.exchange_buffers.is_empty()
+            {
+                return reply(HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+            }
+            process
+                .reserve_payload(TimeServiceSession::CLOCK_SNAPSHOT_SIZE)
+                .await?;
+            let mut snapshot = match session.clock_snapshot(time_type) {
+                Ok(snapshot) => snapshot,
+                Err(result) => return reply(result),
+            };
+            process.write(output, 0, &mut snapshot).await?;
+            return reply(HorizonIpcResult::SUCCESS);
         }
         // Command 300 consumes one 0x20-byte SystemClockContext and returns
         // the POSIX base corresponding to Nixe's monotonic epoch:

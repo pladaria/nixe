@@ -353,6 +353,7 @@ impl HorizonSvcDispatcher {
                     archives: std::sync::Arc::new(crate::SystemArchives::default()),
                 },
                 system: crate::ipc_wire::resources::SystemServices {
+                    runtime_loader: Default::default(),
                     profiles: std::sync::Arc::new(crate::user::ProfileManager::default()),
                     operation_mode: initial_operation_mode,
                     time: time_environment,
@@ -426,7 +427,7 @@ impl HorizonSvcDispatcher {
         self
     }
 
-    /// Installs the NACP seed consumed by AM's GetPseudoDeviceId.
+    /// Installs the application's seed for AM's GetPseudoDeviceId.
     #[must_use]
     pub fn with_application_pseudo_device_seed(
         mut self: std::sync::Arc<Self>,

@@ -359,18 +359,28 @@ impl model::Rasterizer for NativeGpuExecution {
             })
             .map_err(|e| e.to_string().into())
     }
-    fn reset_samples_passed(&mut self, source: model::Source) -> model::Result<()> {
+    fn reset_counter(
+        &mut self,
+        source: model::Source,
+        counter: model::GraphicsCounter,
+    ) -> model::Result<()> {
         self.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.flush_ampere_work()?;
-                native.residency.device_mut().reset_samples_passed()
+                let device = native.residency.device_mut();
+                if counter == model::GraphicsCounter::SamplesPassed {
+                    device.reset_samples_passed()
+                } else {
+                    device.reset_statistic(counter, native.compiler)
+                }
             })
             .map_err(|e| e.to_string().into())
     }
-    fn report_samples_passed(
+    fn report_counter(
         &mut self,
         source: model::Source,
+        counter: model::GraphicsCounter,
         target: &[nixe_memory::AllocationRange],
         short: bool,
         timestamp: u64,
@@ -381,7 +391,7 @@ impl model::Rasterizer for NativeGpuExecution {
                 native.flush_ampere_work()?;
                 native
                     .residency
-                    .report_samples_passed(target, short, timestamp)
+                    .report_counter(counter, target, short, timestamp)
             })
             .map_err(|e| e.to_string().into())
     }

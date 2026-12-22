@@ -209,7 +209,10 @@ fn general_words(i: Instruction, pc: ProgramOffset) -> Result<u32> {
         }
         // SEL, FSEL, F2I and I2FP write one GPR for every accepted source form.
         0x207 | 0x807 | 0xa07 | 0x208 | 0x808 | 0xa08 => 1,
-        0x305 | 0xb05 | 0xd05 | 0x245 | 0xa45 | 0xc45 => 1,
+        0x305 | 0xb05 | 0xd05 | 0x245 | 0x845 | 0x906 | 0xa45 | 0xc45 => 1,
+        0x233 | 0x433 | 0x633 => 1, // HSET2
+        0x226 | 0x230 | 0x430 | 0x630 | 0x231 | 0x431 | 0x631 | 0x831 | 0xa31 | 0x232 | 0x832
+        | 0xa32 => 1, // IDP and packed half arithmetic
         // Accepted ATOMS/SUATOM forms return one 32-bit word. SURED and
         // no-result ATOMS.POPC only change memory, not a register definition.
         0x38c | 0x593 => 1,
@@ -221,8 +224,8 @@ fn general_words(i: Instruction, pc: ProgramOffset) -> Result<u32> {
             _ => return Err(unsupported("Native local load register width")),
         },
         0x387 | 0x987 => 0,
-        // DEPBAR waits on the scoreboard and has no register destination.
-        0x91a => 0,
+        // DEPBAR, LDGDEPBAR, LDGSTS and SUST have no GPR destination.
+        0x91a | 0x9af | 0xfae | 0xb9b | 0x99c => 0,
         0xb82 => {
             if i.bits(73, 3) == 5 {
                 2

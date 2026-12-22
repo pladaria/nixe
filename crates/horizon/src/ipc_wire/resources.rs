@@ -50,6 +50,7 @@ pub(crate) struct FileServices {
 
 #[derive(Debug)]
 pub(crate) struct SystemServices {
+    pub runtime_loader: std::sync::Mutex<std::sync::Weak<()>>,
     pub profiles: Arc<crate::user::ProfileManager>,
     pub operation_mode: crate::OperationMode,
     pub time: crate::TimeEnvironment,

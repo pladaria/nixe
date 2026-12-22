@@ -19,6 +19,7 @@ pub use channel::{Channel, FrontendHost, Progress, SemaphoreAcquire};
 pub use engines::BackState;
 pub use engines::{Draw, GraphicsState, Preparation, PreparationHost, Transfer};
 pub use mme::MacroProgram;
+pub use nixe_gpu::native::GraphicsCounter;
 pub use packet::{GpfifoEntry, decode_entries};
 pub use registers::{Class, DirtyFlags, Registers};
 pub use writes::MemoryWrites;
@@ -151,10 +152,11 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
         registers: &Registers,
         memory: &mut impl RenderMemory,
     ) -> Result<()>;
-    fn reset_samples_passed(&mut self, source: Source) -> Result<()>;
-    fn report_samples_passed(
+    fn reset_counter(&mut self, source: Source, counter: GraphicsCounter) -> Result<()>;
+    fn report_counter(
         &mut self,
         source: Source,
+        counter: GraphicsCounter,
         target: &[nixe_memory::AllocationRange],
         short: bool,
         timestamp: u64,

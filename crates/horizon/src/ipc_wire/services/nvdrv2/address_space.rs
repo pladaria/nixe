@@ -1,20 +1,24 @@
 //! Address-space file descriptions retain their identity across cloned sessions
 //! and in-flight ioctls, independently of closing the numeric descriptor.
 use super::*;
+use crate::gsv::{
+    NvDrv2VaRegion,
+    gpu::{VA_END, VA_START},
+};
+use nixe_memory::PAGE_SIZE;
 use std::sync::{Arc, Mutex};
 
 pub(super) fn ioctl(
     session: &crate::NvDrv2Session,
-    binding: &Arc<Mutex<Option<u32>>>,
+    binding: &Arc<Mutex<Option<NvDrv2VaRegion>>>,
     ioctl: u32,
     input: &[u8],
     output: &mut [u8],
     extra: &mut [u8],
 ) -> Result<(), IpcWireError> {
     let mut binding = binding.lock().unwrap();
-    let id = *binding;
-    match (id, ioctl) {
-        (Some(id), 0x40044101) if input.len() == 4 && output.is_empty() => {
+    match (*binding, ioctl) {
+        (Some(NvDrv2VaRegion { id, .. }), 0x40044101) if input.len() == 4 && output.is_empty() => {
             let target = request_u32(input, 0).unwrap();
             let files = session.state.lock().unwrap();
             let Some(NvDrv2Device::ChannelGpu(channel)) = files.files.get(&target).cloned() else {
@@ -29,18 +33,16 @@ pub(super) fn ioctl(
             }
             channel.space = Some(id);
         }
-        (Some(_), 0xc0404108) if input.len() == 64 && output.len() == 64 => {
+        (Some(region), 0xc0404108) if input.len() == 64 && output.len() == 64 => {
             // https://switchbrew.org/wiki/NV_services#NVGPU_AS_IOCTL_GET_VA_REGIONS
             // AllocAsEx selected a single 4-KiB partition. The final page
             // belongs to the driver syncpoint mapping, not user allocation.
             output.copy_from_slice(input);
             output[8..12].copy_from_slice(&24_u32.to_le_bytes());
             output[16..].fill(0);
-            output[16..24].copy_from_slice(&crate::gsv::gpu::VA_START.to_le_bytes());
-            output[24..28].copy_from_slice(&4096_u32.to_le_bytes());
-            let pages =
-                (crate::gsv::gpu::VA_END - crate::gsv::gpu::VA_START) / nixe_memory::PAGE_SIZE - 1;
-            output[32..40].copy_from_slice(&pages.to_le_bytes());
+            output[16..24].copy_from_slice(&region.start.to_le_bytes());
+            output[24..28].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+            output[32..40].copy_from_slice(&region.pages.to_le_bytes());
             if !extra.is_empty() {
                 if extra.len() < 24 {
                     return Err(IpcWireError::Malformed("VA regions output too small"));
@@ -48,7 +50,7 @@ pub(super) fn ioctl(
                 extra[..24].copy_from_slice(&output[16..40]);
             }
         }
-        (Some(id), 0x8010410b) if input.is_empty() && output.len() == 16 => {
+        (Some(NvDrv2VaRegion { id, .. }), 0x8010410b) if input.is_empty() && output.len() == 16 => {
             // https://switchbrew.org/wiki/NV_services#NVGPU_AS_IOCTL_GET_SYNC_RO_MAP
             // @SPECULATIVE: a page at the end of the VA partition exposes
             // 192 counters with a four-byte stride, as in the reference.
@@ -100,7 +102,7 @@ pub(super) fn ioctl(
         }
         (None, 0x40284109) if input.len() == 40 && output.is_empty() => {
             // https://switchbrew.org/wiki/NV_services#NVGPU_AS_IOCTL_ALLOC_AS_EX
-            // @SPECULATIVE: with flags 5, Switch 2 reuses the as_fd word
+            // @SPECULATIVE: with flags 4 or 5, Switch 2 reuses the as_fd word
             // for the GSV address-space ID (observed here as the ID
             // returned by CreateGpuAddressSpace). It does not create an
             // independent mapping table or broadcast maps to other ASes.
@@ -110,10 +112,15 @@ pub(super) fn ioctl(
                 .gpu
                 .as_ref()
                 .ok_or(IpcWireError::Malformed("GPU context missing"))?;
-            if request_u32(input, 0) != Some(5)
+            let start = request_u64(input, 16).unwrap();
+            let end = request_u64(input, 24).unwrap();
+            if !matches!(request_u32(input, 0), Some(4 | 5))
                 || request_u64(input, 8) != Some(0)
-                || request_u64(input, 16) != Some(crate::gsv::gpu::VA_START)
-                || request_u64(input, 24) != Some(crate::gsv::gpu::VA_END)
+                || !start.is_multiple_of(PAGE_SIZE)
+                || !end.is_multiple_of(PAGE_SIZE)
+                || start < VA_START
+                || start >= end.min(VA_END - PAGE_SIZE)
+                || end > VA_END
                 || request_u64(input, 32) != Some(0)
                 || !gpu.spaces.contains_key(&id)
             {
@@ -122,12 +129,18 @@ pub(super) fn ioctl(
                 ));
             }
             drop(owner);
-            *binding = Some(id);
+            // Keep the full GSV page table and its reserved syncpoint page.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp#L513-L531
+            *binding = Some(NvDrv2VaRegion {
+                id,
+                start,
+                pages: (end.min(VA_END - PAGE_SIZE) - start) / PAGE_SIZE,
+            });
         }
         _ => {
             return Err(IpcWireError::GraphicsService(
                 format!(
-                    "NvDrv2 unsupported address-space ioctl: binding={id:?} \
+                    "NvDrv2 unsupported address-space ioctl: binding={binding:?} \
                 request={ioctl:#010x} input_bytes={} output_bytes={}",
                     input.len(),
                     output.len()

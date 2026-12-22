@@ -28,7 +28,11 @@ impl<E: Environment> CodeTranslator<E> for AmpereTranslator {
         for pc in (begin.0..end.0).step_by(16) {
             let instruction = Instruction::fetch(env, ProgramOffset(pc))?;
             let translated = (|| {
-                if matches!(instruction.opcode(), 0x381 | 0x981) && instruction.bits(64, 4) != 0 {
+                if instruction.opcode() == 0xfae {
+                    memory::global_to_shared(code, env.metadata(), instruction)
+                } else if matches!(instruction.opcode(), 0x381 | 0x981)
+                    && instruction.bits(64, 4) != 0
+                {
                     let mut visitor = Visitor {
                         metadata: env.metadata(),
                         emit: Emitter::new(code.ir, code.current)?,
@@ -260,6 +264,7 @@ impl Visitor<'_> {
                 }
                 self.emit.barrier().map(|_| ())
             }
+            0x226 => self.idp(),
             0x224 | 0x424 | 0x624 | 0x824 | 0xa24 | 0xc24 | 0xe24 | 0x2a4 | 0x4a4 | 0x8a4 => {
                 self.imad()
             }
@@ -328,9 +333,10 @@ impl Visitor<'_> {
                 Ok(())
             }
             0x305 | 0xb05 | 0xd05 => self.f2i(),
-            0x230 | 0x630 => self.hadd2_float(),
+            0x230 | 0x430 | 0x630 | 0x231 | 0x431 | 0x631 | 0x831 | 0xa31 | 0x232 | 0x832
+            | 0xa32 => self.half_arithmetic(),
             0x23e | 0xa3e => self.pack_floats(),
-            0x234 | 0x434 | 0x634 => self.hsetp(),
+            0x233 | 0x433 | 0x633 | 0x234 | 0x434 | 0x634 => self.hset(),
             0x207 | 0x807 | 0xa07 | 0x208 | 0x808 | 0xa08 | 0x287 | 0x887 => self.select(),
             0x210 | 0x810 | 0xa10 | 0xc10 | 0x290 | 0x890 => self.iadd3(),
             0x300 | 0xd00 | 0x309 | 0xd09 | 0x2bd | 0x2be | 0x2bf | 0x301 => self.bit_scan(),
@@ -344,7 +350,7 @@ impl Visitor<'_> {
             0x923 => self.geometry_vertex_index(),
             0x927 => self.mesh_stage_memory(),
             0x816 => self.permute_bytes(),
-            0x245 | 0xa45 | 0xc45 => self.i2fp(),
+            0x245 | 0x845 | 0x906 | 0xa45 | 0xc45 => self.i2fp(),
             0x306 | 0xd06 => self.i2f_narrow(),
             0x308 | 0x908 | 0xb08 | 0xd08 => self.mufu(),
             0x326 | 0x526 => self.interpolate(),
@@ -357,6 +363,15 @@ impl Visitor<'_> {
             0x98e => self.global_reduction(),
             0x20a | 0x80a | 0xa0a | 0xc0a | 0x20b | 0x80b | 0xa0b | 0xc0b => self.fset(),
             0x94d => crate::frontend::export_fragment(&mut self.emit, self.metadata),
+            0x9af => {
+                if i.bits(0, 32) != 0x79af || i.bits(32, 32) != 0 || i.bits(64, 32) != 0 {
+                    return Err(unsupported("Native copy group commit mode"));
+                }
+                // LDGDEPBAR commits synchronous LDGSTS writes. Subsequent
+                // DEPBAR waits have no outstanding transfers to retire.
+                self.emit.workgroup_memory_barrier()?;
+                Ok(())
+            }
             0x91a => {
                 if i.bits(0, 32) != 0x791a
                     || i.bits(32, 32) & !0x7fff != 0x8000

@@ -184,6 +184,22 @@ impl NativeExecution<'_> {
                 })
             }
         };
+        // @SIMPLIFICATION: StarFox binds a single RGBA8 texel in an unused
+        // shadow slot. Limit the null Dref view to that placeholder shape.
+        // Normal samples of the same TIC still see the original color view.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/pipeline_helper.h#L422-L459
+        if slot.depth {
+            let image = selected.info.image.description;
+            if image.format() == nixe_gpu::ImageFormat::Rgba8Unorm
+                && image.dimension() == nixe_gpu::ImageDimension::Two
+                && image.samples() == nixe_gpu::SampleCount::One
+                && image.extent().width == 1
+                && image.extent().height == 1
+                && image.array_layers() == 1
+            {
+                return Ok(ShaderTexture::Null);
+            }
+        }
         let view = selected.views[kind];
         Ok(
             match view.and_then(|selection| {

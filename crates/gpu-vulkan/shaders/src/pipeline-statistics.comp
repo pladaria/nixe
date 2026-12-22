@@ -1,0 +1,24 @@
+#version 450
+
+// One lane per Vulkan graphics statistic, in ascending flag bit order.
+// A reset selects the first render pass to include for that counter only.
+layout(local_size_x = 10) in;
+layout(push_constant) uniform Window {
+    uint first[10];
+    uint count;
+};
+layout(std430, binding = 0) readonly buffer Results { uvec2 rows[]; };
+layout(std430, binding = 1) buffer Totals { uvec2 sums[]; };
+
+void main() {
+    uint column = gl_LocalInvocationID.x;
+    bool carryOver = first[column] == 0xffffffffu;
+    uvec2 sum = carryOver ? sums[column] : uvec2(0);
+    for (uint i = carryOver ? 0 : first[column]; i < count; ++i) {
+        uvec2 value = rows[i * 10 + column];
+        uint carry;
+        sum.x = uaddCarry(sum.x, value.x, carry);
+        sum.y += value.y + carry;
+    }
+    sums[column] = sum;
+}

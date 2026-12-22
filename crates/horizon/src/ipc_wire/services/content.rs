@@ -108,9 +108,13 @@ pub(in crate::ipc_wire) async fn dispatch_plain_object(
     request: CmifRequest<'_>,
     hipc: &HipcRequest<'_>,
 ) -> Result<(Vec<u8>, Option<u32>), IpcWireError> {
+    let service = match object {
+        SemanticIpcObject::PurchaseEventManager(_) => IpcService::AddOnContent,
+        _ => IpcService::FileSystem,
+    };
     dispatch_command(
         process,
-        IpcService::FileSystem,
+        service,
         None,
         Target::Object(object.clone()),
         request,

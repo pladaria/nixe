@@ -149,6 +149,7 @@ command_enum!(SelfControllerCommand {
     63 => GetIdleTimeDetectionExtension,
     90 => GetAccumulatedSuspendedTickValue,
     91 => GetAccumulatedSuspendedTickChangedEvent,
+    100 => SetAlbumImageTakenNotificationEnabled,
     2000 => GetGraphicsSupervisor,
     2400 => SetRtcScreenSharingAudioEnabled,
 });
@@ -179,6 +180,7 @@ command_enum!(ApplicationFunctionsCommand {
     110 => QueryApplicationPlayStatistics,
     111 => QueryApplicationPlayStatisticsByUid,
     130 => GetGpuErrorDetectedSystemEvent,
+    140 => GetFriendInvitationStorageChannelEvent,
     141 => TryPopFromFriendInvitationStorageChannel,
     210 => GetOperationModeRefreshEvent,
     320 => Query320,

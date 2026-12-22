@@ -1,5 +1,6 @@
 //! Conditional values and dominance for resource tracking.
 //! https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/shader_recompiler/ir_opt/texture_pass.cpp
+use super::fold::{arg, node};
 use crate::{
     Result,
     arena::{BlockId, InstId},
@@ -22,6 +23,61 @@ fn header(ir: &Ir, body: BlockId) -> Result<Option<BlockId>> {
         .filter(|id| ir.inst(*id).is_ok_and(|i| i.opcode() == O::ConditionRef))
         .map(|_| *head))
 }
+// A predicate can be saved by clearing a bit then conditionally OR-ing it
+// into the same word. Look through subsequent updates of unrelated bits.
+// Only follow two-way joins where the body modifies the exact bypass value.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp#L623-L663
+fn saved_predicate(ir: &Ir, test: Value) -> Result<Option<Value>> {
+    let Some(and) = node(ir, test, O::BitwiseAnd32)? else {
+        return Ok(None);
+    };
+    let Value::U32(mask) = arg(ir, and, 1)? else {
+        return Ok(None);
+    };
+    if !mask.is_power_of_two() {
+        return Ok(None);
+    }
+    let mut word = arg(ir, and, 0)?;
+    // At most one save per bit in a packed predicate word. A longer chain
+    // can safely remain unresolved.
+    for _ in 0..32 {
+        let Some(id) = node(ir, word, O::Phi)? else {
+            break;
+        };
+        let phi = ir.inst(id)?;
+        if phi.num_args() != 2 {
+            break;
+        }
+        let (body, head) = (phi.phi_block(0)?, phi.phi_block(1)?);
+        let taken = if header(ir, body)? == Some(head) {
+            0
+        } else if header(ir, head)? == Some(body) {
+            1
+        } else {
+            break;
+        };
+        let Some(set) = node(ir, phi.arg(taken)?, O::BitwiseOr32)? else {
+            break;
+        };
+        let bypass = arg(ir, id, 1 - taken)?;
+        let Some(clear) = node(ir, bypass, O::BitwiseAnd32)? else {
+            break;
+        };
+        let Value::U32(bits) = arg(ir, set, 1)? else {
+            break;
+        };
+        if arg(ir, set, 0)? != bypass || arg(ir, clear, 1)? != Value::U32(!bits) {
+            break;
+        }
+        if bits & mask != 0 {
+            let head = ir.block(phi.phi_block(1 - taken)?)?;
+            return Ok(Some(arg(ir, *head.instructions().last().unwrap(), 0)?));
+        }
+        word = arg(ir, clear, 0)?;
+    }
+    Ok(None)
+}
+
 fn condition(ir: &Ir, block: BlockId) -> Result<(Value, bool)> {
     let id = *ir.block(block)?.instructions().last().unwrap();
     let mut value = ir.inst(id)?.arg(0)?;
@@ -31,6 +87,14 @@ fn condition(ir: &Ir, block: BlockId) -> Result<(Value, bool)> {
         match inst.opcode() {
             O::LogicalNot => negated = !negated,
             O::ConditionRef => (),
+            O::IEqual | O::INotEqual if arg(ir, id, 1)? == Value::U32(0) => {
+                let Some(original) = saved_predicate(ir, inst.arg(0)?)? else {
+                    break;
+                };
+                negated ^= inst.opcode() == O::IEqual;
+                value = original;
+                continue;
+            }
             _ => break,
         }
         value = inst.arg(0)?;

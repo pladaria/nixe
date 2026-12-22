@@ -7,6 +7,7 @@ use crate::cache::{
 };
 use nixe_gpu::{
     ShaderStage,
+    native::GraphicsCounter,
     shader_module::{Binding, DescriptorKind, ResourceId},
 };
 use std::collections::VecDeque;
@@ -16,7 +17,7 @@ struct Pool {
     owner: Arc<DeviceOwner>,
     handle: vk::QueryPool,
     input: Arc<AllocatedBuffer>,
-    _output: Arc<AllocatedBuffer>,
+    output: Arc<AllocatedBuffer>,
     binding: Arc<BindingRecord>,
 }
 impl Drop for Pool {
@@ -90,7 +91,7 @@ pub(crate) struct Samples {
 impl Samples {
     pub fn pause(&mut self, dispatch: &mut crate::dispatch::Dispatch) {
         if let Some((pool, index)) = self.active.take() {
-            dispatch.end_occlusion(pool, index);
+            dispatch.end_query(pool, index);
         }
     }
     fn collect(&mut self, completed: u64) {
@@ -302,11 +303,12 @@ impl VulkanDevice {
             return Ok(());
         }
         let scan = samples.scan.as_ref().expect("initialized query scanner");
-        self.dispatch.prepare_occlusion_results(
+        self.dispatch.prepare_query_results(
             bank.pool.handle,
             bank.first,
             count,
             bank.pool.input.handle,
+            8,
             SCAN_BYTES,
         );
         let mut push = [0_u8; 16];
@@ -416,11 +418,12 @@ impl VulkanDevice {
                         owner: Arc::clone(&self.owner),
                         handle,
                         input,
-                        _output: output,
+                        output,
                         binding,
                     })
                 };
-            self.dispatch.reset_occlusion_pool(pool.handle, CAPACITY);
+            self.dispatch
+                .reset_query_pool(pool.handle, 0..CAPACITY, true);
             self.submission.samples.current = Some(Bank {
                 pool,
                 first: 0,
@@ -446,7 +449,195 @@ impl VulkanDevice {
         bank.work = work;
         let pool = bank.pool.handle;
         self.dispatch
-            .begin_occlusion(pool, index, self.profile.core.occlusion_query_precise != 0);
+            .begin_query(pool, index, self.profile.core.occlusion_query_precise != 0);
         self.submission.samples.active = Some((pool, index));
+    }
+}
+
+// A pipeline statistics query returns all enabled counters in ascending bit
+// order. One row per render pass allows independent reset points without
+// overlapping Vulkan queries or forcing a CPU readback.
+// https://docs.vulkan.org/spec/latest/chapters/queries.html#queries-pipestats
+const COLUMNS: usize = GraphicsCounter::SamplesPassed as usize;
+const _: () = assert!(COLUMNS == 10); // pipeline-statistics.comp
+const ROW_BYTES: u64 = COLUMNS as u64 * 8;
+const CARRY: u32 = u32::MAX;
+
+pub(crate) struct PipelineStatistics {
+    pool: Pool,
+    pipeline: NativePipeline,
+    used: u32,
+    first: [u32; COLUMNS],
+}
+
+impl PipelineStatistics {
+    pub(crate) fn begin(&mut self, dispatch: &mut crate::dispatch::Dispatch) {
+        dispatch.begin_query(self.pool.handle, self.used, false);
+        self.used += 1;
+    }
+
+    pub(super) fn end(&self, dispatch: &mut crate::dispatch::Dispatch) {
+        dispatch.end_query(self.pool.handle, self.used - 1);
+    }
+}
+
+impl VulkanDevice {
+    fn create_statistics(
+        &mut self,
+        compiler: &Arc<PipelineCompiler>,
+    ) -> Result<Box<PipelineStatistics>, VulkanError> {
+        if self.profile.core.pipeline_statistics_query == 0 {
+            return Err(VulkanError::InvalidResource(
+                "pipelineStatisticsQuery unavailable",
+            ));
+        }
+        let bindings = (0..2)
+            .map(|i| Binding {
+                resource: ResourceId::new(i),
+                binding: i,
+                kind: DescriptorKind::StorageBuffer,
+                count: 1,
+                sampler: None,
+                readable: true,
+                writable: i == 1,
+            })
+            .collect();
+        let mut stage = crate::residency::helper_stage(
+            ShaderStage::Compute,
+            include_bytes!("../../shaders/spv/pipeline-statistics.comp.spv"),
+            bindings,
+            (COLUMNS as u32 + 1) * 4,
+        );
+        stage.workgroup_size = Some([COLUMNS as u32, 1, 1]);
+        let pipeline = compiler
+            .request(PipelineRecipe::Compute(Arc::new(ShaderArtifact::new(
+                Box::new([stage]),
+            ))))
+            .map_err(|e| VulkanError::Compilation(e.to_string().into()))?;
+        let bytes = ROW_BYTES * u64::from(CAPACITY);
+        let input = self.query_buffer(bytes, "pipeline statistics")?;
+        let output = self.query_buffer(ROW_BYTES, "pipeline totals")?;
+        let binding = DescriptorCache::new(self).get(
+            &pipeline.layout,
+            &[
+                DescriptorResource::Buffer {
+                    buffer: input.clone(),
+                    offset: 0,
+                    range: bytes,
+                },
+                DescriptorResource::Buffer {
+                    buffer: output.clone(),
+                    offset: 0,
+                    range: ROW_BYTES,
+                },
+            ],
+        )?;
+        let handle = unsafe {
+            self.owner.device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::PIPELINE_STATISTICS)
+                    .pipeline_statistics(vk::QueryPipelineStatisticFlags::from_raw(
+                        (1 << COLUMNS) - 1,
+                    ))
+                    .query_count(CAPACITY),
+                None,
+            )
+        }
+        .map_err(|e| VulkanError::vk("vkCreateQueryPool(pipeline statistics)", e))?;
+        Ok(Box::new(PipelineStatistics {
+            pool: Pool {
+                owner: Arc::clone(&self.owner),
+                handle,
+                input,
+                output,
+                binding,
+            },
+            pipeline,
+            used: 0,
+            first: [0; COLUMNS],
+        }))
+    }
+
+    pub(crate) fn reset_statistic(
+        &mut self,
+        counter: GraphicsCounter,
+        compiler: &Arc<PipelineCompiler>,
+    ) -> Result<(), VulkanError> {
+        self.end_rendering()?;
+        if self.submission.pipeline_stats.is_none() {
+            self.submission.pipeline_stats = Some(self.create_statistics(compiler)?);
+        }
+        let stats = self.submission.pipeline_stats.as_mut().unwrap();
+        stats.first[counter as usize] = stats.used;
+        Ok(())
+    }
+
+    pub(crate) fn prepare_statistics(&mut self) -> Result<(), VulkanError> {
+        let Some(stats) = &self.submission.pipeline_stats else {
+            return Ok(());
+        };
+        let pool = stats.pool.handle;
+        let index = if stats.used == CAPACITY {
+            self.sum_statistics()?;
+            0
+        } else {
+            stats.used
+        };
+        // A bank can span many submissions. Reset each slot immediately
+        // before its render pass in the same stream as the previous copy.
+        self.dispatch
+            .reset_query_pool(pool, index..index + 1, false);
+        Ok(())
+    }
+
+    fn sum_statistics(&mut self) -> Result<(), VulkanError> {
+        let stats = self
+            .submission
+            .pipeline_stats
+            .as_ref()
+            .ok_or(VulkanError::InvalidResource(
+                "pipeline statistics requested before reset",
+            ))?;
+        if stats.used == 0 && stats.first == [CARRY; COLUMNS] {
+            return Ok(());
+        }
+        self.dispatch.prepare_query_results(
+            stats.pool.handle,
+            0,
+            stats.used,
+            stats.pool.input.handle,
+            ROW_BYTES,
+            0,
+        );
+        let mut push = [0u32; COLUMNS + 1];
+        push[..COLUMNS].copy_from_slice(&stats.first);
+        push[COLUMNS] = stats.used;
+        let offsets = [0; 2];
+        self.configure_pipeline(
+            &stats.pipeline.clone(),
+            bytemuck::cast_slice(&push),
+            Some(&stats.pool.binding.clone()),
+            &offsets[..stats.pipeline.layout.dynamic_bindings.len()],
+            None,
+        )?;
+        unsafe {
+            self.dispatch
+                .cmd_dispatch([1, 1, 1], crate::dispatch::DispatchInputs::PriorWrites)
+        };
+        self.dispatch.complete_query_scan();
+        let stats = self.submission.pipeline_stats.as_mut().unwrap();
+        stats.first.fill(CARRY);
+        stats.used = 0;
+        Ok(())
+    }
+
+    pub(crate) fn statistic_report(
+        &mut self,
+        counter: GraphicsCounter,
+    ) -> Result<(Arc<AllocatedBuffer>, u64), VulkanError> {
+        self.end_rendering()?;
+        self.sum_statistics()?;
+        let stats = self.submission.pipeline_stats.as_ref().unwrap();
+        Ok((Arc::clone(&stats.pool.output), 8 * counter as u64))
     }
 }

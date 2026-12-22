@@ -56,6 +56,9 @@ impl HorizonIpcResult {
     #[cfg(test)]
     pub(crate) const SM_NOT_REGISTERED: Self = Self::new(MODULE_SM, 7);
     pub(crate) const SM_NOT_ALLOWED: Self = Self::new(MODULE_SM, 8);
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/ro/ro_results.h
+    pub(crate) const RO_INVALID_SESSION: Self = Self::new(22, 1030);
+    pub(crate) const RO_INVALID_PROCESS: Self = Self::new(22, 1031);
 
     // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/core/hle/service/vi/vi_results.h
     pub const VI_OPERATION_FAILED: Self = Self::new(114, 1);
@@ -142,6 +145,8 @@ impl HorizonIpcResult {
             12 => Self::new(MODULE_FS, 30),
             13 => Self::new(MODULE_FS, 6457),
             14 => Self::FS_TARGET_LOCKED,
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/aoc/purchase_event_manager.cpp
+            15 => Self::new(164, 400),
             _ => unreachable!(),
         }
     }

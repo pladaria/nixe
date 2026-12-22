@@ -82,6 +82,7 @@ enum ServiceKind {
     NvDrv,
     LogManager,
     ErrorContextWriter,
+    RuntimeLoader,
     ParentalControl,
     NetworkInterface,
     Semantic(IpcService),
@@ -122,6 +123,7 @@ impl ServiceKind {
             // Public ECTX application-writer service registration:
             // https://github.com/eden-emulator/mirror/blob/master/src/core/hle/service/glue/ectx.cpp
             b"ectx:aw" => Some(Self::ErrorContextWriter),
+            b"ldr:ro" => Some(Self::RuntimeLoader),
             b"pctl" | b"pctl:a" | b"pctl:r" | b"pctl:s" => Some(Self::ParentalControl),
             b"nifm:u" => Some(Self::NetworkInterface),
             _ => ViServiceKind::from_name(name)
@@ -368,6 +370,9 @@ fn connect_service(
         }
         ServiceKind::ErrorContextWriter => {
             process.return_service(HorizonIpcObject::ErrorContextWriter(Default::default()))
+        }
+        ServiceKind::RuntimeLoader => {
+            process.return_service(HorizonIpcObject::RuntimeLoader(Default::default()))
         }
         ServiceKind::ParentalControl => process.return_service(HorizonIpcObject::ParentalControl(
             ParentalControlFactorySession::new(),

@@ -811,10 +811,15 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
             },
         )
     }
-    fn reset_samples_passed(&mut self) -> Result<()> {
-        self.renderer.gpu.reset_samples_passed(self.source)
+    fn reset_counter(&mut self, counter: ampere::GraphicsCounter) -> Result<()> {
+        self.renderer.gpu.reset_counter(self.source, counter)
     }
-    fn report_samples_passed(&mut self, address: u64, short: bool) -> Result<()> {
+    fn report_counter(
+        &mut self,
+        counter: ampere::GraphicsCounter,
+        address: u64,
+        short: bool,
+    ) -> Result<()> {
         let bytes = if short { 4 } else { 16 };
         let capture = GpuMemory::new(self.memory.space)
             .capture(address, bytes)
@@ -826,7 +831,7 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
         let source = self.source;
         let timestamp = self.timestamp();
         let renderer = &mut self.renderer.gpu;
-        renderer.report_samples_passed(source, &ranges, short, timestamp)?;
+        renderer.report_counter(source, counter, &ranges, short, timestamp)?;
         renderer
             .signal_fence(Some(Box::new(move |result| {
                 drop(capture);

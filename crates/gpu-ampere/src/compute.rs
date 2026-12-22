@@ -10,7 +10,6 @@ pub const GRID_OFFSET: u64 = 12 * 4;
 pub struct Launch {
     pub address: u64,
     pub local_bytes: u32,
-    pub high_local_bytes: u32,
     pub linked: bool,
     pub program: u64,
     pub grid: [u32; 3],
@@ -43,8 +42,11 @@ impl Launch {
             releases,
             program: (u64::from(w[49] & 0x1ffff) << 32) | u64::from(w[48]),
             grid,
-            local_bytes: w[23] & 0xffffff,
-            high_local_bytes: w[50] & 0xffffff,
+            // Both QMD 3.0 allocations contribute to per-thread local storage.
+            // Include the high (call/return) allocation in the specialization key too.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/kepler_compute.cpp#L640-L641
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/shader_environment.cpp#L1092
+            local_bytes: (w[23] & 0xffffff) + (w[50] & 0xffffff),
             linked: w[11] & (1 << 30) != 0,
             indirect_grid,
             block: [w[18] >> 16, w[19] & 0xffff, w[19] >> 16],
@@ -501,6 +503,16 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qmd_local_storage_includes_both_24_bit_regions() -> Result<()> {
+        let mut words = [0; 64];
+        words[23] = 0xff00_0080;
+        words[50] = 0x7f00_0100;
+        let launch = Launch::from_words(0x1000, &words, [1; 3], None)?;
+        assert_eq!(launch.local_bytes, 0x180);
+        Ok(())
+    }
 
     #[derive(Default)]
     struct Host {
