@@ -184,6 +184,7 @@ command_enum!(ApplicationFunctionsCommand {
     140 => GetFriendInvitationStorageChannelEvent,
     141 => TryPopFromFriendInvitationStorageChannel,
     210 => GetOperationModeRefreshEvent,
+    300 => CreateMovieWriter,
     320 => Query320,
     321 => Query321,
 });

@@ -87,6 +87,8 @@ impl HorizonIpcObject {
             Self::Multimedia(_) => "mm:u",
             Self::AudioOutManager(_) => "audout:u",
             Self::AudioUser => "aud:u",
+            Self::ScreenshotApplication(_) => "caps:su",
+            Self::AlbumApplication(_) => "caps:u",
             Self::StreamPlay => "stpl:u",
             Self::StreamPlayUser(_) => "IUserShimScopedObject",
             Self::AudioOut(_) => "IAudioOut",
@@ -409,6 +411,9 @@ pub(crate) async fn execute_request(
         }
         HorizonIpcObject::AudioUser => {
             services::dispatch_audio_user(process, &resources.audio, request, hipc)?
+        }
+        HorizonIpcObject::ScreenshotApplication(_) | HorizonIpcObject::AlbumApplication(_) => {
+            services::dispatch_caps(target, process.process_id(), request, hipc)?
         }
         HorizonIpcObject::StreamPlay | HorizonIpcObject::StreamPlayUser(_) => {
             services::dispatch_streamplay(process, target, request, hipc)?

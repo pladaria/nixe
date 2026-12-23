@@ -25,6 +25,7 @@ impl ParentalControlFactoryCommand {
 enum ParentalControlServiceCommand {
     Initialize,
     CheckFreeCommunicationPermission,
+    EndFreeCommunication,
     IsFreeCommunicationAvailable,
     IsRestrictionEnabled,
 }
@@ -34,6 +35,7 @@ impl ParentalControlServiceCommand {
         match command_id {
             1 => Some(Self::Initialize),
             1001 => Some(Self::CheckFreeCommunicationPermission),
+            1017 => Some(Self::EndFreeCommunication),
             1018 => Some(Self::IsFreeCommunicationAvailable),
             1031 => Some(Self::IsRestrictionEnabled),
             _ => None,
@@ -207,11 +209,18 @@ pub(in crate::ipc_wire) fn dispatch_parental_control_service(
             );
             &[]
         }
-        // No parental profile is configured. Both queries report permission
-        // through the result code alone, independently of network availability.
+        // No parental profile is configured. Checking permission starts a
+        // communication session, while querying availability leaves it alone.
         // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/pctl/parental_control_service.cpp
-        ParentalControlServiceCommand::CheckFreeCommunicationPermission
-        | ParentalControlServiceCommand::IsFreeCommunicationAvailable => &[],
+        ParentalControlServiceCommand::CheckFreeCommunicationPermission => {
+            service.set_free_communication(true);
+            &[]
+        }
+        ParentalControlServiceCommand::EndFreeCommunication => {
+            service.set_free_communication(false);
+            &[]
+        }
+        ParentalControlServiceCommand::IsFreeCommunicationAvailable => &[],
         // https://github.com/switchbrew/libnx/blob/dbcc1beafc6b47b5ffbeb8ba82463a7d45da40bb/nx/source/services/pctl.c#L91-L93
         ParentalControlServiceCommand::IsRestrictionEnabled => &[0],
     };
@@ -251,6 +260,30 @@ fn parental_control_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ending_communication_on_a_clone_leaves_the_service_initialized() {
+        let service = ParentalControlSession::new(1, true);
+        let send = |command: u32, target: &ParentalControlSession| {
+            let mut packet = [0; 40];
+            packet[0] = 4;
+            packet[4] = 8;
+            packet[16..20].copy_from_slice(b"SFCI");
+            packet[24..28].copy_from_slice(&command.to_le_bytes());
+            let hipc = HipcRequest::decode(&packet).unwrap();
+            let request = CmifRequest::decode(&hipc, false).unwrap();
+            assert_eq!(
+                dispatch_parental_control_service(None, target, request, &hipc).unwrap(),
+                semantic_success(0, false, &[], &[], &[], None).unwrap()
+            );
+        };
+        send(1001, &service);
+        assert!(service.free_communication());
+        send(1017, &service.clone());
+        send(1018, &service);
+        assert!(!service.free_communication());
+        send(1017, &service);
+    }
 
     #[test]
     fn availability_checks_the_initialized_policy_and_returns_no_payload() {

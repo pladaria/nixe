@@ -926,6 +926,28 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
                     }
                     applet_data(request.token, &0_i32.to_le_bytes())
                 }
+                // https://switchbrew.org/wiki/AM_services#CreateMovieWriter
+                // nn::album::InitializeMovieWriter supplies its transfer buffer
+                // size and a copy of the transfer memory handle.
+                ApplicationFunctionsCommand::CreateMovieWriter => {
+                    let Some((memory, size)) = transfer_buffer(process, hipc, request.data) else {
+                        return applet_error(
+                            request.token,
+                            HorizonIpcResult::CMIF_INVALID_IN_HEADER,
+                        );
+                    };
+                    let writer = crate::object::MovieWriter {
+                        _work_memory: memory,
+                        _work_size: size,
+                        shim_version: Default::default(),
+                    };
+                    applet_child(
+                        session,
+                        request.token,
+                        AppletObject::AppletMovieWriter(writer.into()),
+                        "am::IMovieWriter",
+                    )
+                }
                 ApplicationFunctionsCommand::SetGamePlayRecordingState => {
                     if !request.has_payload_size(4) || has_ipc_descriptors(hipc) {
                         return applet_error(
@@ -973,6 +995,35 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
                     applet_data(request.token, &id)
                 }
             }
+        }
+        // SDK .text SHA-256 81835da5c26e76203fb93954e7e32c1a0f85ca69a4ad9819f1f1fe220c47eb64
+        // nn::album::InitializeMovieWriter (+0x1a1e78 and +0x1a1eb0) opens
+        // the GRC child, then passes nn::capsrv::GetShimLibraryVersion() to it.
+        // The two command-0 proxies are at +0x1bf334 and +0x1bf4fc.
+        // https://switchbrew.org/wiki/GRC_services#IMovieWriter
+        AppletObject::AppletMovieWriter(writer) => {
+            if request.command_id != 0 {
+                return unsupported_service_command("am::IMovieWriter", request.command_id);
+            }
+            if !request.data.is_empty() || has_ipc_descriptors(hipc) {
+                return applet_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+            }
+            applet_child(
+                session,
+                request.token,
+                AppletObject::GrcMovieWriter(writer),
+                "grcsrv::IMovieWriter",
+            )
+        }
+        AppletObject::GrcMovieWriter(writer) => {
+            if request.command_id != 0 {
+                return unsupported_service_command("grcsrv::IMovieWriter", request.command_id);
+            }
+            if request.data.len() != 8 || has_ipc_descriptors(hipc) {
+                return applet_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+            }
+            *writer.shim_version.lock().unwrap() = request_u64(request.data, 0);
+            applet_data(request.token, &[])
         }
         AppletObject::LibraryAppletCreator => {
             let Some(command) = LibraryAppletCreatorCommand::decode(request.command_id) else {
@@ -1056,33 +1107,19 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
                     if request.data.len() < 16
                         || request.data[0] > 1
                         || request.data[16..].iter().any(|b| *b != 0)
-                        || hipc.copy_handles.len() != 1
-                        || hipc.pid.is_some()
-                        || !hipc.move_handles.is_empty()
-                        || !hipc.send_buffers.is_empty()
-                        || !hipc.receive_buffers.is_empty()
-                        || !hipc.exchange_buffers.is_empty()
-                        || !hipc.send_statics.is_empty()
-                        || !matches!(hipc.receive_statics, ReceiveStatics::None)
                     {
                         return applet_error(
                             request.token,
                             HorizonIpcResult::CMIF_INVALID_IN_HEADER,
                         );
                     }
-                    let Some(memory) = process.copy_handle::<TransferMemoryObject>(0) else {
+                    let Some((memory, size)) = transfer_buffer(process, hipc, &request.data[8..16])
+                    else {
                         return applet_error(
                             request.token,
                             HorizonIpcResult::CMIF_INVALID_IN_HEADER,
                         );
                     };
-                    let size = request_u64(request.data, 8).unwrap();
-                    if size == 0 || size > memory.size() || size > usize::MAX as u64 {
-                        return applet_error(
-                            request.token,
-                            HorizonIpcResult::CMIF_INVALID_IN_HEADER,
-                        );
-                    }
                     let id = session
                         .create_transfer_storage(
                             memory.clone(),
@@ -1565,6 +1602,27 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
     }
 }
 
+fn transfer_buffer(
+    process: &Request,
+    hipc: &HipcRequest<'_>,
+    size_bytes: &[u8],
+) -> Option<(std::sync::Arc<TransferMemoryObject>, u64)> {
+    if hipc.copy_handles.len() != 1
+        || hipc.pid.is_some()
+        || !hipc.move_handles.is_empty()
+        || !hipc.send_buffers.is_empty()
+        || !hipc.receive_buffers.is_empty()
+        || !hipc.exchange_buffers.is_empty()
+        || !hipc.send_statics.is_empty()
+        || !matches!(hipc.receive_statics, ReceiveStatics::None)
+    {
+        return None;
+    }
+    let size = u64::from_le_bytes(size_bytes.try_into().ok()?);
+    let memory = process.copy_handle::<TransferMemoryObject>(0)?;
+    (size != 0 && size <= memory.size() && size <= usize::MAX as u64).then_some((memory, size))
+}
+
 fn applet_child(
     session: &AppletSession,
     token: u32,
@@ -1607,6 +1665,8 @@ pub(in crate::ipc_wire) fn applet_object_name(object: &AppletObject) -> &'static
         AppletObject::Root => "IApplicationProxyService",
         AppletObject::Proxy(kind) => applet_proxy_name(*kind),
         AppletObject::ApplicationFunctions => "IApplicationFunctions",
+        AppletObject::AppletMovieWriter(_) => "am::IMovieWriter",
+        AppletObject::GrcMovieWriter(_) => "grcsrv::IMovieWriter",
         AppletObject::HomeMenuFunctions => "IHomeMenuFunctions",
         AppletObject::GlobalStateController => "IGlobalStateController",
         AppletObject::ApplicationCreator => "IApplicationCreator",
@@ -1696,6 +1756,10 @@ mod tests {
 
     #[test]
     fn application_function_ids_decode_to_semantic_commands() {
+        assert_eq!(
+            ApplicationFunctionsCommand::decode(300),
+            Some(ApplicationFunctionsCommand::CreateMovieWriter)
+        );
         assert_eq!(
             ApplicationFunctionsCommand::decode(1),
             Some(ApplicationFunctionsCommand::PopLaunchParameter)

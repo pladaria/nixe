@@ -126,6 +126,12 @@ pub enum IpcRequest {
         path: String,
     },
     CommitFileSystem,
+    GetFreeSpaceSize {
+        path: String,
+    },
+    GetTotalSpaceSize {
+        path: String,
+    },
     GetFileSystemAttribute,
     GetFileSize,
     ReadFile {
@@ -642,6 +648,16 @@ fn dispatch_host_filesystem(
                 ReadOnlyDirectory::new(Arc::from(path), entries.into()),
             )))
         }
+        IpcRequest::GetFreeSpaceSize { path } => {
+            normalize_host_path(&path)?;
+            let volume = save.as_ref().ok_or(IpcResultCode::INVALID_COMMAND)?;
+            Ok(IpcResponse::Size(volume.free_space()))
+        }
+        IpcRequest::GetTotalSpaceSize { path } => {
+            normalize_host_path(&path)?;
+            let volume = save.as_ref().ok_or(IpcResultCode::INVALID_COMMAND)?;
+            Ok(IpcResponse::Size(volume.capacity()))
+        }
         IpcRequest::CommitFileSystem => {
             if let Some(volume) = save.as_mut() {
                 if volume.has_open_writers() {
@@ -1138,6 +1154,50 @@ mod tests {
                 Err(IpcResultCode::ACCESS_DENIED)
             ));
         }
+    }
+
+    #[test]
+    fn save_space_queries_follow_uncommitted_changes_and_preserve_capacity() {
+        let (directory, process) = save_test_process();
+        let base = directory.path().join("volume");
+        std::fs::create_dir_all(base.join("data")).unwrap();
+        std::fs::write(base.join("data/progress"), b"save").unwrap();
+        let capacity = 0xf000_0000;
+        let volume = nixe_runtime::TransactionalDirectory::open(base, capacity).unwrap();
+        let filesystem =
+            HostDirectoryFileSystem::from_save(Arc::new(std::sync::Mutex::new(volume)));
+        let dispatch = |request| dispatch_host_filesystem(process.mounts(), &filesystem, request);
+        let check = |free| {
+            assert!(matches!(
+                dispatch(IpcRequest::GetFreeSpaceSize { path: "/".into() }),
+                Ok(IpcResponse::Size(size)) if size == free
+            ));
+            assert!(matches!(
+                dispatch(IpcRequest::GetTotalSpaceSize { path: "/".into() }),
+                Ok(IpcResponse::Size(size)) if size == capacity
+            ));
+        };
+        check(capacity - 4);
+        dispatch(IpcRequest::CreateFile {
+            path: "/replay".into(),
+            size: 12,
+            option: 0,
+        })
+        .unwrap();
+        check(capacity - 16);
+        dispatch(IpcRequest::DeleteFile {
+            path: "/progress".into(),
+        })
+        .unwrap();
+        check(capacity - 12);
+        dispatch(IpcRequest::CommitFileSystem).unwrap();
+        check(capacity - 12);
+        assert!(matches!(
+            dispatch(IpcRequest::GetFreeSpaceSize {
+                path: "/../".into()
+            }),
+            Err(IpcResultCode::INVALID_ARGUMENT)
+        ));
     }
 
     #[test]

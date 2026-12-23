@@ -280,6 +280,8 @@ pub(super) async fn dispatch_control(
             | HorizonIpcObject::Csrng
             | HorizonIpcObject::AudioOutManager(_)
             | HorizonIpcObject::AudioUser
+            | HorizonIpcObject::ScreenshotApplication(_)
+            | HorizonIpcObject::AlbumApplication(_)
             | HorizonIpcObject::StreamPlay
             | HorizonIpcObject::StreamPlayUser(_)
             | HorizonIpcObject::AudioOut(_)

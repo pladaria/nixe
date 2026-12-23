@@ -75,6 +75,8 @@ enum ServiceKind {
     NativeAudioDevice,
     AudioMixer,
     StreamPlay,
+    ScreenshotApplication,
+    AlbumApplication,
     AudioRenderer,
     Opus,
     PlayReport,
@@ -115,6 +117,8 @@ impl ServiceKind {
             b"auddmg:u" => Some(Self::NativeAudioDevice),
             b"audsmx:u" => Some(Self::AudioMixer),
             b"stpl:u" => Some(Self::StreamPlay),
+            b"caps:su" => Some(Self::ScreenshotApplication),
+            b"caps:u" => Some(Self::AlbumApplication),
             b"audren:u" => Some(Self::AudioRenderer),
             b"hwopus" => Some(Self::Opus),
             b"prepo:u" => Some(Self::PlayReport),
@@ -332,6 +336,12 @@ fn connect_service(
             process.return_service(HorizonIpcObject::AudioMixer(crate::AudioMixerSession::new(
                 crate::sysmix::MixerObject::Manager,
             )))
+        }
+        ServiceKind::ScreenshotApplication => {
+            process.return_service(HorizonIpcObject::ScreenshotApplication(Default::default()))
+        }
+        ServiceKind::AlbumApplication => {
+            process.return_service(HorizonIpcObject::AlbumApplication(Default::default()))
         }
         ServiceKind::StreamPlay => {
             if process.cpu().platform() != nixe_cpu::platform::TargetPlatform::Switch2 {

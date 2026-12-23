@@ -40,6 +40,8 @@ pub enum HorizonIpcObject {
     Bsd(BsdSession),
     Ssl(SslSession),
     AudioUser,
+    ScreenshotApplication(Arc<Mutex<Option<u64>>>),
+    AlbumApplication(Arc<Mutex<Option<u64>>>),
     StreamPlay,
     StreamPlayUser(Arc<Mutex<Option<SharedMemoryObject>>>),
     AudioOutManager(crate::AudioOutManagerSession),
@@ -518,6 +520,7 @@ impl ParentalControlFactorySession {
 pub struct ParentalControlSession {
     process_id: u64,
     initialized: Arc<AtomicBool>,
+    free_communication: Arc<AtomicBool>,
 }
 
 impl ParentalControlSession {
@@ -525,6 +528,7 @@ impl ParentalControlSession {
         Self {
             process_id,
             initialized: Arc::new(AtomicBool::new(initialized)),
+            free_communication: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -538,6 +542,15 @@ impl ParentalControlSession {
 
     pub(crate) fn is_initialized(&self) -> bool {
         self.initialized.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_free_communication(&self, active: bool) {
+        self.free_communication.store(active, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn free_communication(&self) -> bool {
+        self.free_communication.load(Ordering::Acquire)
     }
 }
 
@@ -1710,12 +1723,23 @@ impl LibraryAppletMode {
     }
 }
 
+/// AM and GRC each expose an IMovieWriter. Either domain object keeps
+/// the same transfer memory alive, even after the guest closes its handle.
+#[derive(Debug)]
+pub(crate) struct MovieWriter {
+    pub(crate) _work_memory: Arc<nixe_runtime::TransferMemoryObject>,
+    pub(crate) _work_size: u64,
+    pub(crate) shim_version: Mutex<Option<u64>>,
+}
+
 /// Object kinds hosted by the application applet-service domain.
 #[derive(Clone, Debug)]
 pub(crate) enum AppletObject {
     Root,
     Proxy(AppletProxyKind),
     ApplicationFunctions,
+    AppletMovieWriter(Arc<MovieWriter>),
+    GrcMovieWriter(Arc<MovieWriter>),
     HomeMenuFunctions,
     GlobalStateController,
     ApplicationCreator,
@@ -3156,6 +3180,29 @@ mod applet_tests {
         let mut bytes = vec![0; 8];
         crate::test_memory::run(backing.read_into(0xff8, &mut bytes)).unwrap();
         assert_eq!(&bytes, b"retained");
+    }
+
+    #[test]
+    fn movie_writer_keeps_its_work_memory_until_both_interfaces_close() {
+        let session = AppletSession::new(&crate::test_memory::kernel(), OperationMode::Console);
+        session.convert_to_domain();
+        let memory = crate::test_memory::transfer(&[0; 0x1000]);
+        let weak = Arc::downgrade(&memory);
+        let writer = Arc::new(MovieWriter {
+            _work_size: memory.size(),
+            _work_memory: memory,
+            shim_version: Default::default(),
+        });
+        let am = session
+            .insert_object(AppletObject::AppletMovieWriter(writer.clone()))
+            .unwrap();
+        let grc = session
+            .insert_object(AppletObject::GrcMovieWriter(writer))
+            .unwrap();
+        assert!(session.close_object(am));
+        assert!(weak.upgrade().is_some());
+        assert!(session.close_object(grc));
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
