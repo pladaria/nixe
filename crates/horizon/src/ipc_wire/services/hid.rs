@@ -28,6 +28,7 @@ enum HidCommand {
     ActivateNpad,
     AcquireNpadStyleSetUpdateEventHandle,
     DisconnectNpad,
+    GetPlayerLedPattern,
     ActivateNpadWithRevision,
     SetNpadJoyHoldType,
     GetNpadJoyHoldType,
@@ -87,6 +88,7 @@ impl HidCommand {
             103 => Some(Self::ActivateNpad),
             106 => Some(Self::AcquireNpadStyleSetUpdateEventHandle),
             107 => Some(Self::DisconnectNpad),
+            108 => Some(Self::GetPlayerLedPattern),
             109 => Some(Self::ActivateNpadWithRevision),
             120 => Some(Self::SetNpadJoyHoldType),
             121 => Some(Self::GetNpadJoyHoldType),
@@ -803,6 +805,16 @@ pub(in crate::ipc_wire) async fn dispatch_hid(
             }
             semantic_success(request.token, false, &[], &[], &[], None)
         }
+        HidCommand::GetPlayerLedPattern => {
+            if has_ipc_descriptors(hipc) || !request.has_payload_size(4) {
+                return cmif_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+            }
+            let id = request_u32(request.data, 0).unwrap();
+            let Some(pattern) = crate::hid::player_led_pattern(id) else {
+                return cmif_error(request.token, HorizonIpcResult::HID_INVALID_NPAD_ID);
+            };
+            semantic_success(request.token, false, &pattern.to_le_bytes(), &[], &[], None)
+        }
         HidCommand::ActivateNpad => {
             if hipc.pid.is_none() || request.data.len() < 8 {
                 return cmif_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
@@ -1063,6 +1075,24 @@ mod tests {
         packet[52..56].copy_from_slice(&second.to_le_bytes());
         packet[56..64].copy_from_slice(&42u64.to_le_bytes());
         packet
+    }
+
+    #[test]
+    fn player_leds_follow_the_slot_including_unassigned_controllers() {
+        assert_eq!(
+            HidCommand::decode(108),
+            Some(HidCommand::GetPlayerLedPattern)
+        );
+        let pattern = crate::hid::player_led_pattern;
+        assert_eq!(
+            (0..8).map(|id| pattern(id).unwrap()).collect::<Vec<_>>(),
+            [
+                0b0001, 0b0011, 0b0111, 0b1111, 0b1001, 0b0101, 0b1101, 0b0110
+            ]
+        );
+        assert_eq!(pattern(0x10), Some(0));
+        assert_eq!(pattern(0x20), Some(0));
+        assert_eq!(pattern(8), None);
     }
 
     #[test]

@@ -19,7 +19,7 @@ impl NativeGpuExecution {
         stop: &Arc<std::sync::atomic::AtomicBool>,
         scan: impl FnOnce(
             &mut dyn FnMut(&[u8], [u32; 3], u32, u32),
-            &mut dyn FnMut(&[u8], &[u8]),
+            &mut dyn FnMut(&[u8], &[u8], bool),
         ) -> bool,
     ) {
         use crate::cache::Precompiled;
@@ -31,16 +31,35 @@ impl NativeGpuExecution {
         let resolution = configuration.settings.resolution_info;
         let scale = [resolution.up_scale, resolution.down_shift];
         let cache = &mut self.ampere.pipelines;
-        let loaded = cache
+        let mut reserved: std::collections::HashSet<_> = cache
             .compute
             .pipelines
             .keys()
             .filter_map(|&(id, up, down)| ([up, down] == scale).then_some(id))
             .collect();
+        // NativeObjects owns each Vulkan pipeline for the renderer's lifetime.
+        // Reserve recorded dispatches before building speculative ones. This
+        // pass reads only the archive index, never the captured environments.
+        if let Some(directory) = compiler.disk_directory()
+            && let Ok(archive) = crate::cache::archive::EnvironmentArchive::open(
+                directory,
+                compiler.clone(),
+                &profile,
+            )
+        {
+            archive.load(stop, scale, |record| {
+                // Check the entire profile-specific key, including the tag.
+                if let Some(id) = record.key().last_chunk().copied().map(u64::from_le_bytes)
+                    && record.key() == graphics::compute_key(id, &profile)
+                {
+                    reserved.insert(id);
+                }
+            });
+        }
         compiler.precompile_romfs(
             stop,
             configuration,
-            loaded,
+            reserved,
             &profile,
             template,
             scan,

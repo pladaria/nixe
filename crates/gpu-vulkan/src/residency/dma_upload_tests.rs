@@ -187,6 +187,77 @@ fn dma_gathers_gpu_written_aliases_before_overlapping_rows() -> Result<(), Vulka
 }
 
 #[test]
+fn mirrored_buffer_copy_invalidates_an_already_sampled_pitch_image() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(8192)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let src = 0x10000;
+    let dst = src + 4096;
+    let _mapping = memory.map(
+        src,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 8192)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let storage = ImageStorage::Pitch { row_pitch: 256 };
+    let image = r.insert_guest_image(
+        &info(
+            dst,
+            ImageFormat::R32Uint,
+            64,
+            16,
+            ImageMemoryLayout {
+                storage,
+                layer_stride: 4096,
+            },
+        ),
+        &SPACE,
+    )?;
+    r.prepare_image(image, false, false)?;
+    assert!(r.texture_cache.get(image).synchronized);
+    let layout = ImageFootprint::packed_rect(
+        [64, 1],
+        0,
+        4,
+        storage,
+        ByteRect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 1,
+        },
+    );
+    let surface = |address| MemoryCopySurface {
+        address,
+        bytes: 256,
+        layout,
+    };
+    let copy = MemoryCopy {
+        source: surface(src),
+        destination: surface(dst),
+    };
+    r.device_buffer(src, 256, vk::BufferUsageFlags::TRANSFER_SRC, true, false)?;
+    assert!(r.accelerate_dma(&copy, &SPACE)?);
+    assert!(!r.texture_cache.get(image).synchronized);
+    r.prepare_image(image, false, false)?;
+    assert!(r.texture_cache.get(image).synchronized);
+    drop(r);
+    drop(cache);
+    validation.check()?;
+    Ok(())
+}
+
+#[test]
 fn mirrored_dma_destinations_require_native_readback() -> Result<(), VulkanError> {
     use nixe_memory::device_memory::DeviceMemoryInterface;
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {

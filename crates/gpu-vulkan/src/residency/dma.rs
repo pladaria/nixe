@@ -209,6 +209,20 @@ impl Residency<'_> {
         if !index.registered(source, bytes) && !index.registered(destination, bytes) {
             return Ok(false);
         }
+        // The RAM mirror can refresh a sampled image only if RAM holds the
+        // source and we won't discard GPU texels outside the copied region.
+        // Use the coherent transfer path when an image needs either producer.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L2572-L2618
+        if self.texture_cache.page_filter.any(destination, bytes)
+            && (self
+                .buffer_cache
+                .gpu_modified_ranges
+                .intersects(source, bytes)
+                || self.texture_cache.region_gpu_modified(source, bytes)
+                || self.texture_cache.region_gpu_modified(destination, bytes))
+        {
+            return Ok(false);
+        }
         // Finish an earlier CPU read before replacing its destination. This
         // copy also mirrors RAM, so preserve publication order before cancelling.
         // https://github.com/zortos293/Lichii/blob/b4b830c8faf1fb5d7b2ad1b892117f4cfd708546/src/video_core/buffer_cache/buffer_cache.h#L1373-L1377
@@ -218,6 +232,7 @@ impl Residency<'_> {
         let result = self.record_dma_buffer_copy::<true>(source, destination, bytes);
         self.runtime.constructing.truncate(retained);
         result.map(|_| {
+            self.texture_cache.write_memory(destination, bytes);
             self.runtime.statistics.dma_buffer_copies += 1;
             true
         })

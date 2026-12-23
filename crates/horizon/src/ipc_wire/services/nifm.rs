@@ -209,10 +209,12 @@ pub(in crate::ipc_wire) fn dispatch_network_request(
     request: CmifRequest<'_>,
     hipc: &HipcRequest<'_>,
 ) -> Result<(Vec<u8>, Option<u32>), IpcWireError> {
-    if !matches!(request.command_id, 0..=4) {
-        return unsupported_service_command("IRequest", request.command_id);
-    }
-    if !request.has_payload_size(0) || has_ipc_descriptors(hipc) {
+    let payload_size = match request.command_id {
+        0..=4 => 0,
+        11 => 1, // SetConnectionConfirmationOption(s8)
+        _ => return unsupported_service_command("IRequest", request.command_id),
+    };
+    if !request.has_payload_size(payload_size) || has_ipc_descriptors(hipc) {
         return network_request_response(
             request.token,
             is_domain,
@@ -235,8 +237,11 @@ pub(in crate::ipc_wire) fn dispatch_network_request(
             }
             semantic_success(request.token, is_domain, &[], &handles, &[], None)
         }
-        3 => {
-            // Offline requests finish synchronously; cancel has no pending work.
+        // @SIMPLIFICATION Offline submissions complete synchronously without
+        // a confirmation dialog. Neither cancel nor the dialog option changes
+        // the request result or signals the events. Only Submit does that.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/nifm/nifm.cpp#L518
+        3 | 11 => {
             network_request_response(request.token, is_domain, HorizonIpcResult::SUCCESS, &[])
         }
         4 => {

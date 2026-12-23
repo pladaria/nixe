@@ -45,8 +45,11 @@ impl<'a, E: Environment> VertexEnvironment<'a, E> {
 }
 
 impl<E: Environment> Environment for VertexEnvironment<'_, E> {
-    fn predict_vertex_inputs(&self) -> bool {
-        self.source.predict_vertex_inputs()
+    fn predict_shader_inputs(&self) -> bool {
+        self.source.predict_shader_inputs()
+    }
+    fn suggest_texture_type(&mut self, handle: TextureHandle, kind: TextureType) {
+        self.source.suggest_texture_type(handle, kind);
     }
     fn metadata(&self) -> &EnvironmentMetadata {
         &self.metadata

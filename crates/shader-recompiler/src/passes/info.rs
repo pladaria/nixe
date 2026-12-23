@@ -474,7 +474,7 @@ pub fn collect_shader_info<E: Environment>(env: &E, ir: &Ir, program: &mut Progr
     };
     let (base, count) = env.nvn_storage_table().unwrap_or((default_base, 16));
     program.info.nvn_buffer_base = base;
-    let mut inputs = (program.stage == Stage::VertexB && env.predict_vertex_inputs())
+    let mut inputs = (program.stage == Stage::VertexB && env.predict_shader_inputs())
         .then(VertexInputs::default);
     for &block in &program.post_order {
         for &id in ir.block(block)?.instructions() {

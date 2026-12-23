@@ -26,14 +26,14 @@ use std::{
 struct Candidate {
     metadata: EnvironmentMetadata,
     code: Box<[u8]>,
-    next_handle: u32,
+    texture_types: Vec<TextureType>,
 }
 
 // @SPECULATIVE Missing bindings follow the common NVN2 descriptor layout.
 // A wrong guess only costs a pipeline cache miss at dispatch.
 // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/shader_environment.h#L234-L241
 impl sc::Environment for Candidate {
-    fn predict_vertex_inputs(&self) -> bool {
+    fn predict_shader_inputs(&self) -> bool {
         true
     }
     fn metadata(&self) -> &EnvironmentMetadata {
@@ -58,16 +58,20 @@ impl sc::Environment for Candidate {
     fn read_texture_handle(&mut self, _: HandleKey) -> sc::Result<TextureHandle> {
         // RecordingEnvironment interns each binding. Give independent bindings
         // distinct tokens so a query on one never constrains the others.
-        let token = self.next_handle;
-        self.next_handle += 1;
+        let token = self.texture_types.len() as u32;
+        self.texture_types
+            .push(if self.metadata.stage == Stage::Compute {
+                TextureType::ColorArray2D
+            } else {
+                TextureType::Color2D
+            });
         Ok(TextureHandle(token))
     }
-    fn read_texture_type(&mut self, _: TextureHandle) -> sc::Result<TextureType> {
-        Ok(if self.metadata.stage == Stage::Compute {
-            TextureType::ColorArray2D
-        } else {
-            TextureType::Color2D
-        })
+    fn suggest_texture_type(&mut self, handle: TextureHandle, kind: TextureType) {
+        self.texture_types[handle.0 as usize] = kind;
+    }
+    fn read_texture_type(&mut self, handle: TextureHandle) -> sc::Result<TextureType> {
+        Ok(self.texture_types[handle.0 as usize])
     }
     fn read_texture_pixel_format(&mut self, _: TextureHandle) -> sc::Result<TexturePixelFormat> {
         Ok(TexturePixelFormat::R16G16B16A16_FLOAT)
@@ -133,6 +137,7 @@ struct Work {
     stages: Vec<Candidate>,
     entry: LinkedEntry,
     library: bool,
+    ndc_minus_one_to_one: bool,
 }
 impl Work {
     fn bytes(&self) -> usize {
@@ -165,23 +170,24 @@ struct Batch {
     loaded: super::linked::LoadedStages,
     compute: HashSet<u64>,
     graphics: Option<GraphicsVariants>,
-    formats: Mutex<HashMap<u32, GraphicsVariants>>,
+    formats: Mutex<HashMap<(u32, bool), GraphicsVariants>>,
     stop: Arc<AtomicBool>,
 }
 impl Batch {
     // Both rate modes must use exactly the attribute formats baked into the
     // SPIR-V. Share their large runtime states across all pairs of one format.
-    fn graphics(&self, unsigned: u32) -> GraphicsVariants {
+    fn graphics(&self, unsigned: u32, ndc: bool) -> GraphicsVariants {
         let base = self.graphics.as_ref().unwrap();
-        if unsigned == 0 {
+        if unsigned == 0 && ndc == base.primary.ndc_minus_one_to_one {
             return base.clone();
         }
         self.formats
             .lock()
             .unwrap()
-            .entry(unsigned)
+            .entry((unsigned, ndc))
             .or_insert_with(|| {
                 let mut state = (*base.primary).clone();
+                state.ndc_minus_one_to_one = ndc;
                 for (slot, ty) in state.vertex_input_types.iter_mut().enumerate() {
                     if unsigned & (1 << slot) != 0 {
                         *ty = AttributeType::UnsignedInt;
@@ -268,10 +274,10 @@ impl Program {
         ) {
             (1, [Compute]) => None,
             (2, [Vertex, Fragment] | [Vertex, Geometry, Fragment]) => {
-                Some(batch.graphics(unsigned))
+                Some(batch.graphics(unsigned, work.ndc_minus_one_to_one))
             }
             (2, [Vertex, Fragment, Vertex, Fragment]) => {
-                let variants = batch.graphics(unsigned);
+                let variants = batch.graphics(unsigned, work.ndc_minus_one_to_one);
                 variants.full_rate.as_ref()?;
                 Some(variants)
             }
@@ -307,7 +313,8 @@ impl Program {
             snapshots.push(SnapshotEnvironment::new(candidate.metadata.clone(), obs));
         }
         let unsigned = programs[0].program().unsigned_vertex_inputs;
-        let graphics = (programs.len() == 2).then(|| batch.graphics(unsigned));
+        let graphics =
+            (programs.len() == 2).then(|| batch.graphics(unsigned, work.ndc_minus_one_to_one));
         let runtime = graphics.as_ref().map(|g| g.primary.as_ref());
         let plans = super::shader::prepare_stages(programs, config, runtime)?;
         let dual = plans.len() == 2 && graphics.as_ref().is_some_and(|g| g.full_rate.is_some());
@@ -481,7 +488,7 @@ impl PipelineCompiler {
         template: Option<GraphicsTemplate>,
         scan: impl FnOnce(
             &mut dyn FnMut(&[u8], [u32; 3], u32, u32),
-            &mut dyn FnMut(&[u8], &[u8]),
+            &mut dyn FnMut(&[u8], &[u8], bool),
         ) -> bool,
         mut publish: impl FnMut(Precompiled),
         service: impl FnMut(),
@@ -540,7 +547,7 @@ impl PipelineCompiler {
                 }
                 programs.push(Work {
                     stages: vec![Candidate {
-                        next_handle: 0,
+                        texture_types: Vec::new(),
                         metadata: EnvironmentMetadata {
                             isa: ShaderIsa::Ampere,
                             stage: Stage::Compute,
@@ -553,10 +560,11 @@ impl PipelineCompiler {
                         code: code.into(),
                     }],
                     entry: store.entry(&key, &[], scale),
+                    ndc_minus_one_to_one: false,
                     library: false,
                 });
             },
-            &mut |vertex, fragment| {
+            &mut |vertex, fragment, ndc_minus_one_to_one| {
                 poll.borrow_mut().poll();
                 let Some(runtime_key) = &runtime_key else {
                     return;
@@ -565,6 +573,7 @@ impl PipelineCompiler {
                     return;
                 }
                 let key = Sha256::new()
+                    .chain_update([u8::from(ndc_minus_one_to_one)])
                     .chain_update((vertex.len() as u64).to_le_bytes())
                     .chain_update(vertex)
                     .chain_update(fragment)
@@ -586,7 +595,7 @@ impl PipelineCompiler {
                         return;
                     };
                     stages.push(Candidate {
-                        next_handle: 0,
+                        texture_types: Vec::new(),
                         metadata,
                         code: code.into(),
                     });
@@ -595,6 +604,7 @@ impl PipelineCompiler {
                 graphics.push(Work {
                     stages,
                     entry: store.entry(runtime_key, &key, scale),
+                    ndc_minus_one_to_one,
                     library: false,
                 });
             },
@@ -760,7 +770,7 @@ mod tests {
                 ..Default::default()
             },
             code: Default::default(),
-            next_handle: 0,
+            texture_types: Vec::new(),
         };
         let env = RecordingEnvironment::new(&mut vertex);
         sc::passes::collect_shader_info(&env, &ir, &mut program)?;
@@ -778,7 +788,7 @@ mod tests {
         let mut stage = Candidate {
             metadata: EnvironmentMetadata::default(),
             code: Default::default(),
-            next_handle: 0,
+            texture_types: Vec::new(),
         };
         let mut env = RecordingEnvironment::new(&mut stage);
         let a = HandleKey::default();
@@ -790,7 +800,10 @@ mod tests {
         let y = env.read_texture_handle(b).unwrap();
         assert_ne!(x, y);
         assert_eq!(env.read_texture_handle(a).unwrap(), x);
-        env.read_texture_type(x).unwrap();
+        env.suggest_texture_type(x, TextureType::ColorCube);
+        assert!(env.observations().texture_types.is_empty());
+        assert_eq!(env.read_texture_type(x).unwrap(), TextureType::ColorCube);
+        assert_eq!(env.observations().texture_types[&x], TextureType::ColorCube);
         env.is_texture_pixel_format_integer(y).unwrap();
         assert!(!env.observations().texture_types.contains_key(&y));
         assert!(!env.observations().texture_integer_formats.contains_key(&x));

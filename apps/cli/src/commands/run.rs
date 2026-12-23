@@ -519,7 +519,8 @@ fn run_machine(
                 if hle {
                     renderer.load_nvn_disk_resources(&cache_load_stop);
                 } else {
-                    renderer.load_ampere_disk_resources(&cache_load_stop, precompile);
+                    // Populate the shared shader libraries before restoring
+                    // recorded draws, so those draws can link against them.
                     if let Some(mount) = shader_source {
                         renderer.precompile_ampere(&cache_load_stop, |compute, graphics| {
                             mount
@@ -527,6 +528,7 @@ fn run_machine(
                                 .visit_shaders(&cache_load_stop, compute, graphics)
                         });
                     }
+                    renderer.load_ampere_disk_resources(&cache_load_stop, precompile);
                 }
                 let _ =
                     diagnostics_sender.send((renderer.cache_monitor(), renderer.frame_metrics()));

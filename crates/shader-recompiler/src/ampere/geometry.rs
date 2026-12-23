@@ -122,7 +122,14 @@ fn prove_setup_dead(env: &mut impl Environment, entry: ProgramOffset, handler: u
                 reads |= bit(i.bits(24, 8));
             }
             writes |= bit(i.bits(16, 8));
-        } else if matches!(op, 0x805 | 0xab9 | 0x945) {
+        } else if op == 0x805 {
+            // The supported CS2R SRZ form clears a pair, including R3 for R2.
+            let dst = i.bits(16, 8);
+            writes |= bit(dst) | bit(dst + 1);
+        } else if op == 0x3c2 {
+            // R2UR reads a GPR and the lane predicate, and writes a uniform.
+            reads |= bit(i.bits(24, 8));
+        } else if matches!(op, 0xab9 | 0x945) {
             // No read or write of the installation's R0/R1/R3 and P0 state.
         } else if matches!(op, 0x381 | 0x981) {
             if op == 0x381 {
@@ -156,7 +163,15 @@ fn prove_setup_dead(env: &mut impl Environment, entry: ProgramOffset, handler: u
             reads |= sources(false);
             read_predicates |= pred(i.bits(87, 3));
             writes |= bit(i.bits(16, 8));
-        } else if matches!(family, 0x24 | 0x16 | 0x11 | 0x12) && form != 0 {
+        } else if matches!(op, 0x210 | 0x810 | 0xa10 | 0xc10) {
+            // IADD3.X consumes two carries, independent of the output pair.
+            reads |= sources(true);
+            if i.bits(74, 1) != 0 {
+                read_predicates |= pred(i.bits(87, 3)) | pred(i.bits(77, 3));
+            }
+            write_predicates |= pred(i.bits(81, 3)) | pred(i.bits(84, 3));
+            writes |= bit(i.bits(16, 8));
+        } else if op == 0x819 || matches!(family, 0x24 | 0x16 | 0x11 | 0x12) && form != 0 {
             reads |= sources(true);
             if matches!(family, 0x24 | 0x11) && i.bits(74, 1) != 0 {
                 read_predicates |= pred(i.bits(87, 3));
@@ -214,30 +229,60 @@ mod tests {
     use super::*;
     use crate::environment::{Observations, SnapshotEnvironment};
 
+    fn sequence(words: &[u128]) -> Result<()> {
+        let instructions = words
+            .iter()
+            .copied()
+            .enumerate()
+            .flat_map(|(n, word)| {
+                let at = SETUP_BYTES + n as u32 * 16;
+                [
+                    (ProgramOffset(at), word as u64),
+                    (ProgramOffset(at + 8), (word >> 64) as u64),
+                ]
+            })
+            .collect();
+        let mut env = SnapshotEnvironment::new(
+            Default::default(),
+            Observations {
+                instructions,
+                ..Default::default()
+            },
+        );
+        prove_setup_dead(
+            &mut env,
+            ProgramOffset(0),
+            SETUP_BYTES + words.len() as u32 * 16,
+        )
+    }
+
+    #[test]
+    fn geometry_setup_checks_shift_sources_and_carry_inputs_before_pair_clear() {
+        let shift = 0x001fc800_0001167a_00000010_ff007819u128;
+        let add = 0x000fca00_007fe4ff_00011500_ff0b7a10u128;
+        let clear = 0x004fce00_0001ff00_00000000_00027805u128;
+        let broadcast = 0x00043000_000e0000_00000000_030773c2u128;
+        let exit = 0x000fea00_03800000_00000000_0000794du128;
+        sequence(&[shift, clear, broadcast, exit]).unwrap();
+        for words in [
+            vec![shift, broadcast, exit],
+            vec![shift, clear & !(7 << 12), broadcast, exit],
+            vec![(shift & !(255 << 64)) | (3 << 64), exit],
+            vec![shift, add & !(7 << 87), exit],
+            vec![shift, add & !(7 << 77), exit],
+        ] {
+            assert!(
+                sequence(&words)
+                    .unwrap_err()
+                    .message
+                    .contains("reads exit setup")
+            );
+        }
+    }
+
     #[test]
     fn geometry_select_distinguishes_uniform_and_live_setup_registers() {
-        let check = |word: u128| {
-            let exit = 0x000fea00_03800000_00000000_0000794du128;
-            let instructions = [word, exit]
-                .into_iter()
-                .enumerate()
-                .flat_map(|(n, word)| {
-                    let at = SETUP_BYTES + n as u32 * 16;
-                    [
-                        (ProgramOffset(at), word as u64),
-                        (ProgramOffset(at + 8), (word >> 64) as u64),
-                    ]
-                })
-                .collect();
-            let mut env = SnapshotEnvironment::new(
-                Default::default(),
-                Observations {
-                    instructions,
-                    ..Default::default()
-                },
-            );
-            prove_setup_dead(&mut env, ProgramOffset(0), SETUP_BYTES + 32)
-        };
+        let check = |word| sequence(&[word, 0x000fea00_03800000_00000000_0000794du128]);
         // FSEL R0, R12, UR1, !P3 overwrites R0 without touching R1.
         let uniform = 0x000fca00_0d800000_00000001_0c007c08;
         check(uniform).unwrap();

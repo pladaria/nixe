@@ -1311,6 +1311,14 @@ fn six_axis_key(handle: u32) -> Result<(u8, u8, u8), crate::HorizonIpcResult> {
     Ok((npad, style, device))
 }
 
+// The four low bits identify the assigned player independently of connection
+// state. The other and handheld slots have no player LEDs.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/hid/hid_server.cpp#L761-L793
+pub(crate) fn player_led_pattern(id: u32) -> Option<u64> {
+    const PATTERNS: [u64; 10] = [1, 3, 7, 15, 9, 5, 13, 6, 0, 0];
+    Some(PATTERNS[npad_index(id)?])
+}
+
 fn npad_index(id: u32) -> Option<usize> {
     match id {
         0..=7 => Some(id as usize),
