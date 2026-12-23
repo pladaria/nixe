@@ -205,7 +205,9 @@ impl Build {
                 None
             };
             let source = library.map_or(Parts::Full(code), Parts::Link);
-            let executable = self.compiler.build(&self.pipeline, source)?;
+            let executable = self
+                .compiler
+                .build(&self.pipeline, source, &self.compiler.driver)?;
             // Rebuildable contracts retain compressed words after first driver use.
             // A packing error must still release an already constructed pipeline.
             if let Err(error) = shader.compress_retained() {
@@ -427,6 +429,15 @@ impl PipelineCompiler {
             .as_ref()
             .map(|directory| directory.path.as_path())
     }
+    pub(super) fn catalog_driver(
+        &self,
+        profile: &crate::DeviceProfile,
+    ) -> Result<DriverCache, VulkanError> {
+        self.compiler.driver.catalog(profile)
+    }
+    pub(super) fn restored_driver_bytes(&self) -> usize {
+        self.compiler.driver.restored_bytes
+    }
     pub(crate) fn normalize_graphics(&self, state: &GraphicsState) -> StaticGraphicsState {
         self.compiler.normalize(state)
     }
@@ -529,7 +540,9 @@ impl PipelineCompiler {
             && let Some(libraries) = self.compiler.libraries.get()
             && let Some(handle) = libraries.find(&pipeline, &shader, || *digest)
         {
-            let executable = self.compiler.build(&pipeline, Parts::Link(handle))?;
+            let executable =
+                self.compiler
+                    .build(&pipeline, Parts::Link(handle), &self.compiler.driver)?;
             pipeline.complete(Ok(executable), &self.compiler.failure);
             return Ok(pipeline);
         }
@@ -773,13 +786,16 @@ impl Compiler {
         &self,
         pipeline: &NativePipeline,
         source: Parts<'_>,
+        driver: &DriverCache,
     ) -> Result<Executable, CompileError> {
         let start = Instant::now();
         let mut metrics = PipelineMetrics::default();
         let handle = match (&pipeline.graphics, source) {
-            (Some(state), parts) => self.graphics(parts, &pipeline.layout, state, &mut metrics)?,
+            (Some(state), parts) => {
+                self.graphics(parts, &pipeline.layout, state, &mut metrics, driver)?
+            }
             (None, Parts::Full(code)) => {
-                self.compute(&self.modules(code)?, &pipeline.layout, &mut metrics)?
+                self.compute(&self.modules(code)?, &pipeline.layout, &mut metrics, driver)?
             }
             (None, _) => unreachable!("compute has no graphics library"),
         };

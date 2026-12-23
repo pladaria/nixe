@@ -522,11 +522,16 @@ fn run_machine(
                     // Populate the shared shader libraries before restoring
                     // recorded draws, so those draws can link against them.
                     if let Some(mount) = shader_source {
-                        renderer.precompile_ampere(&cache_load_stop, |compute, graphics| {
-                            mount
-                                .romfs()
-                                .visit_shaders(&cache_load_stop, compute, graphics)
-                        });
+                        let identity = mount.romfs_identity().map(|id| format!("{id:?}"));
+                        renderer.precompile_ampere(
+                            &cache_load_stop,
+                            identity.as_deref(),
+                            |compute, graphics| {
+                                mount
+                                    .romfs()
+                                    .visit_shaders(&cache_load_stop, compute, graphics)
+                            },
+                        );
                     }
                     renderer.load_ampere_disk_resources(&cache_load_stop, precompile);
                 }

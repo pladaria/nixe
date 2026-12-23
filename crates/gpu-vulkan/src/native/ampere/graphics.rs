@@ -30,6 +30,7 @@ pub(in crate::native) struct Cache {
 /// Draws borrow their channel once, independently of pipeline selection and eviction.
 #[derive(Default)]
 pub(in crate::native) struct PipelineCache {
+    pub(super) catalog: Option<crate::cache::RomfsCatalog>,
     pub(super) compute: super::compute::Cache,
     programs: HashMap<(u64, Stage, Option<u64>), Rc<shader::Program>>,
     graphics: HashMap<Key, disk::CachedPipeline>,
@@ -946,7 +947,11 @@ impl NativeExecution<'_> {
             let runtime = key.runtime();
             let variants = key.pair().filter(|_| programs.len() == 2).map(|ids| {
                 cache.pairs.lookups += 1;
-                cache.pairs.variants.entry((ids, key.scale)).or_default()
+                let variants = cache.pairs.variants.entry((ids, key.scale)).or_default();
+                if let Some(catalog) = &mut cache.catalog {
+                    variants.extend(catalog.graphics(ids, key.scale));
+                }
+                variants
             });
             let reuse = variants.as_deref().and_then(|variants| {
                 variants.iter().find_map(|candidate| {

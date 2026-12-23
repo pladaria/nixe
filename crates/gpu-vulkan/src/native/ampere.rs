@@ -17,6 +17,7 @@ impl NativeGpuExecution {
     pub fn precompile_ampere(
         &mut self,
         stop: &Arc<std::sync::atomic::AtomicBool>,
+        identity: Option<&str>,
         scan: impl FnOnce(
             &mut dyn FnMut(&[u8], [u32; 3], u32, u32),
             &mut dyn FnMut(&[u8], &[u8], bool),
@@ -56,9 +57,10 @@ impl NativeGpuExecution {
                 }
             });
         }
-        compiler.precompile_romfs(
+        cache.catalog = compiler.precompile_romfs(
             stop,
             configuration,
+            identity,
             reserved,
             &profile,
             template,
@@ -85,6 +87,9 @@ impl NativeGpuExecution {
         let mut configuration = self.residency.device().profile().shader_compiler.clone();
         configuration.settings.resolution_info = self.residency.access().resolution();
         let profile = self.residency.device().profile_handle();
+        // After the first complete catalog build, use the normal recent-session
+        // policy. Older graphics recipes can warm on workers or on first draw.
+        let precompile = precompile && self.ampere.pipelines.catalog.is_none();
         self.ampere
             .pipelines
             .load(&compiler, &profile, configuration, precompile, stop, || {

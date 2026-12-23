@@ -241,6 +241,12 @@ impl NativeExecution<'_> {
         let pipeline = if let Some(pipeline) = pipeline {
             pipeline
         } else {
+            if let Some(catalog) = &mut cache.catalog
+                && let Some(candidate) =
+                    catalog.compute(hash, [resolution.up_scale, resolution.down_shift])
+            {
+                cache.compute.candidates.insert(pipeline_key, candidate);
+            }
             // The program hash includes the captured CFG, launch dimensions,
             // shared/local memory and flow constants. Validate the remaining
             // queries against live descriptors before publishing any pipeline.
@@ -282,12 +288,15 @@ impl NativeExecution<'_> {
                     [0; 8],
                     None,
                 )?;
-                let native = self
+                log::debug!("compiled native compute pipeline: shader={hash:#x}");
+                (shader, inputs, None)
+            };
+            let native = match native {
+                Some(native) => native,
+                None => self
                     .compiler
                     .request(PipelineRecipe::Compute(shader.clone()))
-                    .map_err(compilation)?;
-                log::debug!("compiled native compute pipeline: shader={hash:#x}");
-                (shader, inputs, native)
+                    .map_err(compilation)?,
             };
             let observations =
                 shader::dependencies(&inputs.stages[0], program.flow_constants.clone());

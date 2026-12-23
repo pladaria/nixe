@@ -1,11 +1,14 @@
 //! Prime Vulkan libraries and index linked shaders. The guest must validate
 //! the inputs observed during translation before adopting a speculative pair.
 //! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp#L2099-L2260
+mod catalog;
 use super::{
     CompileError, CompiledStage, NativePipeline, PipelineCompiler, Priority, ShaderArtifact,
     archive::WarmupUi,
     linked::{LinkedEntry, Stages},
 };
+use catalog::Record;
+pub(crate) use catalog::RomfsCatalog;
 use nixe_gpu::{
     shader_compilation::{Configuration, ShaderInputs},
     shader_encoding,
@@ -166,14 +169,19 @@ impl GraphicsVariants {
 }
 
 struct Batch {
+    driver: super::driver::DriverCache,
     config: Configuration,
     loaded: super::linked::LoadedStages,
     compute: HashSet<u64>,
+    formats: Formats,
+    stop: Arc<AtomicBool>,
+    saved: AtomicBool,
+}
+struct Formats {
     graphics: Option<GraphicsVariants>,
     formats: Mutex<HashMap<(u32, bool), GraphicsVariants>>,
-    stop: Arc<AtomicBool>,
 }
-impl Batch {
+impl Formats {
     // Both rate modes must use exactly the attribute formats baked into the
     // SPIR-V. Share their large runtime states across all pairs of one format.
     fn graphics(&self, unsigned: u32, ndc: bool) -> GraphicsVariants {
@@ -209,7 +217,7 @@ pub(crate) struct ShaderPair {
 
 pub(crate) struct ComputeCandidate {
     pub shader: Arc<ShaderArtifact>,
-    pub native: NativePipeline,
+    pub native: Option<NativePipeline>,
     pub snapshot: SnapshotEnvironment,
 }
 
@@ -219,6 +227,7 @@ pub(crate) enum Precompiled {
 }
 
 struct Completed {
+    record: Record,
     driver_hit: Option<bool>,
     restored: bool,
     programs: smallvec::SmallVec<[Precompiled; 2]>,
@@ -236,22 +245,33 @@ impl Program {
     // The live capture supplies instructions. Persist only the identities
     // and specialization observations required to validate each binding.
     fn load(work: &Work, batch: &Batch) -> Option<Self> {
-        let (stages, (keys, unsigned, inputs)) = work.entry.load(&batch.loaded, |bytes| {
+        let ndc = (work.stages.len() == 2).then_some(work.ndc_minus_one_to_one);
+        let program = Self::restore(&work.entry, &batch.loaded, &batch.formats, ndc)?;
+        program
+            .inputs
+            .stages
+            .iter()
+            .zip(&work.stages)
+            .all(|(s, c)| s.metadata() == &c.metadata)
+            .then_some(program)
+    }
+
+    fn restore(
+        entry: &LinkedEntry,
+        loaded: &super::linked::LoadedStages,
+        formats: &Formats,
+        ndc: Option<bool>,
+    ) -> Option<Self> {
+        let (stages, (keys, unsigned, inputs)) = entry.load(loaded, |bytes| {
             let (keys, body) = bytes.split_at_checked(16)?;
-            let (unsigned, body) = if work.stages.len() == 2 {
+            let (unsigned, body) = if ndc.is_some() {
                 let (mask, body) = body.split_first_chunk()?;
                 (u32::from_le_bytes(*mask), body)
             } else {
                 (0, body)
             };
             let inputs = shader_encoding::decode_inputs(body, true)?;
-            if inputs.stages.len() != work.stages.len()
-                || !inputs
-                    .stages
-                    .iter()
-                    .zip(&work.stages)
-                    .all(|(s, c)| s.metadata() == &c.metadata)
-            {
+            if inputs.stages.len() != 1 + usize::from(ndc.is_some()) {
                 return None;
             }
             Some((
@@ -265,19 +285,19 @@ impl Program {
         })?;
         use nixe_gpu::ShaderStage::*;
         let graphics = match (
-            work.stages.len(),
+            ndc,
             stages
                 .iter()
                 .map(|s| s.stage)
                 .collect::<smallvec::SmallVec<[_; 4]>>()
                 .as_slice(),
         ) {
-            (1, [Compute]) => None,
-            (2, [Vertex, Fragment] | [Vertex, Geometry, Fragment]) => {
-                Some(batch.graphics(unsigned, work.ndc_minus_one_to_one))
+            (None, [Compute]) => None,
+            (Some(ndc), [Vertex, Fragment] | [Vertex, Geometry, Fragment]) => {
+                Some(formats.graphics(unsigned, ndc))
             }
-            (2, [Vertex, Fragment, Vertex, Fragment]) => {
-                let variants = batch.graphics(unsigned, work.ndc_minus_one_to_one);
+            (Some(ndc), [Vertex, Fragment, Vertex, Fragment]) => {
+                let variants = formats.graphics(unsigned, ndc);
                 variants.full_rate.as_ref()?;
                 Some(variants)
             }
@@ -313,8 +333,8 @@ impl Program {
             snapshots.push(SnapshotEnvironment::new(candidate.metadata.clone(), obs));
         }
         let unsigned = programs[0].program().unsigned_vertex_inputs;
-        let graphics =
-            (programs.len() == 2).then(|| batch.graphics(unsigned, work.ndc_minus_one_to_one));
+        let graphics = (programs.len() == 2)
+            .then(|| batch.formats.graphics(unsigned, work.ndc_minus_one_to_one));
         let runtime = graphics.as_ref().map(|g| g.primary.as_ref());
         let plans = super::shader::prepare_stages(programs, config, runtime)?;
         let dual = plans.len() == 2 && graphics.as_ref().is_some_and(|g| g.full_rate.is_some());
@@ -352,6 +372,7 @@ impl Program {
         }
         proof.extend(shader_encoding::encode_inputs(&inputs));
         if let Err(e) = work.entry.save(&stages, &proof) {
+            batch.saved.store(false, Ordering::Relaxed);
             log::warn!("cannot save RomFS shader: {e}");
         }
         Ok(Self {
@@ -361,6 +382,41 @@ impl Program {
             stages: stages.into_boxed_slice(),
         })
     }
+}
+
+fn shader_pairs(
+    inputs: ShaderInputs,
+    stages: Stages,
+    graphics: GraphicsVariants,
+) -> smallvec::SmallVec<[ShaderPair; 2]> {
+    let inputs = Arc::new(inputs);
+    let mut primary = stages.into_vec();
+    let alternate = (primary.len() == 4).then(|| primary.split_off(2));
+    let shader = Arc::new(ShaderArtifact::new(primary.into_boxed_slice()));
+    let alternate = alternate.map(|pair| Arc::new(ShaderArtifact::new(pair.into_boxed_slice())));
+    let mut pairs = smallvec::SmallVec::new();
+    shader.retain_code();
+    if shader.stages.len() == 2
+        && let Some(runtime) = graphics.full_rate
+    {
+        let other = if let Some(other) = alternate {
+            other.retain_code();
+            other
+        } else {
+            shader.clone()
+        };
+        pairs.push(ShaderPair {
+            runtime,
+            shader: other,
+            inputs: inputs.clone(),
+        });
+    }
+    pairs.push(ShaderPair {
+        runtime: graphics.primary,
+        shader,
+        inputs,
+    });
+    pairs
 }
 
 #[derive(Default)]
@@ -392,6 +448,11 @@ impl PipelineCompiler {
             return Err(CompileError::Stopped);
         }
         let mut result = Completed {
+            record: Record {
+                keys,
+                id: work.entry.id,
+                ndc: graphics.is_some().then_some(work.ndc_minus_one_to_one),
+            },
             driver_hit: None,
             restored,
             programs: Default::default(),
@@ -399,12 +460,12 @@ impl PipelineCompiler {
         let Some(graphics) = graphics else {
             if !batch.compute.contains(&keys[0]) {
                 let shader = Arc::new(ShaderArtifact::new(stages));
-                let (native, hit) = self.warm_compute(&shader)?;
+                let (native, hit) = self.warm_compute(&shader, &batch.driver)?;
                 result.driver_hit = Some(hit);
                 result.programs.push(Precompiled::Compute(
                     keys[0],
                     Box::new(ComputeCandidate {
-                        native,
+                        native: Some(native),
                         shader,
                         snapshot: inputs.stages.into_iter().next().unwrap(),
                     }),
@@ -412,50 +473,20 @@ impl PipelineCompiler {
             }
             return Ok(result);
         };
-        let inputs = Arc::new(inputs);
-        let mut primary = stages.into_vec();
-        let alternate = (primary.len() == 4).then(|| primary.split_off(2));
-        let shader = Arc::new(ShaderArtifact::new(primary.into_boxed_slice()));
-        let alternate =
-            alternate.map(|pair| Arc::new(ShaderArtifact::new(pair.into_boxed_slice())));
+        let pairs = shader_pairs(inputs, stages, graphics);
         if work.library {
             let pass =
                 LibraryPass::predict(&work.stages[0].metadata.sph, &work.stages[1].metadata.sph);
             let pair = match pass {
-                LibraryPass::Primary => &shader,
-                LibraryPass::DualHdr | LibraryPass::Rgba16 => alternate.as_ref().unwrap_or(&shader),
+                LibraryPass::Primary => &pairs.last().unwrap().shader,
+                LibraryPass::DualHdr | LibraryPass::Rgba16 => &pairs[0].shader,
             };
-            result.driver_hit = self.warm_graphics(pair, pass)?;
+            result.driver_hit = self.warm_graphics(pair, pass, &batch.driver)?;
         }
-        shader.retain_code();
-        shader.compress_retained()?;
-        if shader.stages.len() == 2
-            && let Some(runtime) = graphics.full_rate
-        {
-            let other = if let Some(other) = alternate {
-                other.retain_code();
-                other.compress_retained()?;
-                other
-            } else {
-                shader.clone()
-            };
-            result.programs.push(Precompiled::Graphics(
-                keys,
-                ShaderPair {
-                    runtime,
-                    shader: other,
-                    inputs: inputs.clone(),
-                },
-            ));
+        for pair in pairs {
+            pair.shader.compress_retained()?;
+            result.programs.push(Precompiled::Graphics(keys, pair));
         }
-        result.programs.push(Precompiled::Graphics(
-            keys,
-            ShaderPair {
-                runtime: graphics.primary,
-                shader,
-                inputs,
-            },
-        ));
         Ok(result)
     }
 
@@ -483,6 +514,7 @@ impl PipelineCompiler {
         self: &Arc<Self>,
         stop: &Arc<AtomicBool>,
         config: Configuration,
+        identity: Option<&str>,
         compute: HashSet<u64>,
         profile: &crate::DeviceProfile,
         template: Option<GraphicsTemplate>,
@@ -492,27 +524,62 @@ impl PipelineCompiler {
         ) -> bool,
         mut publish: impl FnMut(Precompiled),
         service: impl FnMut(),
-    ) {
-        let Some(dir) = self.disk_directory() else {
-            return;
-        };
-        let runtime = template.and_then(|t| {
-            if let Err(err) = self.start_libraries([t.primary, t.dual_hdr, t.rgba16]) {
-                log::warn!("cannot prepare graphics libraries: {err}");
-                return None;
-            }
-            Some(t.runtime)
-        });
+    ) -> Option<RomfsCatalog> {
+        let dir = self.disk_directory()?;
         if stop.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
         let start = Instant::now();
         let store = super::linked::Store::new(dir, profile);
         let scale = config.settings.resolution_info;
         let scale = [scale.up_scale, scale.down_shift];
-        let runtime_key = runtime
+        let runtime_key = template
             .as_ref()
+            .map(|t| &t.runtime)
             .map(|runtime| Sha256::digest(format!("NX RomFS pair 5 {runtime:?}")));
+        let memory = super::host_memory_bytes().unwrap_or(8 << 30);
+        let marker = identity.map(|id| {
+            catalog::marker(
+                &store,
+                id,
+                profile,
+                runtime_key.as_ref().map(|hash| hash.as_slice()),
+                scale,
+                memory,
+            )
+        });
+        if let Some(index) = marker.as_ref().and_then(|entry| {
+            RomfsCatalog::open(
+                &store,
+                entry,
+                super::driver::DriverCache::catalog_size(dir, profile)?,
+                scale,
+                template.as_ref().map(|t| &t.runtime),
+            )
+        }) {
+            log::info!(
+                "loaded RomFS shader index in {:?}, skipping catalog precompilation",
+                start.elapsed()
+            );
+            return Some(index);
+        }
+        let driver = match self.catalog_driver(profile) {
+            Ok(driver) => driver,
+            Err(error) => {
+                log::warn!("cannot initialize RomFS driver cache: {error}");
+                return None;
+            }
+        };
+        let mut saved = true;
+        let runtime = template.and_then(|t| {
+            if let Err(err) = self.start_libraries([t.primary, t.dual_hdr, t.rgba16]) {
+                log::warn!("cannot prepare graphics libraries: {err}");
+                saved = false;
+                return None;
+            }
+            Some(t.runtime)
+        });
+        let runtime_key = runtime_key.filter(|_| runtime.is_some());
         let mut ui = WarmupUi::new(service);
         let (tx, rx) = mpsc::channel();
         let mut seen = HashSet::new();
@@ -521,7 +588,6 @@ impl PipelineCompiler {
         let mut graphics = Vec::new();
         // @SPECULATIVE Bound retained SPIR-V and Vulkan libraries separately.
         // A pair without a speculative render pass can still supply both shaders.
-        let memory = super::host_memory_bytes().unwrap_or(8 << 30);
         let mut budget = memory / 32;
         let mut library_budget = memory / 16;
         let mut deferred = 0usize;
@@ -624,9 +690,13 @@ impl PipelineCompiler {
         let graphics_total = graphics.len();
         programs.append(&mut graphics);
         let batch = Arc::new(Batch {
+            driver,
             compute,
-            graphics: runtime.map(GraphicsVariants::new),
-            formats: Default::default(),
+            formats: Formats {
+                graphics: runtime.map(GraphicsVariants::new),
+                formats: Default::default(),
+            },
+            saved: AtomicBool::new(saved),
             config,
             loaded: Default::default(),
             stop: stop.clone(),
@@ -648,15 +718,18 @@ impl PipelineCompiler {
             }
         }
         drop(tx);
+        let mut records = Vec::with_capacity(total + graphics_total);
         let mut counts = [Counts::default(), Counts::default()];
         while let Some((is_graphics, result)) = ui.receive(&rx) {
             let count = &mut counts[is_graphics as usize];
             match result {
                 Ok(Completed {
+                    record,
                     driver_hit,
                     restored,
                     programs,
                 }) => {
+                    records.push(record);
                     count.variants += programs.len();
                     for program in programs {
                         publish(program);
@@ -690,19 +763,32 @@ impl PipelineCompiler {
             graphics.variants
         );
         if stop.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
-        if !complete
-            || compute.built + compute.unsupported != total
-            || graphics.built + graphics.unsupported != graphics_total
-        {
+        let complete = complete
+            && batch.saved.load(Ordering::Relaxed)
+            && compute.built + compute.unsupported == total
+            && graphics.built + graphics.unsupported == graphics_total;
+        if !complete {
             log::warn!("incomplete RomFS precompilation, will retry missing programs next launch");
         }
-        if (compute.built != compute.restored || graphics.built != graphics.restored)
-            && let Err(e) = self.checkpoint()
-        {
-            log::warn!("cannot checkpoint precompiled pipelines: {e}");
+        // A completed catalog is valid only after the driver cache has reached disk.
+        if !records.is_empty() {
+            match batch.driver.checkpoint() {
+                Ok(bytes)
+                    if complete
+                        && let Some(entry) = marker
+                        && !stop.load(Ordering::Relaxed) =>
+                {
+                    if let Err(e) = catalog::save(&entry, bytes, &records) {
+                        log::warn!("cannot save RomFS shader index: {e}");
+                    }
+                }
+                Ok(_) => (),
+                Err(e) => log::warn!("cannot checkpoint precompiled pipelines: {e}"),
+            }
         }
+        None
     }
 }
 

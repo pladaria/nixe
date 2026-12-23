@@ -358,7 +358,16 @@ impl EnvironmentArchive {
                 Err(error) => log::warn!("cached pipeline construction: {error}"),
             }
         }
-        archive.checkpoint();
+        let driver_bytes = compiler.restored_driver_bytes();
+        if driver_bytes != 0 && loaded == total && archive.restored() == total {
+            // Replaying known recipes can still populate the driver's cache.
+            // Let the periodic and shutdown checkpoints persist that work
+            // instead of rewriting a multi-GB blob before the first frame.
+            archive.flush.bytes.store(driver_bytes, Ordering::Relaxed);
+            archive.last_flush = Instant::now();
+        } else {
+            archive.checkpoint();
+        }
         log::info!(
             "restored linked SPIR-V for {} of {total} cached pipeline recipes",
             archive.restored()

@@ -66,7 +66,7 @@ pub struct GpuConfig {
     pub nvn_hle: bool,
     /// Allow bounded waits and selective omission while guest pipelines compile.
     pub async_shaders: bool,
-    /// Precompile RomFS compute programs, graphics libraries and all known Switch 2 LLE pipelines.
+    /// Build a persistent RomFS shader catalog for Switch 2 LLE.
     pub precompile_shaders: bool,
     pub resolution_scale: ResolutionScale,
     /// Maximum estimated host backing size for a transcoded ASTC image, in MiB.
