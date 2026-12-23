@@ -57,6 +57,19 @@ impl HorizonIpcResult {
     pub(crate) const SM_NOT_REGISTERED: Self = Self::new(MODULE_SM, 7);
     pub(crate) const SM_NOT_ALLOWED: Self = Self::new(MODULE_SM, 8);
     // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/ro/ro_results.h
+    pub(crate) const RO_OUT_OF_ADDRESS_SPACE: Self = Self::new(22, 2);
+    pub(crate) const RO_ALREADY_LOADED: Self = Self::new(22, 3);
+    pub(crate) const RO_INVALID_NRO: Self = Self::new(22, 4);
+    pub(crate) const RO_INVALID_NRR: Self = Self::new(22, 6);
+    pub(crate) const RO_TOO_MANY_NRO: Self = Self::new(22, 7);
+    pub(crate) const RO_TOO_MANY_NRR: Self = Self::new(22, 8);
+    pub(crate) const RO_NOT_AUTHORIZED: Self = Self::new(22, 9);
+    pub(crate) const RO_INVALID_NRR_KIND: Self = Self::new(22, 10);
+    pub(crate) const RO_INTERNAL_ERROR: Self = Self::new(22, 1023);
+    pub(crate) const RO_INVALID_ADDRESS: Self = Self::new(22, 1025);
+    pub(crate) const RO_INVALID_SIZE: Self = Self::new(22, 1026);
+    pub(crate) const RO_NOT_LOADED: Self = Self::new(22, 1028);
+    pub(crate) const RO_NOT_REGISTERED: Self = Self::new(22, 1029);
     pub(crate) const RO_INVALID_SESSION: Self = Self::new(22, 1030);
     pub(crate) const RO_INVALID_PROCESS: Self = Self::new(22, 1031);
 

@@ -130,6 +130,20 @@ impl Visitor<'_> {
             .set_pred(Pred::new(i.bits(84, 3) as u8)?, results[1])
     }
 
+    pub(super) fn f2f(&mut self) -> Result<()> {
+        let i = self.instruction;
+        // SM87 F2F.F16.F32 rounds the modified register to the low half
+        // and clears the high half. Only the default rounding mode is handled.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L588-L597
+        if i.bits(24, 8) != 0 || i.bits(40, 22) != 0 || i.bits(64, 32) != 0x00200800 {
+            return Err(unsupported("Native F2F conversion mode"));
+        }
+        let value = self.operand(1)?;
+        let pair = self.emit.composite_construct(&[value, Value::F32(0)])?;
+        let packed = self.emit.pack_half2x16(pair)?;
+        self.write(packed)
+    }
+
     pub(super) fn pack_floats(&mut self) -> Result<()> {
         let i = self.instruction;
         if i.bits(62, 2) != 0
@@ -391,9 +405,12 @@ impl Visitor<'_> {
         let i = self.instruction;
         let floating = i.opcode() & 0x1ff == 8;
         let uniform = matches!(i.opcode(), 0x287 | 0x887);
+        // SM87 SEL/FSEL can read a uniform B while keeping the ordinary
+        // predicate, A and destination registers. Only USEL changes banks.
+        let uniform_b = matches!(i.opcode(), 0xc07 | 0xc08);
         if i.bits(64, 8) != 0
             || i.bits(74, 13) != 0
-            || i.bits(91, 1) != u32::from(uniform)
+            || i.bits(91, 1) != u32::from(uniform || uniform_b)
             || (!floating && i.bits(72, 2) != 0)
         {
             return Err(unsupported("Native select modifiers"));
@@ -595,11 +612,39 @@ impl Visitor<'_> {
     }
     pub(super) fn mufu(&mut self) -> Result<()> {
         let i = self.instruction;
-        if i.bits(73, 1) != 0 || i.bits(80, 12) != if i.opcode() == 0xd08 { 0x800 } else { 0 } {
+        let half = i.bits(73, 1) != 0;
+        let operation = i.bits(74, 6);
+        if i.bits(80, 12) != if i.opcode() == 0xd08 { 0x800 } else { 0 } {
             return Err(unsupported("Native special-function precision/mode"));
         }
-        let mut value = self.operand(1)?;
-        let operation = i.bits(74, 6);
+        let mut value = if half {
+            // SM87 MUFU.{SQRT,RSQ}.F16, verified with nvdisasm. The immediate is a
+            // literal half. Other sources select H0/H1 before abs and negate.
+            // https://docs.nvidia.com/cuda/cuda-binary-utilities/#instruction-set-reference
+            if !matches!(operation, 5 | 8) {
+                return Err(unsupported("Native half special-function operation"));
+            }
+            let modifiers = if i.opcode() == 0x908 {
+                0
+            } else {
+                i.bits(60, 4)
+            };
+            if modifiers & 2 != 0 {
+                return Err(unsupported("Native MUFU.F16 half selector"));
+            }
+            let word = match i.opcode() {
+                0xd08 if i.bits(38, 22) == 0 => self.ureg(i.bits(32, 6))?,
+                _ => self.raw_b()?,
+            };
+            let pair = self.emit.unpack_float2x16(word)?;
+            let lane = self
+                .emit
+                .composite_extract(pair, (modifiers & 1) as usize)?;
+            self.emit
+                .fp_abs_neg(lane, modifiers & 4 != 0, modifiers & 8 != 0)?
+        } else {
+            self.operand(1)?
+        };
         if operation <= 1 {
             // Native trigonometric inputs are turns; IR functions take radians.
             value = self.emit.fp_mul(
@@ -619,6 +664,14 @@ impl Visitor<'_> {
             9 => self.tanh(value)?,
             _ => return Err(unsupported("Native special-function operation")),
         };
+        if half {
+            // MUFU writes a full register. Keep the low half in its native
+            // precision (widening the root changes rounding) and clear H1.
+            let zeros = self.emit.unpack_float2x16(Value::U32(0))?;
+            let pair = self.emit.composite_insert(zeros, value, 0)?;
+            let packed = self.emit.pack_float2x16(pair)?;
+            return self.write(packed);
+        }
         self.write_float(value)
     }
     // MUFU.TANH. A negative exponential avoids overflow for large magnitudes.

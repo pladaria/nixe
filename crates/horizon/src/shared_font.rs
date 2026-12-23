@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nixe_memory::{AllocationRange, MemoryAccount, MemoryPermissions};
+use nixe_cpu::platform::TargetPlatform;
+use nixe_memory::{AllocationRange, MemoryAccount, MemoryPermissions, PAGE_SIZE};
 use nixe_runtime::SharedMemoryObject;
 
 // https://github.com/switchbrew/libnx/blob/master/nx/source/services/pl.c
@@ -36,10 +37,11 @@ impl SharedFontSession {
     /// Prepares the configured text replacement and bundled symbol fonts once.
     /// Invalid or absent font data is reported when its type is requested;
     /// physical allocation failures stop construction.
-    pub fn new(account: &MemoryAccount, font: Option<PathBuf>) -> Result<Self, String> {
-        let allocation = account
-            .allocate(MEMORY_SIZE as u64)
-            .map_err(|e| e.to_string())?;
+    pub fn new(
+        account: &MemoryAccount,
+        font: Option<PathBuf>,
+        platform: TargetPlatform,
+    ) -> Result<Self, String> {
         // Prepare once, as the platform service constructor does in Eden:
         // https://git.eden-emu.dev/eden-emu/eden/src/branch/master/src/core/hle/service/ns/platform_service_manager.cpp
         let mut payload = Vec::new();
@@ -50,14 +52,19 @@ impl SharedFontSession {
             Some(path) => std::fs::read(&path)
                 .map_err(|error| format!("cannot read {}: {error}", path.display()))
                 .and_then(|bytes| {
-                    append_font(&mut payload, &bytes)
+                    append_font(&mut payload, &bytes, platform)
                         .map_err(|error| format!("cannot load {}: {error}", path.display()))
                 }),
         };
         let mut regions = std::array::from_fn(|_| text_region.clone());
         for region in &mut regions[NINTENDO_EXTENDED..] {
-            *region = append_font(&mut payload, SYMBOL_FONT);
+            *region = append_font(&mut payload, SYMBOL_FONT, platform);
         }
+        let size = match platform {
+            TargetPlatform::Switch1 => MEMORY_SIZE,
+            TargetPlatform::Switch2 => payload.len().max(1).next_multiple_of(PAGE_SIZE as usize),
+        };
+        let allocation = account.allocate(size as u64).map_err(|e| e.to_string())?;
         let bytes = payload.len() as u64;
         let range = AllocationRange::new(
             allocation.pin_range(0, bytes).map_err(|e| e.to_string())?,
@@ -70,7 +77,7 @@ impl SharedFontSession {
             .machine()
             .write_resolved(&[range], &payload)
             .map_err(|e| e.to_string())?;
-        let memory = SharedMemoryObject::new(allocation, MEMORY_SIZE, MemoryPermissions::READ)
+        let memory = SharedMemoryObject::new(allocation, size, MemoryPermissions::READ)
             .map_err(|e| e.to_string())?;
         Ok(Self(Arc::new(FontState { memory, regions })))
     }
@@ -88,21 +95,34 @@ impl SharedFontSession {
     }
 }
 
-fn append_font(payload: &mut Vec<u8>, bytes: &[u8]) -> Result<FontRegion, String> {
+fn append_font(
+    payload: &mut Vec<u8>,
+    bytes: &[u8],
+    platform: TargetPlatform,
+) -> Result<FontRegion, String> {
     validate_sfnt(bytes).map_err(|error| format!("invalid shared font: {error}"))?;
-    let offset = payload.len();
+    // Built-in font descriptors address page-aligned SFNT data directly.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/ns/platform_service_manager.cpp#L312-L325
+    let offset = match platform {
+        TargetPlatform::Switch1 => payload.len() + 8,
+        TargetPlatform::Switch2 => payload.len().next_multiple_of(PAGE_SIZE as usize),
+    };
     offset
         .checked_add(bytes.len())
-        .and_then(|size| size.checked_add(8))
         .filter(|end| *end <= MEMORY_SIZE)
         .ok_or_else(|| "fonts exceed the 17 MiB shared-memory region".to_owned())?;
-    // Decrypted BFTTF header followed by the unchanged TTF payload.
-    // https://git.eden-emu.dev/eden-emu/eden/src/branch/master/src/core/hle/service/ns/platform_service_manager.cpp
-    payload.extend_from_slice(&0x7f9a_0218_u32.to_be_bytes());
-    payload.extend_from_slice(&((bytes.len() as u32) ^ 0x4962_1806).to_le_bytes());
+    match platform {
+        TargetPlatform::Switch1 => {
+            // Decrypted BFTTF header followed by the unchanged TTF payload.
+            // https://git.eden-emu.dev/eden-emu/eden/src/branch/master/src/core/hle/service/ns/platform_service_manager.cpp
+            payload.extend_from_slice(&0x7f9a_0218_u32.to_be_bytes());
+            payload.extend_from_slice(&((bytes.len() as u32) ^ 0x4962_1806).to_le_bytes());
+        }
+        TargetPlatform::Switch2 => payload.resize(offset, 0),
+    }
     payload.extend_from_slice(bytes);
     Ok(FontRegion {
-        offset: (offset + 8) as u32,
+        offset: offset as u32,
         size: bytes.len() as u32,
     })
 }
@@ -140,12 +160,31 @@ mod tests {
     #[test]
     fn missing_font_does_not_publish_a_loaded_region() {
         let account = account();
-        let session = SharedFontSession::new(&account, None).unwrap();
+        let session = SharedFontSession::new(&account, None, TargetPlatform::Switch1).unwrap();
         let shared = session.shared_memory();
         assert_eq!(shared.size(), MEMORY_SIZE);
         assert_eq!(shared.remote_permissions(), MemoryPermissions::READ);
         assert!(session.request_load(0).unwrap_err().contains("system.font"));
         assert_eq!(account.used_bytes(), MEMORY_SIZE as u64);
+    }
+
+    #[test]
+    fn font_offsets_point_to_sfnt_bytes_in_each_layout() {
+        for platform in [TargetPlatform::Switch1, TargetPlatform::Switch2] {
+            let mut payload = Vec::new();
+            for _ in 0..2 {
+                let prev = payload.len();
+                let region = append_font(&mut payload, SYMBOL_FONT, platform).unwrap();
+                let offset = region.offset as usize;
+                let expected = match platform {
+                    TargetPlatform::Switch1 => prev + 8,
+                    TargetPlatform::Switch2 => prev.next_multiple_of(PAGE_SIZE as usize),
+                };
+                assert_eq!(offset, expected);
+                assert_eq!(region.size as usize, SYMBOL_FONT.len());
+                assert_eq!(&payload[offset..], SYMBOL_FONT);
+            }
+        }
     }
 
     #[test]

@@ -80,6 +80,7 @@ pub struct DeviceProfile {
     pub custom_border_color: bool,
     pub custom_border_color_without_format: bool,
     pub sampler_filter_minmax: bool,
+    pub sampler_mirror_clamp_to_edge: bool,
     pub rectangular_lines: bool,
     pub smooth_lines: bool,
     pub bresenham_lines: bool,
@@ -738,6 +739,7 @@ impl FeatureSet {
                 .custom_border_color_without_format
                 != 0,
             sampler_filter_minmax: self.v12.sampler_filter_minmax != 0,
+            sampler_mirror_clamp_to_edge: self.v12.sampler_mirror_clamp_to_edge != 0,
             rectangular_lines: self.lines.rectangular_lines != 0,
             smooth_lines: self.lines.smooth_lines != 0,
             bresenham_lines: self.lines.bresenham_lines != 0,

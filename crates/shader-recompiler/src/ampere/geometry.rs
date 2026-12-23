@@ -83,7 +83,8 @@ fn prove_setup_dead(env: &mut impl Environment, entry: ProgramOffset, handler: u
         if registers == 0 && predicates == 0 {
             return Ok(());
         }
-        let i = Instruction::fetch(env, ProgramOffset(entry.0 + offset))?;
+        let pc = ProgramOffset(entry.0 + offset);
+        let i = Instruction::fetch(env, pc)?;
         let op = i.opcode();
         let family = op & 0x1ff;
         let form = i.bits(9, 3);
@@ -140,10 +141,20 @@ fn prove_setup_dead(env: &mut impl Environment, entry: ProgramOffset, handler: u
             for n in 0..count {
                 writes |= bit(i.bits(16, 8) + n);
             }
-        } else if family == 2 && matches!(form, 1 | 4 | 5 | 6) {
+        } else if matches!(family, 2 | 0x108) && matches!(form, 1 | 4 | 5 | 6)
+            || family == 0x105 && matches!(form, 1 | 5 | 6)
+            || op == 0x304
+        {
+            // MOV, MUFU, F2I and F2F only read a GPR in the register form.
             if form == 1 {
                 reads |= bit(i.bits(32, 8));
             }
+            writes |= bit(i.bits(16, 8));
+        } else if matches!(family, 7 | 8) && matches!(form, 1 | 4 | 5 | 6) {
+            // SEL/FSEL always read the ordinary predicate. A uniform B
+            // cannot observe a setup GPR, even with the same register index.
+            reads |= sources(false);
+            read_predicates |= pred(i.bits(87, 3));
             writes |= bit(i.bits(16, 8));
         } else if matches!(family, 0x24 | 0x16 | 0x11 | 0x12) && form != 0 {
             reads |= sources(true);
@@ -154,11 +165,6 @@ fn prove_setup_dead(env: &mut impl Environment, entry: ProgramOffset, handler: u
             if matches!(family, 0x11 | 0x12) {
                 write_predicates |= pred(i.bits(81, 3));
             }
-        } else if family == 0x105 && matches!(form, 1 | 5 | 6) {
-            if form == 1 {
-                reads |= bit(i.bits(32, 8));
-            }
-            writes |= bit(i.bits(16, 8));
         } else if op == 0xb82 {
             reads |= bit(i.bits(24, 8));
             writes |= bit(i.bits(16, 8));
@@ -178,12 +184,17 @@ fn prove_setup_dead(env: &mut impl Environment, entry: ProgramOffset, handler: u
                 reads |= bit(i.bits(32, 8) + n);
             }
             reads |= bit(i.bits(64, 8));
-        } else if family == 0xc && form != 0 && i.bits(72, 1) == 0 {
-            reads |= sources(false);
+        } else if op == 0x80d || (family == 0xc && form != 0 && i.bits(72, 1) == 0) {
+            if op != 0x80d {
+                reads |= sources(false);
+            }
             read_predicates |= pred(i.bits(87, 3));
             write_predicates |= pred(i.bits(81, 3)) | pred(i.bits(84, 3));
         } else {
-            return Err(unsupported("Unproven native geometry exit setup liveness"));
+            return Err(unsupported(format!(
+                "Unproven native geometry exit setup liveness for opcode {op:#x}, live registers={registers:#x}, predicates={predicates:#x}, native instruction={:032x}",
+                i.0
+            )).at(Stage::Geometry, pc, Some(i.0 as u64)));
         }
         if reads & registers != 0 || read_predicates & predicates != 0 {
             return Err(unsupported("Native geometry reads exit setup state"));
@@ -196,4 +207,57 @@ fn prove_setup_dead(env: &mut impl Environment, entry: ProgramOffset, handler: u
     Err(unsupported(
         "Native geometry finalizer observes exit setup state",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::environment::{Observations, SnapshotEnvironment};
+
+    #[test]
+    fn geometry_select_distinguishes_uniform_and_live_setup_registers() {
+        let check = |word: u128| {
+            let exit = 0x000fea00_03800000_00000000_0000794du128;
+            let instructions = [word, exit]
+                .into_iter()
+                .enumerate()
+                .flat_map(|(n, word)| {
+                    let at = SETUP_BYTES + n as u32 * 16;
+                    [
+                        (ProgramOffset(at), word as u64),
+                        (ProgramOffset(at + 8), (word >> 64) as u64),
+                    ]
+                })
+                .collect();
+            let mut env = SnapshotEnvironment::new(
+                Default::default(),
+                Observations {
+                    instructions,
+                    ..Default::default()
+                },
+            );
+            prove_setup_dead(&mut env, ProgramOffset(0), SETUP_BYTES + 32)
+        };
+        // FSEL R0, R12, UR1, !P3 overwrites R0 without touching R1.
+        let uniform = 0x000fca00_0d800000_00000001_0c007c08;
+        check(uniform).unwrap();
+        let general = 0x000fca00_05800000_00000001_0c007208;
+        assert!(
+            check(general)
+                .unwrap_err()
+                .message
+                .contains("reads exit setup")
+        );
+        let uses_p0 = uniform & !(7 << 87);
+        assert!(
+            check(uses_p0)
+                .unwrap_err()
+                .message
+                .contains("reads exit setup")
+        );
+        assert_eq!(
+            check(0xffff).unwrap_err().pc,
+            Some(ProgramOffset(SETUP_BYTES))
+        );
+    }
 }

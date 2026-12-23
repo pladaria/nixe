@@ -53,7 +53,7 @@ impl NativeExecution<'_> {
             ShaderTexture::Null => None,
             ShaderTexture::Cached(view) => Some(self.prepare_shader_texture_view(view)?),
             ShaderTexture::Missing(kind) => {
-                Some(self.create_shader_texture_view(compute, space, index, kind, slot.depth)?)
+                self.create_shader_texture_view(compute, space, index, kind, slot)?
             }
         };
         if self.residency.texture_cache.has_deleted_images {
@@ -219,8 +219,8 @@ impl NativeExecution<'_> {
         space: &impl nixe_gpu::native::ImageAddressSpace,
         index: u32,
         view_kind: usize,
-        depth: bool,
-    ) -> Result<ImageViewId, VulkanError> {
+        slot: &pipeline_resources::ImageSlot,
+    ) -> Result<Option<ImageViewId>, VulkanError> {
         let bank = usize::from(compute);
         // Committing storage can change the mapping after admission.
         let nixe_gpu::nvidia::SampledImageInfo {
@@ -238,8 +238,24 @@ impl NativeExecution<'_> {
             .unwrap()
             .info
             .clone();
-        if depth {
-            info.description = self.depth_comparison_description(info.description)?;
+        if slot.depth {
+            let Some(description) = self.depth_comparison_description(info.description) else {
+                // @SIMPLIFICATION A mixed array is bound in full for both
+                // color and shadow instructions. Treat color-only elements
+                // as unused in the shadow array, keeping their color views.
+                // Native comparisons and equal-bit depth aliases take precedence.
+                if slot.mixed_depth && !info.description.format().is_depth_stencil() {
+                    return Ok(None);
+                }
+                return Err(failed(format_args!(
+                    "unsupported comparison image format {:?}, TIC={index} descriptor={} handle={:?} image={:?}",
+                    info.description.format(),
+                    slot.descriptor,
+                    slot.handle,
+                    info.description
+                )));
+            };
+            info.description = description;
         }
         let (image, base) = self.find_or_insert_image(&info, space)?;
         let mut description = info.description;
@@ -292,7 +308,7 @@ impl NativeExecution<'_> {
             .as_mut()
             .unwrap()
             .views[view_kind] = Some(selection);
-        self.prepare_shader_texture_view(view)
+        self.prepare_shader_texture_view(view).map(Some)
     }
     pub(in crate::native) fn sampler_for_view(
         &mut self,

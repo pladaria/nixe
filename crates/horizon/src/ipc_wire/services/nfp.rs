@@ -1,7 +1,9 @@
 //! NFP service lifecycle, reader enumeration, detection and event ownership.
 //! https://switchbrew.org/wiki/NFC_services#nfp:user
 use super::prelude::*;
+use crate::ipc_wire::message::BufferMode;
 use crate::nfp::{NfpObject, NfpSession, NfpUser};
+use nixe_cpu::platform::TargetPlatform;
 use std::sync::Arc;
 
 fn response(
@@ -103,31 +105,9 @@ pub(in crate::ipc_wire) async fn dispatch_nfp(
     };
     let ok = HorizonIpcResult::SUCCESS;
     match request.command_id {
-        0 => {
-            // PID, ARUID, reserved PID word and required MCU-version data. Like
-            // Eden the virtual reader needs no firmware-version negotiation.
-            if request.data.len() < 16
-                || hipc.pid.is_none()
-                || hipc.send_buffers.len() != 1
-                || !hipc.copy_handles.is_empty()
-                || !hipc.move_handles.is_empty()
-                || !hipc.send_statics.is_empty()
-                || !hipc.receive_buffers.is_empty()
-                || !hipc.exchange_buffers.is_empty()
-                || hipc.receive_statics != ReceiveStatics::None
-            {
-                return response(
-                    session,
-                    request.token,
-                    HorizonIpcResult::CMIF_INVALID_IN_HEADER,
-                    &[],
-                );
-            }
-            let reader = user.manager(hid);
-            let mut state = reader.state.lock().unwrap();
-            state.initialized = true;
-            state.device_state = if state.connected { 0 } else { 5 };
-            response(session, request.token, ok, &[])
+        0 | 300 => {
+            let result = initialize(&user, hid, process.cpu().platform(), &request, hipc)?;
+            response(session, request.token, result, &[])
         }
         1 => {
             if !request.has_payload_size(0) || has_ipc_descriptors(hipc) {
@@ -298,5 +278,156 @@ pub(in crate::ipc_wire) async fn dispatch_nfp(
             )
         }
         command => unsupported_service_command("NFP:IUser", command),
+    }
+}
+
+// InitializeWithExtendedApplicationArea prefixes the ARUID and PID placeholder
+// with a u32 and alignment padding. Both initializers take one MCU version array.
+// https://www.switchbrew.org/wiki/NFC_services#InitializeWithExtendedApplicationArea
+fn initialize(
+    user: &NfpUser,
+    hid: &HidSystem,
+    platform: TargetPlatform,
+    request: &CmifRequest<'_>,
+    hipc: &HipcRequest<'_>,
+) -> Result<HorizonIpcResult, IpcWireError> {
+    let extended = request.command_id == 300;
+    if extended && platform != TargetPlatform::Switch2 {
+        return unsupported_service_command("NFP:IUser", request.command_id);
+    }
+    if !request.has_payload_size(if extended { 24 } else { 16 })
+        || hipc.pid.is_none()
+        || hipc.send_buffers.len() != 1
+        || !hipc.copy_handles.is_empty()
+        || !hipc.move_handles.is_empty()
+        || !hipc.send_statics.is_empty()
+        || !hipc.receive_buffers.is_empty()
+        || !hipc.exchange_buffers.is_empty()
+        || hipc.receive_statics != ReceiveStatics::None
+    {
+        return Ok(HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+    }
+    if extended {
+        let versions = hipc.send_buffers[0];
+        if versions.mode != BufferMode::Normal {
+            return Ok(HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+        }
+        if versions.size == 0 || !versions.size.is_multiple_of(0x20) {
+            return Ok(HorizonIpcResult::NFP_INVALID_ARGUMENT);
+        }
+        if request_u32(request.data, 0) != Some(1) {
+            return Err(IpcWireError::UnsupportedService(
+                UnsupportedServiceOperation::CommandVariant {
+                    service: "NFP:IUser",
+                    command_id: 300,
+                    detail: "only extended application area selector 1 is supported",
+                },
+            ));
+        }
+    }
+    // @SIMPLIFICATION: the virtual reader has no MCU firmware to negotiate.
+    // With no tag present neither initializer mounts an application area.
+    let reader = user.manager(hid);
+    let mut state = reader.state.lock().unwrap();
+    state.initialized = true;
+    state.device_state = if state.connected { 0 } else { 5 };
+    log::debug!(
+        "NFP reader initialized: extended={extended} connected={}",
+        state.connected
+    );
+    Ok(HorizonIpcResult::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use TargetPlatform::{Switch1, Switch2};
+
+    fn setup() -> (NfpUser, HidSystem, HipcRequest<'static>) {
+        let machine = crate::test_memory::machine();
+        let hid = HidSystem::new(
+            &machine.account(machine.arena().capacity()).unwrap(),
+            &crate::test_memory::kernel(),
+        )
+        .unwrap();
+        // PID and one map-alias buffer holding two MCU version records.
+        let mut packet = vec![0; 72];
+        packet[..4].copy_from_slice(&0x0010_0004_u32.to_le_bytes());
+        packet[4..8].copy_from_slice(&0x8000_000a_u32.to_le_bytes());
+        packet[8] = 1;
+        packet[12] = 42;
+        packet[20] = 0x40;
+        packet[24..28].copy_from_slice(&0x1000_u32.to_le_bytes());
+        packet[32..36].copy_from_slice(b"SFCI");
+        packet[40..44].copy_from_slice(&300_u32.to_le_bytes());
+        packet[48] = 1;
+        packet[52..56].fill(0xff); // Padding before ARUID.
+        packet[56] = 7;
+        (NfpUser::default(), hid, HipcRequest::owned(packet).unwrap())
+    }
+
+    #[test]
+    fn extended_init_reuses_the_reader_and_follows_controller_connection() {
+        let (user, hid, hipc) = setup();
+        let request = CmifRequest::decode(&hipc, false).unwrap();
+        let reader = user.manager(&hid);
+        assert_eq!(
+            initialize(&user, &hid, Switch2, &request, &hipc).unwrap(),
+            HorizonIpcResult::SUCCESS
+        );
+        assert!(reader.state.lock().unwrap().initialized);
+        assert_eq!(reader.state.lock().unwrap().device_state, 5);
+        hid.configure_full_key_controllers(1, 1, false).unwrap();
+        assert_eq!(reader.state.lock().unwrap().device_state, 0);
+        assert!(reader.availability.1.is_signalled());
+        assert!(!reader.activate.1.is_signalled());
+
+        let standard = CmifRequest {
+            command_id: 0,
+            data: &request.data[8..],
+            ..request
+        };
+        assert_eq!(
+            initialize(&user, &hid, Switch1, &standard, &hipc).unwrap(),
+            HorizonIpcResult::SUCCESS
+        );
+        assert!(Arc::ptr_eq(&reader, &user.manager(&hid)));
+    }
+
+    #[test]
+    fn invalid_extended_init_does_not_create_a_reader() {
+        let (user, hid, hipc) = setup();
+        let request = CmifRequest::decode(&hipc, false).unwrap();
+        assert!(matches!(
+            initialize(&user, &hid, Switch1, &request, &hipc),
+            Err(IpcWireError::UnsupportedService(_))
+        ));
+        let invalid = HorizonIpcResult::CMIF_INVALID_IN_HEADER;
+        let mut bad = hipc.clone();
+        bad.pid = None;
+        assert_eq!(
+            initialize(&user, &hid, Switch2, &request, &bad).unwrap(),
+            invalid
+        );
+        bad.pid = hipc.pid;
+        bad.send_buffers[0].size = 31;
+        assert_eq!(
+            initialize(&user, &hid, Switch2, &request, &bad).unwrap(),
+            HorizonIpcResult::NFP_INVALID_ARGUMENT
+        );
+        bad.send_buffers.clear();
+        assert_eq!(
+            initialize(&user, &hid, Switch2, &request, &bad).unwrap(),
+            invalid
+        );
+        let short = CmifRequest {
+            data: &request.data[..16],
+            ..request
+        };
+        assert_eq!(
+            initialize(&user, &hid, Switch2, &short, &hipc).unwrap(),
+            invalid
+        );
+        assert!(user.reader.lock().unwrap().is_none());
     }
 }

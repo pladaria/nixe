@@ -405,6 +405,7 @@ fn dispatch_filesystem(
 fn dispatch_file(file: &ReadOnlyFile, request: IpcRequest) -> Result<IpcResponse, IpcResultCode> {
     match request {
         IpcRequest::GetFileSize => Ok(IpcResponse::Size(file.size())),
+        IpcRequest::FlushFile => Ok(IpcResponse::None),
         IpcRequest::ReadFile { offset, size } => {
             if offset >= file.size() {
                 return Ok(IpcResponse::Data(Vec::new()));
@@ -740,14 +741,16 @@ fn dispatch_host_file(
             Ok(IpcResponse::None)
         }
         IpcRequest::FlushFile => {
-            if !file.writable() {
-                return Err(IpcResultCode::ACCESS_DENIED);
+            // IFile::Flush is valid after reads. Only a writable handle can
+            // have pending writes to synchronize with the host.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/file_sys/fsa/fs_i_file.h#L52-L54
+            if file.writable() {
+                file.file()
+                    .lock()
+                    .map_err(|_| IpcResultCode::INTERNAL_STATE)?
+                    .sync_data()
+                    .map_err(map_host_io_error)?;
             }
-            file.file()
-                .lock()
-                .map_err(|_| IpcResultCode::INTERNAL_STATE)?
-                .sync_data()
-                .map_err(map_host_io_error)?;
             Ok(IpcResponse::None)
         }
         IpcRequest::SetFileSize { size } => {
@@ -1093,6 +1096,51 @@ mod tests {
     }
 
     #[test]
+    fn read_only_save_file_allows_flush_but_denies_mutations() {
+        let (directory, process) = save_test_process();
+        let base = directory.path().join("volume");
+        std::fs::create_dir_all(base.join("data")).unwrap();
+        std::fs::write(base.join("data/progress"), b"save").unwrap();
+        let volume = nixe_runtime::TransactionalDirectory::open(base, 4).unwrap();
+        let filesystem =
+            HostDirectoryFileSystem::from_save(Arc::new(std::sync::Mutex::new(volume)));
+        let mounts = process.mounts();
+        let IpcResponse::Object(SemanticIpcObject::HostFile(file)) = dispatch_host_filesystem(
+            mounts,
+            &filesystem,
+            IpcRequest::OpenFile {
+                path: "/progress".into(),
+                mode: FILE_OPEN_READ,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let dispatch = |request| dispatch_host_file(mounts, &file, request);
+        assert!(matches!(
+            dispatch(IpcRequest::ReadFile { offset: 0, size: 4 }),
+            Ok(IpcResponse::Data(bytes)) if bytes == b"save"
+        ));
+        assert!(matches!(
+            dispatch(IpcRequest::FlushFile),
+            Ok(IpcResponse::None)
+        ));
+        for request in [
+            IpcRequest::WriteFile {
+                offset: 0,
+                data: vec![0],
+                flush: true,
+            },
+            IpcRequest::SetFileSize { size: 0 },
+        ] {
+            assert!(matches!(
+                dispatch(request),
+                Err(IpcResultCode::ACCESS_DENIED)
+            ));
+        }
+    }
+
+    #[test]
     fn save_files_enforce_quota_and_publish_only_after_writers_close() {
         use nixe_runtime::TransactionalDirectory;
         let (directory, process) = save_test_process();
@@ -1357,6 +1405,15 @@ mod tests {
         fn read_at(&self, _offset: u64, _buffer: &mut [u8]) -> Result<(), StorageError> {
             panic!("semantic storage dispatch must defer payload transfer to the wire boundary")
         }
+    }
+
+    #[test]
+    fn immutable_file_flush_needs_no_storage_access() {
+        let file = ReadOnlyFile::new(Arc::from("/asset"), 4, Arc::new(SizedStorage(4)));
+        assert!(matches!(
+            dispatch_file(&file, IpcRequest::FlushFile),
+            Ok(IpcResponse::None)
+        ));
     }
 
     #[test]

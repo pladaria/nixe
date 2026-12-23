@@ -42,6 +42,7 @@ enum HidCommand {
     SendVibrationValueInMode,
     SendVibrationValues,
     SendVibrationValuesInMode,
+    IsOunceVibrationDeviceMounted,
     CreateActiveVibrationDeviceList,
     InitializeJcms,
     FinalizeJcms,
@@ -101,6 +102,7 @@ impl HidCommand {
             206 => Some(Self::SendVibrationValues),
             213 => Some(Self::SendVibrationValueInMode),
             214 => Some(Self::SendVibrationValuesInMode),
+            220 => Some(Self::IsOunceVibrationDeviceMounted),
             3110 => Some(Self::InitializeJcms),
             3111 => Some(Self::FinalizeJcms),
             3112 => Some(Self::StartJcms),
@@ -412,6 +414,12 @@ pub(in crate::ipc_wire) async fn dispatch_hid(
             send_vibration_values(hid_system, request, &updates)
         }
 
+        HidCommand::IsOunceVibrationDeviceMounted => {
+            if process.cpu().platform() != nixe_cpu::platform::TargetPlatform::Switch2 {
+                return unsupported_service_command("hid", request.command_id);
+            }
+            is_ounce_vibration_device_mounted(hid_system, request, hipc)
+        }
         // One u32 handle, no PID or descriptors. The output is two u32s:
         // actuator type (LRA = 1) and its left/right position (1/2).
         // https://github.com/switchbrew/libnx/blob/dbcc1beafc6b47b5ffbeb8ba82463a7d45da40bb/nx/source/services/hid.c#L1039-L1041
@@ -899,6 +907,26 @@ pub(in crate::ipc_wire) fn dispatch_hid_active_vibration_device_list(
     semantic_success(request.token, false, &[], &[], &[], None)
 }
 
+// PID, u32 vibration handle, padding and aligned u64 ARUID. An unknown
+// handle reports an unmounted device, independently of request validation.
+// https://www.switchbrew.org/wiki/HID_services#IsOunceVibrationDeviceMounted
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/hid/hid_server.cpp#L1177-L1197
+fn is_ounce_vibration_device_mounted(
+    hid_system: &HidSystem,
+    request: CmifRequest<'_>,
+    hipc: &HipcRequest<'_>,
+) -> Result<(Vec<u8>, Option<u32>), IpcWireError> {
+    if hipc.pid.is_none()
+        || !request.has_payload_size(16)
+        || has_ipc_descriptors_other_than_pid(hipc)
+    {
+        return cmif_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+    }
+    let handle = request_u32(request.data, 0).unwrap();
+    let mounted = hid_system.is_vibration_device_mounted(handle);
+    semantic_success(request.token, false, &[u8::from(mounted)], &[], &[], None)
+}
+
 fn send_single_vibration_value(
     hid_system: &HidSystem,
     request: CmifRequest<'_>,
@@ -1022,7 +1050,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn swap_packet(first: u32, second: u32) -> [u8; 84] {
+    fn hid_packet(command: u32, first: u32, second: u32) -> [u8; 84] {
         let mut packet = [0; 84];
         packet[..4].copy_from_slice(&6u32.to_le_bytes());
         packet[4..8].copy_from_slice(&0x8000_0010u32.to_le_bytes());
@@ -1030,7 +1058,7 @@ mod tests {
         packet[12..20].copy_from_slice(&42u64.to_le_bytes());
         packet[32..36].copy_from_slice(b"SFCI");
         packet[36..40].copy_from_slice(&1u32.to_le_bytes());
-        packet[40..44].copy_from_slice(&130u32.to_le_bytes());
+        packet[40..44].copy_from_slice(&command.to_le_bytes());
         packet[48..52].copy_from_slice(&first.to_le_bytes());
         packet[52..56].copy_from_slice(&second.to_le_bytes());
         packet[56..64].copy_from_slice(&42u64.to_le_bytes());
@@ -1075,7 +1103,7 @@ mod tests {
         let second_event = hid.acquire_style_event(1).unwrap();
         first_event.clear();
         second_event.clear();
-        let packet = swap_packet(0, 1);
+        let packet = hid_packet(130, 0, 1);
         let hipc = HipcRequest::decode(&packet).unwrap();
         let request = CmifRequest::decode(&hipc, false).unwrap();
         assert_eq!(
@@ -1126,7 +1154,7 @@ mod tests {
             (0, 0x10, true, HorizonIpcResult::SUCCESS),
             (0x20, 1, true, HorizonIpcResult::SUCCESS),
         ] {
-            let packet = swap_packet(first, second);
+            let packet = hid_packet(130, first, second);
             let mut hipc = HipcRequest::decode(&packet).unwrap();
             if !send_pid {
                 hipc.pid = None;
@@ -1137,6 +1165,81 @@ mod tests {
                 cmif_error(0, expected).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn ounce_vibration_follows_published_full_key_actuators() {
+        let machine = crate::test_memory::machine();
+        let hid = HidSystem::new(
+            &machine.account(machine.arena().capacity()).unwrap(),
+            &crate::test_memory::kernel(),
+        )
+        .unwrap();
+        let check = |handle, mounted: bool| {
+            // Padding before the ARUID is not part of the device handle.
+            let packet = hid_packet(220, handle, u32::MAX);
+            let hipc = HipcRequest::decode(&packet).unwrap();
+            let request = CmifRequest::decode(&hipc, false).unwrap();
+            assert_eq!(
+                HidCommand::decode(request.command_id),
+                Some(HidCommand::IsOunceVibrationDeviceMounted)
+            );
+            assert_eq!(
+                is_ounce_vibration_device_mounted(&hid, request, &hipc).unwrap(),
+                semantic_success(0, false, &[u8::from(mounted)], &[], &[], None).unwrap()
+            );
+        };
+        check(3, false);
+        hid.activate_npad();
+        hid.set_supported_npad_style_set(1);
+        assert!(hid.set_supported_npad_ids([0, 1]));
+        let mut inputs = [None; nixe_input::MAX_PLAYERS];
+        inputs[0] = Some(nixe_input::EmulatedControllerState::default());
+        hid.publish(&inputs, Duration::ZERO).unwrap();
+        check(3, true);
+        check(0x0001_0003, true);
+        for handle in [0x0002_0003, 0x0100_0003, 0x1003, 4, u32::MAX] {
+            check(handle, false);
+        }
+        assert_eq!(
+            hid.swap_npad_assignment(0, 1).unwrap(),
+            HorizonIpcResult::SUCCESS
+        );
+        check(3, false);
+        check(0x0103, true);
+        assert!(hid.disconnect_npad(1).unwrap());
+        check(0x0103, false);
+    }
+
+    #[test]
+    fn ounce_vibration_requires_a_pid_handle_and_aligned_aruid_only() {
+        let machine = crate::test_memory::machine();
+        let hid = HidSystem::new(
+            &machine.account(machine.arena().capacity()).unwrap(),
+            &crate::test_memory::kernel(),
+        )
+        .unwrap();
+        let packet = hid_packet(220, 3, 0);
+        let hipc = HipcRequest::decode(&packet).unwrap();
+        let mut request = CmifRequest::decode(&hipc, false).unwrap();
+        let error = cmif_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER).unwrap();
+        let mut invalid = hipc.clone();
+        invalid.pid = None;
+        assert_eq!(
+            is_ounce_vibration_device_mounted(&hid, request.clone(), &invalid).unwrap(),
+            error
+        );
+        invalid.pid = hipc.pid;
+        invalid.copy_handles.push(7);
+        assert_eq!(
+            is_ounce_vibration_device_mounted(&hid, request.clone(), &invalid).unwrap(),
+            error
+        );
+        request.data = &request.data[..12];
+        assert_eq!(
+            is_ounce_vibration_device_mounted(&hid, request, &hipc).unwrap(),
+            error
+        );
     }
 
     #[test]

@@ -20,6 +20,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<str>>;
 pub(crate) const BUSY: u32 = (3603 << 9) | 111;
 pub(crate) const EMPTY: u32 = 0x1c286f;
+const INPUT_CAPACITY: usize = 24;
 #[derive(Debug)]
 pub(crate) enum WorkMemory {
     Transfer {
@@ -111,7 +112,11 @@ impl Wake for Tick {
     fn wake_by_ref(self: &Arc<Self>) {
         if let Some(inner) = self.0.upgrade() {
             let s = inner.state.lock().unwrap();
-            if s.started && !s.end_queued && s.inputs.len() < 8 {
+            // Ready advertises input capacity, not completion of a decode.
+            // Waking the producer while draining EOS can make it submit the
+            // same stream terminator repeatedly instead of closing the stream.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/nx2_gsv.h#L3637-L3655
+            if s.started && !s.end_queued && s.inputs.len() < INPUT_CAPACITY {
                 inner.event.signal();
             }
         }
@@ -231,7 +236,9 @@ impl Session {
                 s.started, s.end_queued, bytes.len(),
             ).into());
         }
-        if s.inputs.len() >= 24 && !end {
+        // The first drain marker must get through even at capacity. A retry
+        // must not start another drain or consume another output image.
+        if (end && bytes.is_empty() && s.end_queued) || (!end && s.inputs.len() >= INPUT_CAPACITY) {
             return Ok(Err(BUSY));
         }
         s.submitted = s
@@ -558,14 +565,16 @@ impl Inner {
                     self.publish(&target, pixels)?;
                 }
                 let l = target.image.pool.layout;
-                self.state.lock().unwrap().outputs.push_back(Output {
+                let mut s = self.state.lock().unwrap();
+                s.outputs.push_back(Output {
                     image: target.image.id,
                     width: l.width,
                     height: l.height,
                     pts: frame.pts,
                     end: frame.end,
                 });
-                self.state.lock().unwrap().busy.remove(&target.image.id);
+                s.busy.remove(&target.image.id);
+                drop(s);
                 self.complete(&target)?;
                 continue;
             }
@@ -596,7 +605,12 @@ impl Inner {
                             end: false,
                         });
                     }
-                    if let Some(last) = decoded.back_mut() {
+                    // An empty EOS packet has its own output. It must not
+                    // turn a picture from a previous packet into a marker
+                    // just because that picture is still waiting for a slot.
+                    if !input.bytes.is_empty()
+                        && let Some(last) = decoded.back_mut()
+                    {
                         last.end = true;
                     } else {
                         decoded.push_back(Decoded {
@@ -609,7 +623,6 @@ impl Inner {
                     // flush. Owned frames remain valid across the codec reset.
                     d.flush();
                 }
-                self.event.signal();
                 continue;
             }
             drop(s);

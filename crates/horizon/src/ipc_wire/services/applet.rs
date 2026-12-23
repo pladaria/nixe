@@ -269,16 +269,19 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
                     session.set_cpu_boost_mode(0);
                     applet_data(request.token, &[])
                 }
-                CommonStateGetterCommand::GetEventHandle => {
-                    let handle = match process.return_handle(session.message_event()) {
-                        Ok(handle) => handle,
-                        Err(_) => {
-                            return Err(IpcWireError::HostResourceExhausted(
-                                "installing the common-state message event handle",
-                            ));
-                        }
+                CommonStateGetterCommand::GetEventHandle
+                | CommonStateGetterCommand::GetDefaultDisplayResolutionChangeEvent => {
+                    // Command 61 copies the operation-mode change event.
+                    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/am/service/common_state_getter.cpp#L174-L179
+                    let event = if command == CommonStateGetterCommand::GetEventHandle {
+                        session.message_event()
+                    } else {
+                        session.display_resolution_change_event()
                     };
-                    log::debug!("appletOE returned message event handle {handle:#x}");
+                    let handle = process.return_handle(event).map_err(|_| {
+                        IpcWireError::HostResourceExhausted("installing the common-state event handle")
+                    })?;
+                    log::debug!("ICommonStateGetter returned {command:?} handle {handle:#x}");
                     Ok((
                         encode_domain_response(
                             request.token,

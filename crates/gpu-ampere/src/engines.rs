@@ -115,8 +115,8 @@ impl<H: PreparationHost> compute::ScheduleHost for QmdExecution<'_, H> {
 /// Executable transfer with all launch registers consumed by its producer.
 /// Ordering and report timestamps remain on the preparation owner.
 pub enum Transfer {
-    Copy {
-        copy: Option<nixe_gpu::native::MemoryCopy>,
+    Dma {
+        operation: Option<crate::dma::Operation>,
         report: Option<(u64, u32, bool)>,
     },
     Blit(Option<crate::blit::Blit>),
@@ -129,11 +129,11 @@ impl Transfer {
         // @SIMPLIFICATION: DISABLE_PLC controls hardware compression. Native
         // copies operate on decoded storage and need no separate PLC state.
         // https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/class/clc7b5.h
-        if flags & !0x0600_039f != 0 || flags & 3 == 3 || flags & 0x18 > 0x10 {
+        if flags & !0x0600_079f != 0 || flags & 3 == 3 || flags & 0x18 > 0x10 {
             return Err("unsupported DMA launch flags".into());
         }
-        Ok(Self::Copy {
-            copy: (flags & 3 != 0)
+        Ok(Self::Dma {
+            operation: (flags & 3 != 0)
                 .then(|| crate::dma::decode(regs, flags))
                 .transpose()?,
             report: (flags & 0x18 != 0).then(|| {
@@ -147,9 +147,11 @@ impl Transfer {
     }
     pub fn writes(&self) -> crate::MemoryWrites {
         match self {
-            Self::Copy { copy, report } => crate::writes::placed(
-                copy.as_ref()
-                    .map_or((0, 0), |c| (c.destination.address, c.destination.bytes)),
+            Self::Dma { operation, report } => crate::writes::placed(
+                operation.as_ref().map_or((0, 0), |op| {
+                    let dst = op.destination();
+                    (dst.address, dst.bytes)
+                }),
                 report.map_or((0, 0), |(a, _, long)| (a, if long { 16 } else { 4 })),
             ),
             Self::Blit(Some(blit)) => crate::MemoryWrites::Range {
@@ -393,12 +395,9 @@ impl Preparation {
     ) -> Result<()> {
         self.flush(host)?;
         match transfer {
-            Transfer::Copy { copy, report } => {
-                if let Some(copy) = copy {
-                    if host.stopped() {
-                        return Err("DMA copy cancelled".into());
-                    }
-                    host.copy(copy)?;
+            Transfer::Dma { operation, report } => {
+                if let Some(operation) = operation {
+                    operation.execute(host)?;
                 }
                 host.barrier()?;
                 if let Some((address, payload, long)) = *report {
@@ -1006,6 +1005,7 @@ mod primitive_tests {
         source: Source,
         constant_batches: usize,
         constant_uploads: Vec<(Source, u32, Vec<u8>)>,
+        writes: Vec<(u64, Vec<u8>)>,
     }
     impl PreparationHost for Host {
         fn set_source(&mut self, source: Source) {
@@ -1024,11 +1024,13 @@ mod primitive_tests {
 
         fn write(
             &mut self,
-            _: u64,
-            _: &[u8],
-            _: Option<&std::sync::Arc<crate::IndirectSnapshot>>,
+            address: u64,
+            bytes: &[u8],
+            grid: Option<&std::sync::Arc<crate::IndirectSnapshot>>,
         ) -> Result<()> {
-            unreachable!()
+            assert!(grid.is_none());
+            self.writes.push((address, bytes.to_vec()));
+            Ok(())
         }
         fn write_deferred(
             &mut self,
@@ -1109,6 +1111,49 @@ mod primitive_tests {
         fn clear(&mut self, _: Source, _: &Registers, _: &mut GraphicsState) -> Result<()> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn dma_fill_uses_the_constant_without_reading_the_source() -> Result<()> {
+        let mut regs = Registers::new(Class::Copy);
+        regs.set(0x40c, 0x2000);
+        regs.set(0x418, 1);
+        regs.set(0x708, 0x34444);
+        let transfer = Transfer::decode(&regs, 0x586)?;
+        assert_eq!(
+            transfer.writes(),
+            crate::MemoryWrites::Range {
+                address: 0x2000,
+                bytes: 4
+            }
+        );
+        let mut host = Host::default();
+        let mut preparation = Preparation::new(BackState::new(false));
+        preparation.transfer(Source::default(), &transfer, &mut host)?;
+        assert_eq!(host.writes, [(0x2000, vec![0; 4])]);
+        assert_eq!(host.idle_barriers, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dma_fill_counts_elements_and_leaves_pitch_padding_untouched() -> Result<()> {
+        let mut regs = Registers::new(Class::Copy);
+        regs.set(0x40c, 0x2000);
+        regs.set(0x414, 32);
+        regs.set(0x418, 2);
+        regs.set(0x41c, 2);
+        regs.set(0x700, 0x1234);
+        regs.set(0x704, 0x5678);
+        regs.set(0x708, 0x0101_0054);
+        let transfer = Transfer::decode(&regs, 0x786)?;
+        let mut host = Host::default();
+        let mut preparation = Preparation::new(BackState::new(false));
+        preparation.transfer(Source::default(), &transfer, &mut host)?;
+        let row = [0x34, 0x12, 0x78, 0x56].repeat(2);
+        assert_eq!(host.writes, [(0x2000, row.clone()), (0x2020, row)]);
+        regs.set(0x708, 0x0101_0004);
+        assert!(Transfer::decode(&regs, 0x786).is_err());
+        Ok(())
     }
 
     #[test]

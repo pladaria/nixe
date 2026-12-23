@@ -309,6 +309,7 @@ fn run_machine(
         shared_fonts: nixe_horizon::SharedFontSession::new(
             process.memory().system_account(),
             config.system.font.clone(),
+            plan.platform(),
         )?,
         system_archives: nixe_horizon::SystemArchives::new(config.system.dictionary.clone()),
         application_language: match plan.application_control() {

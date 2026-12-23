@@ -240,13 +240,12 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                     let group = groups[STAGE].ok_or(VulkanError::InvalidResource(
                         "computed graphics handle has no constant-buffer group",
                     ))?;
-                    super::handles::HandleReader::new(
+                    super::handles::HandleBuffers::Graphics(state, group).evaluate(
                         execution,
                         space,
                         resources,
-                        super::handles::HandleBuffers::Graphics(state, group),
-                    )
-                    .evaluate(&mut memo.computed_handles)?;
+                        &mut memo.computed_handles,
+                    )?;
                 }
             });
         }

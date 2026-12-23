@@ -7,6 +7,7 @@ use ash::vk;
 use nixe_gpu::{BackendRuntimeError, FrontendSubmissionId, GpuExecution, ResidentImage, native::*};
 use rustc_hash::FxHashMap as HashMap;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
+mod handles;
 mod nvn;
 mod pipeline_cache;
 pub(crate) mod pipeline_resources;

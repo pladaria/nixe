@@ -713,6 +713,290 @@ fn emit_ampere_alu(instruction: u128) -> StageArtifact {
         .unwrap()
 }
 
+// SM87 CSMTEST.RA.F.AND PT, PT, mask, PT and CSMTEST.A.FCSM_TR.AND P0, PT, 0, PT.
+const CSM_RESET: u128 = 0x000fc800_03fe0000_c4321111_0000780d;
+const CSM_TEST_P0: u128 = 0x000fc800_03f06000_80000000_0000780d;
+
+#[test]
+fn ampere_immediate_uniform_wide_multiply_reads_before_overwriting_the_pair()
+-> nixe_shader_recompiler::Result<()> {
+    use nixe_shader_recompiler::{
+        ampere::translate::AmpereTranslator,
+        frontend::asl::{CodeBlock, CodeTranslator},
+    };
+    // UIMAD.WIDE.U32 UR10, UR10, 0xaaaaaaab, URZ
+    let mut env = ampere_vertex(&[0x000fe200_0f8e003f_aaaaaaab_0a0a78a5]);
+    let mut ir = Ir::new()?;
+    let current = ir.new_block()?;
+    AmpereTranslator.translate(
+        &mut env,
+        &mut CodeBlock {
+            ir: &mut ir,
+            current,
+            syntax: &mut Vec::new(),
+        },
+        ProgramOffset(0x80),
+        ProgramOffset(0x90),
+    )?;
+    let mut writes = Vec::new();
+    let mut product = None;
+    for &id in ir.block(current)?.instructions() {
+        let inst = ir.inst(id)?;
+        match inst.opcode() {
+            O::GetUniformRegister => {
+                assert!(writes.is_empty());
+                assert_eq!(inst.arg(0)?, V::U32(10));
+            }
+            O::UMulExtended32 => product = Some(inst.arg(1)?),
+            O::SetUniformRegister => writes.push(inst.arg(0)?),
+            _ => {}
+        }
+    }
+    assert_eq!(product, Some(V::U32(0xaaaaaaab)));
+    assert_eq!(writes, [V::U32(10), V::U32(11)]);
+    Ok(())
+}
+
+#[test]
+fn ampere_csmtest_writes_predicates_and_discards_pt() -> nixe_shader_recompiler::Result<()> {
+    use nixe_shader_recompiler::{
+        ampere::translate::AmpereTranslator,
+        frontend::asl::{CodeBlock, CodeTranslator},
+        ir::Pred,
+    };
+    let second_p2 = 0x000fc800_03ae6000_80000000_0000780d;
+    let mut env = ampere_vertex(&[CSM_RESET, CSM_TEST_P0, second_p2]);
+    let mut ir = Ir::new()?;
+    let current = ir.new_block()?;
+    AmpereTranslator.translate(
+        &mut env,
+        &mut CodeBlock {
+            ir: &mut ir,
+            current,
+            syntax: &mut Vec::new(),
+        },
+        ProgramOffset(0x80),
+        ProgramOffset(0xb0),
+    )?;
+    let writes = ir.block(current)?.instructions();
+    assert_eq!(writes.len(), 2);
+    for (&id, index) in writes.iter().zip([0, 2]) {
+        let inst = ir.inst(id)?;
+        assert_eq!(inst.opcode(), O::SetPred);
+        assert_eq!(inst.arg(0)?, V::Pred(Pred::new(index)?));
+        assert_eq!(inst.arg(1)?, V::U1(false));
+    }
+    Ok(())
+}
+
+#[test]
+fn ampere_csmtest_before_predicated_vertex_exit() -> nixe_shader_recompiler::Result<()> {
+    let exit_p0 = 0x000fea00_03800000_00000000_0000094d;
+    let store = 0x000fea00_000000ff_000070ff_ff007322;
+    let exit = 0x000fea00_03800000_00000000_0000794d;
+    let mut env = ampere_vertex(&[CSM_RESET, CSM_TEST_P0, exit_p0, store, exit]);
+    let mut compiler = Compiler::new()?;
+    let settings = CompilerSettings::default();
+    let id = compiler.translate(&mut env, &HostTranslateInfo::default(), &settings)?;
+    assert!(
+        compiler
+            .program(id)?
+            .info
+            .stores
+            .get(nixe_shader_recompiler::ir::Attribute::PositionX)
+    );
+    let artifact = compiler.emit(
+        id,
+        &profile(),
+        &RuntimeInfo::default(),
+        &settings,
+        &mut Bindings::default(),
+    )?;
+    validate(&artifact, "ampere-csmtest-exit");
+    for bit in [16, 87, 74, 76] {
+        let mut env = ampere_vertex(&[CSM_TEST_P0 ^ (1 << bit), exit]);
+        let error = compiler
+            .translate(&mut env, &HostTranslateInfo::default(), &settings)
+            .unwrap_err();
+        assert_eq!(error.pc, Some(ProgramOffset(0x80)));
+        assert!(error.message.contains("CSMTEST"));
+    }
+    Ok(())
+}
+
+#[test]
+fn ampere_select_with_uniform_b_keeps_the_other_register_banks()
+-> nixe_shader_recompiler::Result<()> {
+    use nixe_shader_recompiler::{
+        ampere::translate::AmpereTranslator,
+        frontend::asl::{CodeBlock, CodeTranslator},
+        ir::{Pred, Reg},
+    };
+    // SM87 @P2 {SEL,FSEL} R13, R12, UR7, !P3.
+    for word in [
+        0x000fca00_0d800000_00000007_0c0d2c07,
+        0x000fca00_0d800000_00000007_0c0d2c08,
+    ] {
+        let mut env = ampere_vertex(&[word]);
+        let mut ir = Ir::new()?;
+        let current = ir.new_block()?;
+        AmpereTranslator.translate(
+            &mut env,
+            &mut CodeBlock {
+                ir: &mut ir,
+                current,
+                syntax: &mut Vec::new(),
+            },
+            ProgramOffset(0x80),
+            ProgramOffset(0x90),
+        )?;
+        let mut registers = Vec::new();
+        let mut inverted = false;
+        for &id in ir.block(current)?.instructions() {
+            let inst = ir.inst(id)?;
+            match inst.opcode() {
+                O::GetRegister | O::GetUniformRegister | O::GetPred | O::SetRegister => {
+                    registers.push(inst.arg(0)?)
+                }
+                O::LogicalNot => inverted = true,
+                _ => {}
+            }
+        }
+        assert!(inverted);
+        assert_eq!(
+            registers,
+            [
+                V::Reg(Reg(12)),
+                V::U32(7),
+                V::Pred(Pred::new(3)?),
+                V::Reg(Reg(13))
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ampere_f2f_packs_modified_float_into_low_half() -> nixe_shader_recompiler::Result<()> {
+    use spirv::GlslStd450Op;
+
+    let load = 0x000fe200_00000f00_21c03c00_00107a02; // MOV R16, c[7][0xf0]
+    let f2f = 0x000fe200_00200800_00000010_00107304u128; // F2F.F16.F32 R16, R16
+    let store = 0x000fea00_000000ff_00007010_ff007322; // AST a[0x70], R16
+    let exit = 0x000fea00_03800000_00000000_0000794d;
+    let settings = CompilerSettings::default();
+    let mut compiler = Compiler::new()?;
+    for modifier in 0..4u128 {
+        let mut env = ampere_vertex(&[load, f2f | (modifier << 62), store, exit]);
+        let id = compiler.translate(&mut env, &HostTranslateInfo::default(), &settings)?;
+        let artifact = compiler.emit(
+            id,
+            &profile(),
+            &RuntimeInfo::default(),
+            &settings,
+            &mut Bindings::default(),
+        )?;
+        validate(&artifact, "ampere-f2f");
+        let ops = operations(&artifact.words);
+        let ext = |kind: GlslStd450Op| {
+            ops.iter()
+                .find(|(op, args)| *op == Op::ExtInst && args[3] == kind as u32)
+        };
+        let (_, pack) = ext(GlslStd450Op::PackHalf2x16).unwrap();
+        let (_, pair) = ops
+            .iter()
+            .find(|(op, args)| *op == Op::CompositeConstruct && args[1] == pack[4])
+            .unwrap();
+        assert!(
+            ops.iter()
+                .any(|(op, args)| *op == Op::Constant && args[1] == pair[3] && args[2] == 0)
+        );
+        let neg = ops.iter().find(|(op, _)| *op == Op::FNegate);
+        assert_eq!(neg.is_some(), modifier & 2 != 0);
+        let abs = ext(GlslStd450Op::FAbs);
+        assert_eq!(abs.is_some(), modifier & 1 != 0);
+        if let Some((_, neg)) = neg {
+            assert_eq!(pair[2], neg[1]);
+        }
+        if let Some((_, abs)) = abs {
+            assert_eq!(neg.map_or(pair[2], |(_, args)| args[2]), abs[1]);
+        }
+    }
+    for bit in [24, 40, 78, 80] {
+        let mut env = ampere_vertex(&[f2f | (1 << bit), exit]);
+        let error = compiler
+            .translate(&mut env, &HostTranslateInfo::default(), &settings)
+            .unwrap_err();
+        assert!(error.message.contains("F2F"));
+    }
+    Ok(())
+}
+
+#[test]
+fn ampere_mufu_roots_f16_preserve_precision_and_pack_low_half() -> nixe_shader_recompiler::Result<()>
+{
+    use spirv::GlslStd450Op;
+
+    let load = 0x000fe200_00000f00_21c03c00_00047a02; // MOV R4, c[7][0xf0]
+    let sqrt = 0x000e2400_00002200_00000004_00007308u128; // MUFU.SQRT.F16 R0, R4
+    let store = 0x000fea00_000000ff_00007000_ff007322; // AST a[0x70], R0
+    let exit = 0x000fea00_03800000_00000000_0000794d;
+    for native in [true, false] {
+        let host = HostTranslateInfo {
+            support_float16: native,
+            ..Default::default()
+        };
+        let settings = CompilerSettings::default();
+        let mut compiler = Compiler::new()?;
+        for (root_op, operation) in [(GlslStd450Op::Sqrt, 8), (GlslStd450Op::InverseSqrt, 5)] {
+            for (instruction, lane) in [
+                (sqrt, 0),
+                (sqrt | (0xd << 60), 1),                    // -|R4.H1|
+                (0x000e2400_00002200_11c03c00_00007b08, 1), // c[7][0xf0].H1
+                (0x000e2400_00002200_00004200_00007908, 0), // 3.0
+                (0x000e2400_08002200_10000004_00007d08, 1), // UR4.H1
+            ] {
+                let instruction = (instruction & !(63_u128 << 74)) | ((operation as u128) << 74);
+                let mut env = ampere_vertex(&[load, instruction, store, exit]);
+                let id = compiler.translate(&mut env, &host, &settings)?;
+                assert_eq!(compiler.program(id)?.info.uses_fp16, native);
+                let artifact = compiler.emit(
+                    id,
+                    &profile(),
+                    &RuntimeInfo::default(),
+                    &settings,
+                    &mut Bindings::default(),
+                )?;
+                validate(&artifact, "ampere-root-f16");
+                let ops = operations(&artifact.words);
+                let (_, root) = ops
+                    .iter()
+                    .find(|(op, args)| *op == Op::ExtInst && args[3] == root_op as u32)
+                    .unwrap();
+                let width = if native { 16 } else { 32 };
+                assert!(ops.contains(&(Op::TypeFloat, &[root[0], width][..])));
+                assert!(
+                    ops.iter()
+                        .any(|(op, args)| *op == Op::CompositeExtract && args[3] == lane)
+                );
+                assert!(ops.iter().any(|(op, args)| {
+                    *op == Op::CompositeInsert && args[2] == root[1] && args[4] == 0
+                }));
+                assert!(
+                    !ops.iter()
+                        .any(|(op, _)| matches!(op, Op::FConvert | Op::IsNan))
+                );
+            }
+        }
+        for invalid in [sqrt | (2 << 60), sqrt | (1 << 74)] {
+            let mut env = ampere_vertex(&[invalid, exit]);
+            let error = compiler.translate(&mut env, &host, &settings).unwrap_err();
+            assert_eq!(error.pc, Some(ProgramOffset(0x80)));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn ampere_tanh_and_packed_dot_product_emit_valid_spirv() {
     validate(

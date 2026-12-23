@@ -127,6 +127,7 @@ command_enum!(CommonStateGetterCommand {
     53 => BeginVrModeEx,
     54 => EndVrModeEx,
     60 => GetDefaultDisplayResolution,
+    61 => GetDefaultDisplayResolutionChangeEvent,
     66 => SetCpuBoostMode,
     67 => CancelCpuBoostMode,
     900 => SetRequestExitToLibraryAppletAtExecuteNextProgramEnabled,

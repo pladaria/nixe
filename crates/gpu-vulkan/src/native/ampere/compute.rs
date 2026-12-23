@@ -425,11 +425,6 @@ impl Pipeline {
         observations: super::inputs::Stage,
     ) -> Result<Self, VulkanError> {
         let resources = PipelineResources::new(shader, [8; 6])?;
-        if resources.computed_handle_count != 0 {
-            return Err(compilation(
-                "native compute image resource class is not implemented",
-            ));
-        }
         let textures = super::bindings::ResourceBindings::new(&resources, &[observations])?;
         Ok(Self {
             native,

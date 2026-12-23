@@ -59,6 +59,7 @@ impl Instruction {
                     | 0x4a4
                     | 0x8a4
                     | 0x2a5
+                    | 0x8a5
                     | 0x899
                     | 0x299
                     | 0x499

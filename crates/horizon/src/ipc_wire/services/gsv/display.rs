@@ -1,8 +1,11 @@
 //! Native display control ABI; presentation buffers have their own ownership.
 use super::*;
-use crate::gsv::{display::DisplayEvent, execution::Executor, syncpt::CounterWait};
+use crate::gsv::{
+    display::{DEFAULT_DISPLAY, DisplayEvent},
+    execution::Executor,
+    syncpt::CounterWait,
+};
 use std::{future::Future, pin::Pin, sync::atomic::Ordering, task::Poll};
-const DEFAULT_DISPLAY: u64 = 0x00746c7561666564;
 fn client_slot(data: &[u8]) -> u32 {
     // @SPECULATIVE: the native SDK writes only the low byte of this field.
     // Subsequent presents leave previous IPC data (including SFCO bytes) in
@@ -40,8 +43,8 @@ pub(super) async fn dispatch(
     let mut output = Vec::new();
     let mut handles = Vec::new();
     // @SPECULATIVE: native display query/event layouts are reconstructed from
-    // SDK observations in the reference. The emulated output is one SDR display
-    // at 60 Hz; these events never signal GPU fence completion.
+    // SDK observations in the reference. Outputs share a 60 Hz SDR clock.
+    // These events never signal GPU fence completion.
     // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/core/hle/service/nx2_gsv.h
     match (request.command_id, data.len()) {
         (0, 8) => output.extend_from_slice(data),
@@ -69,45 +72,30 @@ pub(super) async fn dispatch(
                     .map_err(IpcWireError::Handle)?,
             );
         }
-        (101, 12)
-            if request_u64(data, 0) == Some(DEFAULT_DISPLAY) && request_u32(data, 8) == Some(1) =>
-        {
-            // @SPECULATIVE: 101(name, 1), issued before binding display events,
-            // opens the default output; 102 is its matching close operation.
-            display.opened = true;
+        (101, 12) => {
+            let name = request_u64(data, 0).unwrap();
+            let index = request_u32(data, 8).unwrap();
+            display.open(name, index).map_err(IpcWireError::Malformed)?;
+            log::debug!(
+                "GSV display opened: name={} index={index}",
+                String::from_utf8_lossy(&name.to_le_bytes()).trim_end_matches('\0')
+            );
         }
-        (102, 8) if request_u64(data, 0) == Some(DEFAULT_DISPLAY) && display.opened => {
-            display.opened = false;
-        }
-        (201, 16) if display.opened => {
-            // @SPECULATIVE: the SDK registers a client-chosen layer token,
-            // mode and buffer count. The token is also the first argument of
-            // 212/228/229. It is an identity, not a pointer to dereference.
-            let token = request_u64(data, 0).unwrap();
-            let mode = request_u32(data, 8).unwrap();
-            let buffer_count = request_u32(data, 12).unwrap();
-            if token == 0
-                || mode != 2
-                || !(1..=15).contains(&buffer_count)
-                || display.layers.contains_key(&token)
-            {
-                return Err(IpcWireError::Malformed(
-                    "invalid native display layer registration",
-                ));
-            }
-            display
-                .layers
-                .insert(token, crate::gsv::display::DisplayLayer::new(buffer_count));
-        }
-        (202, 8) => {
-            if display
-                .layers
-                .remove(&request_u64(data, 0).unwrap())
-                .is_none()
-            {
-                return Err(IpcWireError::Malformed("unknown native display layer"));
-            }
-        }
+        (102, 8) => display
+            .close(request_u64(data, 0).unwrap())
+            .map_err(IpcWireError::Malformed)?,
+        (201, 16) => display
+            .create_layer(
+                request_u64(data, 0).unwrap(),
+                [
+                    request_u32(data, 8).unwrap(),
+                    request_u32(data, 12).unwrap(),
+                ],
+            )
+            .map_err(IpcWireError::Malformed)?,
+        (202, 8) => display
+            .destroy_layer(request_u64(data, 0).unwrap())
+            .map_err(IpcWireError::Malformed)?,
         (212, 8) => {
             let layer = display
                 .layers
@@ -138,32 +126,24 @@ pub(super) async fn dispatch(
             output.extend_from_slice(&u64::from(available).to_le_bytes());
             output.resize(24, 0);
         }
-        (251 | 252, 16) if request_u64(data, 8) == Some(DEFAULT_DISPLAY) && display.opened => {
-            // @SPECULATIVE: observed 251(layer token, display name) binds the
-            // layer to the output; paired command 252 removes that association.
-            let layer = display
-                .layers
-                .get_mut(&request_u64(data, 0).unwrap())
-                .ok_or(IpcWireError::Malformed("unknown native display layer"))?;
-            layer.attached = request.command_id == 251;
-        }
-        (111, 24)
-            if request_u64(data, 0) == Some(DEFAULT_DISPLAY)
-                && request_u64(data, 8) == Some(DEFAULT_DISPLAY) =>
-        {
-            // @SPECULATIVE: the observed request selects an attached layer for
-            // the named display route; both endpoints are the default output.
+        (251 | 252, 16) => display
+            .bind_layer(
+                request_u64(data, 0).unwrap(),
+                request_u64(data, 8).unwrap(),
+                request.command_id == 251,
+            )
+            .map_err(IpcWireError::Malformed)?,
+        (111, 24) if request_u64(data, 8) == Some(DEFAULT_DISPLAY) => {
+            // nn::streamplay creates a "default" endpoint on each guest display.
+            let name = request_u64(data, 0).unwrap();
             let token = request_u64(data, 16).unwrap();
-            if !display
-                .layers
-                .get(&token)
-                .is_some_and(|layer| layer.attached)
-            {
-                return Err(IpcWireError::Malformed(
-                    "display route requires an attached layer",
-                ));
-            }
-            display.active_layer = Some(token);
+            display
+                .select_layer(name, token)
+                .map_err(IpcWireError::Malformed)?;
+            log::debug!(
+                "GSV display route: name={} layer={token:#x}",
+                String::from_utf8_lossy(&name.to_le_bytes()).trim_end_matches('\0')
+            );
         }
         (31 | 32, 4) => {
             let id = request_u32(data, 0).unwrap() as usize;
@@ -200,7 +180,8 @@ pub(super) async fn dispatch(
             );
         }
         (command @ 261..=272, 12) => {
-            if request_u64(data, 0) != Some(DEFAULT_DISPLAY) {
+            let name = request_u64(data, 0).unwrap();
+            if !display.is_open(name) {
                 return Err(IpcWireError::Malformed("unknown native display"));
             }
             let id = request_u32(data, 8).unwrap() as usize;
@@ -211,9 +192,12 @@ pub(super) async fn dispatch(
                     .and_then(Option::as_mut)
                     .ok_or(IpcWireError::Malformed("display event not acquired"))?;
                 if command % 2 == 0 {
+                    if slot.binding != Some((name, command - 1)) {
+                        return Err(IpcWireError::Malformed("native event binding mismatch"));
+                    }
                     slot.binding = None;
                 } else {
-                    slot.binding = Some(command);
+                    slot.binding = Some((name, command));
                     if command != 261 {
                         slot.event.signal();
                     }
@@ -225,28 +209,27 @@ pub(super) async fn dispatch(
                     .map_err(|_| IpcWireError::Internal("native display timer stopped"))?;
             }
         }
-        (command @ 103..=106, 8) if request_u64(data, 0) == Some(DEFAULT_DISPLAY) => {
-            match command {
-                103 => {
-                    output.extend_from_slice(&60_u32.to_le_bytes());
-                    output.extend_from_slice(&0_u32.to_le_bytes());
-                }
-                104 => {
-                    output.extend_from_slice(&1_u64.to_le_bytes());
-                    output.extend_from_slice(&0_u32.to_le_bytes());
-                }
-                105 => output.extend_from_slice(&80_u32.to_le_bytes()),
-                106 => {
-                    let mode = if session.operation_mode == crate::OperationMode::Console {
-                        4_u64
-                    } else {
-                        2
-                    };
-                    output.extend_from_slice(&mode.to_le_bytes());
-                }
-                _ => unreachable!(),
+        (command @ 103..=106, 8) if display.is_open(request_u64(data, 0).unwrap()) => match command
+        {
+            103 => {
+                output.extend_from_slice(&60_u32.to_le_bytes());
+                output.extend_from_slice(&0_u32.to_le_bytes());
             }
-        }
+            104 => {
+                output.extend_from_slice(&1_u64.to_le_bytes());
+                output.extend_from_slice(&0_u32.to_le_bytes());
+            }
+            105 => output.extend_from_slice(&80_u32.to_le_bytes()),
+            106 => {
+                let mode = if session.operation_mode == crate::OperationMode::Console {
+                    4_u64
+                } else {
+                    2
+                };
+                output.extend_from_slice(&mode.to_le_bytes());
+            }
+            _ => unreachable!(),
+        },
         (107, 8) if request_u64(data, 0) == Some(DEFAULT_DISPLAY) => {
             // @SPECULATIVE: only the command ID is documented. The observed
             // request names the default display; its output semantics are
@@ -473,20 +456,17 @@ async fn present(
         let display = state
             .display
             .as_mut()
-            .filter(|d| d.initialized && d.opened && d.active_layer == Some(token))
-            .ok_or(IpcWireError::Malformed(
-                "native presentation requires an active display layer",
-            ))?;
+            .filter(|d| d.initialized)
+            .ok_or(IpcWireError::Malformed("display context not initialized"))?;
+        let (name, layer) = display.active_layer(token).ok_or(IpcWireError::Malformed(
+            "native presentation requires an active display layer",
+        ))?;
+        if slot >= layer.buffer_count {
+            return Err(IpcWireError::Malformed("invalid native presentation slot"));
+        }
         // The low nibble names recorder + 1; zero disables history for this
         // frame. Retain its identity across the async present and context close.
         let recorder_index = request_u32(data, 64).unwrap() & 15;
-        let layer = display
-            .layers
-            .get_mut(&token)
-            .filter(|l| l.attached && slot < l.buffer_count)
-            .ok_or(IpcWireError::Malformed(
-                "invalid native presentation layer/slot",
-            ))?;
         let now = process.kernel().clock().scheduler_time_ns();
         let duration = u64::from(interval) * 1_000_000_000 / u64::from(refresh);
         let deadline = layer
@@ -494,6 +474,9 @@ async fn present(
             .ok_or(IpcWireError::Malformed(
                 "native presentation slot is still in flight",
             ))?;
+        let available = layer.composited.clone();
+        let previous = layer.previous.take();
+        let can_advance = layer.buffer_count > 1;
         let recorder = recorder_index.checked_sub(1).map(|index| {
             let timestamp = &mut display.timestamp_recorders[index as usize];
             // Reusing a recorder while its old frame is outstanding must
@@ -510,21 +493,17 @@ async fn present(
             }
         });
         let frame = crate::gsv::display::Frame {
-            image,
+            // @SIMPLIFICATION: offline GameShare outputs have no remote consumer.
+            // Keep the producer fence, pacing, recorder and slot lifetime, but only
+            // the default display is composited into the host window.
+            image: (name == DEFAULT_DISPLAY).then_some(image),
             _pool: pool,
-            available: layer.composited.clone(),
+            available,
             slot,
             interval,
             recorder,
         };
-        (
-            frame,
-            counter,
-            executor,
-            deadline,
-            layer.previous.take(),
-            layer.buffer_count > 1,
-        )
+        (frame, counter, executor, deadline, previous, can_advance)
     };
     let composited = frame.available.clone();
     let producer = if let Some(counter) = counter {

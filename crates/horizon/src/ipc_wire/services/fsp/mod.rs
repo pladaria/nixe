@@ -9,7 +9,7 @@ mod filesystem;
 mod save;
 mod storage;
 pub(super) use data_storage::open_data_storage;
-pub(super) use save::open_save_data;
+pub(super) use save::{cache_storage_size, open_save_data};
 
 use crate::ipc_wire::request::Request;
 

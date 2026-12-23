@@ -458,6 +458,27 @@ impl HidSystem {
             .get(index)
             .is_none_or(|npad| npad.six_axis_at_rest))
     }
+
+    // Both actuators belong to the published FullKey controller. A host
+    // output or an active vibration session is not needed to query them.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/hid_core/resources/abstracted_pad/abstract_vibration_handler.cpp#L88-L109
+    fn connected_vibration_slot(&self, handle: u32) -> Option<usize> {
+        let [3, id, ..] = handle.to_le_bytes() else {
+            return None;
+        };
+        let slot = usize::from(id);
+        self.state
+            .connected
+            .get(slot)?
+            .load(Ordering::Acquire)
+            .then_some(slot)
+    }
+
+    pub(crate) fn is_vibration_device_mounted(&self, handle: u32) -> bool {
+        vibration_device_position(handle).is_some()
+            && self.connected_vibration_slot(handle).is_some()
+    }
+
     pub(crate) fn send_vibration_values(
         &self,
         values: &[(u32, nixe_input::VibrationValue)],
@@ -467,13 +488,9 @@ impl HidSystem {
         let outputs = outputs.as_ref()?;
         let mut actuators = [[None; 2]; nixe_input::MAX_PLAYERS];
         for &(handle, value) in values {
-            let [style, npad_id, device_index, _] = handle.to_le_bytes();
-            let slot = usize::from(npad_id);
-            if style == 3
-                && slot < nixe_input::MAX_PLAYERS
-                && self.state.connected[slot].load(Ordering::Acquire)
-            {
+            if let Some(slot) = self.connected_vibration_slot(handle) {
                 let host_slot = producer.npads[slot].assignment.host_slot;
+                let device_index = handle.to_le_bytes()[2];
                 actuators[host_slot][usize::from(device_index)] = Some(value);
             }
         }

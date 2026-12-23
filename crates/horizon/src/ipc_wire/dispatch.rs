@@ -545,7 +545,7 @@ pub(crate) async fn execute_request(
             services::dispatch_error_context_writer(session, request, hipc)?
         }
         HorizonIpcObject::RuntimeLoader(session) => {
-            services::dispatch_ro(process, session, request, hipc, resources)?
+            services::dispatch_ro(process, session, request, hipc, resources).await?
         }
         HorizonIpcObject::NetworkGeneralService(service) => {
             services::dispatch_network_general_service(process, None, service, request, hipc)?

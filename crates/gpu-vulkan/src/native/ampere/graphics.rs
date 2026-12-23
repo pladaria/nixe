@@ -1613,9 +1613,9 @@ impl Pipeline {
             state: graphics,
         };
         let resources = PipelineResources::new(&shader, [32; 6])?;
-        if resources.uses_tessellation_levels || resources.computed_handle_count != 0 {
+        if resources.uses_tessellation_levels {
             return Err(compilation(
-                "native shader resource class is not implemented",
+                "native host tessellation control levels are not implemented",
             ));
         }
         let textures = super::bindings::ResourceBindings::new(&resources, &observations)?;

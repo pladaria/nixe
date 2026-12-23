@@ -79,7 +79,7 @@ pub enum HorizonIpcObject {
     /// separately from establishing the service connection.
     ErrorContextWriter(ErrorContextWriterSession),
     /// The last clone of this session releases the process's RO registration.
-    RuntimeLoader(Arc<()>),
+    RuntimeLoader(Arc<crate::RuntimeLoaderSession>),
     ParentalControl(ParentalControlFactorySession),
     ParentalControlService(ParentalControlSession),
     NetworkInterface(NetworkInterfaceManagerSession),
@@ -2024,6 +2024,7 @@ struct AppletDomain {
     next_object_id: u32,
     objects: BTreeMap<u32, AppletObject>,
     operation_mode: OperationMode,
+    display_resolution_change_event: ReadableEventObject,
     operation_mode_refresh_event: ReadableEventObject,
     operation_mode_changed_notification: bool,
     performance_mode_changed_notification: bool,
@@ -2106,8 +2107,11 @@ impl AppletSession {
         // as a hardware fault. No emulated GPU error is initially present.
         let (_, friend_invitation_event) = nixe_runtime::EventObject::create_pair(kernel);
         let (_, gpu_error_event_reader) = nixe_runtime::EventObject::create_pair(kernel);
-        // The operation mode is fixed at launch. Keep a distinct, stable event
-        // across session clones; no mode transition has occurred to signal it.
+        // The launch mode determines the guest resolution for this session.
+        // Keep separate change and refresh events so clearing one cannot
+        // consume the other. Host window resizes affect neither event.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/am/lifecycle_manager.cpp#L151-L161
+        let (_, display_resolution_change_event) = nixe_runtime::EventObject::create_pair(kernel);
         let (_, operation_mode_refresh_event) = nixe_runtime::EventObject::create_pair(kernel);
         let session = Self {
             kernel: kernel.clone(),
@@ -2116,6 +2120,7 @@ impl AppletSession {
                 next_object_id: APPLET_ROOT_OBJECT_ID + 1,
                 objects,
                 operation_mode,
+                display_resolution_change_event,
                 operation_mode_refresh_event,
                 operation_mode_changed_notification: false,
                 performance_mode_changed_notification: false,
@@ -2163,6 +2168,14 @@ impl AppletSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .operation_mode
+    }
+
+    pub(crate) fn display_resolution_change_event(&self) -> ReadableEventObject {
+        self.domain
+            .lock()
+            .unwrap()
+            .display_resolution_change_event
+            .clone()
     }
 
     pub(crate) fn operation_mode_refresh_event(&self) -> ReadableEventObject {
@@ -3018,6 +3031,18 @@ mod applet_tests {
                 true,
             )
         );
+    }
+
+    #[test]
+    fn display_resolution_event_is_stable_and_independent_of_other_notifications() {
+        for mode in [OperationMode::Console, OperationMode::Handheld] {
+            let session = AppletSession::new(&crate::test_memory::kernel(), mode);
+            let event = session.display_resolution_change_event();
+            assert!(event.same_identity(&session.clone().display_resolution_change_event()));
+            assert!(!event.same_identity(&session.operation_mode_refresh_event()));
+            assert!(!event.same_identity(&session.message_event()));
+            assert!(!event.is_signalled());
+        }
     }
 
     #[test]
