@@ -119,13 +119,40 @@ impl Compiler {
         }
         Ok(result)
     }
+    // A replay miss is a successful lookup with no executable. All other
+    // failures retain the normal Vulkan error and partial-handle cleanup.
+    // https://docs.vulkan.org/refpages/latest/refpages/source/VkPipelineCreateFlagBits.html
+    pub(super) fn created_pipeline(
+        &self,
+        result: Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
+        flags: vk::PipelineCreateFlags,
+        operation: &'static str,
+    ) -> Result<Option<vk::Pipeline>, CompileError> {
+        match result {
+            Ok(handles) => Ok(Some(handles[0])),
+            Err((handles, error)) => {
+                for handle in handles {
+                    unsafe {
+                        self.owner.device.destroy_pipeline(handle, None);
+                    }
+                }
+                if error == vk::Result::PIPELINE_COMPILE_REQUIRED
+                    && flags.contains(vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED)
+                {
+                    return Ok(None);
+                }
+                Err(VulkanError::vk(operation, error).into())
+            }
+        }
+    }
     pub(super) fn compute(
         &self,
         modules: &ShaderModules,
         layout: &PipelineLayout,
         metrics: &mut PipelineMetrics,
         driver: &DriverCache,
-    ) -> Result<vk::Pipeline, CompileError> {
+        flags: vk::PipelineCreateFlags,
+    ) -> Result<Option<vk::Pipeline>, CompileError> {
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(modules.handles[0].1)
@@ -141,19 +168,13 @@ impl Compiler {
         if self.feedback {
             info = info.push_next(&mut feedback_info);
         }
-        let handle = unsafe {
+        info.flags |= flags;
+        let result = unsafe {
             self.owner
                 .device
                 .create_compute_pipelines(driver.handle, &[info], None)
-        }
-        .map_err(|(handles, error)| {
-            for handle in handles {
-                unsafe {
-                    self.owner.device.destroy_pipeline(handle, None);
-                }
-            }
-            CompileError::from(VulkanError::vk("native compute pipeline", error))
-        })?[0];
+        };
+        let handle = self.created_pipeline(result, flags, "native compute pipeline")?;
         feedback_metrics(metrics, feedback);
         Ok(handle)
     }
@@ -164,7 +185,8 @@ impl Compiler {
         s: &StaticGraphicsState,
         metrics: &mut PipelineMetrics,
         driver: &DriverCache,
-    ) -> Result<vk::Pipeline, CompileError> {
+        flags: vk::PipelineCreateFlags,
+    ) -> Result<Option<vk::Pipeline>, CompileError> {
         let modules;
         let handles = match parts {
             Parts::Full(code) | Parts::Shaders(code) => {
@@ -405,19 +427,13 @@ impl Compiler {
         if self.feedback {
             info = info.push_next(&mut feedback_info);
         }
-        let handle = unsafe {
+        info.flags |= flags;
+        let result = unsafe {
             self.owner
                 .device
                 .create_graphics_pipelines(driver.handle, &[info], None)
-        }
-        .map_err(|(handles, error)| {
-            for handle in handles {
-                unsafe {
-                    self.owner.device.destroy_pipeline(handle, None);
-                }
-            }
-            CompileError::from(VulkanError::vk("native graphics pipeline", error))
-        })?[0];
+        };
+        let handle = self.created_pipeline(result, flags, "native graphics pipeline")?;
         feedback_metrics(metrics, feedback);
         Ok(handle)
     }
@@ -481,8 +497,16 @@ impl PipelineCompiler {
         let mut hit = None;
         slot.get_or_init(|| {
             let mut metrics = PipelineMetrics::default();
-            let handle =
-                compiler.graphics(Parts::Shaders(&code), &layout, state, &mut metrics, driver)?;
+            let handle = compiler
+                .graphics(
+                    Parts::Shaders(&code),
+                    &layout,
+                    state,
+                    &mut metrics,
+                    driver,
+                    vk::PipelineCreateFlags::empty(),
+                )?
+                .expect("unconditional library creation");
             hit = Some(metrics.application_cache_hit);
             Ok(handle)
         })

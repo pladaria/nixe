@@ -48,6 +48,7 @@ pub(super) struct Cache {
 }
 pub(super) struct Pipeline {
     pub(super) native: NativePipeline,
+    pub(super) deferred: Cell<Option<Arc<crate::cache::ShaderArtifact>>>,
     resources: PipelineResources,
     textures: RefCell<super::bindings::ResourceBindings>,
 }
@@ -390,6 +391,11 @@ impl NativeExecution<'_> {
                     .resource_constants(&pipeline.resources, &self.residency);
                 let images = &textures.bindings.images;
                 if !pipeline.native.is_built() {
+                    if let Some(shader) = pipeline.deferred.take() {
+                        self.compiler
+                            .enqueue_deferred(&pipeline.native, shader)
+                            .map_err(compilation)?;
+                    }
                     let can_skip = self.residency.device().async_shaders
                         && self.residency.compute_outputs_hold_results(
                             &pipeline.native,
@@ -437,6 +443,7 @@ impl Pipeline {
         let textures = super::bindings::ResourceBindings::new(&resources, &[observations])?;
         Ok(Self {
             native,
+            deferred: Cell::new(None),
             resources,
             textures: RefCell::new(textures),
         })

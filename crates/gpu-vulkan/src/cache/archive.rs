@@ -100,7 +100,6 @@ pub(crate) struct FileEnvironment {
     input_len: usize,
     scale: [u32; 2],
     store: super::linked::Store,
-    stages: Arc<super::linked::LoadedStages>,
     restored: Arc<AtomicUsize>,
 }
 pub(crate) struct LoadedEnvironment {
@@ -132,7 +131,19 @@ fn read_at(file: &std::fs::File, bytes: &mut [u8], offset: u64) -> std::io::Resu
     }
 }
 impl FileEnvironment {
-    pub(crate) fn read(self) -> Result<LoadedEnvironment, super::CompileError> {
+    pub(crate) fn read_linked(&self) -> Option<(Arc<super::ShaderArtifact>, ShaderInputs)> {
+        let record = self.read().ok()?;
+        let inputs = record.inputs(true).ok()?;
+        let shader = record.linked_shader()?;
+        Some((shader, inputs))
+    }
+    fn read(&self) -> Result<LoadedEnvironment, super::CompileError> {
+        self.read_with_stages(Arc::default())
+    }
+    fn read_with_stages(
+        &self,
+        stages: Arc<super::linked::LoadedStages>,
+    ) -> Result<LoadedEnvironment, super::CompileError> {
         let load = || -> std::io::Result<Box<[u8]>> {
             let offset = self
                 .position
@@ -160,27 +171,25 @@ impl FileEnvironment {
         Ok(LoadedEnvironment {
             input,
             #[cfg(test)]
-            key: self.key,
+            key: self.key.clone(),
             linked,
-            stages: self.stages,
-            restored: self.restored,
+            stages,
+            restored: self.restored.clone(),
         })
-    }
-    pub(crate) fn position(&self) -> u64 {
-        self.position
     }
     pub fn key(&self) -> &[u8] {
         &self.key
     }
-    pub(crate) fn input_size(&self) -> usize {
+    #[cfg(test)]
+    fn input_size(&self) -> usize {
         self.input_len
     }
-    /// Both boot and deferred records report the same CPU outcome to the
-    /// scheduler. A rejected build cannot dispatch its driver continuation.
-    pub(crate) fn queue<T>(
+    /// A rejected build cannot dispatch its driver continuation.
+    fn queue<T>(
         self,
         compiler: &Arc<PipelineCompiler>,
         stop: &Arc<AtomicBool>,
+        stages: Arc<super::linked::LoadedStages>,
         build: impl FnOnce(
             LoadedEnvironment,
             &PipelineCompiler,
@@ -190,7 +199,7 @@ impl FileEnvironment {
         + 'static,
         finish: impl FnOnce(&mut super::CpuContext, Result<T, crate::VulkanError>) + Send + 'static,
     ) -> Result<super::JobHandle, super::CompileError> {
-        let bytes = (self.input_size() as u64)
+        let bytes = (self.input_len as u64)
             .saturating_mul(512)
             .clamp(8 << 20, 512 << 20);
         let owner = compiler.clone();
@@ -203,7 +212,7 @@ impl FileEnvironment {
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let record = self
-                        .read()
+                        .read_with_stages(stages)
                         .map_err(|e| crate::VulkanError::Compilation(e.to_string().into()))?;
                     build(record, &owner, context)
                 }))
@@ -316,6 +325,9 @@ impl EnvironmentArchive {
         let scale = [resolution.up_scale, resolution.down_shift];
         let (sender, receiver) = std::sync::mpsc::channel();
         let build = Arc::new(build);
+        // Only the startup batch shares decoded stages. An unused index entry
+        // must never keep the entire batch alive during gameplay.
+        let stages = Arc::<super::linked::LoadedStages>::default();
         let mut total = 0;
         archive.load(stop, scale, |record| {
             ui.poll();
@@ -330,6 +342,7 @@ impl EnvironmentArchive {
             if let Err(error) = record.queue(
                 &compiler,
                 stop,
+                stages.clone(),
                 move |record, owner, context| build(key, record, owner, &configuration, context),
                 move |context, result| match result {
                     Ok(pipeline) => context.after_driver(move |result| {
@@ -396,7 +409,6 @@ impl EnvironmentArchive {
         })
     }
     pub fn load(&self, stop: &AtomicBool, scale: [u32; 2], mut load: impl FnMut(FileEnvironment)) {
-        let stages = Arc::<super::linked::LoadedStages>::default();
         let mut original_len = 0;
         let mut valid_len = 0;
         let mut result = || -> std::io::Result<()> {
@@ -429,7 +441,6 @@ impl EnvironmentArchive {
                     input_len,
                     scale,
                     store: self.store.clone(),
-                    stages: stages.clone(),
                     restored: self.restored.clone(),
                 });
             }
@@ -605,6 +616,69 @@ mod deferred_tests {
             "/tests/support/device.rs"
         ));
     }
+    #[test]
+    fn indexed_shader_reads_linked_code_only_on_demand() -> Result<(), Box<dyn std::error::Error>> {
+        use nixe_shader_recompiler::{Stage, StageArtifact, environment::*};
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let directory = tempfile::tempdir()?;
+        let compiler = Arc::new(PipelineCompiler::new(&device, &Default::default())?);
+        let archive = EnvironmentArchive::open(directory.path(), compiler, device.profile())?;
+        let key = b"graphics";
+        let scale = [1, 0];
+        let stage = Stage::VertexB;
+        let inputs = ShaderInputs {
+            stages: Box::new([SnapshotEnvironment::new(
+                EnvironmentMetadata {
+                    isa: ShaderIsa::Ampere,
+                    stage,
+                    ..Default::default()
+                },
+                Default::default(),
+            )]),
+            serializable: true,
+        };
+        let bytes = shader_encoding::encode_inputs(&inputs);
+        let mut file = std::fs::File::create(&archive.path)?;
+        file.write_all(MAGIC)?;
+        file.write_all(&PERSISTENCE_VERSION.to_le_bytes())?;
+        file.write_all(&(key.len() as u32).to_le_bytes())?;
+        file.write_all(&(bytes.len() as u64).to_le_bytes())?;
+        file.write_all(key)?;
+        file.write_all(&bytes)?;
+        let mut indexed = None;
+        archive.load(&AtomicBool::new(false), scale, |record| {
+            indexed = Some(record)
+        });
+        let record = indexed.unwrap();
+        assert!(record.read_linked().is_none());
+        let compiled = super::super::CompiledStage::from_guest(StageArtifact {
+            stage,
+            words: include_bytes!("../../shaders/spv/solid.vert.spv")
+                .chunks_exact(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                .collect(),
+            info: Default::default(),
+            bindings: Default::default(),
+            push_constant_bytes: 0,
+            interface: Default::default(),
+            execution: Default::default(),
+        })?;
+        archive
+            .store
+            .entry(key, &bytes, scale)
+            .save(&[Arc::new(compiled)], &[])?;
+        let (shader, replay) = record.read_linked().unwrap();
+        assert_eq!(replay.stages, inputs.stages);
+        let loaded = Arc::downgrade(&shader.stages[0]);
+        drop(shader);
+        assert!(loaded.upgrade().is_none());
+        file.set_len(0)?;
+        assert!(record.read_linked().is_none());
+        Ok(())
+    }
+
     #[test]
     fn indexed_history_holds_no_payload_and_reads_its_original_file_generation()
     -> Result<(), Box<dyn std::error::Error>> {

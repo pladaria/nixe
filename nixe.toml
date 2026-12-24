@@ -127,11 +127,12 @@ nvn_hle = false
 # draws/dispatches, then omit them until ready; required resource producers wait.
 # False waits for every pipeline and renders all work.
 async_shaders = true
-# Switch 2 LLE only. False (default) skips the RomFS scan and warms up recorded
-# compute pipelines and recent graphics pipelines from the per-title cache.
-# True also precompiles RomFS compute shaders and, with fast linking, graphics
-# pairs. The first run can take tens of minutes. Later runs with a matching
-# catalog and driver cache load unused shaders on demand. Independent of async_shaders.
+# Switch 2 LLE only. False restores cached compute and recent graphics pipelines
+# without compiling. Missing pipelines are built on first use. Drivers without
+# pipeline creation cache control defer all such builds until first use.
+# True rebuilds recorded pipelines and also precompiles RomFS compute shaders
+# and graphics pairs when fast linking is available. The first run can take
+# tens of minutes. Independent of async_shaders.
 precompile_shaders = false
 # Per-title shader environments and Vulkan driver caches, relative to this file.
 cache_directory = "./storage/cache/gpu"

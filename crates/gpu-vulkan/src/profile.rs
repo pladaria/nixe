@@ -47,6 +47,7 @@ pub struct DeviceProfile {
     pub device_uuid: [u8; 16],
     pub pipeline_cache_uuid: [u8; 16],
     pub pipeline_creation_feedback: bool,
+    pub pipeline_creation_cache_control: bool,
     pub fast_graphics_link: bool,
     pub emulate_scaled_formats: bool,
     pub limits: vk::PhysicalDeviceLimits,
@@ -269,13 +270,14 @@ pub(crate) fn baseline_missing(
 macro_rules! optional_features {
     ($($field:ident: $ty:ty => $name:expr),+ $(,)?) => {
         #[derive(Default)]
-        struct FeatureChains { subgroup: bool, $($field: bool,)+ }
+        struct FeatureChains { cache_control: bool, subgroup: bool, $($field: bool,)+ }
         #[derive(Default)]
         pub(crate) struct FeatureSet {
             chains: FeatureChains,
             pub core: vk::PhysicalDeviceFeatures,
             pub v11: vk::PhysicalDeviceVulkan11Features<'static>,
             pub v12: vk::PhysicalDeviceVulkan12Features<'static>,
+            pub cache_control: vk::PhysicalDevicePipelineCreationCacheControlFeatures<'static>,
             pub sync: vk::PhysicalDeviceSynchronization2Features<'static>,
             pub subgroup: vk::PhysicalDeviceSubgroupSizeControlFeatures<'static>,
             $(pub $field: $ty,)+
@@ -287,6 +289,11 @@ macro_rules! optional_features {
                 let mut result = Self::default();
                 let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut result.v11).push_next(&mut result.v12);
                 if version >= vk::API_VERSION_1_3 || ext.contains(ash::khr::synchronization2::NAME) { query = query.push_next(&mut result.sync); }
+                if version >= vk::API_VERSION_1_3 || ext.contains(ash::ext::pipeline_creation_cache_control::NAME) {
+                    result.chains.cache_control = true;
+                    query = query.push_next(&mut result.cache_control);
+                    if version < vk::API_VERSION_1_3 { result.names.push(ash::ext::pipeline_creation_cache_control::NAME); }
+                }
                 if version >= vk::API_VERSION_1_3 || ext.contains(ash::ext::subgroup_size_control::NAME) {
                     result.chains.subgroup = true;
                     query = query.push_next(&mut result.subgroup);
@@ -303,6 +310,7 @@ macro_rules! optional_features {
                 result.core = query.features;
                 result.v12.p_next = std::ptr::null_mut();
                 result.v11.p_next = std::ptr::null_mut();
+                result.cache_control.p_next = std::ptr::null_mut();
                 result.sync.p_next = std::ptr::null_mut();
                 result.subgroup.p_next = std::ptr::null_mut();
                 $(result.$field.p_next = std::ptr::null_mut();)+
@@ -311,6 +319,7 @@ macro_rules! optional_features {
             pub fn enable_info(&mut self) -> vk::DeviceCreateInfo<'_> {
                 let mut info = vk::DeviceCreateInfo::default().enabled_features(&self.core)
                     .push_next(&mut self.v11).push_next(&mut self.v12).push_next(&mut self.sync);
+                if self.chains.cache_control { info = info.push_next(&mut self.cache_control); }
                 if self.chains.subgroup { info = info.push_next(&mut self.subgroup); }
                 $(if self.chains.$field { info = info.push_next(&mut self.$field); })+
                 info
@@ -568,6 +577,8 @@ impl FeatureSet {
             pipeline_cache_uuid: properties.pipeline_cache_uuid,
             fast_graphics_link: self.graphics_library.graphics_pipeline_library != 0
                 && library.graphics_pipeline_library_fast_linking != 0,
+            pipeline_creation_cache_control: self.cache_control.pipeline_creation_cache_control
+                != 0,
             pipeline_creation_feedback: version >= vk::API_VERSION_1_3
                 || self
                     .names

@@ -141,13 +141,20 @@ Startup indexes record keys and offsets. Admitted workers read and verify the
 record on the indexed file generation, then restore matching linked stages.
 An Ampere linked hit without captured constant words skips control-flow
 analysis. Stages with constants still recover precise branch dependencies.
-Missing or damaged stages use the saved environment for translation.
+Full Ampere precompilation rebuilds missing or damaged linked stages from
+the saved environment and builds every compatible recorded pipeline.
 
-Deferred Ampere graphics entries keep only the usage identity after admission
-closes. On first use, the live draw claims a queued build or joins the running
-builder. Eligible draws share a single frame budget across CPU construction and
-Vulkan compilation. Required producers wait for their result. A failed restore
-allows the live path to replace the damaged recipe.
+With precompilation disabled, Ampere probes compute and recent graphics
+pipelines with `FAIL_ON_PIPELINE_COMPILE_REQUIRED`. A miss keeps the linked
+shader and resource bindings until the first draw or dispatch queues a build.
+Devices without pipeline creation cache control defer those builds directly.
+Older graphics entries keep a key and file offset without retaining the
+startup batch's decoded stages. On first use, an in-memory shader pair takes
+precedence. Otherwise the renderer reads the indexed linked SPIR-V and checks
+the recorded shader queries against live inputs before reusing it. Missing
+or incompatible code falls back to live translation and serialization.
+Eligible draws and dispatches share a frame wait budget. Required producers
+wait for their result.
 Runtime misses append their environments when every instruction belongs to the cached code span, as Eden's
 `CanBeSerialized` rule requires. Disk jobs consume owned environments without
 cloning instruction or constant-buffer maps. Driver checkpoints use Eden's threshold of 128 new pipelines and an
