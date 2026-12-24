@@ -495,7 +495,13 @@ impl Residency<'_> {
         self.finish_guest_uniforms(work);
         let mut copies = super::super::command_pages::CommandCopyRequests::default();
         self.finish_guest_writes(pipeline, resources, Some(&mut copies))?;
-        self.copy_command_pages(copies)?;
+        // Nearby dispatches can share a submission. A command reader can
+        // request the open tick before the owner reaches its idle flush.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L3937-L3944
+        if self.queue_command_page_copies(copies)? && !self.runtime.device.submission.defer_flush()
+        {
+            self.flush()?;
+        }
         Ok(work)
     }
 }

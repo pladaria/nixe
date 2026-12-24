@@ -789,6 +789,10 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
         self.renderer.gpu.flush_writes()
     }
 
+    fn try_fill(&mut self, address: u64, bytes: u64, word: u32) -> Result<bool> {
+        self.renderer
+            .try_fill(self.source, self.memory.space, address, bytes, word)
+    }
     fn copy(&mut self, operation: &nixe_gpu::native::MemoryCopy) -> Result<()> {
         self.renderer
             .copy(self.source, self.memory.space, operation)

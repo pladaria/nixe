@@ -44,6 +44,7 @@ pub trait PreparationHost {
     fn set_source(&mut self, source: Source);
     fn invalidate_draw_reuse(&mut self);
     fn copy(&mut self, operation: &nixe_gpu::native::MemoryCopy) -> Result<()>;
+    fn try_fill(&mut self, address: u64, bytes: u64, word: u32) -> Result<bool>;
     fn read_into(&mut self, address: u64, destination: &mut [u8]) -> Result<()>;
     fn read_qmd(&mut self, address: u64) -> Result<compute::Descriptor>;
     fn write(
@@ -1006,12 +1007,17 @@ mod primitive_tests {
         constant_batches: usize,
         constant_uploads: Vec<(Source, u32, Vec<u8>)>,
         writes: Vec<(u64, Vec<u8>)>,
+        fills: Vec<(u64, u64, u32)>,
     }
     impl PreparationHost for Host {
         fn set_source(&mut self, source: Source) {
             self.source = source;
         }
         fn invalidate_draw_reuse(&mut self) {}
+        fn try_fill(&mut self, address: u64, bytes: u64, word: u32) -> Result<bool> {
+            self.fills.push((address, bytes, word));
+            Ok(true)
+        }
         fn copy(&mut self, _: &nixe_gpu::native::MemoryCopy) -> Result<()> {
             unreachable!()
         }
@@ -1132,6 +1138,44 @@ mod primitive_tests {
         preparation.transfer(Source::default(), &transfer, &mut host)?;
         assert_eq!(host.writes, [(0x2000, vec![0; 4])]);
         assert_eq!(host.idle_barriers, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dma_fill_combines_packed_rows_only_for_repeating_words() -> Result<()> {
+        let mut regs = Registers::new(Class::Copy);
+        regs.set(0x40c, 0x2000);
+        regs.set(0x414, 4096);
+        regs.set(0x418, 2048);
+        regs.set(0x41c, 2);
+        regs.set(0x700, 0xabcd);
+        regs.set(0x708, 0x10004);
+        let mut host = Host::default();
+        let mut preparation = Preparation::new(BackState::new(false));
+        preparation.transfer(
+            Source::default(),
+            &Transfer::decode(&regs, 0x786)?,
+            &mut host,
+        )?;
+        assert_eq!(host.fills, [(0x2000, 8192, 0xabcd_abcd)]);
+        assert!(host.writes.is_empty());
+
+        regs.set(0x414, 4100);
+        preparation.transfer(
+            Source::default(),
+            &Transfer::decode(&regs, 0x786)?,
+            &mut host,
+        )?;
+        assert_eq!(host.writes.len(), 2);
+        assert_eq!(host.writes[1].0, 0x3004);
+        regs.set(0x708, 0x20004);
+        preparation.transfer(
+            Source::default(),
+            &Transfer::decode(&regs, 0x586)?,
+            &mut host,
+        )?;
+        assert_eq!(host.writes[2].1, [0xcd, 0xab, 0].repeat(2048));
+        assert_eq!(host.fills.len(), 1);
         Ok(())
     }
 

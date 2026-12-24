@@ -275,6 +275,27 @@ impl model::Rasterizer for NativeGpuExecution {
             Ok(None)
         }
     }
+    fn try_fill_memory(
+        &mut self,
+        source: model::Source,
+        address: u64,
+        bytes: u64,
+        word: u32,
+        memory: &mut impl RenderMemory,
+    ) -> model::Result<bool> {
+        let range = memory.buffer_range(address, bytes, false)?;
+        if range.size != bytes {
+            return Ok(false);
+        }
+        self.ampere.delta.invalidate();
+        nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        self.execution()
+            .record(FrontendSubmissionId::new(source.submission), |native| {
+                native.residency.dma_buffer_fill(range.device, bytes, word)
+            })
+            .map_err(|e| e.to_string().into())
+    }
     fn copy_memory(
         &mut self,
         source: model::Source,

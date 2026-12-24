@@ -37,6 +37,20 @@ impl Operation {
         };
         let width = destination.layout.rect.width as usize;
         let rows = destination.layout.rect.height;
+        // A packed, word-periodic surface can be cleared in one operation.
+        // Leave small stores and rows with padding on the byte writer.
+        let bytes = width as u64 * u64::from(rows);
+        if bytes >= nixe_memory::PAGE_SIZE
+            && row_pitch == width as u64
+            && bytes.is_multiple_of(4)
+            && destination.address.is_multiple_of(4)
+            && (0..element.len()).all(|i| element[i] == element[(i + 4) % element.len()])
+        {
+            let word = u32::from_le_bytes(std::array::from_fn(|i| element[i % element.len()]));
+            if host.try_fill(destination.address, bytes, word)? {
+                return host.flush_writes();
+            }
+        }
         // The common one-element clear needs neither a source read nor an
         // allocation. Keep larger writes aligned to whole elements.
         let scratch;

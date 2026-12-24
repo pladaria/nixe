@@ -130,6 +130,15 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
         bytes: &[u8],
         grid: Option<&Arc<IndirectSnapshot>>,
     ) -> Result<Option<u64>>;
+    /// Return false without storing if the byte writer must handle this fill.
+    fn try_fill_memory(
+        &mut self,
+        source: Source,
+        address: u64,
+        bytes: u64,
+        word: u32,
+        memory: &mut impl RenderMemory,
+    ) -> Result<bool>;
     /// Complete the copy on the cache owner, including coherent RAM transfers.
     fn copy_memory(
         &mut self,

@@ -913,6 +913,100 @@ fn large_shader_input_checks_gpu_history_through_physical_aliases() -> Result<()
 }
 
 #[test]
+fn command_reader_requests_open_batch_and_reads_latest_copy() -> Result<(), VulkanError> {
+    use nixe_gpu::command_memory::{CommandMemory, CommandRead};
+    use nixe_memory::PAGE_SIZE;
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(PAGE_SIZE)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let base = 0x10000;
+    let backing = AllocationRange::new(allocation.pin(), 0, PAGE_SIZE)?;
+    let _mapping = memory.map(base, Arc::from([backing]), true)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let (send, requests) = std::sync::mpsc::channel();
+    cache
+        .runtime
+        .fences
+        .bind_wakeup(Arc::new(|| {}), Arc::new(move || send.send(()).unwrap()));
+    let mut r = cache.access();
+    let buf = r.device_buffer(
+        base,
+        PAGE_SIZE,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+        false,
+    )?;
+    memory.mark_gpu_written(base, PAGE_SIZE);
+    assert!(memory.register_command_pages(base, 4));
+    let work = r.runtime.device.current_work();
+    let initial_bytes = r.runtime.statistics.native_readback_bytes;
+    for value in [11, 23] {
+        r.fill_buffer(buf.buffer, buf.offset, 4, value)?;
+        let mut copies = CommandCopyRequests::default();
+        copies.note(&memory, buf.buffer, base, 4);
+        assert!(r.queue_command_page_copies(copies)?);
+    }
+    let mut word = [0; 4];
+    assert_eq!(
+        r.caches.read_command(base, &mut word, true)?,
+        CommandRead::Pending(work.tick())
+    );
+    let wake = Arc::new(nixe_gpu::ordered::ProducerWake::default());
+    assert!(!r.caches.command_tick_ready_or_notify(work.tick(), &wake)?);
+    requests.try_recv().unwrap();
+    assert_eq!(r.runtime.statistics.native_readback_bytes, initial_bytes);
+    assert_eq!(r.flush()?.tick(), work.tick());
+    assert_eq!(
+        r.runtime.statistics.native_readback_bytes,
+        initial_bytes + PAGE_SIZE
+    );
+    // A scheduled tick must not trigger an extra submission while in flight.
+    r.caches.command_tick_ready_or_notify(work.tick(), &wake)?;
+    assert!(requests.try_recv().is_err());
+    r.runtime
+        .device
+        .wait_for_work(work, std::time::Duration::MAX)?;
+    assert_eq!(
+        r.caches.read_command(base, &mut word, true)?,
+        CommandRead::Copied
+    );
+    assert_eq!(u32::from_le_bytes(word), 23);
+
+    // A draw or RAM store before submission invalidates the queued snapshot.
+    for draw in [true, false] {
+        let mut copies = CommandCopyRequests::default();
+        copies.note(&memory, buf.buffer, base, 4);
+        assert!(r.queue_command_page_copies(copies)?);
+        if draw {
+            r.fill_buffer(buf.buffer, buf.offset, 4, 37)?;
+        } else {
+            memory.write_command_pages(base, 4);
+        }
+        r.flush()?;
+        assert_eq!(
+            r.runtime.statistics.native_readback_bytes,
+            initial_bytes + PAGE_SIZE
+        );
+        assert_eq!(
+            r.caches.read_command(base, &mut word, true)?,
+            CommandRead::Unknown
+        );
+    }
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
 fn command_batch_publishes_draw_pages_once_across_aliases() -> Result<(), VulkanError> {
     use nixe_gpu::command_memory::{CommandMemory, CommandRead};
     use nixe_memory::PAGE_SIZE;

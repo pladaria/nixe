@@ -268,6 +268,22 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
         }
         Ok(())
     }
+    pub fn try_fill(
+        &mut self,
+        source: Source,
+        space: &Space,
+        address: u64,
+        bytes: u64,
+        word: u32,
+    ) -> Result<bool> {
+        let mut memory = GpuMemory::new(space);
+        // Keep individual publications for semaphore waiters, including aliases.
+        if self.waiters.inline_overlap(&memory, address, bytes, None) {
+            return Ok(false);
+        }
+        self.gpu
+            .try_fill_memory(source, address, bytes, word, &mut memory)
+    }
     pub fn copy(
         &mut self,
         source: Source,

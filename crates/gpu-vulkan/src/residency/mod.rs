@@ -433,6 +433,7 @@ pub(crate) struct ResidencyRuntime {
     budget: AllocationBudget,
     statistics: ResidencyStatistics,
     barriers: sync::Barriers,
+    command_sources: HashMap<u64, command_pages::CommandSource>,
     multi_range: multi_range::MultiRangeCache,
     clean_reads: Box<[cpu_readback::CleanRead]>,
     /// Entries needed by a cold reconstruction cannot be evicted by its allocations.
@@ -508,6 +509,7 @@ impl VulkanResidency {
                 budget,
                 statistics: ResidencyStatistics::default(),
                 barriers: sync::Barriers::default(),
+                command_sources: HashMap::default(),
                 multi_range,
                 clean_reads: vec![
                     cpu_readback::CleanRead::default();
@@ -1017,6 +1019,7 @@ impl Residency<'_> {
         self.runtime.device.realize_deferred_clear()?;
         self.stage_nvn_samples()?;
         self.runtime.barriers.emit(&mut self.runtime.device)?;
+        self.record_command_page_copies()?;
         unsafe {
             self.runtime.device.submission.flush(
                 self.runtime.device.queue,

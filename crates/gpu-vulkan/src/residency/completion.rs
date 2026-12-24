@@ -31,7 +31,6 @@ struct Queue {
     pending: VecDeque<Fence>,
     active: bool,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    submit: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 #[derive(Default)]
 struct Shared {
@@ -162,14 +161,7 @@ impl FenceManager {
                                 if counter >= work.tick() {
                                     break;
                                 }
-                                // A sealed tick already queued for recording needs
-                                // no further flush, even if vkQueueSubmit is slow.
-                                if work.tick() > pending.scheduled() {
-                                    let submit = queue.queue.lock().unwrap().submit.clone();
-                                    if let Some(submit) = submit {
-                                        submit();
-                                    }
-                                }
+                                pending.request_submission(work.tick());
                                 if !pending
                                     .wait_submitted(
                                         work.tick(),
@@ -262,11 +254,10 @@ impl FenceManager {
         wake: Arc<dyn Fn() + Send + Sync>,
         submit: Arc<dyn Fn() + Send + Sync>,
     ) {
-        self.progress.bind_wakeup(Arc::clone(&wake));
+        self.progress.bind_wakeup(Arc::clone(&wake), submit);
         let ready = {
             let mut state = self.shared.queue.lock().unwrap();
             state.wake = Some(Arc::clone(&wake));
-            state.submit = Some(submit);
             self.shared.failure.get().is_some()
         };
         if ready {

@@ -258,6 +258,55 @@ fn mirrored_buffer_copy_invalidates_an_already_sampled_pitch_image() -> Result<(
 }
 
 #[test]
+fn dma_word_fill_mirrors_ram_and_only_imports_dirty_edges() -> Result<(), VulkanError> {
+    use nixe_memory::PAGE_SIZE;
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let len = 18 * PAGE_SIZE;
+    let allocation = machine.account(4 << 20)?.allocate(len)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let backing = AllocationRange::new(allocation.pin(), 0, len)?;
+    let (base, alias) = (0x10000, 0x50000);
+    let _original = memory.map(base, Arc::from([backing.clone()]), true)?;
+    let _alias = memory.map(alias, Arc::from([backing]), true)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let word = 0x1234_5678u32;
+    assert!(!r.dma_buffer_fill(base, len, word)?);
+    let usage = vk::BufferUsageFlags::TRANSFER_DST;
+    let a = r.device_buffer(base, len, usage, true, false)?;
+    let b = r.device_buffer(alias, len, usage, true, false)?;
+    assert!(!r.dma_buffer_fill(base + 1, len - 4, word)?);
+    r.fill_buffer(a.buffer, a.offset + PAGE_SIZE, PAGE_SIZE, 0xbad)?;
+    r.write_direct_memory(base, &[1; 4])?;
+    r.write_direct_memory(base + len - 4, &[2; 4])?;
+    let uploaded = r.runtime.statistics.cpu_uploaded_bytes;
+    assert!(r.dma_buffer_fill(base + 4, len - 8, word)?);
+    r.flush_inline_writes();
+    assert!(!r.buffer_cache.gpu_modified_ranges.intersects(base, len));
+    let mut expected = word.to_le_bytes().repeat(len as usize / 4);
+    expected[..4].fill(1);
+    expected[len as usize - 4..].fill(2);
+    let mut ram = vec![0; len as usize];
+    memory.reader().read_block_unsafe(alias, &mut ram)?;
+    assert_eq!(ram, expected);
+    assert_eq!(r.read_buffer(a.buffer, a.offset, len)?, expected);
+    assert_eq!(r.runtime.statistics.cpu_uploaded_bytes - uploaded, 8);
+    assert_eq!(r.read_buffer(b.buffer, b.offset, len)?, expected);
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
 fn mirrored_dma_destinations_require_native_readback() -> Result<(), VulkanError> {
     use nixe_memory::device_memory::DeviceMemoryInterface;
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {

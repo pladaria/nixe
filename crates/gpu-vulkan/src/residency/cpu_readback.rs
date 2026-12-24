@@ -315,8 +315,19 @@ impl Residency<'_> {
         address: u64,
         bytes: &[u8],
     ) -> Result<(), VulkanError> {
+        self.claim_device_store(address, bytes.len() as u64)?;
+        self.runtime
+            .device_memory
+            .write_contiguous(address, nixe_memory::WriteSource::Bytes(bytes))?;
+        Ok(())
+    }
+
+    pub(super) fn claim_device_store(
+        &mut self,
+        address: u64,
+        size: u64,
+    ) -> Result<(), VulkanError> {
         let memory = self.runtime.device_memory.clone();
-        let size = bytes.len() as u64;
         let mut ranges = smallvec::SmallVec::<[(u64, u64); 2]>::new();
         ranges.push((address, size));
         memory.apply_device_aliases(address, size, |a, b| ranges.push((a, b)));
@@ -327,9 +338,7 @@ impl Residency<'_> {
                 .iter()
                 .map(|span| (span.start.get(), span.bytes))
                 .collect())
-        })?;
-        memory.write_contiguous(address, nixe_memory::WriteSource::Bytes(bytes))?;
-        Ok(())
+        })
     }
 
     /// Synchronous owner writes borrow the upload and its physical leases.
