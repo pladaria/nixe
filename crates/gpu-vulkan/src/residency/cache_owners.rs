@@ -125,7 +125,7 @@ pub(crate) struct CacheOwners {
     pub(super) timeline: Arc<crate::queue::progress::Timeline>,
     pub(crate) query_cache: std::sync::Mutex<query::QueryCache>,
     pub(crate) buffer_cache: CacheMutex<BufferCache>,
-    pub(crate) waiting_cpu_writers: std::sync::atomic::AtomicUsize,
+    pub(crate) waiting_cpu_accesses: std::sync::atomic::AtomicUsize,
     pending_buffer_reads: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) texture_cache: CacheMutex<TextureCache>,
     gpu_invalidations: Arc<virtual_range_cache::Invalidations>,
@@ -136,6 +136,19 @@ enum FlushConsumer {
     Command,
 }
 impl CacheOwners {
+    // Suspended cores can wait on either cache. Tell NVN replay to yield at
+    // an operation boundary only while a contended acquisition is outstanding.
+    fn lock_for_cpu<'a, T>(&self, cache: &'a CacheMutex<T>) -> CacheGuard<'a, T> {
+        use std::sync::atomic::Ordering;
+        if let Some(guard) = cache.try_lock() {
+            return guard;
+        }
+        self.waiting_cpu_accesses.fetch_add(1, Ordering::Relaxed);
+        let guard = cache.lock();
+        self.waiting_cpu_accesses.fetch_sub(1, Ordering::Relaxed);
+        guard
+    }
+
     /// Resolve the caches independently, as GetFlushArea does. A never-written
     /// physical page cannot owe a buffer download or have an armed buffer read
     /// trap; texture registration is checked separately (including sparse
@@ -151,7 +164,7 @@ impl CacheOwners {
             // An admitted core must not block on an owner that can wait for
             // its native quiescence. Only a suspended read may acquire slowly.
             let mut textures = if REACTIVE {
-                self.texture_cache.lock()
+                self.lock_for_cpu(&self.texture_cache)
             } else {
                 self.texture_cache.try_lock()?
             };
@@ -170,11 +183,32 @@ impl CacheOwners {
             return Some(area);
         }
         let mut buffers = if REACTIVE {
-            self.buffer_cache.lock()
+            self.lock_for_cpu(&self.buffer_cache)
         } else {
             self.buffer_cache.try_lock()?
         };
-        area.preemptive &= !buffers.read_needs_download(area.start, area.end - area.start);
+        if area.preemptive && buffers.read_needs_download(area.start, area.end - area.start) {
+            // A ring of reports can share one page. Reading a completed slot
+            // must not pull in the slot currently being produced. Limit the
+            // proof to the bytes checked, and disarm them so the next page
+            // write revokes the proof even if the rest stays armed.
+            if !buffers.read_needs_download(address, bytes)
+                && buffers.nvn_sample_producer(address, bytes).is_none()
+                && (!self.query_pages.any(address, bytes)
+                    || self
+                        .query_cache
+                        .try_lock()
+                        .is_ok_and(|cache| !cache.must_flush_region(address, bytes)))
+            {
+                buffers.read_armed_ranges.subtract(address, bytes);
+                return Some(NativeReadArea {
+                    start: address,
+                    end: address + bytes,
+                    preemptive: true,
+                });
+            }
+            area.preemptive = false;
+        }
         if !REACTIVE && !area.preemptive {
             return None;
         }
@@ -328,7 +362,7 @@ impl CacheOwners {
             device_memory: device.clone(),
             query_cache: std::sync::Mutex::new(query::QueryCache::new(Arc::clone(&uniform_sync))),
             buffer_cache: CacheMutex::new(buffer_cache),
-            waiting_cpu_writers: Default::default(),
+            waiting_cpu_accesses: Default::default(),
             pending_buffer_reads,
             texture_cache: CacheMutex::new(TextureCache::new(
                 device,
@@ -412,16 +446,7 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
     }
     fn on_cpu_write(&self, address: u64, bytes: u64) -> bool {
         let untrack = {
-            use std::sync::atomic::Ordering;
-            let mut cache = match self.buffer_cache.try_lock() {
-                Some(cache) => cache,
-                None => {
-                    self.waiting_cpu_writers.fetch_add(1, Ordering::Relaxed);
-                    let cache = self.buffer_cache.lock();
-                    self.waiting_cpu_writers.fetch_sub(1, Ordering::Relaxed);
-                    cache
-                }
-            };
+            let mut cache = self.lock_for_cpu(&self.buffer_cache);
             if cache.nvn_sample_producer(address, bytes).is_some() {
                 return true;
             }
@@ -447,8 +472,7 @@ impl nixe_memory::device_memory::DeviceMemoryInterface for CacheOwners {
         // Image registration marks the monotonic filter before protection
         // or upload. Negative pages have no resident image to invalidate.
         if self.texture_pages.any(address, bytes) {
-            self.texture_cache
-                .lock()
+            self.lock_for_cpu(&self.texture_cache)
                 .invalidate_cpu_images::<true>(address, bytes, &[]);
         }
         self.invalidate_queries([(address, bytes)]);

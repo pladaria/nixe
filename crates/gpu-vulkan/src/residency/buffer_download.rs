@@ -734,7 +734,7 @@ impl Residency<'_> {
             return Ok(());
         }
         let target = if publish_on_completion
-            && self.buffer_cache.download_policy == BufferDownloadPolicy::OnRead
+            && self.buffer_cache.download_policy != BufferDownloadPolicy::AtFence
         {
             let mapping = memory.read_mapping(address, 16)?;
             let mut pins = mapping.pin(0, 16)?;
@@ -1066,6 +1066,14 @@ impl Residency<'_> {
             publications,
         )))
     }
+    pub(crate) fn read_ahead_after_dispatch(&mut self) -> Result<(), VulkanError> {
+        if self.buffer_cache.download_policy == BufferDownloadPolicy::ReadAhead {
+            self.record_early_downloads()?;
+            self.poll_early_downloads()?;
+        }
+        Ok(())
+    }
+
     // Record after compute, or at the end of the frame for pages written by
     // draws. The same ordered snapshots serve subsequent reads through aliases.
     // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L999-L1012

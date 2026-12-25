@@ -174,6 +174,11 @@ fn semaphore_reductions_chain_pending_reports_and_defer_cpu_publication() -> Res
 #[test]
 fn known_timestamp_readbacks_keep_producer_order_and_handle_overwrites() -> Result<(), VulkanError>
 {
+    check_timestamp_readbacks(BufferDownloadPolicy::OnRead)?;
+    check_timestamp_readbacks(BufferDownloadPolicy::ReadAhead)
+}
+
+fn check_timestamp_readbacks(policy: BufferDownloadPolicy) -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());
     };
@@ -188,12 +193,7 @@ fn known_timestamp_readbacks_keep_producer_order_and_handle_overwrites() -> Resu
         Arc::from([AllocationRange::new(allocation.pin(), 0, page)?]),
         true,
     )?;
-    let mut cache = VulkanResidency::new(
-        memory.clone(),
-        device,
-        64 << 20,
-        BufferDownloadPolicy::OnRead,
-    )?;
+    let mut cache = VulkanResidency::new(memory.clone(), device, 64 << 20, policy)?;
     let mut r = cache.access();
     let buffer = r.device_buffer(
         address,
@@ -263,6 +263,62 @@ fn known_timestamp_readbacks_keep_producer_order_and_handle_overwrites() -> Resu
     assert_eq!(ram(address + 8)?, 12);
     r.read_buffer_memory(address + 8, 8)?;
     assert_eq!(ram(address + 8)?, 14);
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
+fn clean_report_slot_does_not_wait_for_its_busy_neighbor() -> Result<(), VulkanError> {
+    use nixe_memory::device_memory::DeviceMemoryInterface;
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let page = nixe_memory::PAGE_SIZE;
+    let allocation = machine.account(4 << 20)?.allocate(page)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, page)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::ReadAhead,
+    )?;
+    let mut r = cache.access();
+    let b = r.device_buffer(
+        address,
+        page,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+        false,
+    )?;
+
+    r.fill_buffer(b.buffer, b.offset + 16, 16, 7)?;
+    drop(r);
+    let clean = cache.caches.on_cpu_read(address + 8, 8);
+    assert!(clean.preemptive);
+    assert_eq!((clean.start, clean.end), (address + 8, address + 16));
+    assert!(cache.caches.try_on_cpu_read(address + 12, 8).is_none());
+    {
+        let mut r = cache.access();
+        assert!(!r.buffer_cache.read_armed_ranges.contains(address, page));
+        r.fill_buffer(b.buffer, b.offset + 8, 8, 42)?;
+        assert!(r.buffer_cache.read_armed_ranges.contains(address, page));
+    }
+    assert!(cache.caches.try_on_cpu_read(address + 8, 8).is_none());
+    assert!(!cache.caches.on_cpu_read(address + 8, 8).preemptive);
+    let mut r = cache.access();
+    r.read_buffer_memory(address, 32)?;
+    let mut bytes = [0; 24];
+    memory.reader().read_block_unsafe(address + 8, &mut bytes)?;
+    assert_eq!(bytemuck::cast::<_, [u32; 6]>(bytes), [42, 42, 7, 7, 7, 7]);
     drop(r);
     drop(cache);
     validation.check()

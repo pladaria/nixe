@@ -395,8 +395,7 @@ impl model::Rasterizer for NativeGpuExecution {
                         registers,
                         memory,
                     )?;
-                    native.residency.record_early_downloads()?;
-                    native.residency.poll_early_downloads()?;
+                    native.residency.read_ahead_after_dispatch()?;
                 }
                 // Preserve publication of earlier query values at the QMD
                 // boundary without issuing a device-wide WFI.

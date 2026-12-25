@@ -77,7 +77,7 @@ impl Drop for WorkerScope {
         }
     }
 }
-fn failure(error: impl std::fmt::Display) -> Arc<nixe_memory::MemoryError> {
+pub(super) fn failure(error: impl std::fmt::Display) -> Arc<nixe_memory::MemoryError> {
     Arc::new(nixe_memory::MemoryError::Execution(
         error.to_string().into(),
     ))

@@ -189,7 +189,7 @@ impl NativeGpuExecution {
             if records == RECORDS_PER_RESIDENCY_CHECK {
                 records = 0;
                 if caches
-                    .waiting_cpu_writers
+                    .waiting_cpu_accesses
                     .load(std::sync::atomic::Ordering::Relaxed)
                     != 0
                 {
@@ -421,11 +421,11 @@ impl NativeExecution<'_> {
                 }
                 let report: [u8; 16] = bytemuck::cast([0u64, ticks]);
                 let generation = self.residency.device_memory().generation();
-                let publish_on_completion =
-                    matches!(self.state.nvn.clock, Some(ReportClock::Ampere(_)));
                 self.write_nvn_buffer(address, &report).map_err(runtime)?;
+                // Both NVN versions can publish a learned timestamp slot when
+                // its own GPU work completes, even if the next slot is busy.
                 self.residency
-                    .remember_nvn_timestamp(address, report, generation, publish_on_completion)
+                    .remember_nvn_timestamp(address, report, generation, true)
                     .map_err(runtime)?;
                 self.state
                     .nvn
@@ -1072,7 +1072,7 @@ impl NativeExecution<'_> {
             scaling,
         )?;
         self.state.statistics.dispatches += 1;
-        Ok(())
+        self.residency.read_ahead_after_dispatch()
     }
     fn write_nvn_buffer(&mut self, address: u64, bytes: &[u8]) -> Result<(), VulkanError> {
         if !bytes.is_empty() {

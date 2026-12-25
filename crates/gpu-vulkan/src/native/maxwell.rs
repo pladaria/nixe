@@ -394,7 +394,8 @@ impl MaxwellFrontend for MaxwellVulkanRasterizer {
         renderer
             .execution()
             .record(frontend, |native| {
-                pipeline.dispatch(native, launch, space, launch.workgroups())
+                pipeline.dispatch(native, launch, space, launch.workgroups())?;
+                native.residency.read_ahead_after_dispatch()
             })
             .map_err(compilation)
     }

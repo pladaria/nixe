@@ -512,11 +512,7 @@ fn run_machine(
                     device,
                     cache_configuration,
                     u64::MAX,
-                    if hle {
-                        nixe_gpu_vulkan::BufferDownloadPolicy::OnRead
-                    } else {
-                        nixe_gpu_vulkan::BufferDownloadPolicy::ReadAhead
-                    },
+                    nixe_gpu_vulkan::BufferDownloadPolicy::ReadAhead,
                 )
                 .map_err(|e| nixe_gpu::BackendRuntimeError::Backend(e.to_string().into()))?;
                 if let Some(events) = nvn_events {
@@ -594,7 +590,7 @@ fn run_machine(
                     device,
                     cache_configuration,
                     u64::MAX, // Residency derives headroom from the device heap budget.
-                    nixe_gpu_vulkan::BufferDownloadPolicy::OnRead,
+                    nixe_gpu_vulkan::BufferDownloadPolicy::ReadAhead,
                 )
                 .map_err(|error| {
                     nixe_gpu::BackendRuntimeError::Backend(error.to_string().into())

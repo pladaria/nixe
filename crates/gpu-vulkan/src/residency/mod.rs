@@ -398,7 +398,7 @@ pub struct VulkanResidency {
 pub enum BufferDownloadPolicy {
     AtFence,
     OnRead,
-    /// Ampere LLE can copy recurrent CPU inputs just after their producers.
+    /// Copy recurrent CPU inputs just after their GPU producers.
     ReadAhead,
 }
 

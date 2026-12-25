@@ -1159,9 +1159,73 @@ fn nvn_fence_stages_repeated_reads_without_publishing_stale_texels() -> Result<(
         r.stage_nvn_readbacks(false)?;
         let fence = r.flush()?;
         clear(&mut r, 0x99aa_bbcc)?;
+        r.runtime
+            .device
+            .wait_for_work(fence, std::time::Duration::MAX)?;
+        r.texture_cache
+            .publish_nvn_readbacks(fence, &r.buffer_cache)?;
+        assert_eq!(read_ram()?, 0xface_2080);
         r.download_texture_memory(address, 4, true)?;
         assert_eq!(r.device().submission.scheduled, fence.tick() + 1);
         assert_eq!(read_ram()?, 0x99aa_bbcc);
+
+        // An older fence cannot consume a replacement snapshot. The matching
+        // fence must publish it before its CPU signal, without another submit.
+        clear(&mut r, 0x1122_5566)?;
+        r.stage_nvn_readbacks(false)?;
+        let latest = r.flush()?;
+        r.texture_cache
+            .publish_nvn_readbacks(fence, &r.buffer_cache)?;
+        assert_eq!(read_ram()?, 0x99aa_bbcc);
+        r.queue_nvn_readbacks(latest);
+        let reader = memory.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        r.runtime.fences.queue(
+            Some(latest),
+            None,
+            Some(Box::new(move |result| {
+                let mut word = [0; 4];
+                reader
+                    .reader()
+                    .read_block_unsafe(address, &mut word)
+                    .unwrap();
+                send.send(u32::from_le_bytes(word)).unwrap();
+                result
+            })),
+        )?;
+        drop(r);
+        cache.runtime.fences.wait_pending()?;
+        assert_eq!(receive.try_recv().unwrap(), 0x1122_5566);
+        r = cache.access();
+        assert!(!r.texture_cache.get(image).gpu_modified);
+        assert_eq!(r.device().submission.scheduled, latest.tick());
+
+        // A second device address for this physical page requires the
+        // ordered reactive path even if the snapshot itself is complete.
+        let alias = memory.map(
+            0x30000,
+            Arc::from([AllocationRange::new(
+                allocation.pin(),
+                index as u64 * 4096,
+                4096,
+            )?]),
+            true,
+        )?;
+        clear(&mut r, 0x7788_99aa)?;
+        r.stage_nvn_readbacks(false)?;
+        let shared = r.flush()?;
+        r.runtime
+            .device
+            .wait_for_work(shared, std::time::Duration::MAX)?;
+        r.texture_cache
+            .publish_nvn_readbacks(shared, &r.buffer_cache)?;
+        assert_eq!(read_ram()?, 0x1122_5566);
+        r.download_texture_memory(address, 4, true)?;
+        assert_eq!(read_ram()?, 0x7788_99aa);
+        assert_eq!(r.device().submission.scheduled, shared.tick());
+        drop(r);
+        drop(alias);
+        r = cache.access();
 
         clear(&mut r, 0x0102_0304)?;
         r.stage_nvn_readbacks(false)?;
@@ -1169,6 +1233,12 @@ fn nvn_fence_stages_repeated_reads_without_publishing_stale_texels() -> Result<(
         let bytes = 0xddcc_bbaau32.to_le_bytes();
         memory.write_block_unsafe(address, WriteSource::Bytes(&bytes))?;
         r.texture_cache.write_memory(address, 4);
+        r.runtime
+            .device
+            .wait_for_work(fence, std::time::Duration::MAX)?;
+        r.texture_cache
+            .publish_nvn_readbacks(fence, &r.buffer_cache)?;
+        assert_eq!(read_ram()?, u32::from_le_bytes(bytes));
         r.prepare_image(image, false, false)?;
         r.download_texture_memory(address, 4, true)?;
         assert_eq!(r.device().submission.scheduled, fence.tick() + 1);
