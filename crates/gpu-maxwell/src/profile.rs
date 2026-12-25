@@ -1011,6 +1011,18 @@ const _: () = match SWITCH_1_GM20B_PROFILE.validate() {
     Err(_) => panic!("the built-in Switch 1 GM20B profile is inconsistent"),
 };
 
+/// GM20B report timestamps are independent of CPU and driver timer queries.
+#[must_use]
+pub fn report_timestamp(nanoseconds: u64, mode: nixe_gpu::GpuClock) -> u64 {
+    let ticks = maxwell_gpu_timestamp(nanoseconds);
+    match mode {
+        // @SIMPLIFICATION Match Eden's fast GPU clock for dynamic resolution.
+        // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/gpu.cpp
+        nixe_gpu::GpuClock::Boost => ticks / 256,
+        nixe_gpu::GpuClock::Accurate => ticks,
+    }
+}
+
 /// Converts monotonic nanoseconds to the GM20B report clock at 614.4 MHz.
 /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/common/cpu_features.h
 #[must_use]
@@ -1021,6 +1033,18 @@ pub fn maxwell_gpu_timestamp(nanoseconds: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boost_scales_native_ticks() {
+        assert_eq!(
+            report_timestamp(1_000_000_000, nixe_gpu::GpuClock::Boost),
+            2_400_000
+        );
+        assert_eq!(
+            report_timestamp(1_000_000_000, nixe_gpu::GpuClock::Accurate),
+            614_400_000
+        );
+    }
 
     #[test]
     fn gpu_reports_use_the_614_4_mhz_clock() {

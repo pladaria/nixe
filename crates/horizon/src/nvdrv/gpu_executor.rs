@@ -91,7 +91,6 @@ impl GpuSubmission {
 
 struct GpuQueuedSubmission {
     submission: GpuSubmission,
-    clock: nixe_runtime::VirtualClock,
     started: Option<std::time::Instant>,
 }
 struct CompositeRegistration {
@@ -450,6 +449,7 @@ impl NvDrvGpuExecutor {
             kernel,
             control,
             true,
+            nixe_gpu::GpuClock::default(),
             || Ok((None::<nixe_gpu_maxwell::MissingGpuExecution>, ())),
             |_| nixe_gpu_maxwell::MissingRenderer,
         )
@@ -461,6 +461,7 @@ impl NvDrvGpuExecutor {
         kernel: &Arc<nixe_scheduler::SchedulerState>,
         control: Arc<Mutex<NvHostControl>>,
         mme_jit: bool,
+        gpu_clock: nixe_gpu::GpuClock,
         initialize: impl FnOnce() -> Result<(Option<E>, R), nixe_gpu::BackendRuntimeError>
         + Send
         + 'static,
@@ -489,6 +490,7 @@ impl NvDrvGpuExecutor {
         let route: Arc<dyn DeviceAccessEndpoint> = endpoint.clone();
         machine.set_device_endpoint(&route);
         let (startup, ready) = mpsc::sync_channel(1);
+        let scheduler = kernel.clock().clone();
         let worker_failure = Arc::clone(&failure);
         let worker_budget = Arc::clone(&budget);
         let owner_endpoint = Arc::clone(&endpoint);
@@ -558,6 +560,12 @@ impl NvDrvGpuExecutor {
                         &owner_endpoint,
                         control,
                         &worker_failure,
+                        move || {
+                            nixe_gpu_maxwell::report_timestamp(
+                                scheduler.scheduler_time_ns(),
+                                gpu_clock,
+                            )
+                        },
                     )
                 } else {
                     Ok(())
@@ -734,11 +742,7 @@ impl NvDrvGpuExecutor {
             let _ = sender.send(GpuMessage::CloseAddressSpace(address_space));
         }
     }
-    pub(super) fn enqueue(
-        &self,
-        submission: GpuSubmission,
-        clock: &nixe_runtime::VirtualClock,
-    ) -> Result<(), GpuExecutorFailure> {
+    pub(super) fn enqueue(&self, submission: GpuSubmission) -> Result<(), GpuExecutorFailure> {
         let frontend = submission.dispatch.scheduled().frontend();
         self.require_healthy()?;
         let sender = self
@@ -758,7 +762,6 @@ impl NvDrvGpuExecutor {
         sender
             .send(GpuMessage::Submission(GpuQueuedSubmission {
                 submission,
-                clock: clock.clone(),
                 started: None,
             }))
             .map_err(|_| {

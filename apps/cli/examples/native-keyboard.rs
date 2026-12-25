@@ -39,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &kernel,
         Some(window.mailbox()),
         true,
+        nixe_gpu::GpuClock::default(),
         initialize,
         frontend,
     )?;

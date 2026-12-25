@@ -3,6 +3,8 @@
 use std::sync::Arc;
 pub mod blit;
 mod channel;
+mod clock;
+pub use clock::ReportClock;
 pub mod compute;
 mod constant_target;
 pub use constant_target::ConstantBinding;

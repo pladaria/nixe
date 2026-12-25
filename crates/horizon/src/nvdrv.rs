@@ -157,6 +157,7 @@ impl NvDrvSession {
         device_memory: nixe_memory::DeviceHeapMemory,
         kernel: &Arc<nixe_scheduler::SchedulerState>,
         mme_jit: bool,
+        gpu_clock: nixe_gpu::GpuClock,
         initialize: impl FnOnce() -> Result<(E, R), nixe_gpu::BackendRuntimeError> + Send + 'static,
         frontend: impl FnOnce(std::rc::Rc<std::cell::RefCell<Option<E>>>) -> L + Send + 'static,
     ) -> Result<(Self, R), nixe_gpu::BackendRuntimeError>
@@ -175,6 +176,7 @@ impl NvDrvSession {
             kernel,
             Arc::clone(&control),
             mme_jit,
+            gpu_clock,
             move || initialize().map(|(execution, report)| (Some(execution), report)),
             frontend,
         )?;
@@ -864,7 +866,7 @@ impl NvDrvSession {
                     );
                     drop(address_spaces);
                     result.and_then(|(output, submission)| {
-                        backend.enqueue(submission, caller.clock).map_err(|error| {
+                        backend.enqueue(submission).map_err(|error| {
                             NvDrvCallError::Unsupported(nvhost_gpu::queued_execution_error(
                                 descriptor, request, error,
                             ))

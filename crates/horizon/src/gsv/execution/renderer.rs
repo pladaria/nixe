@@ -159,6 +159,7 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
     pub fn idle(
         &mut self,
         endpoint: &Arc<control::Endpoint>,
+        clock: &mut ampere::ReportClock,
     ) -> Result<Option<std::time::Duration>> {
         // A drain owes the producer a deferred submit. Only host notifications
         // and timed NVN waits require polling the rest of the renderer.
@@ -169,7 +170,7 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> Renderer<E> {
         if !endpoint.take_request() && self.gpu.nvn_poll_interval().is_none() {
             return Ok(None);
         }
-        endpoint.progress(&mut self.gpu)?;
+        endpoint.progress(&mut self.gpu, clock)?;
         Ok(self.gpu.nvn_poll_interval())
     }
     pub fn constant_writer<'a>(

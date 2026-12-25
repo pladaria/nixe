@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use nixe_loader_title::{DirectoryScanOptions, NacpLanguage};
 use serde::Deserialize;
 
+pub use nixe_gpu::GpuClock;
 pub use nixe_input::GamepadProfile;
 pub use nixe_loader_content::SolidBackup;
 
@@ -56,8 +57,11 @@ impl ResolutionScale {
 }
 
 /// Per-title guest environment and Vulkan driver cache location.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct GpuConfig {
+    /// GPU report timestamp policy for HLE and LLE.
+    pub gpu_clock: GpuClock,
     /// Resolved from the configuration file.
     pub cache_directory: PathBuf,
     /// Compile uploaded MME macros on supported host architectures.
@@ -76,6 +80,7 @@ pub struct GpuConfig {
 impl Default for GpuConfig {
     fn default() -> Self {
         Self {
+            gpu_clock: GpuClock::default(),
             cache_directory: PathBuf::from("./storage/cache/gpu"),
             mme_jit: true,
             nvn_hle: false,
@@ -126,6 +131,7 @@ pub struct NixeConfig {
     pub input: InputConfig,
     /// Application audio output layout.
     pub audio: AudioConfig,
+    title_overrides: BTreeMap<String, Self>,
     source_path: PathBuf,
 }
 
@@ -137,10 +143,57 @@ impl NixeConfig {
             path: path.to_owned(),
             source,
         })?;
-        let raw: RawConfig = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+        let parse_error = |source| ConfigError::Parse {
             path: path.to_owned(),
             source,
-        })?;
+        };
+        let mut table: toml::Table = toml::from_str(&text).map_err(parse_error)?;
+        let overrides = table.remove("title_overrides");
+        let Some(overrides) = overrides else {
+            return Self::from_raw(path, table.try_into().map_err(parse_error)?);
+        };
+        let overrides: BTreeMap<String, toml::Table> = overrides.try_into().map_err(parse_error)?;
+        let mut config = Self::from_raw(path, table.clone().try_into().map_err(parse_error)?)?;
+        for (name, settings) in overrides {
+            let invalid = |reason| ConfigError::InvalidTitleOverride {
+                path: path.to_owned(),
+                title: name.clone(),
+                reason,
+            };
+            if name.trim().is_empty() {
+                return Err(invalid("expected a non-empty title name".to_owned()));
+            }
+            // Discovery has already used these settings by the time the title is known.
+            for field in ["version", "library", "title_overrides"] {
+                if settings.contains_key(field) {
+                    return Err(invalid(format!("`{field}` is global")));
+                }
+            }
+            if let Some(system) = settings.get("system") {
+                for field in ["keys", "preferred_languages"] {
+                    if system.get(field).is_some() {
+                        return Err(invalid(format!("`system.{field}` is global")));
+                    }
+                }
+            }
+            let mut merged = table.clone();
+            merge_settings(&mut merged, settings);
+            let raw = merged
+                .try_into::<RawConfig>()
+                .map_err(|error| invalid(error.to_string()))?;
+            let effective =
+                Self::from_raw(path, raw).map_err(|error| invalid(error.to_string()))?;
+            config.title_overrides.insert(name, effective);
+        }
+        Ok(config)
+    }
+
+    /// The exact localized library name selects the same settings for launches by name or ID.
+    pub fn title_override(&self, name: &str) -> Option<&Self> {
+        self.title_overrides.get(name)
+    }
+
+    fn from_raw(path: &Path, raw: RawConfig) -> Result<Self, ConfigError> {
         if raw.version != CONFIG_VERSION {
             return Err(ConfigError::UnsupportedVersion {
                 path: path.to_owned(),
@@ -156,15 +209,7 @@ impl NixeConfig {
         let base_directory = source_path
             .parent()
             .expect("an absolute file path must have a parent");
-        let mut gpu = GpuConfig {
-            cache_directory: raw.gpu.cache_directory,
-            mme_jit: raw.gpu.mme_jit,
-            nvn_hle: raw.gpu.nvn_hle,
-            async_shaders: raw.gpu.async_shaders,
-            precompile_shaders: raw.gpu.precompile_shaders,
-            resolution_scale: raw.gpu.resolution_scale,
-            astc_max_image_mib: raw.gpu.astc_max_image_mib,
-        };
+        let mut gpu = raw.gpu;
         gpu.cache_directory = resolve_path(base_directory, gpu.cache_directory);
 
         Ok(Self {
@@ -218,6 +263,7 @@ impl NixeConfig {
             video: raw.video,
             input: raw.input,
             audio: raw.audio,
+            title_overrides: BTreeMap::new(),
             source_path,
         })
     }
@@ -391,6 +437,12 @@ pub enum ConfigError {
     UnsupportedVersion { path: PathBuf, version: u32 },
     /// Virtual-time settings are internally inconsistent or not representable.
     InvalidTime { path: PathBuf, reason: String },
+    /// A named configuration failed to merge or validate.
+    InvalidTitleOverride {
+        path: PathBuf,
+        title: String,
+        reason: String,
+    },
     /// Input profiles contain ambiguous device selectors.
     InvalidInput { path: PathBuf, reason: String },
 }
@@ -422,6 +474,15 @@ impl Display for ConfigError {
                 "configuration {} has invalid system.time settings: {reason}",
                 path.display()
             ),
+            Self::InvalidTitleOverride {
+                path,
+                title,
+                reason,
+            } => write!(
+                formatter,
+                "invalid title_overrides.{title:?} in {}: {reason}",
+                path.display()
+            ),
             Self::InvalidInput { path, reason } => write!(
                 formatter,
                 "configuration {} has invalid input settings: {reason}",
@@ -438,6 +499,7 @@ impl Error for ConfigError {
             Self::Parse { source, .. } => Some(source),
             Self::UnsupportedVersion { .. }
             | Self::InvalidTime { .. }
+            | Self::InvalidTitleOverride { .. }
             | Self::InvalidInput { .. } => None,
         }
     }
@@ -511,46 +573,13 @@ struct RawConfig {
     #[serde(default)]
     diagnostics: RawDiagnosticsConfig,
     #[serde(default)]
-    gpu: RawGpuConfig,
+    gpu: GpuConfig,
     #[serde(default)]
     video: VideoConfig,
     #[serde(default)]
     input: InputConfig,
     #[serde(default)]
     audio: AudioConfig,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawGpuConfig {
-    #[serde(default = "default_gpu_cache_directory")]
-    cache_directory: PathBuf,
-    #[serde(default = "default_true")]
-    mme_jit: bool,
-    #[serde(default)]
-    nvn_hle: bool,
-    #[serde(default = "default_true")]
-    async_shaders: bool,
-    #[serde(default)]
-    precompile_shaders: bool,
-    #[serde(default)]
-    resolution_scale: ResolutionScale,
-    #[serde(default = "default_astc_max_image_mib")]
-    astc_max_image_mib: u32,
-}
-
-impl Default for RawGpuConfig {
-    fn default() -> Self {
-        Self {
-            cache_directory: default_gpu_cache_directory(),
-            mme_jit: true,
-            nvn_hle: false,
-            async_shaders: true,
-            precompile_shaders: false,
-            resolution_scale: ResolutionScale::default(),
-            astc_max_image_mib: default_astc_max_image_mib(),
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -694,8 +723,17 @@ const fn default_astc_max_image_mib() -> u32 {
     512
 }
 
-fn default_gpu_cache_directory() -> PathBuf {
-    GpuConfig::default().cache_directory
+fn merge_settings(base: &mut toml::Table, settings: toml::Table) {
+    for (key, value) in settings {
+        match (base.get_mut(&key), value) {
+            (Some(toml::Value::Table(current)), toml::Value::Table(nested)) => {
+                merge_settings(current, nested);
+            }
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
 }
 
 fn validate_time_config(path: &Path, time: &RawTimeConfig) -> Result<(), ConfigError> {
@@ -956,6 +994,79 @@ mod tests {
             }
         );
         assert!(config.input.profiles.is_empty());
+    }
+
+    const TITLE_CONFIG: &str = r#"
+version = 2
+[library]
+paths = []
+[system]
+preferred_languages = []
+keys = "keys"
+is_docked = true
+"#;
+
+    #[test]
+    fn title_settings_inherit_and_resolve_paths_by_exact_display_name() {
+        let file = TemporaryConfig::new(&format!(
+            r#"{TITLE_CONFIG}
+[gpu]
+async_shaders = false
+resolution_scale = 1.5
+[system.time]
+timezone = "Europe/Madrid"
+[title_overrides.StarFox.gpu]
+gpu_clock = "accurate"
+cache_directory = "star-cache"
+[title_overrides.StarFox.system.time]
+mode = "realtime"
+[title_overrides."Another Game 2.0".gpu]
+resolution_scale = 2.0
+[title_overrides."Another Game 2.0".audio]
+volume = 0
+"#
+        ));
+        let base = NixeConfig::load(&file.path).unwrap();
+        assert_eq!(base.gpu.gpu_clock, GpuClock::Boost);
+        assert!(base.title_override("starfox").is_none());
+        assert!(base.title_override("StarFox Deluxe").is_none());
+        let star = base.title_override("StarFox").unwrap();
+        assert_eq!(star.gpu.gpu_clock, GpuClock::Accurate);
+        assert!(!star.gpu.async_shaders);
+        assert_eq!(star.gpu.resolution_scale, ResolutionScale::OneAndHalf);
+        assert_eq!(star.system.time.timezone, "Europe/Madrid");
+        assert_eq!(star.gpu.cache_directory, file.directory.join("star-cache"));
+        assert_eq!(star.audio, base.audio);
+        let other = base.title_override("Another Game 2.0").unwrap();
+        assert_eq!(other.gpu.gpu_clock, GpuClock::Boost);
+        assert_eq!(other.gpu.cache_directory, base.gpu.cache_directory);
+        assert_eq!(other.gpu.resolution_scale, ResolutionScale::Double);
+        assert_eq!(other.audio.volume, 0);
+    }
+
+    #[test]
+    fn validates_all_overrides_and_rejects_automatic_clock_selection() {
+        for setting in [
+            "gpu.gpu_clock = 'auto'",
+            "gpu.unknown = true",
+            "audio.volume = 101",
+            "library.paths = []",
+            "system.keys = 'other'",
+            "system.preferred_languages = []",
+            "version = 2",
+            "title_overrides.Other.gpu.mme_jit = false",
+        ] {
+            let file = TemporaryConfig::new(&format!(
+                "{TITLE_CONFIG}\n[title_overrides.Game]\n{setting}\n"
+            ));
+            let error = NixeConfig::load(&file.path).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::InvalidTitleOverride { ref title, .. } if title == "Game"),
+                "{setting}: {error}"
+            );
+        }
+        let file = TemporaryConfig::new(&format!("{TITLE_CONFIG}\n[gpu]\ngpu_clock = 'auto'\n"));
+        assert!(NixeConfig::load(&file.path).is_err());
     }
 
     #[test]

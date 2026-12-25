@@ -117,6 +117,7 @@ impl Endpoint {
     pub fn progress<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
         &self,
         renderer: &mut E,
+        clock: &mut ampere::ReportClock,
     ) -> Result<()> {
         loop {
             let Some(request) = self.inbox.lock().unwrap().requests.pop_front() else {
@@ -131,6 +132,7 @@ impl Endpoint {
                     if let Some(source) = frame.image.take() {
                         let image =
                             ampere::Rasterizer::composite(renderer, source, frame.interval)?;
+                        clock.presented();
                         if let Some(presenter) = &self.presenter {
                             let sequence = self.frame_sequence.fetch_add(1, Ordering::Relaxed);
                             presenter.publish(Arc::new(nixe_video::PresentationFrame::new(

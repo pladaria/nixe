@@ -38,16 +38,14 @@ pub(super) struct Cache {
     reported_unmapped_storage: bool,
 }
 enum ReportClock {
-    Maxwell(std::time::Instant),
-    Ampere(Box<dyn Fn() -> u64 + Send>),
+    Maxwell(Box<dyn Fn() -> u64 + Send>),
+    Ampere(nixe_gpu_ampere::ReportClock),
 }
 impl ReportClock {
     fn raw(&self) -> u64 {
-        // NVN records 614.4 MHz ticks on Maxwell and nanoseconds on Ampere.
-        // https://github.com/seedds/nxnative/blob/a366365/dm/gfx/nvn/nvn_timestamp.h
         match self {
-            Self::Maxwell(start) => (start.elapsed().as_nanos() * 384 / 625) as u64,
-            Self::Ampere(now) => now(),
+            Self::Maxwell(ticks) => ticks(),
+            Self::Ampere(clock) => clock.timestamp(),
         }
     }
 }
@@ -136,8 +134,24 @@ fn rect([x, y, width, height]: [i32; 4], [w, h]: [u32; 2]) -> vk::Rect2D {
     }
 }
 impl NativeGpuExecution {
-    pub fn use_nvn2_report_clock(&mut self, elapsed_ns: impl Fn() -> u64 + Send + 'static) {
-        self.state.nvn.clock = Some(ReportClock::Ampere(Box::new(elapsed_ns)));
+    pub fn use_nvn_report_clock(
+        &mut self,
+        mode: nixe_gpu::GpuClock,
+        now: impl Fn() -> u64 + Send + 'static,
+    ) {
+        self.state.nvn.clock = Some(ReportClock::Maxwell(Box::new(move || {
+            nixe_gpu_maxwell::report_timestamp(now(), mode)
+        })));
+    }
+
+    pub fn use_nvn2_report_clock(
+        &mut self,
+        mode: nixe_gpu::GpuClock,
+        now: impl Fn() -> u64 + Send + 'static,
+    ) {
+        self.state.nvn.clock = Some(ReportClock::Ampere(nixe_gpu_ampere::ReportClock::new(
+            mode, now,
+        )));
     }
 
     fn run_nvn_submission(
@@ -386,13 +400,14 @@ impl NativeExecution<'_> {
                 if !matches!(kind, 0 | 1 | 16) {
                     return Err(runtime(error(format!("unsupported NVN counter {kind}"))));
                 }
-                // @SIMPLIFICATION Sample the host monotonic clock at ordered command
+                // @SIMPLIFICATION Sample the scheduler clock at ordered command
                 // issue. Publish reports on the producing GPU timeline.
                 let ticks = self
                     .state
                     .nvn
                     .clock
-                    .get_or_insert_with(|| ReportClock::Maxwell(std::time::Instant::now()))
+                    .as_ref()
+                    .ok_or_else(|| runtime(error("NVN report clock not installed")))?
                     .raw();
                 if kind == 1 {
                     if self.state.nvn.sample_reports_on_cpu() {
