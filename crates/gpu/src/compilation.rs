@@ -158,32 +158,6 @@ impl JobHandle {
             }
         }
     }
-    /// First demand takes over a queued CPU build or promotes its sole owner.
-    /// The same lock covers claiming a job and the handoff to the driver queue.
-    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_pipeline_cache_prebuild.h#L151-L166
-    pub fn claim_or_promote(&self) -> bool {
-        let Some(shared) = self.shared.upgrade() else {
-            return false;
-        };
-        let mut state = shared.state.lock().unwrap();
-        if !state
-            .jobs
-            .get(&self.id)
-            .is_some_and(|job| job.phase == 0 && job.runnable() && job.dependents.is_empty())
-        {
-            promote(&shared, &mut state, self.id);
-            return false;
-        }
-        let job = state.jobs.remove(&self.id);
-        state.statistics.cancelled += 1;
-        if state.jobs.is_empty() {
-            shared.changed.notify_all();
-        }
-        wake_budget(&shared, &mut state);
-        drop(state);
-        drop(job);
-        true
-    }
     pub fn cancel(&self) {
         let Some(shared) = self.shared.upgrade() else {
             return;
@@ -1007,26 +981,6 @@ mod tests {
         assert_eq!(stats.completed, 2);
         assert!(stats.cpu_ns > 0 && stats.driver_ns > 0);
         assert_eq!(stats.in_flight_bytes, 0);
-        Ok(())
-    }
-    #[test]
-    fn demand_during_translation_promotes_the_driver_continuation()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let jobs = ShaderJobs::configured(1, 1, "prebuild-demand", 8)?;
-        let (entered, running) = mpsc::channel();
-        let (release, blocked) = mpsc::channel();
-        let job = jobs.submit_cpu(Priority::Background, 1, move |cpu| {
-            entered.send(()).unwrap();
-            blocked.recv_timeout(TIMEOUT).unwrap();
-            cpu.driver(1, |_| Ok(()));
-            Ok(())
-        })?;
-        running.recv_timeout(TIMEOUT)?;
-        assert!(!job.claim_or_promote());
-        assert!(jobs.shared.state.lock().unwrap().jobs[&job.id].priority == Priority::NeedNow);
-        release.send(())?;
-        jobs.wait_for_requests();
-        assert_eq!(jobs.statistics().completed, 1);
         Ok(())
     }
     #[test]

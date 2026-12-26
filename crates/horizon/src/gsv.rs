@@ -124,10 +124,20 @@ pub(crate) struct NvDrv2State {
     pub events: std::collections::BTreeMap<(u32, u32), nixe_runtime::EventObject>,
 }
 
+/// The small-page allocator on an nvhost-as-gpu fd can cover only a
+/// subrange of the GSV address space backing it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NvDrv2VaRegion {
+    pub id: u32,
+    pub start: u64,
+    pub pages: u64,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum NvDrv2Device {
     ControlGpu,
-    AddressSpaceGpu(Arc<Mutex<Option<u32>>>),
+    ProfilerGpu,
+    AddressSpaceGpu(Arc<Mutex<Option<NvDrv2VaRegion>>>),
     ChannelGpu(Arc<Mutex<channel::Channel>>),
     TsgGpu(Arc<Mutex<Tsg>>),
     Control,

@@ -205,7 +205,9 @@ impl Build {
                 None
             };
             let source = library.map_or(Parts::Full(code), Parts::Link);
-            let executable = self.compiler.build(&self.pipeline, source)?;
+            let executable = self
+                .compiler
+                .build(&self.pipeline, source, &self.compiler.driver)?;
             // Rebuildable contracts retain compressed words after first driver use.
             // A packing error must still release an already constructed pipeline.
             if let Err(error) = shader.compress_retained() {
@@ -241,6 +243,7 @@ struct Compiler {
     driver: Arc<DriverCache>,
     layouts: Arc<LayoutCache>,
     feedback: bool,
+    cache_control: bool,
     mesh: Option<crate::profile::MeshSupport>,
     features: vk::PhysicalDeviceFeatures,
     limits: vk::PhysicalDeviceLimits,
@@ -368,6 +371,7 @@ impl PipelineCompiler {
                     .get_or_init(|| Arc::new(LayoutCache::new(device)))
                     .clone(),
                 feedback: device.profile().pipeline_creation_feedback,
+                cache_control: device.profile().pipeline_creation_cache_control,
                 mesh: device.profile().mesh,
                 features: device.profile().core,
                 limits: device.profile().limits,
@@ -426,6 +430,15 @@ impl PipelineCompiler {
         self.directory
             .as_ref()
             .map(|directory| directory.path.as_path())
+    }
+    pub(super) fn catalog_driver(
+        &self,
+        profile: &crate::DeviceProfile,
+    ) -> Result<DriverCache, VulkanError> {
+        self.compiler.driver.catalog(profile)
+    }
+    pub(super) fn restored_driver_bytes(&self) -> usize {
+        self.compiler.driver.restored_bytes
     }
     pub(crate) fn normalize_graphics(&self, state: &GraphicsState) -> StaticGraphicsState {
         self.compiler.normalize(state)
@@ -521,17 +534,35 @@ impl PipelineCompiler {
         let shader = match recipe {
             PipelineRecipe::Compute(shader) | PipelineRecipe::Graphics { shader, .. } => shader,
         };
+        self.enqueue(&pipeline, shader, priority)?;
+        Ok(pipeline)
+    }
+    pub(crate) fn enqueue_deferred(
+        &self,
+        pipeline: &NativePipeline,
+        shader: Arc<ShaderArtifact>,
+    ) -> Result<(), CompileError> {
+        self.enqueue(pipeline, shader, Priority::Soon)
+    }
+    fn enqueue(
+        &self,
+        pipeline: &NativePipeline,
+        shader: Arc<ShaderArtifact>,
+        priority: Priority,
+    ) -> Result<(), CompileError> {
         // A warmed pair already has its final module identity. Link before
         // allocating a job or unpacking retained SPIR-V. A shader still in
         // translation can only be identified once its worker emits the code.
         let digest = shader.library_digest.get();
         if let Some(digest) = digest
             && let Some(libraries) = self.compiler.libraries.get()
-            && let Some(handle) = libraries.find(&pipeline, &shader, || *digest)
+            && let Some(handle) = libraries.find(pipeline, &shader, || *digest)
         {
-            let executable = self.compiler.build(&pipeline, Parts::Link(handle))?;
+            let executable =
+                self.compiler
+                    .build(pipeline, Parts::Link(handle), &self.compiler.driver)?;
             pipeline.complete(Ok(executable), &self.compiler.failure);
-            return Ok(pipeline);
+            return Ok(());
         }
         let build = Build {
             lookup_after_emission: digest.is_none(),
@@ -553,6 +584,35 @@ impl PipelineCompiler {
             .set(job)
             .ok()
             .expect("pipeline job attached twice");
+        Ok(())
+    }
+    /// The archive only publishes a probed handle after the driver continuation.
+    /// On a miss no job is attached, leaving first use free to enqueue it once.
+    pub(crate) fn probe_for_job(
+        &self,
+        recipe: PipelineRecipe,
+        context: &mut CpuContext,
+    ) -> Result<NativePipeline, CompileError> {
+        let pipeline = self.prepare(&recipe, false)?;
+        if !self.compiler.cache_control {
+            return Ok(pipeline);
+        }
+        let shader = match recipe {
+            PipelineRecipe::Compute(shader) | PipelineRecipe::Graphics { shader, .. } => shader,
+        };
+        let compiler = self.compiler.clone();
+        let target = pipeline.clone();
+        shader.continue_in(context, move |code, _| {
+            if let Some(executable) = compiler.try_build(
+                &target,
+                Parts::Full(code?),
+                &compiler.driver,
+                vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
+            )? {
+                target.complete(Ok(executable), &compiler.failure);
+            }
+            Ok(())
+        })?;
         Ok(pipeline)
     }
     /// Archive translation is already a CPU job. Attach its driver continuation
@@ -773,15 +833,36 @@ impl Compiler {
         &self,
         pipeline: &NativePipeline,
         source: Parts<'_>,
+        driver: &DriverCache,
     ) -> Result<Executable, CompileError> {
+        Ok(self
+            .try_build(pipeline, source, driver, vk::PipelineCreateFlags::empty())?
+            .expect("unconditional pipeline creation"))
+    }
+    fn try_build(
+        &self,
+        pipeline: &NativePipeline,
+        source: Parts<'_>,
+        driver: &DriverCache,
+        flags: vk::PipelineCreateFlags,
+    ) -> Result<Option<Executable>, CompileError> {
         let start = Instant::now();
         let mut metrics = PipelineMetrics::default();
         let handle = match (&pipeline.graphics, source) {
-            (Some(state), parts) => self.graphics(parts, &pipeline.layout, state, &mut metrics)?,
-            (None, Parts::Full(code)) => {
-                self.compute(&self.modules(code)?, &pipeline.layout, &mut metrics)?
+            (Some(state), parts) => {
+                self.graphics(parts, &pipeline.layout, state, &mut metrics, driver, flags)?
             }
+            (None, Parts::Full(code)) => self.compute(
+                &self.modules(code)?,
+                &pipeline.layout,
+                &mut metrics,
+                driver,
+                flags,
+            )?,
             (None, _) => unreachable!("compute has no graphics library"),
+        };
+        let Some(handle) = handle else {
+            return Ok(None);
         };
         metrics.wall_ns = start.elapsed().as_nanos() as u64;
         nixe_gpu::metrics::record(nixe_gpu::metrics::Counter::HostPipelineCompilations, 1);
@@ -789,7 +870,7 @@ impl Compiler {
             nixe_gpu::metrics::Counter::HostPipelineCompilationNanoseconds,
             metrics.wall_ns,
         );
-        Ok(Executable { handle, metrics })
+        Ok(Some(Executable { handle, metrics }))
     }
     fn check_stages(
         &self,
@@ -1080,6 +1161,90 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/support/device.rs"
         ));
+    }
+
+    #[test]
+    fn replay_miss_leaves_the_job_for_first_use() -> Result<(), Box<dyn std::error::Error>> {
+        let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let validation = device.validation_monitor();
+        let mut compiler = PipelineCompiler::new(
+            &device,
+            &CacheConfiguration {
+                workers: 1,
+                ..Default::default()
+            },
+        )?;
+        let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
+        let miss = || {
+            Err((
+                vec![vk::Pipeline::null()],
+                vk::Result::PIPELINE_COMPILE_REQUIRED,
+            ))
+        };
+        assert!(
+            compiler
+                .compiler
+                .created_pipeline(miss(), flags, "probe")?
+                .is_none()
+        );
+        assert!(
+            compiler
+                .compiler
+                .created_pipeline(miss(), vk::PipelineCreateFlags::empty(), "build")
+                .is_err()
+        );
+        assert!(
+            compiler
+                .compiler
+                .created_pipeline(Err((vec![], vk::Result::ERROR_DEVICE_LOST)), flags, "probe")
+                .is_err()
+        );
+
+        // With no cache control, probing must never start an ordinary build.
+        Arc::get_mut(&mut compiler.compiler).unwrap().cache_control = false;
+        let compiler = Arc::new(compiler);
+        let shader = Arc::new(ShaderArtifact::new(Box::new([
+            crate::residency::helper_stage(
+                ShaderStage::Vertex,
+                include_bytes!("../../shaders/spv/solid.vert.spv"),
+                Box::new([]),
+                0,
+            ),
+            crate::residency::helper_stage(
+                ShaderStage::Fragment,
+                include_bytes!("../../shaders/spv/solid.frag.spv"),
+                Box::new([]),
+                16,
+            ),
+        ])));
+        let recipe = PipelineRecipe::Graphics {
+            shader: shader.clone(),
+            state: compiler.normalize_graphics(&GraphicsState::color(vk::Format::R8G8B8A8_UNORM)),
+        };
+        let (send, receive) = mpsc::channel();
+        let owner = compiler.clone();
+        compiler
+            .pool
+            .submit_cpu(Priority::Background, 0, move |worker| {
+                let pipeline = owner.probe_for_job(recipe, worker)?;
+                worker.after_driver(move |result| send.send((pipeline, result)).unwrap());
+                Ok(())
+            })?;
+        let (pipeline, outcome) = receive.recv_timeout(Duration::from_secs(5))?;
+        outcome?;
+        assert!(!pipeline.is_built());
+        assert!(pipeline.job.get().is_none());
+        compiler.enqueue_deferred(&pipeline, shader)?;
+        assert_ne!(pipeline.handle()?, vk::Pipeline::null());
+        compiler.pool.wait_for_requests();
+        assert_eq!(compiler.statistics().submitted, 2);
+        assert_eq!(compiler.statistics().failed, 0);
+        drop(pipeline);
+        drop(compiler);
+        validation.check()?;
+        Ok(())
     }
 
     #[test]

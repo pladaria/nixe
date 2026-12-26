@@ -18,6 +18,7 @@ pub(super) fn run<L, E>(
     endpoint: &GpuMemoryEndpoint,
     control: Arc<Mutex<NvHostControl>>,
     failure: &Mutex<Option<GpuExecutorFailure>>,
+    timestamp: impl Fn() -> u64,
 ) -> Result<(), GpuExecutorFailure>
 where
     L: MaxwellFrontend,
@@ -26,7 +27,14 @@ where
             ImageRequest = nixe_gpu_maxwell::PresentationImageRequest,
         >,
 {
-    let mut owner = Owner::new(backend, budget, frontend, endpoint.sender.clone(), control);
+    let mut owner = Owner::new(
+        backend,
+        budget,
+        frontend,
+        endpoint.sender.clone(),
+        control,
+        &timestamp,
+    );
     let mut result = owner.drive(&mut receiver);
     let shutting_down = budget.is_stopped();
     let cause = result
@@ -72,6 +80,7 @@ struct Owner<
             ImageRequest = nixe_gpu_maxwell::PresentationImageRequest,
         >,
 > {
+    timestamp: &'a dyn Fn() -> u64,
     active: Option<ActiveSubmission>,
     next_video_submission: u64,
     suspended: std::collections::BTreeMap<FrontendSubmissionId, ActiveSubmission>,
@@ -110,6 +119,7 @@ where
         frontend: L,
         composite_sender: CommandSender,
         control: Arc<Mutex<NvHostControl>>,
+        timestamp: &'a dyn Fn() -> u64,
     ) -> Self {
         Self {
             #[cfg(feature = "performance-counters")]
@@ -121,6 +131,7 @@ where
             idle: Vec::new(),
             #[cfg(feature = "performance-counters")]
             coherent_ns: 0,
+            timestamp,
             active: None,
             next_video_submission: 1,
             suspended: Default::default(),
@@ -601,7 +612,6 @@ where
         let result = {
             let mut host = CommandHost {
                 owner: self,
-                clock: &active.queued.clock,
                 syncpoint: active.syncpoint.as_ref(),
             };
             let mut execution = nixe_gpu_maxwell::MaxwellMethodExecution::new(
@@ -791,7 +801,6 @@ struct CommandHost<
         >,
 > {
     owner: &'host mut Owner<'owner, L, E>,
-    clock: &'host nixe_runtime::VirtualClock,
     syncpoint: Option<&'host SyncpointEffect>,
 }
 impl<
@@ -953,9 +962,7 @@ impl<
         })
     }
     fn timestamp(&self) -> u64 {
-        // Match Eden's default fast GPU report clock; CPU/driver time stays unscaled.
-        // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/gpu.cpp
-        nixe_gpu_maxwell::maxwell_gpu_timestamp(self.clock.scheduler_time_ns()) / 256
+        (self.owner.timestamp)()
     }
 }
 

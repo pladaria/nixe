@@ -1,8 +1,10 @@
 //! Wire decoding for the `aoc:u` add-on-content service.
 
 use crate::ipc_wire::IpcWireError;
-use crate::ipc_wire::io::{has_ipc_descriptors_other_than_pid, request_u32, request_u64};
-use crate::ipc_wire::message::{CmifRequest, HipcRequest};
+use crate::ipc_wire::io::{
+    has_ipc_descriptors, has_ipc_descriptors_other_than_pid, request_u32, request_u64,
+};
+use crate::ipc_wire::message::{CmifRequest, HipcRequest, ReceiveStatics};
 use crate::{IpcRequest, MAX_IPC_LIST_ENTRIES};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +21,7 @@ enum AddOnContentCommand {
     NotifyMount,
     NotifyUnmount,
     CheckMountStatus,
+    CreatePurchaseEventManager,
 }
 
 impl AddOnContentCommand {
@@ -36,6 +39,7 @@ impl AddOnContentCommand {
             11 => Some(Self::NotifyMount),
             12 => Some(Self::NotifyUnmount),
             50 => Some(Self::CheckMountStatus),
+            100 => Some(Self::CreatePurchaseEventManager),
             _ => None,
         }
     }
@@ -51,6 +55,9 @@ pub(in crate::ipc_wire) fn decode_root_request(
     // Versioned command IDs follow the documented aoc:u ABI:
     // https://switchbrew.org/w/index.php?title=NS_services&oldid=14328#aoc:u
     match command {
+        AddOnContentCommand::CreatePurchaseEventManager => {
+            Ok((!has_ipc_descriptors(hipc)).then_some(IpcRequest::CreatePurchaseEventManager))
+        }
         AddOnContentCommand::GetBaseId => {
             // GetAddOnContentBaseId(Out<u64>, ClientProcessId): the retained
             // namespace belongs to the actual IPC caller, independently of
@@ -153,6 +160,33 @@ pub(in crate::ipc_wire) fn decode_root_request(
             }
             Ok(Some(IpcRequest::GetAddOnContentListChangedEvent))
         }
+    }
+}
+
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/aoc/purchase_event_manager.cpp
+pub(super) fn decode_purchase_request(
+    request: &CmifRequest<'_>,
+    hipc: &HipcRequest<'_>,
+) -> Option<IpcRequest> {
+    match request.command_id {
+        0 if hipc.pid.is_some()
+            && request.has_payload_size(8)
+            && hipc.send_buffers.len() == 1
+            && hipc.receive_buffers.is_empty()
+            && hipc.exchange_buffers.is_empty()
+            && hipc.send_statics.is_empty()
+            && matches!(hipc.receive_statics, ReceiveStatics::None)
+            && hipc.copy_handles.is_empty()
+            && hipc.move_handles.is_empty() =>
+        {
+            Some(IpcRequest::SetDefaultDeliveryTarget)
+        }
+        2 if !has_ipc_descriptors(hipc) => Some(IpcRequest::GetPurchasedEvent),
+        3 if !has_ipc_descriptors(hipc) => Some(IpcRequest::PopPurchasedProductInfo),
+        4 if !has_ipc_descriptors(hipc) && request.has_payload_size(16) => {
+            Some(IpcRequest::PopPurchasedProductInfo)
+        }
+        _ => None,
     }
 }
 

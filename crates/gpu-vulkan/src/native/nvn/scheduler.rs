@@ -243,6 +243,9 @@ impl NativeGpuExecution {
                     interval,
                     None,
                 )?;
+                if let Some(ReportClock::Ampere(clock)) = &mut self.state.nvn.clock {
+                    clock.presented();
+                }
                 publish(image);
                 if let Some(complete) = complete {
                     self.nvn_acquire_fence(complete)?;

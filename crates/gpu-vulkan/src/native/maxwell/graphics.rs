@@ -78,7 +78,7 @@ impl crate::native::NativeExecution<'_> {
             .map_err(|error| VulkanError::Compilation(error.to_string().into()))?;
         let key = StorageBufferKey {
             descriptor: [target, space.read_u64(size_address).map_err(fail)?],
-            read_hint: None,
+            size_hint: None,
             address_space: space.id().get(),
             mapping_generation: space.mapping_generation().get(),
             written,
@@ -240,13 +240,12 @@ impl crate::native::pipeline_cache::GraphicsPipeline {
                     let group = groups[STAGE].ok_or(VulkanError::InvalidResource(
                         "computed graphics handle has no constant-buffer group",
                     ))?;
-                    super::handles::HandleReader::new(
+                    super::handles::HandleBuffers::Graphics(state, group).evaluate(
                         execution,
                         space,
                         resources,
-                        super::handles::HandleBuffers::Graphics(state, group),
-                    )
-                    .evaluate(&mut memo.computed_handles)?;
+                        &mut memo.computed_handles,
+                    )?;
                 }
             });
         }

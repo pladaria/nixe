@@ -48,6 +48,7 @@ pub(super) struct Cache {
 }
 pub(super) struct Pipeline {
     pub(super) native: NativePipeline,
+    pub(super) deferred: Cell<Option<Arc<crate::cache::ShaderArtifact>>>,
     resources: PipelineResources,
     textures: RefCell<super::bindings::ResourceBindings>,
 }
@@ -241,6 +242,12 @@ impl NativeExecution<'_> {
         let pipeline = if let Some(pipeline) = pipeline {
             pipeline
         } else {
+            if let Some(catalog) = &mut cache.catalog
+                && let Some(candidate) =
+                    catalog.compute(hash, [resolution.up_scale, resolution.down_shift])
+            {
+                cache.compute.candidates.insert(pipeline_key, candidate);
+            }
             // The program hash includes the captured CFG, launch dimensions,
             // shared/local memory and flow constants. Validate the remaining
             // queries against live descriptors before publishing any pipeline.
@@ -282,12 +289,15 @@ impl NativeExecution<'_> {
                     [0; 8],
                     None,
                 )?;
-                let native = self
+                log::debug!("compiled native compute pipeline: shader={hash:#x}");
+                (shader, inputs, None)
+            };
+            let native = match native {
+                Some(native) => native,
+                None => self
                     .compiler
                     .request(PipelineRecipe::Compute(shader.clone()))
-                    .map_err(compilation)?;
-                log::debug!("compiled native compute pipeline: shader={hash:#x}");
-                (shader, inputs, native)
+                    .map_err(compilation)?,
             };
             let observations =
                 shader::dependencies(&inputs.stages[0], program.flow_constants.clone());
@@ -334,11 +344,6 @@ impl NativeExecution<'_> {
             let constants = &launch.constants;
             let linked = launch.linked;
             self.ampere_image_pools(memory.image_space_id(), registers, true, linked);
-            if launch.high_local_bytes != 0 {
-                return Err(compilation(
-                    "native compute high local-memory region is not implemented",
-                ));
-            }
             let (selection, mut prepared, selection_key) =
                 self.select_ampere_compute(cache, launch, registers, memory, linked)?;
             let pipeline = &selection.pipeline;
@@ -386,6 +391,11 @@ impl NativeExecution<'_> {
                     .resource_constants(&pipeline.resources, &self.residency);
                 let images = &textures.bindings.images;
                 if !pipeline.native.is_built() {
+                    if let Some(shader) = pipeline.deferred.take() {
+                        self.compiler
+                            .enqueue_deferred(&pipeline.native, shader)
+                            .map_err(compilation)?;
+                    }
                     let can_skip = self.residency.device().async_shaders
                         && self.residency.compute_outputs_hold_results(
                             &pipeline.native,
@@ -430,14 +440,10 @@ impl Pipeline {
         observations: super::inputs::Stage,
     ) -> Result<Self, VulkanError> {
         let resources = PipelineResources::new(shader, [8; 6])?;
-        if resources.computed_handle_count != 0 {
-            return Err(compilation(
-                "native compute image resource class is not implemented",
-            ));
-        }
         let textures = super::bindings::ResourceBindings::new(&resources, &[observations])?;
         Ok(Self {
             native,
+            deferred: Cell::new(None),
             resources,
             textures: RefCell::new(textures),
         })

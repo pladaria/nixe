@@ -379,6 +379,9 @@ impl ProcessBuilder {
             runtime: std::sync::OnceLock::new(),
             events: std::sync::OnceLock::new(),
             process_id: self.config.process_id,
+            program_id: plan
+                .packaged_identity()
+                .map(|identity| identity.npdm().program_id()),
             state: Mutex::new(ProcessState {
                 lifecycle: nixe_scheduler::ProcessLifecycle::Running,
                 exit: None,

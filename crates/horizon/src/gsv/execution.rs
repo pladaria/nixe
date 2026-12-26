@@ -3,7 +3,7 @@
 use super::gpu::{GpuAddressSpace, GpuCapture, GpuMemory};
 use nixe_gpu::native::ImageAddressSpace;
 use nixe_gpu_ampere::{
-    self as ampere, FrontendHost, PreparationHost, RenderMemory as _, Result, Source,
+    self as ampere, FrontendHost, PreparationHost, RenderMemory as _, ReportClock, Result, Source,
 };
 use nixe_memory::{Access, AccessResult, Machine, PendingAccess};
 use nixe_runtime::RunnableProcess;
@@ -48,6 +48,7 @@ impl AmpereGraphics {
         memory: nixe_memory::device_memory::DeviceMemory,
         presenter: Option<nixe_video::FrameMailbox>,
         mme_jit: bool,
+        gpu_clock: nixe_gpu::GpuClock,
         initialize: impl FnOnce() -> std::result::Result<E, nixe_gpu::BackendRuntimeError>
         + Send
         + 'static,
@@ -57,7 +58,7 @@ impl AmpereGraphics {
             owner: Mutex::new(Owner {
                 executor: None,
                 initialize: Some(Box::new(move |process| {
-                    Executor::new(process, presenter, mme_jit, initialize)
+                    Executor::new(process, presenter, mme_jit, gpu_clock, initialize)
                 })),
             }),
         })
@@ -241,6 +242,7 @@ impl Executor {
         process: &Arc<RunnableProcess>,
         presenter: Option<nixe_video::FrameMailbox>,
         mme_jit: bool,
+        gpu_clock: nixe_gpu::GpuClock,
         initialize: impl FnOnce() -> std::result::Result<E, nixe_gpu::BackendRuntimeError>
         + Send
         + 'static,
@@ -250,7 +252,8 @@ impl Executor {
         let frontend_wake = send.producer_wake();
         let stop = Arc::new(AtomicBool::new(false));
         let machine = process.memory().space().machine().clone();
-        let clock = process.scheduler().clock().clone();
+        let scheduler = process.scheduler().clock().clone();
+        let clock = ReportClock::new(gpu_clock, move || scheduler.scheduler_time_ns());
         let weak = Arc::downgrade(process);
         let endpoint = Arc::new(control::Endpoint::new(presenter));
         let route: Arc<dyn nixe_memory::DeviceAccessEndpoint> = endpoint.clone();
@@ -768,7 +771,7 @@ struct Back<'a, E: ampere::Rasterizer> {
     renderer: &'a mut renderer::Renderer<E>,
     source: Source,
     memory: Memory<'a>,
-    clock: &'a nixe_scheduler::VirtualClock,
+    clock: &'a ReportClock,
     qmd: &'a Mutex<ampere::compute::Scheduler>,
 }
 impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back<'_, E> {
@@ -789,6 +792,10 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
         self.renderer.gpu.flush_writes()
     }
 
+    fn try_fill(&mut self, address: u64, bytes: u64, word: u32) -> Result<bool> {
+        self.renderer
+            .try_fill(self.source, self.memory.space, address, bytes, word)
+    }
     fn copy(&mut self, operation: &nixe_gpu::native::MemoryCopy) -> Result<()> {
         self.renderer
             .copy(self.source, self.memory.space, operation)
@@ -811,10 +818,15 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
             },
         )
     }
-    fn reset_samples_passed(&mut self) -> Result<()> {
-        self.renderer.gpu.reset_samples_passed(self.source)
+    fn reset_counter(&mut self, counter: ampere::GraphicsCounter) -> Result<()> {
+        self.renderer.gpu.reset_counter(self.source, counter)
     }
-    fn report_samples_passed(&mut self, address: u64, short: bool) -> Result<()> {
+    fn report_counter(
+        &mut self,
+        counter: ampere::GraphicsCounter,
+        address: u64,
+        short: bool,
+    ) -> Result<()> {
         let bytes = if short { 4 } else { 16 };
         let capture = GpuMemory::new(self.memory.space)
             .capture(address, bytes)
@@ -826,7 +838,7 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
         let source = self.source;
         let timestamp = self.timestamp();
         let renderer = &mut self.renderer.gpu;
-        renderer.report_samples_passed(source, &ranges, short, timestamp)?;
+        renderer.report_counter(source, counter, &ranges, short, timestamp)?;
         renderer
             .signal_fence(Some(Box::new(move |result| {
                 drop(capture);
@@ -917,9 +929,7 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
         Ok(())
     }
     fn timestamp(&self) -> u64 {
-        // @SPECULATIVE: retain the current report-clock scale until GA10F's
-        // guest timestamp conversion is documented. Scheduler time stays native.
-        (u128::from(self.clock.scheduler_time_ns()) * 384 / 625 / 256) as u64
+        self.clock.timestamp()
     }
     fn stopped(&self) -> bool {
         self.memory.stop.load(Ordering::Acquire)
@@ -996,7 +1006,7 @@ impl Active {
         &'a mut self,
         renderer: &'a mut renderer::Renderer<E>,
         machine: &'a Machine,
-        clock: &'a nixe_scheduler::VirtualClock,
+        clock: &'a ReportClock,
         stop: &'a AtomicBool,
         source: Source,
     ) -> (&'a mut ampere::Preparation, Back<'a, E>) {
@@ -1019,7 +1029,7 @@ impl Active {
 fn preparation<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
     input: &mut nixe_gpu::ordered::Receiver<Control>,
     machine: Machine,
-    clock: nixe_scheduler::VirtualClock,
+    mut clock: ReportClock,
     stop: &AtomicBool,
     endpoint: &Arc<control::Endpoint>,
     renderer: &mut renderer::Renderer<E>,
@@ -1195,7 +1205,7 @@ fn preparation<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
                     let (channel, mut host) = active.host(renderer, &machine, &clock, stop, source);
                     channel.flush(&mut host)?;
                 }
-                endpoint.progress(&mut renderer.gpu)?;
+                endpoint.progress(&mut renderer.gpu, &mut clock)?;
             }
             if stop.load(Ordering::Acquire) {
                 return Ok(());
@@ -1209,7 +1219,7 @@ fn preparation<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
                     let (channel, mut host) = active.host(renderer, &machine, &clock, stop, source);
                     channel.flush(&mut host)?;
                 }
-                renderer.idle(endpoint)
+                renderer.idle(endpoint, &mut clock)
             },
         )? {
             break;

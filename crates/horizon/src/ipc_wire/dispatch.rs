@@ -87,6 +87,8 @@ impl HorizonIpcObject {
             Self::Multimedia(_) => "mm:u",
             Self::AudioOutManager(_) => "audout:u",
             Self::AudioUser => "aud:u",
+            Self::ScreenshotApplication(_) => "caps:su",
+            Self::AlbumApplication(_) => "caps:u",
             Self::StreamPlay => "stpl:u",
             Self::StreamPlayUser(_) => "IUserShimScopedObject",
             Self::AudioOut(_) => "IAudioOut",
@@ -150,6 +152,7 @@ impl HorizonIpcObject {
             Self::LogManager(_) => "lm",
             Self::Logger(_) => "ILogger",
             Self::ErrorContextWriter(_) => "ectx:aw",
+            Self::RuntimeLoader(_) => "ldr:ro",
             Self::PlayReport(_) => "prepo:u",
             Self::ParentalControl(session) => domain_object
                 .and_then(|object_id| session.object(object_id))
@@ -409,6 +412,9 @@ pub(crate) async fn execute_request(
         HorizonIpcObject::AudioUser => {
             services::dispatch_audio_user(process, &resources.audio, request, hipc)?
         }
+        HorizonIpcObject::ScreenshotApplication(_) | HorizonIpcObject::AlbumApplication(_) => {
+            services::dispatch_caps(target, process.process_id(), request, hipc)?
+        }
         HorizonIpcObject::StreamPlay | HorizonIpcObject::StreamPlayUser(_) => {
             services::dispatch_streamplay(process, target, request, hipc)?
         }
@@ -542,6 +548,9 @@ pub(crate) async fn execute_request(
         }
         HorizonIpcObject::ErrorContextWriter(session) => {
             services::dispatch_error_context_writer(session, request, hipc)?
+        }
+        HorizonIpcObject::RuntimeLoader(session) => {
+            services::dispatch_ro(process, session, request, hipc, resources).await?
         }
         HorizonIpcObject::NetworkGeneralService(service) => {
             services::dispatch_network_general_service(process, None, service, request, hipc)?

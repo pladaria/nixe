@@ -199,6 +199,61 @@ impl Residency<'_> {
         self.runtime.constructing.truncate(retained);
         result
     }
+    /// Match the RAM store and the resident native buffer. RAM remains current,
+    /// so this fill owns no download and does not create a new GPU producer.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L1668-L1696
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/engines/maxwell_dma.cpp#L204-L213
+    pub(crate) fn dma_buffer_fill(
+        &mut self,
+        address: u64,
+        bytes: u64,
+        word: u32,
+    ) -> Result<bool, VulkanError> {
+        if bytes == 0 || !address.is_multiple_of(4) || !bytes.is_multiple_of(4) {
+            return Ok(false);
+        }
+        let Some(id) = self.buffer_cache.find_device_buffer(
+            address,
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            false,
+        ) else {
+            return Ok(false);
+        };
+        let offset = address - self.buffer_cache.get(id).device_address.unwrap();
+        self.runtime.constructing.push(Resource::Buffer(id));
+        let result = (|| {
+            self.claim_device_store(address, bytes)?;
+            // Import only the untouched parts of dirty boundary pages. The
+            // engine store also dirties other mappings, which still use RAM.
+            self.synchronize_buffer_overwrite(id, offset, bytes)?;
+            let block = word
+                .to_le_bytes()
+                .repeat((bytes.min(64 * 1024) / 4) as usize);
+            for start in (0..bytes).step_by(block.len()) {
+                let size = block.len().min((bytes - start) as usize);
+                self.runtime.device_memory.write_block_unsafe(
+                    address + start,
+                    nixe_memory::WriteSource::Bytes(&block[..size]),
+                )?;
+            }
+            let handle = self.mark_buffer_usage(id, offset, bytes);
+            self.runtime.barriers.emit(&mut self.runtime.device)?;
+            unsafe {
+                self.runtime
+                    .device
+                    .dispatch
+                    .cmd_fill_buffer(handle, offset, bytes, word);
+            }
+            let entry = self.buffer_cache.get_mut(id);
+            entry.write_tick = self.runtime.device.current_work().tick();
+            entry.invalid.subtract(offset, bytes);
+            Ok(true)
+        })();
+        self.unpin(Resource::Buffer(id));
+        result
+    }
+
     fn dma_buffer_copy(
         &mut self,
         source: u64,
@@ -207,6 +262,20 @@ impl Residency<'_> {
     ) -> Result<bool, VulkanError> {
         let index = &self.buffer_cache.buffer_index;
         if !index.registered(source, bytes) && !index.registered(destination, bytes) {
+            return Ok(false);
+        }
+        // The RAM mirror can refresh a sampled image only if RAM holds the
+        // source and we won't discard GPU texels outside the copied region.
+        // Use the coherent transfer path when an image needs either producer.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L2572-L2618
+        if self.texture_cache.page_filter.any(destination, bytes)
+            && (self
+                .buffer_cache
+                .gpu_modified_ranges
+                .intersects(source, bytes)
+                || self.texture_cache.region_gpu_modified(source, bytes)
+                || self.texture_cache.region_gpu_modified(destination, bytes))
+        {
             return Ok(false);
         }
         // Finish an earlier CPU read before replacing its destination. This
@@ -218,6 +287,7 @@ impl Residency<'_> {
         let result = self.record_dma_buffer_copy::<true>(source, destination, bytes);
         self.runtime.constructing.truncate(retained);
         result.map(|_| {
+            self.texture_cache.write_memory(destination, bytes);
             self.runtime.statistics.dma_buffer_copies += 1;
             true
         })

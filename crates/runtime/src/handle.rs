@@ -148,6 +148,17 @@ impl TransferMemoryObject {
             ranges,
         })))
     }
+    /// Address space and exact source state held by this transfer lock.
+    pub fn owner(&self) -> &crate::memory::ProcessMemory {
+        &self.0.owner
+    }
+    pub fn locked_mapping(&self) -> crate::memory::Mapping {
+        crate::memory::Mapping {
+            permissions: self.0.permissions,
+            locked: true,
+            ..self.0.before
+        }
+    }
     pub fn address(&self) -> GuestVirtualAddress {
         self.0.address
     }

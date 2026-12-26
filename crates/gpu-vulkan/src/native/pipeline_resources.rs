@@ -4,7 +4,10 @@
 use crate::VulkanError;
 use crate::cache::ShaderArtifact;
 use nixe_gpu::{ShaderStage, nvidia::TextureDimension};
-use nixe_shader_recompiler::{artifact::ResourceSource as S, types::TextureType as T};
+use nixe_shader_recompiler::{
+    artifact::{ResourceSource as S, TextureDescriptor},
+    types::TextureType as T,
+};
 
 // A texture handle addresses 20 bits of 32-byte image descriptors. Never
 // pin more than the addressable table on a speculative compiler read.
@@ -25,12 +28,13 @@ pub(crate) struct StorageSlot {
     pub(crate) write_extent: nixe_shader_recompiler::artifact::StorageWriteExtent,
     pub(crate) descriptor: usize,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ImageHandle {
     pub(super) cbuf: u32,
     pub(super) offset: u32,
     pub(super) shift: u32,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HandleSource {
     Direct {
         primary: ImageHandle,
@@ -132,7 +136,33 @@ pub(super) struct ImageSlot {
     pub(super) dimension: TextureDimension,
     pub(super) sampler: bool,
     pub(super) depth: bool,
+    pub(super) mixed_depth: bool,
     pub(super) storage_format: Option<nixe_shader_recompiler::types::ImageFormat>,
+}
+
+// One bit per reflected descriptor, before expansion to individual array
+// elements. The same TIC table can be paired with different sampler words.
+fn mixed_depth_tables(textures: &[TextureDescriptor]) -> u128 {
+    let mut mask = 0;
+    for (index, shadow) in textures.iter().enumerate() {
+        if shadow.is_depth
+            && shadow.count > 1
+            && shadow.handle_program.is_none()
+            && textures.iter().any(|color| {
+                !color.is_depth
+                    && color.handle_program.is_none()
+                    && color.texture_type == shadow.texture_type
+                    && color.cbuf_index == shadow.cbuf_index
+                    && color.cbuf_offset == shadow.cbuf_offset
+                    && color.shift_left == shadow.shift_left
+                    && color.size_shift == shadow.size_shift
+                    && color.count == shadow.count
+            })
+        {
+            mask |= 1 << index;
+        }
+    }
+    mask
 }
 pub(crate) struct TexelSlot {
     pub(crate) slot: usize,
@@ -183,8 +213,11 @@ impl PipelineResources {
         if scale_counts[0] > 128 || scale_counts[1] > 64 {
             return Err(fail("image descriptors exceed the rescaling mask ABI"));
         }
+        let mut mixed_depth = [0u128; 6];
         for stage in &shader.stages {
             if let Some(metadata) = &stage.guest {
+                mixed_depth[select_stage(stage.stage)] =
+                    mixed_depth_tables(&metadata.info.texture_descriptors);
                 for descriptor in metadata.info.constant_buffer_descriptors.iter() {
                     if descriptor.count != 1
                         || descriptor.index.0 as usize
@@ -246,9 +279,11 @@ impl PipelineResources {
                         S::Image(d) => (d.texture_type, false, false, Some(d.format)),
                         _ => unreachable!(),
                     };
+                    let resource_index =
+                        metadata.bindings[origin.descriptor].resource_index.0 as usize;
                     images[stage].push(ImageSlot {
                         rescaling_index: scale_bases[stage][usize::from(storage_format.is_some())]
-                            + metadata.bindings[origin.descriptor].resource_index.0 as usize,
+                            + resource_index,
                         descriptor,
                         handle: HandleSource::from_resource(
                             source,
@@ -258,6 +293,7 @@ impl PipelineResources {
                         dimension: texture_dimension(dimension)?,
                         sampler,
                         depth,
+                        mixed_depth: depth && mixed_depth[stage] & (1 << resource_index) != 0,
                         storage_format,
                     });
                 }
@@ -332,9 +368,41 @@ pub(in crate::native) fn hardware_resource_stage(stage: ShaderStage, task: bool)
 mod tests {
     use super::*;
     use nixe_shader_recompiler::{
-        artifact::{ImageBufferDescriptor, TextureDescriptor},
+        artifact::ImageBufferDescriptor,
         types::{ByteOffset, CbufIndex},
     };
+
+    #[test]
+    fn shadow_arrays_must_share_the_primary_color_table() {
+        let color = TextureDescriptor {
+            texture_type: T::Color2D,
+            cbuf_index: CbufIndex(6),
+            count: 1024,
+            size_shift: 4,
+            ..Default::default()
+        };
+        let shadow = TextureDescriptor {
+            is_depth: true,
+            has_secondary: true,
+            secondary_cbuf_index: CbufIndex(2),
+            secondary_cbuf_offset: ByteOffset(1392),
+            ..color.clone()
+        };
+        let mut table = [color, shadow];
+        assert_eq!(mixed_depth_tables(&table), 0b10);
+        table[1].cbuf_offset = ByteOffset(16);
+        assert_eq!(mixed_depth_tables(&table), 0);
+        table[1].cbuf_offset = ByteOffset(0);
+        table[1].size_shift = 3;
+        assert_eq!(mixed_depth_tables(&table), 0);
+        table[1].size_shift = 4;
+        table[0].handle_program = Some(0);
+        assert_eq!(mixed_depth_tables(&table), 0);
+        table[0].handle_program = None;
+        table[0].count = 1;
+        table[1].count = 1;
+        assert_eq!(mixed_depth_tables(&table), 0);
+    }
 
     #[test]
     fn handle_sources_keep_array_offsets_and_shared_sampler_words() {

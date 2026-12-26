@@ -548,21 +548,15 @@ pub(super) fn direct(opcode: O) -> Option<Direct> {
             decorate: false,
             args: &[(0, false)],
         },
-        O::FPRecipSqrt32 => Direct {
+        O::FPRecipSqrt16 | O::FPRecipSqrt32 | O::FPRecipSqrt64 => Direct {
             operation: Operation::Extended(G::InverseSqrt),
-            ty: Type::F32,
+            ty: opcode.signature().result,
             decorate: false,
             args: &[(0, false)],
         },
-        O::FPRecipSqrt64 => Direct {
-            operation: Operation::Extended(G::InverseSqrt),
-            ty: Type::F64,
-            decorate: false,
-            args: &[(0, false)],
-        },
-        O::FPSqrt => Direct {
+        O::FPSqrt16 | O::FPSqrt32 => Direct {
             operation: Operation::Extended(G::Sqrt),
-            ty: Type::F32,
+            ty: opcode.signature().result,
             decorate: false,
             args: &[(0, false)],
         },

@@ -1,0 +1,126 @@
+@nsobid-8E9978D50BDD20B4C8395A106C27FFDE
+
+// Breath of the Wild 1.6.0 | Dynamic FPS | Switch 1
+//
+// The build ID above selects this version of main. Disable the fixed 60 FPS
+// patch and any other mod that writes to the same addresses. Other versions
+// need their own code offsets, field offsets and branch encodings.
+//
+// What changes
+// ------------
+// Request a presentation on each 60 Hz refresh. Measure elapsed guest time
+// separately and spend it on game updates. The draw callback still runs on
+// every frame. Physics, camera and animations share the game update, so
+// extra draws can repeat the same pose. This patch does no interpolation.
+//
+// The normal step is 1/30 s. Allow one 1/20 s step when the game falls
+// behind. Running the full update twice between draws caused invalid GPU
+// submissions in LLE. Limiting each frame to one update avoids that path.
+// Longer steps can change trajectories. In the Great Plateau jump test,
+// continuous 50 ms steps raised the apex from 67.67 cm to 72.50 cm.
+// Below 20 FPS for a sustained period, the simulation will slow down.
+//
+// Time and state
+// --------------
+// The guest system clock runs at 19,200,000 ticks/s. A VFR interval counts
+// 60 Hz refresh periods. An interval of 1 costs 320,000 ticks, 2 costs
+// 640,000 ticks (33.33 ms) and 3 costs 960,000 ticks (50 ms).
+//
+// GameFrameworkNx fields used by this build, relative to the object base
+//   +0x0F0  u64  Duration of the last completed frame in system ticks.
+//                main+0x1614D20 writes this after submission.
+//   +0x25C  u8   Automatic interval control. Zero lets the scene take over.
+//   +0x270  u32  Unspent ticks carried into the next frame, always < 960,000.
+//   +0x274  u32  Simulation interval for VFR, normally 2 and occasionally 3.
+// The last two fields were counters in the original automatic controller.
+// Its body is bypassed and provides space for the two routines below.
+//
+// Patch format
+// ------------
+// Each write lists a main-relative byte offset and four bytes in memory
+// order for one little-endian AArch64 instruction. The 0x100 shift accounts
+// for the NSO header in the decompressed patch image. @enabled starts the
+// writes and @stop ends them. Branch targets below are relative to main.
+//
+// VFR background
+// https://github.com/zeldaret/botw
+// Interval controller reference for 1.9.0, which uses different offsets
+// https://github.com/hnpeng/nxnative/blob/main/docs/reference/frame-rate.md
+
+@flag offset_shift 0x100
+@enabled
+
+// 1. Select the presentation interval.
+// x19 holds the framework. The caller has already loaded the scene's
+// requested interval into w1. Both paths use the original setter.
+01614954 68724939  // ldrb w8, [x19, #0x25c]    Read the automatic control flag.
+01614958 E8FDFF34  // cbz  w8, 0x1614914        Keep w1 when the scene controls presentation.
+0161495C 21008052  // mov  w1, #1               Request one refresh per presentation.
+01614960 EDFFFF17  // b    0x1614914            Call the setter and continue the frame loop.
+
+// 2. Supply the simulation interval to VFR::updateInterval.
+// The branch at 0x1C011CC enters here after scene override selection.
+// Keep x0 (VFR) and w8 (previous interval) intact for the original code.
+// A zero interval means that VFR should keep its previous ratio.
+01614964 2001271E  // fmov s0, w9               Replay the displaced copy of the previous ratio bits.
+01614968 2A010035  // cbnz w10, 0x161498c       Honor an explicit scene override.
+0161496C 01010034  // cbz  w1, 0x161498c        Preserve a request to hold the ratio.
+01614970 CBB500F0  // adrp x11, 0x2ccf000       Locate the framework singleton's page.
+01614974 6BA945F9  // ldr  x11, [x11, #0xb50]   Fetch the pointer at main+0x2CCFB50.
+01614978 AB0000B4  // cbz  x11, 0x161498c       Keep the input interval during early startup.
+0161497C 6C7542B9  // ldr  w12, [x11, #0x274]   Read the scheduler's interval without consuming it.
+01614980 41008052  // mov  w1, #2               Default to a 30 Hz update, including after reset.
+01614984 9F0D0071  // cmp  w12, #3              Did the scheduler select the longer step?
+01614988 2114811A  // cinc w1, w1, eq           Select 3 only for a 50 ms update.
+0161498C 11B21714  // b    0x1c011d0            Resume the game's ratio and time-scale calculations.
+
+// 3. Schedule at most one update after each draw.
+// The call at 0x1614C5C sets x30 to the address following the original
+// callback. Preserve x0 (receiver) and x8 (callback) for the tail call.
+// x19 also holds the receiver and x9 through x15 are scratch registers.
+01614990 69724939  // ldrb w9, [x19, #0x25c]    Check automatic control again at update time.
+01614994 E9020034  // cbz  w9, 0x16149f0        Reset timing when control belongs to the scene.
+01614998 6A7A40F9  // ldr  x10, [x19, #0xf0]    Read elapsed ticks from the previous frame.
+0161499C AA0200B4  // cbz  x10, 0x16149f0       Run once if the timer has no sample yet.
+
+// Cap the new contribution before adding the remainder. A long loading
+// stall can contribute at most one 50 ms step to the next frame.
+016149A0 0B809852  // mov  w11, #0xc400         Load the low half of the 30 Hz tick count.
+016149A4 2B01A072  // movk w11, #9, lsl #16     Complete 0x9c400 = 640,000 ticks.
+016149A8 6D054B0B  // add  w13, w11, w11, lsr #1   Compute 1.5 times that count = 960,000.
+016149AC 5F010DEB  // cmp  x10, x13             Compare the full 64-bit duration before narrowing.
+016149B0 4A318D9A  // csel x10, x10, x13, lo    Keep the smaller of elapsed ticks and 960,000.
+016149B4 6C7242B9  // ldr  w12, [x19, #0x270]   Recover ticks left over from the previous frame.
+016149B8 9F010D6B  // cmp  w12, w13             Check the remainder against its exclusive upper bound.
+016149BC 8C319F1A  // csel w12, w12, wzr, lo    Discard an out-of-range initial counter value.
+016149C0 4A010C0B  // add  w10, w10, w12        Total available time is now below 1,920,000 ticks.
+
+// Use 33.33 ms unless that would leave at least 50 ms pending.
+// The threshold of 640,000 + 960,000 = 1,600,000 ticks tolerates brief
+// timing jitter while keeping the next remainder below 960,000 ticks.
+016149C4 6F010D0B  // add  w15, w11, w13        Form the threshold for a longer step.
+016149C8 5F010F6B  // cmp  w10, w15             Set carry if the available time reaches it.
+016149CC AD218B1A  // csel w13, w13, w11, hs    Choose the matching cost, 960,000 or 640,000.
+016149D0 4E008052  // mov  w14, #2              Start with interval 2 and preserve the flags.
+016149D4 CE358E1A  // cinc w14, w14, hs         Increment to 3 using the same comparison.
+
+// SUBS sets carry when the subtraction needs no borrow. CSEL and the
+// stores preserve that flag for B.HS. On an early frame, bank all ticks
+// and return directly to the rest of the frame without updating the game.
+016149D8 4C010D6B  // subs w12, w10, w13        Tentatively subtract the selected cost.
+016149DC 4A318C1A  // csel w10, w10, w12, lo    Keep the full budget if the step cannot run.
+016149E0 6A7202B9  // str  w10, [x19, #0x270]   Save the unspent ticks.
+016149E4 6E7602B9  // str  w14, [x19, #0x274]   Publish the interval for both VFR call sites.
+016149E8 82000054  // b.hs 0x16149f8            Run the update if enough time was available.
+016149EC C0035FD6  // ret                       Let the frame finish without advancing simulation.
+016149F0 7F7202B9  // str  wzr, [x19, #0x270]   Reset the remainder on startup or manual control.
+016149F4 7F7602B9  // str  wzr, [x19, #0x274]   Clear any previous request for a longer step.
+016149F8 00011FD6  // br   x8                   Tail-call the update and preserve its return address.
+
+// 4. Connect the routines to the original code.
+// Leave the draw callback at 0x1614C4C untouched. Replace only the update
+// call, the setter's minimum-interval clamp result and the VFR entry hook.
+01614C5C 4DFFFF97  // bl   0x1614990            Schedule the update in place of blr x8.
+01614D84 E803012A  // mov  w8, w1               Store the requested interval even when it is 1.
+01C011CC E64DE817  // b    0x1614964            Select the VFR interval and replay fmov s0, w9.
+@stop

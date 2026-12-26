@@ -30,6 +30,8 @@ pub(super) enum FileSystemCommand {
     DeleteFile,
     CreateDirectory,
     Commit,
+    GetFreeSpaceSize,
+    GetTotalSpaceSize,
     GetEntryType,
     OpenFile,
     OpenDirectory,
@@ -46,6 +48,8 @@ impl FileSystemCommand {
             8 => Some(Self::OpenFile),
             9 => Some(Self::OpenDirectory),
             10 => Some(Self::Commit),
+            11 => Some(Self::GetFreeSpaceSize),
+            12 => Some(Self::GetTotalSpaceSize),
             16 => Some(Self::GetFileSystemAttribute),
             _ => None,
         }

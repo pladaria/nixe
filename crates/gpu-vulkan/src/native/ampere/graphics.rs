@@ -30,6 +30,7 @@ pub(in crate::native) struct Cache {
 /// Draws borrow their channel once, independently of pipeline selection and eviction.
 #[derive(Default)]
 pub(in crate::native) struct PipelineCache {
+    pub(super) catalog: Option<crate::cache::RomfsCatalog>,
     pub(super) compute: super::compute::Cache,
     programs: HashMap<(u64, Stage, Option<u64>), Rc<shader::Program>>,
     graphics: HashMap<Key, disk::CachedPipeline>,
@@ -102,7 +103,6 @@ impl PipelineCache {
 
 enum Selected {
     Retry,
-    Pending,
     Ready(
         Rc<Pipeline>,
         [Option<u8>; 5],
@@ -428,6 +428,7 @@ enum SelectionSource {
 }
 pub(super) struct Pipeline {
     pipeline: NativePipeline,
+    deferred: Cell<Option<Arc<crate::cache::ShaderArtifact>>>,
     resources: PipelineResources,
     pub(super) vertex_attributes: u32,
     writes_images: bool,
@@ -925,16 +926,13 @@ impl NativeExecution<'_> {
         let key = selection.pipeline_key(r, hashes);
         use disk::CachedPipeline;
         use std::collections::hash_map::Entry;
-        let mut slot = cache.graphics.entry(key);
-        if let Entry::Occupied(entry) = &mut slot
-            && !entry.get_mut().demand(self, selection)?
-        {
-            return Ok(Selected::Pending);
-        }
+        let slot = cache.graphics.entry(key);
         let key = slot.key();
-        let pipeline = if let Entry::Occupied(entry) = &slot
-            && let CachedPipeline::Ready(pipeline) = entry.get()
-        {
+        let cached = match &slot {
+            Entry::Occupied(entry) => Some(entry.get()),
+            Entry::Vacant(_) => None,
+        };
+        let pipeline = if let Some(CachedPipeline::Prepared(pipeline)) = cached {
             // A cached native contract needs no IR translation. Its live
             // capture's CFG must not remain pinned in the program cache.
             for (program, _, _) in &programs {
@@ -946,48 +944,66 @@ impl NativeExecution<'_> {
             let runtime = key.runtime();
             let variants = key.pair().filter(|_| programs.len() == 2).map(|ids| {
                 cache.pairs.lookups += 1;
-                cache.pairs.variants.entry((ids, key.scale)).or_default()
+                let variants = cache.pairs.variants.entry((ids, key.scale)).or_default();
+                if let Some(catalog) = &mut cache.catalog {
+                    variants.extend(catalog.graphics(ids, key.scale));
+                }
+                variants
             });
-            let reuse = variants.as_deref().and_then(|variants| {
+            let recorded = match cached {
+                Some(CachedPipeline::Recorded(record)) => Some(record),
+                _ => None,
+            };
+            // Both the in-memory pair and the exact disk key describe an
+            // earlier draw. Recheck the compiler's queries against this draw.
+            let mut rebind = |inputs: &ShaderInputs| {
+                if inputs.stages.len() != programs.len() {
+                    return None;
+                }
+                let stages = programs
+                    .iter()
+                    .zip(&inputs.stages)
+                    .map(|((program, base, group), snapshot)| {
+                        shader::EnvironmentReader::new(
+                            program,
+                            *base,
+                            &state.constants[*group as usize],
+                            r,
+                            linked,
+                            memory,
+                            &mut self.residency,
+                            key.gp_passthrough_mask,
+                        )
+                        .rebind(program, snapshot)
+                    })
+                    .collect::<Option<Box<[_]>>>()?;
+                Some(Arc::new(ShaderInputs {
+                    stages,
+                    serializable: true,
+                }))
+            };
+            let pair = variants.as_deref().and_then(|variants| {
                 variants.iter().find_map(|candidate| {
                     if !candidate.matches_state(&runtime) {
                         return None;
                     }
-                    let stages = programs
-                        .iter()
-                        .zip(&candidate.inputs.stages)
-                        .map(|((program, base, group), snapshot)| {
-                            shader::EnvironmentReader::new(
-                                program,
-                                *base,
-                                &state.constants[*group as usize],
-                                r,
-                                linked,
-                                memory,
-                                &mut self.residency,
-                                key.gp_passthrough_mask,
-                            )
-                            .rebind(program, snapshot)
-                        })
-                        .collect::<Option<Box<[_]>>>()?;
-                    Some((
-                        candidate.shader.clone(),
-                        Arc::new(ShaderInputs {
-                            stages,
-                            serializable: true,
-                        }),
-                    ))
+                    Some((candidate.shader.clone(), rebind(&candidate.inputs)?))
                 })
+            });
+            let pair_hit = pair.is_some();
+            let reuse = pair.or_else(|| {
+                let (shader, inputs) = recorded?.read_linked()?;
+                Some((shader, rebind(&inputs)?))
             });
             let translated = reuse.is_none();
             let (shader, inputs) = if let Some(reused) = reuse {
-                cache.pairs.hits += 1;
+                cache.pairs.hits += u64::from(pair_hit);
                 for (program, _, _) in &programs {
                     program.analysis.borrow_mut().take();
                 }
                 reused
             } else {
-                let (shader, inputs) = self.translate_ampere(
+                self.translate_ampere(
                     programs.iter().map(|(program, base, group)| {
                         (
                             program.as_ref(),
@@ -1000,16 +1016,15 @@ impl NativeExecution<'_> {
                     linked,
                     key.gp_passthrough_mask,
                     Some(&runtime),
-                )?;
-                if let Some(variants) = variants {
-                    variants.push(ShaderPair {
-                        runtime: Arc::new(runtime),
-                        shader: shader.clone(),
-                        inputs: inputs.clone(),
-                    });
-                }
-                (shader, inputs)
+                )?
             };
+            if !pair_hit && let Some(variants) = variants {
+                variants.push(ShaderPair {
+                    runtime: Arc::new(runtime),
+                    shader: shader.clone(),
+                    inputs: inputs.clone(),
+                });
+            }
             let observations = inputs
                 .stages
                 .iter()
@@ -1018,10 +1033,10 @@ impl NativeExecution<'_> {
                     shader::dependencies(snapshot, program.flow_constants.clone())
                 })
                 .collect();
-            let (usage, encoded) = if let Entry::Occupied(entry) = &slot
-                && let CachedPipeline::Recorded(usage) = entry.get()
+            let (usage, encoded) = if let Some(record) = recorded
+                && !translated
             {
-                (*usage, None)
+                (disk::usage_identity(record.key()), None)
             } else {
                 // A failed restore needs a fresh record just like a live miss.
                 let bytes = key.encode(self.residency.device().profile());
@@ -1040,7 +1055,7 @@ impl NativeExecution<'_> {
             {
                 archive.serialize(encoded, inputs, key.scale, shader, true);
             }
-            slot.insert_entry(CachedPipeline::Ready(Rc::clone(&pipeline)));
+            slot.insert_entry(CachedPipeline::Prepared(Rc::clone(&pipeline)));
             log::debug!(
                 "compiled native graphics pipeline: vertex={:#x} fragment={:#x} translated={translated}",
                 hashes[1],
@@ -1254,9 +1269,6 @@ impl NativeExecution<'_> {
                     Selected::Ready(pipeline, groups, observation) => {
                         (pipeline, groups, Some(observation))
                     }
-                    Selected::Pending => {
-                        return Ok(());
-                    }
                     Selected::Retry => {
                         selection.current = None;
                         continue 'draw;
@@ -1269,6 +1281,11 @@ impl NativeExecution<'_> {
                 cache.pipelines.save_pipeline_usage(self.compiler, false);
             }
             if !pipeline.pipeline.is_built() {
+                if let Some(shader) = pipeline.deferred.take() {
+                    self.compiler
+                        .enqueue_deferred(&pipeline.pipeline, shader)
+                        .map_err(compilation)?;
+                }
                 let can_skip = selection.may_skip(self);
                 if !self.admit_pipeline(&pipeline.pipeline, can_skip, false)? {
                     return Ok(());
@@ -1593,7 +1610,7 @@ impl Pipeline {
         shader: Arc<crate::cache::ShaderArtifact>,
         observations: Vec<super::inputs::Stage>,
         usage: [u8; 32],
-        worker: Option<&mut crate::cache::CpuContext>,
+        worker: Option<(disk::Replay, &mut crate::cache::CpuContext)>,
     ) -> Result<Self, VulkanError> {
         let mesh = shader
             .stages
@@ -1613,17 +1630,18 @@ impl Pipeline {
             state: graphics,
         };
         let resources = PipelineResources::new(&shader, [32; 6])?;
-        if resources.uses_tessellation_levels || resources.computed_handle_count != 0 {
+        if resources.uses_tessellation_levels {
             return Err(compilation(
-                "native shader resource class is not implemented",
+                "native host tessellation control levels are not implemented",
             ));
         }
         let textures = super::bindings::ResourceBindings::new(&resources, &observations)?;
         let pipeline = match worker {
-            Some(worker) => compiler.prepare_for_job(recipe, worker),
-            None => compiler.request_with_layout(recipe, false),
-        }
-        .map_err(compilation)?;
+            Some((replay, worker)) => replay.prepare(compiler, recipe, worker)?,
+            None => compiler
+                .request_with_layout(recipe, false)
+                .map_err(compilation)?,
+        };
         let writes_images = resources
             .stages
             .iter()
@@ -1631,6 +1649,7 @@ impl Pipeline {
             .any(|slot| pipeline.resources[slot.descriptor].writes());
         Ok(Self {
             pipeline,
+            deferred: Cell::new(None),
             writes_images,
             resources,
             vertex_attributes,

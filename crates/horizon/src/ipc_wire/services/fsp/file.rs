@@ -74,12 +74,7 @@ pub(super) async fn decode(
                 flush: option & 1 != 0,
             }))
         }
-        FileCommand::Flush => {
-            if !matches!(object, SemanticIpcObject::HostFile(_)) {
-                return Ok(None);
-            }
-            Ok(Some(IpcRequest::FlushFile))
-        }
+        FileCommand::Flush => Ok(Some(IpcRequest::FlushFile)),
         FileCommand::SetSize => {
             if !matches!(object, SemanticIpcObject::HostFile(_)) {
                 return Ok(None);

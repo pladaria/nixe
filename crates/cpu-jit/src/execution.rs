@@ -472,15 +472,8 @@ unsafe extern "C" fn memory(
             let admission = context.admission;
             record(Counter::MemoryAdmissionSuspensions, 1);
             admission.suspend();
-            let completed = admission.read_captured::<MemoryAccessFailure>(&ranges, |area| {
-                let operation = AccessOperation::PrepareRead(area);
-                let result = context.process.resolve_access(
-                    context
-                        .space
-                        .machine()
-                        .request_device_access(ranges.clone(), operation)
-                        .map(nixe_memory::Access::Pending),
-                )?;
+            let completed = admission.read_captured::<MemoryAccessFailure>(&ranges, |pending| {
+                let result = context.process.resolve_pending_access(pending)?;
                 match result {
                     AccessResult::ReadPrepared(read) => read.finish().map_err(Into::into),
                     _ => Err(MemoryError::Invalid(

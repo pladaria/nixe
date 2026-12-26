@@ -1045,6 +1045,7 @@ pub struct SamplerCache {
     custom_border: bool,
     custom_without_format: bool,
     reduction: bool,
+    mirror_clamp_to_edge: bool,
 }
 impl SamplerCache {
     pub fn new(device: &VulkanDevice) -> Self {
@@ -1057,6 +1058,7 @@ impl SamplerCache {
             custom_border: device.profile().custom_border_color,
             custom_without_format: device.profile().custom_border_color_without_format,
             reduction: device.profile().sampler_filter_minmax,
+            mirror_clamp_to_edge: device.profile().sampler_mirror_clamp_to_edge,
         }
     }
     pub fn get(&mut self, info: &vk::SamplerCreateInfo<'_>) -> Result<&Sampler, VulkanError> {
@@ -1132,6 +1134,16 @@ impl SamplerCache {
             std::collections::hash_map::Entry::Occupied(entry) => return Ok(entry.into_mut()),
             std::collections::hash_map::Entry::Vacant(entry) => entry,
         };
+        if !self.mirror_clamp_to_edge
+            && entry
+                .key()
+                .addresses
+                .contains(&vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE)
+        {
+            return Err(VulkanError::InvalidResource(
+                "mirror-clamp sampler requires samplerMirrorClampToEdge",
+            ));
+        }
         if !info.mip_lod_bias.is_finite()
             || info.mip_lod_bias.abs() > self.limits.max_sampler_lod_bias
             || info.anisotropy_enable != 0

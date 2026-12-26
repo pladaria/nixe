@@ -521,10 +521,45 @@ impl ProcessMemory {
         restored: Mapping,
         alias: Mapping,
     ) -> Result<(), MappingError> {
+        self.unmap_alias_if(source, destination, bytes, before, restored, |mapping| {
+            mapping == alias
+        })
+    }
+
+    /// Remove an NRO alias, including any permission splits in its data area.
+    /// The caller still owns the locked source until every alias is gone.
+    pub fn unmap_module(
+        &self,
+        source: GuestVirtualAddress,
+        destination: GuestVirtualAddress,
+        bytes: u64,
+        locked: Mapping,
+    ) -> Result<(), MappingError> {
+        self.unmap_alias_if(source, destination, bytes, locked, locked, |mapping| {
+            matches!(
+                mapping.kind,
+                MemoryKind::ModuleCode | MemoryKind::MutableModuleCode
+            ) && !mapping.locked
+                && mapping.gpu_shared == 0
+        })
+    }
+
+    fn unmap_alias_if(
+        &self,
+        source: GuestVirtualAddress,
+        destination: GuestVirtualAddress,
+        bytes: u64,
+        before: Mapping,
+        restored: Mapping,
+        accept: impl Fn(Mapping) -> bool,
+    ) -> Result<(), MappingError> {
         let end = self.end(source, bytes)?;
         let destination_end = self.end(destination, bytes)?;
         Self::permissions(restored)?;
         let mut regions = self.regions.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         Self::covered(&regions, source.get(), end, |mapping| {
             if mapping == before && mapping.gpu_shared == 0 {
                 Ok(())
@@ -533,7 +568,7 @@ impl ProcessMemory {
             }
         })?;
         Self::covered(&regions, destination.get(), destination_end, |mapping| {
-            if mapping == alias {
+            if accept(mapping) {
                 Ok(())
             } else {
                 Err(MappingError::StateMismatch)

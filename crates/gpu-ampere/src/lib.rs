@@ -3,6 +3,8 @@
 use std::sync::Arc;
 pub mod blit;
 mod channel;
+mod clock;
+pub use clock::ReportClock;
 pub mod compute;
 mod constant_target;
 pub use constant_target::ConstantBinding;
@@ -19,6 +21,7 @@ pub use channel::{Channel, FrontendHost, Progress, SemaphoreAcquire};
 pub use engines::BackState;
 pub use engines::{Draw, GraphicsState, Preparation, PreparationHost, Transfer};
 pub use mme::MacroProgram;
+pub use nixe_gpu::native::GraphicsCounter;
 pub use packet::{GpfifoEntry, decode_entries};
 pub use registers::{Class, DirtyFlags, Registers};
 pub use writes::MemoryWrites;
@@ -129,6 +132,15 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
         bytes: &[u8],
         grid: Option<&Arc<IndirectSnapshot>>,
     ) -> Result<Option<u64>>;
+    /// Return false without storing if the byte writer must handle this fill.
+    fn try_fill_memory(
+        &mut self,
+        source: Source,
+        address: u64,
+        bytes: u64,
+        word: u32,
+        memory: &mut impl RenderMemory,
+    ) -> Result<bool>;
     /// Complete the copy on the cache owner, including coherent RAM transfers.
     fn copy_memory(
         &mut self,
@@ -151,10 +163,11 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
         registers: &Registers,
         memory: &mut impl RenderMemory,
     ) -> Result<()>;
-    fn reset_samples_passed(&mut self, source: Source) -> Result<()>;
-    fn report_samples_passed(
+    fn reset_counter(&mut self, source: Source, counter: GraphicsCounter) -> Result<()>;
+    fn report_counter(
         &mut self,
         source: Source,
+        counter: GraphicsCounter,
         target: &[nixe_memory::AllocationRange],
         short: bool,
         timestamp: u64,

@@ -183,6 +183,31 @@ pub fn texture_pass(
                 .or_insert(TextureInstInfo(ir.inst(*id)?.flags).texture_type());
         }
     }
+    // A dimension query uses the image alone, while a sample can combine it
+    // with a separate sampler. Match the primary word in the sorted bindings.
+    // The normal read below records the prediction for live validation.
+    if tracker.env.predict_shader_inputs() {
+        for group in replacements
+            .chunk_by(|(_, _, _, a), (_, _, _, b)| (a.index, a.offset) == (b.index, b.offset))
+        {
+            let Some((_, id, _, source)) = group.iter().find(|(_, _, op, a)| {
+                *op != O::ImageQueryDimensions && a.handle_program.is_none() && a.count == 1
+            }) else {
+                continue;
+            };
+            for (_, _, op, query) in group {
+                if *op == O::ImageQueryDimensions
+                    && query.handle_program.is_none()
+                    && query.count == 1
+                    && query.shift_left == source.shift_left
+                {
+                    let kind = TextureInstInfo(ir.inst(*id)?.flags).texture_type();
+                    let handle = tracker.handle(query)?;
+                    tracker.env.suggest_texture_type(handle, kind);
+                }
+            }
+        }
+    }
     let mut last_integer = None;
     for (block, id, op, a) in replacements {
         ir.replace_opcode(id, op)?;

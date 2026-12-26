@@ -5,7 +5,7 @@ use nixe_shader_recompiler::{
         CbufWordKey, EnvironmentCaches, EnvironmentMetadata, Observations, RecordingEnvironment,
         SnapshotEnvironment,
     },
-    ir::{Emitter, Ir, Opcode as O, Program, TextureInstInfo, Value},
+    ir::{Emitter, Ir, Opcode as O, Program, TextureInstInfo, Type, Value},
     passes::{
         collect_shader_info, dead_code_elimination, remove_identities, texture_pass, verify_program,
     },
@@ -219,6 +219,133 @@ fn separate_sampler_tracks_shifts_and_rejects_storage_images() {
             );
         }
     }
+}
+#[test]
+fn split_handle_keeps_the_image_when_only_the_sampler_is_direct() {
+    struct Memory;
+    impl nixe_shader_recompiler::artifact::HandleMemory for Memory {
+        type Error = ();
+        fn cbuf(&mut self, index: u32, offset: u32) -> Result<u32, ()> {
+            match (index, offset) {
+                (0, 160) => Ok(30 << 20),
+                (3, 128) => Ok(42),
+                _ => Err(()),
+            }
+        }
+        fn storage(&mut self, binding: u32, offset: u32) -> Result<u32, ()> {
+            assert_eq!((binding, offset), (0, 4));
+            Ok(128)
+        }
+    }
+
+    let (mut ir, mut p, block) = program();
+    let mut e = Emitter::new(&mut ir, block).unwrap();
+    let offset = e
+        .emit(O::LoadStorage32, &[Value::U32(0), Value::U32(4)], 0)
+        .unwrap();
+    let image = e.get_cbuf(Value::U32(3), offset, 32, false).unwrap();
+    let sampler = e
+        .get_cbuf(Value::U32(0), Value::U32(160), 32, false)
+        .unwrap();
+    let handle = e.emit(O::BitwiseOr32, &[image, sampler], 0).unwrap();
+    e.emit(
+        O::BindlessImageQueryDimensions,
+        &[handle, Value::U32(0), Value::U1(true)],
+        flags(T::Color2D),
+    )
+    .unwrap();
+    texture_pass(
+        &mut ir,
+        &mut p,
+        &mut env(&[], &[], &[]),
+        &host(),
+        &mut EnvironmentCaches::default(),
+    )
+    .unwrap();
+    let program = p.info.texture_descriptors[0].handle_program.unwrap();
+    assert_eq!(
+        p.info.handle_programs[program as usize].evaluate(&mut Memory, 0),
+        Ok((30 << 20) | 42)
+    );
+}
+#[test]
+fn shared_byte_offset_indexes_the_image_table_with_a_separate_sampler() {
+    check_split_table(false);
+}
+#[test]
+fn loop_invariant_offset_preserves_image_table_stride_and_range() {
+    check_split_table(true);
+}
+fn check_split_table(loop_carried: bool) {
+    let (mut ir, mut p, block) = program();
+    let mut e = Emitter::new(&mut ir, block).unwrap();
+    let offset = e.emit(O::LoadSharedU32, &[Value::U32(8)], 0).unwrap();
+    let (block, offset, dynamic) = if loop_carried {
+        let bytes = e
+            .emit(O::ShiftLeftLogical32, &[offset, Value::U32(4)], 0)
+            .unwrap();
+        let body = ir.new_block().unwrap();
+        ir.add_branch(block, body).unwrap();
+        ir.add_branch(body, body).unwrap();
+        p.blocks.push(body);
+        p.post_order.insert(0, body);
+        let phi = ir.new_phi(body, Type::U32).unwrap();
+        ir.add_phi_operand(phi, block, bytes).unwrap();
+        ir.add_phi_operand(phi, body, Value::Inst(phi)).unwrap();
+        (body, Value::Inst(phi), bytes)
+    } else {
+        (block, offset, offset)
+    };
+    let mut e = Emitter::new(&mut ir, block).unwrap();
+    let image = e.get_cbuf(Value::U32(4), offset, 32, false).unwrap();
+    let sampler = e
+        .get_cbuf(Value::U32(0), Value::U32(144), 32, false)
+        .unwrap();
+    let handle = e.emit(O::BitwiseOr32, &[image, sampler], 0).unwrap();
+    let query = e
+        .emit(
+            O::BindlessImageQueryDimensions,
+            &[handle, Value::U32(0), Value::U1(true)],
+            flags(T::Color2D),
+        )
+        .unwrap();
+    let raw = 7 | (5 << 20);
+    let mut env = env(
+        &[(4, 0, 7), (0, 144, 5 << 20)],
+        &[(raw, T::Color2D)],
+        &[(raw, false)],
+    );
+    let limits = HostTranslateInfo {
+        max_per_stage_resources: 512,
+        max_per_stage_descriptor_sampled_images: 256,
+        max_descriptor_set_sampled_images: 512,
+        ..host()
+    };
+    texture_pass(
+        &mut ir,
+        &mut p,
+        &mut env,
+        &limits,
+        &mut EnvironmentCaches::default(),
+    )
+    .unwrap();
+
+    let d = &p.info.texture_descriptors[0];
+    assert!(d.has_secondary);
+    assert_eq!(d.cbuf_index, CbufIndex(4));
+    assert_eq!(d.secondary_cbuf_index, CbufIndex(0));
+    assert_eq!(d.secondary_cbuf_offset, ByteOffset(144));
+    assert_eq!(d.count, 256);
+    assert_eq!(d.size_shift, if loop_carried { 4 } else { 3 });
+    let index = id(ir.inst(id(query)).unwrap().arg(0).unwrap());
+    let shift = id(ir.inst(index).unwrap().arg(0).unwrap());
+    assert_eq!(ir.inst(shift).unwrap().opcode(), O::ShiftRightLogical32);
+    assert_eq!(ir.inst(shift).unwrap().arg(0).unwrap(), dynamic);
+    assert_eq!(
+        ir.inst(shift).unwrap().arg(1).unwrap(),
+        Value::U32(d.size_shift)
+    );
+    verify_program(&ir, &p).unwrap();
 }
 #[test]
 fn dynamic_arrays_use_stride_and_instruction_budget_before_deduplication() {

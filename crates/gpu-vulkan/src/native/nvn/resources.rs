@@ -327,7 +327,17 @@ pub(super) fn descriptor_view(
         _ => {
             let mut info = selected.info.clone();
             if mode.depth {
-                let description = native.depth_comparison_description(info.description)?;
+                let description = native
+                    .depth_comparison_description(info.description)
+                    .ok_or_else(|| {
+                        VulkanError::Compilation(
+                            format!(
+                                "unsupported comparison image format {:?}",
+                                info.description.format()
+                            )
+                            .into(),
+                        )
+                    })?;
                 if description != info.description {
                     let alias = Rc::make_mut(&mut info);
                     alias.description = description;

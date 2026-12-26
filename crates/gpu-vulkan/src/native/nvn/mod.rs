@@ -38,16 +38,14 @@ pub(super) struct Cache {
     reported_unmapped_storage: bool,
 }
 enum ReportClock {
-    Maxwell(std::time::Instant),
-    Ampere(Box<dyn Fn() -> u64 + Send>),
+    Maxwell(Box<dyn Fn() -> u64 + Send>),
+    Ampere(nixe_gpu_ampere::ReportClock),
 }
 impl ReportClock {
     fn raw(&self) -> u64 {
-        // NVN records 614.4 MHz ticks on Maxwell and nanoseconds on Ampere.
-        // https://github.com/seedds/nxnative/blob/a366365/dm/gfx/nvn/nvn_timestamp.h
         match self {
-            Self::Maxwell(start) => (start.elapsed().as_nanos() * 384 / 625) as u64,
-            Self::Ampere(now) => now(),
+            Self::Maxwell(ticks) => ticks(),
+            Self::Ampere(clock) => clock.timestamp(),
         }
     }
 }
@@ -136,8 +134,24 @@ fn rect([x, y, width, height]: [i32; 4], [w, h]: [u32; 2]) -> vk::Rect2D {
     }
 }
 impl NativeGpuExecution {
-    pub fn use_nvn2_report_clock(&mut self, elapsed_ns: impl Fn() -> u64 + Send + 'static) {
-        self.state.nvn.clock = Some(ReportClock::Ampere(Box::new(elapsed_ns)));
+    pub fn use_nvn_report_clock(
+        &mut self,
+        mode: nixe_gpu::GpuClock,
+        now: impl Fn() -> u64 + Send + 'static,
+    ) {
+        self.state.nvn.clock = Some(ReportClock::Maxwell(Box::new(move || {
+            nixe_gpu_maxwell::report_timestamp(now(), mode)
+        })));
+    }
+
+    pub fn use_nvn2_report_clock(
+        &mut self,
+        mode: nixe_gpu::GpuClock,
+        now: impl Fn() -> u64 + Send + 'static,
+    ) {
+        self.state.nvn.clock = Some(ReportClock::Ampere(nixe_gpu_ampere::ReportClock::new(
+            mode, now,
+        )));
     }
 
     fn run_nvn_submission(
@@ -156,6 +170,23 @@ impl NativeGpuExecution {
         }
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self).map_err(BackendRuntimeError::Memory)?;
         let caches = Arc::clone(&self.residency.caches);
+        let window = caches.open_read_window();
+        let result = self.replay_nvn_commands(queue, commands, cursor, &window)?;
+        // Close admission and detach the tail in one step. This also covers
+        // short lists, event suspension and a read racing the last record.
+        for request in window.close() {
+            self.queue_device_access(request)?;
+        }
+        Ok(result)
+    }
+
+    fn replay_nvn_commands(
+        &mut self,
+        queue: u64,
+        commands: &mut nixe_nvn::Submission,
+        cursor: &mut nixe_nvn::SubmissionCursor,
+        window: &crate::residency::cache_owners::ReadWindow<'_>,
+    ) -> Result<scheduler::Replay, BackendRuntimeError> {
         let mut n = self.execution();
         n.residency.invalidate_nvn_uniforms();
         n.state.nvn.conditions.begin_list();
@@ -174,15 +205,26 @@ impl NativeGpuExecution {
         while let Some(record) = commands.next_record(cursor) {
             if records == RECORDS_PER_RESIDENCY_CHECK {
                 records = 0;
-                if caches
-                    .waiting_cpu_writers
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    != 0
-                {
+                if window.has_cache_waiters() {
                     // Release residency between complete operations. The recorder retains
                     // the resources used so far and continues with the same Vulkan batch.
                     drop(n);
                     std::thread::yield_now();
+                    n = self.execution();
+                }
+                // A suspended core needs the producers recorded so far. Let
+                // the normal owner prepare that prefix while the list state
+                // remains live, then continue recording during the CPU wait.
+                let reads = window.take_pending();
+                if !reads.is_empty() {
+                    if order != 0 {
+                        n.residency.order_nvn(order).map_err(runtime)?;
+                        order = 0;
+                    }
+                    drop(n);
+                    for request in reads {
+                        self.queue_device_access(request)?;
+                    }
                     n = self.execution();
                 }
             }
@@ -386,13 +428,14 @@ impl NativeExecution<'_> {
                 if !matches!(kind, 0 | 1 | 16) {
                     return Err(runtime(error(format!("unsupported NVN counter {kind}"))));
                 }
-                // @SIMPLIFICATION Sample the host monotonic clock at ordered command
+                // @SIMPLIFICATION Sample the scheduler clock at ordered command
                 // issue. Publish reports on the producing GPU timeline.
                 let ticks = self
                     .state
                     .nvn
                     .clock
-                    .get_or_insert_with(|| ReportClock::Maxwell(std::time::Instant::now()))
+                    .as_ref()
+                    .ok_or_else(|| runtime(error("NVN report clock not installed")))?
                     .raw();
                 if kind == 1 {
                     if self.state.nvn.sample_reports_on_cpu() {
@@ -406,11 +449,11 @@ impl NativeExecution<'_> {
                 }
                 let report: [u8; 16] = bytemuck::cast([0u64, ticks]);
                 let generation = self.residency.device_memory().generation();
-                let publish_on_completion =
-                    matches!(self.state.nvn.clock, Some(ReportClock::Ampere(_)));
                 self.write_nvn_buffer(address, &report).map_err(runtime)?;
+                // Both NVN versions can publish a learned timestamp slot when
+                // its own GPU work completes, even if the next slot is busy.
                 self.residency
-                    .remember_nvn_timestamp(address, report, generation, publish_on_completion)
+                    .remember_nvn_timestamp(address, report, generation, true)
                     .map_err(runtime)?;
                 self.state
                     .nvn
@@ -1057,7 +1100,7 @@ impl NativeExecution<'_> {
             scaling,
         )?;
         self.state.statistics.dispatches += 1;
-        Ok(())
+        self.residency.read_ahead_after_dispatch()
     }
     fn write_nvn_buffer(&mut self, address: u64, bytes: &[u8]) -> Result<(), VulkanError> {
         if !bytes.is_empty() {

@@ -155,6 +155,7 @@ impl TextureCache {
             start: address,
             end,
             preemptive: true,
+            requires_image_copy: false,
         };
         let mut found = false;
         let mut exact_read = false;
@@ -196,6 +197,16 @@ impl TextureCache {
                     }
                     entry.forced_flushed = true;
                 }
+                if REACTIVE && !preemptive && !area.requires_image_copy {
+                    area.requires_image_copy = !self.nvn_readbacks.iter().any(|read| {
+                        read.image == id
+                            && read.snapshot.as_ref().is_some_and(|snapshot| {
+                                snapshot.version == entry.modification_tick
+                                    && snapshot.mapping_generation
+                                        == self.device_memory.generation()
+                            })
+                    });
+                }
                 area.preemptive &= preemptive;
             }
         }
@@ -206,6 +217,28 @@ impl TextureCache {
     }
 }
 impl Residency<'_> {
+    pub(crate) fn queue_nvn_readbacks(&mut self, work: WorkTicket) {
+        if !self
+            .texture_cache
+            .nvn_readbacks
+            .iter()
+            .any(|r| r.snapshot.is_some())
+        {
+            return;
+        }
+        // Publish completed snapshots before signaling the NVN sync, even
+        // when this fence does not request a general CPU cache flush.
+        let caches = Arc::clone(self.caches);
+        self.runtime.fences.sync_operation(Box::new(move |result| {
+            result?;
+            let mut textures = caches.texture_cache.lock();
+            let buffers = cache_owners::BufferGuard::new(&caches.buffer_cache);
+            textures
+                .publish_nvn_readbacks(work, &buffers)
+                .map_err(completion::failure)
+        }));
+    }
+
     pub(crate) fn stage_nvn_readbacks(&mut self, early: bool) -> Result<(), VulkanError> {
         if self.texture_cache.nvn_readbacks.is_empty() {
             return Ok(());
@@ -799,6 +832,56 @@ impl Residency<'_> {
 }
 
 impl TextureCache {
+    // The fence worker and reactive reads consume the same snapshot under the
+    // texture lock. A later submission can replace it before this fence retires.
+    // Leave ambiguous ownership to download_images, which orders the producers.
+    pub(super) fn publish_nvn_readbacks(
+        &mut self,
+        work: WorkTicket,
+        buffers: &BufferCache,
+    ) -> Result<(), VulkanError> {
+        for index in 0..self.nvn_readbacks.len() {
+            let read = &self.nvn_readbacks[index];
+            let Some(snapshot) = &read.snapshot else {
+                continue;
+            };
+            let id = read.image;
+            let entry = self.get(id);
+            if snapshot.download.work.tick() > work.tick() {
+                continue;
+            }
+            if snapshot.version != entry.modification_tick
+                || snapshot.mapping_generation != self.device_memory.generation()
+                || !entry.gpu_modified
+                || entry.nvn_readback_size().is_none()
+            {
+                self.nvn_readbacks[index].snapshot = None;
+                continue;
+            }
+            let [(address, bytes)] = *entry.maps.as_slice() else {
+                continue;
+            };
+            if !entry.aliases_current
+                || self.region_gpu_modified_except(address, bytes, Some(id))
+                || buffers.memory_tracker.gpu_modified(address, bytes)
+                || buffers.pending_read(address, bytes).is_some()
+                || buffers.nvn_sample_producer(address, bytes).is_some()
+            {
+                continue;
+            }
+            let mut aliased = false;
+            self.device_memory
+                .apply_device_aliases(address, bytes, |_, _| aliased = true);
+            if aliased {
+                continue;
+            }
+            let snapshot = self.nvn_readbacks[index].snapshot.take().unwrap();
+            self.publish_image_download(snapshot.download)?;
+            self.images[id].gpu_modified = false;
+        }
+        Ok(())
+    }
+
     // A fence captured before a write-through DMA can still own other bytes
     // of that same image. A subsequent CPU store supersedes those bytes too.
     pub(super) fn supersede_mixed_cpu_store(&mut self, address: u64, end: u64) {

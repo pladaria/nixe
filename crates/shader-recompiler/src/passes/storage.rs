@@ -1,6 +1,6 @@
 use super::{
     fold::{arg, node},
-    handle_control_flow::{Dominance, conditional_phi},
+    handle_control_flow::{Dominance, PointerPaths, conditional_phi},
     storage_extent::StoreExtentAnalysis,
     storage_table::storage_opcode,
 };
@@ -57,15 +57,20 @@ pub(super) fn cbuf_word(ir: &Ir, mut id: InstId) -> Result<Option<(u32, u32)>> {
 /// loaded contents used to calculate an index. A 64-bit pointer contributes
 /// adjacent words to both halves of the address.
 /// https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp#L767-L805
-fn summed_words(ir: &Ir, value: Value) -> Result<BTreeSet<(u32, u32)>> {
+fn summed_words(
+    ir: &Ir,
+    paths: &mut PointerPaths<'_>,
+    block: BlockId,
+    value: Value,
+) -> Result<BTreeSet<(u32, u32)>> {
     let mut words = BTreeSet::new();
-    let mut pending = vec![value];
+    let mut pending = vec![(conditional_phi(ir, value, block)?, true)];
     let mut visited = BTreeSet::new();
-    while let Some(value) = pending.pop() {
+    while let Some((value, current)) = pending.pop() {
         let Value::Inst(id) = ir.resolve(value)? else {
             continue;
         };
-        if !visited.insert(id) {
+        if !visited.insert((id, current)) {
             continue;
         }
         if let Some(word) = cbuf_word(ir, id)? {
@@ -79,16 +84,37 @@ fn summed_words(ir: &Ir, value: Value) -> Result<BTreeSet<(u32, u32)>> {
             O::ShuffleIndex => 0..1,
             _ => continue,
         };
+        if current && inst.opcode() == O::Phi {
+            paths.index(ir)?;
+        }
         for argument in arguments {
-            pending.push(inst.arg(argument)?);
+            let same_iteration = if current && inst.opcode() == O::Phi {
+                let Some(same) = paths.edge(block, id, inst.phi_block(argument)?) else {
+                    continue;
+                };
+                same
+            } else {
+                current
+            };
+            pending.push((inst.arg(argument)?, same_iteration));
         }
     }
     Ok(words)
 }
 
-fn paired_pointers(ir: &Ir, low: Value, high: Value) -> Result<Vec<(u32, u32)>> {
-    let low = summed_words(ir, low)?;
-    let high = summed_words(ir, high)?;
+fn paired_pointers(
+    ir: &Ir,
+    paths: &mut PointerPaths<'_>,
+    block: BlockId,
+    low: Value,
+    high: Value,
+) -> Result<Vec<(u32, u32)>> {
+    // A register pair can hold unrelated pointers on opposite sides of a
+    // predicate. Only use the incoming edge proved by this access, keeping
+    // the original address expression when rebasing the actual load/store.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp#L819-L842
+    let low = summed_words(ir, paths, block, low)?;
+    let high = summed_words(ir, paths, block, high)?;
     Ok(low
         .into_iter()
         .filter(|&(bank, offset)| offset.is_multiple_of(8) && high.contains(&(bank, offset + 4)))
@@ -160,6 +186,7 @@ pub fn global_memory_to_storage(
     // Preserve that identity for loads/stores sharing the same append buffer;
     // binding reads its current address on every draw or dispatch.
     let mut atomic_pointers = BTreeSet::new();
+    let mut paths = PointerPaths::new(&program.syntax);
     if isa == ShaderIsa::Ampere {
         for &block in &program.post_order {
             for &id in ir.block(block)?.instructions() {
@@ -169,7 +196,7 @@ pub fn global_memory_to_storage(
                     && inst.opcode().signature().result != crate::ir::Type::Void
                     && let Some((low, high, _)) = low_address(ir, id)?
                 {
-                    let pointers = paired_pointers(ir, low, high)?;
+                    let pointers = paired_pointers(ir, &mut paths, block, low, high)?;
                     if let [pointer] = pointers.as_slice() {
                         atomic_pointers.insert(*pointer);
                     }
@@ -199,7 +226,7 @@ pub fn global_memory_to_storage(
                 ShaderIsa::Ampere => {
                     let mut selected = None;
                     let mut ambiguous = false;
-                    for (bank, offset) in paired_pointers(ir, low, high)? {
+                    for (bank, offset) in paired_pointers(ir, &mut paths, block, low, high)? {
                         if atomic_pointers.contains(&(bank, offset))
                             || env.is_cbuf_storage_pointer(CbufWordKey {
                                 index: CbufIndex(bank),
@@ -432,4 +459,89 @@ pub fn add_nvn_storage_buffers(program: &mut Program) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{SyntaxNode as N, Type};
+
+    #[test]
+    fn nested_access_only_follows_compatible_pointer_edges() -> Result<()> {
+        let mut ir = Ir::new()?;
+        let head = ir.new_block()?;
+        let update = ir.new_block()?;
+        let merge = ir.new_block()?;
+        let outer = ir.new_block()?;
+        let access = ir.new_block()?;
+        let inner_end = ir.new_block()?;
+        let end = ir.new_block()?;
+        let mut e = Emitter::new(&mut ir, head)?;
+        let lane = e.emit(O::LaneId, &[], 0)?;
+        let guard = e.emit(O::INotEqual, &[lane, Value::U32(0)], 0)?;
+        let other = e.emit(O::IEqual, &[lane, Value::U32(1)], 0)?;
+        let mut halves = [Value::None; 2];
+        for (i, half) in halves.iter_mut().enumerate() {
+            let at = i as u32 * 4;
+            let a = e.get_cbuf(Value::U32(0), Value::U32(16 + at), 32, false)?;
+            let b = e.get_cbuf(Value::U32(0), Value::U32(64 + at), 32, false)?;
+            let phi = e.ir.new_phi(merge, Type::U32)?;
+            e.ir.add_phi_operand(phi, update, b)?;
+            e.ir.add_phi_operand(phi, head, a)?;
+            *half = Value::Inst(phi);
+        }
+        let first = e.condition_ref(guard)?;
+        let mut e = Emitter::new(&mut ir, merge)?;
+        let inverted = e.logical_not(guard)?;
+        let second = e.condition_ref(inverted)?;
+        let third = Emitter::new(&mut ir, outer)?.condition_ref(other)?;
+        for (from, to) in [
+            (head, update),
+            (head, merge),
+            (update, merge),
+            (merge, outer),
+            (merge, end),
+            (outer, access),
+            (outer, inner_end),
+            (access, inner_end),
+            (inner_end, end),
+        ] {
+            ir.add_branch(from, to)?;
+        }
+        let syntax = [
+            N::Block(head),
+            N::If {
+                condition: first,
+                body: update,
+                merge,
+            },
+            N::Block(update),
+            N::EndIf { merge },
+            N::Block(merge),
+            N::If {
+                condition: second,
+                body: outer,
+                merge: end,
+            },
+            N::Block(outer),
+            N::If {
+                condition: third,
+                body: access,
+                merge: inner_end,
+            },
+            N::Block(access),
+            N::EndIf { merge: inner_end },
+            N::Block(inner_end),
+            N::EndIf { merge: end },
+            N::Block(end),
+        ];
+        let mut paths = PointerPaths::new(&syntax);
+        let [lo, hi] = halves;
+        assert_eq!(paired_pointers(&ir, &mut paths, access, lo, hi)?, [(0, 16)]);
+        assert_eq!(
+            paired_pointers(&ir, &mut paths, end, lo, hi)?,
+            [(0, 16), (0, 64)]
+        );
+        Ok(())
+    }
 }

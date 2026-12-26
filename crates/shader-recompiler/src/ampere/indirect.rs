@@ -161,7 +161,7 @@ fn writes_register(i: Instruction, pc: ProgramOffset, register: Register) -> Res
         | 0x499 | 0x287 | 0x887 | 0x2bd | 0x2be | 0x2bf | 0x3c2 | 0x3c4 | 0x9c3 | 0x886 | 0x883 => {
             1
         }
-        0x2a5 => 2,
+        0x2a5 | 0x8a5 => 2,
         0xab9 | 0xabb => {
             if i.bits(73, 3) == 5 {
                 2
@@ -203,26 +203,31 @@ fn general_words(i: Instruction, pc: ProgramOffset) -> Result<u32> {
     let words = match i.opcode() {
         0x202 | 0x802 | 0xa02 | 0x210 | 0x810 | 0xa10 | 0x220 | 0x820 | 0xa20 | 0x221 | 0x421
         | 0x621 | 0x821 | 0xa21 | 0x223 | 0x423 | 0x623 | 0x823 | 0xa23 | 0x217 | 0x817 | 0xa17
-        | 0xc17 | 0x819 | 0x308 | 0x908 | 0xb08 | 0x326 | 0x526 | 0x209 | 0x809 | 0xa09 | 0xc09
-        | 0x212 | 0x812 | 0xa12 | 0xc12 | 0x224 | 0x424 | 0x624 | 0x824 | 0xa24 | 0xc24 | 0xe24 => {
-            1
-        }
-        // SEL, FSEL, F2I and I2FP write one GPR for every accepted source form.
-        0x207 | 0x807 | 0xa07 | 0x208 | 0x808 | 0xa08 => 1,
-        0x305 | 0xb05 | 0xd05 | 0x245 | 0xa45 | 0xc45 => 1,
+        | 0xc17 | 0x819 | 0x326 | 0x526 | 0x209 | 0x809 | 0xa09 | 0xc09 | 0x212 | 0x812 | 0xa12
+        | 0xc12 | 0x224 | 0x424 | 0x624 | 0x824 | 0xa24 | 0xc24 | 0xe24 => 1,
+        // MUFU, SEL, FSEL, F2F, F2I and I2FP write one GPR for every accepted source form.
+        0x308 | 0x908 | 0xb08 | 0xd08 => 1,
+        0x207 | 0x807 | 0xa07 | 0xc07 | 0x208 | 0x808 | 0xa08 | 0xc08 => 1,
+        0x304 | 0x305 | 0xb05 | 0xd05 | 0x245 | 0x845 | 0x906 | 0xa45 | 0xc45 => 1,
+        0x233 | 0x433 | 0x633 => 1, // HSET2
+        0x226 | 0x230 | 0x430 | 0x630 | 0x231 | 0x431 | 0x631 | 0x831 | 0xa31 | 0x232 | 0x832
+        | 0xa32 => 1, // IDP and packed half arithmetic
         // Accepted ATOMS/SUATOM forms return one 32-bit word. SURED and
         // no-result ATOMS.POPC only change memory, not a register definition.
         0x38c | 0x593 => 1,
         0x59f | 0xf8c => 0,
-        0x983 => match i.bits(73, 3) {
+        // LDL and LDS write the same number of consecutive registers.
+        // STL and STS only read registers, including the uniform-base forms.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L1787
+        0x983 | 0x984 => match i.bits(73, 3) {
             0..=4 => 1,
             5 => 2,
             6 => 4,
-            _ => return Err(unsupported("Native local load register width")),
+            _ => return Err(unsupported("Native local/shared load register width")),
         },
-        0x387 | 0x987 => 0,
-        // DEPBAR waits on the scoreboard and has no register destination.
-        0x91a => 0,
+        0x387 | 0x987 | 0x388 | 0x988 => 0,
+        // DEPBAR, LDGDEPBAR, LDGSTS and SUST have no GPR destination.
+        0x91a | 0x9af | 0xfae | 0xb9b | 0x99c => 0,
         0xb82 => {
             if i.bits(73, 3) == 5 {
                 2
@@ -231,8 +236,8 @@ fn general_words(i: Instruction, pc: ProgramOffset) -> Result<u32> {
             }
         }
         0x321 => i.bits(74, 2) + 1,
-        0x322 | 0x20b | 0x80b | 0xa0b | 0xc0b | 0x918 | 0x20c | 0x80c | 0xa0c | 0xc0c | 0x944
-        | 0x947 | 0x949 | 0x94d | 0x95b => 0,
+        0x322 | 0x20b | 0x80b | 0xa0b | 0xc0b | 0x918 | 0x20c | 0x80c | 0xa0c | 0xc0c | 0x80d
+        | 0x944 | 0x947 | 0x949 | 0x94d | 0x95b => 0,
         // BSSY, BSYNC and BREAK update convergence barriers, not GPRs.
         // Flow analysis has already validated their modes and predication.
         // https://docs.nvidia.com/cuda/cuda-binary-utilities/#instruction-set-reference
@@ -395,13 +400,38 @@ mod tests {
     #[test]
     fn selects_and_conversions_only_clobber_their_destination_register() {
         for op in [
-            0x207, 0x807, 0xa07, 0x208, 0x808, 0xa08, 0x305, 0xb05, 0xd05, 0x245, 0xa45, 0xc45,
+            0x207, 0x807, 0xa07, 0xc07, 0x208, 0x808, 0xa08, 0xc08, 0x304, 0x305, 0xb05, 0xd05,
+            0x245, 0xa45, 0xc45,
         ] {
             let insn = Instruction(op | (5 << 16));
             let writes = |r| writes_register(insn, ProgramOffset(0), r).unwrap();
             assert!(writes(Register::General(5)));
             assert!(!writes(Register::General(6)));
             assert!(!writes(Register::Uniform(5)));
+        }
+    }
+
+    #[test]
+    fn shared_stores_preserve_branch_registers_and_loads_clobber_the_whole_vector() {
+        let pc = ProgramOffset(0x6160);
+        for op in [0x388, 0x988 | (1 << 91)] {
+            let store = Instruction(op | (4 << 32) | (6 << 73));
+            for reg in [
+                Register::General(0),
+                Register::General(4),
+                Register::Uniform(0),
+            ] {
+                assert!(!writes_register(store, pc, reg).unwrap());
+            }
+        }
+        for (kind, words) in [(0, 1), (4, 1), (5, 2), (6, 4)] {
+            let load = Instruction(0x984 | (4 << 16) | (kind << 73));
+            for r in 3..=8 {
+                assert_eq!(
+                    writes_register(load, pc, Register::General(r)).unwrap(),
+                    (4..4 + words).contains(&r)
+                );
+            }
         }
     }
 

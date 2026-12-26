@@ -25,6 +25,8 @@ impl ParentalControlFactoryCommand {
 enum ParentalControlServiceCommand {
     Initialize,
     CheckFreeCommunicationPermission,
+    EndFreeCommunication,
+    IsFreeCommunicationAvailable,
     IsRestrictionEnabled,
 }
 
@@ -33,6 +35,8 @@ impl ParentalControlServiceCommand {
         match command_id {
             1 => Some(Self::Initialize),
             1001 => Some(Self::CheckFreeCommunicationPermission),
+            1017 => Some(Self::EndFreeCommunication),
+            1018 => Some(Self::IsFreeCommunicationAvailable),
             1031 => Some(Self::IsRestrictionEnabled),
             _ => None,
         }
@@ -177,89 +181,50 @@ pub(in crate::ipc_wire) fn dispatch_parental_control_service(
     let Some(command) = ParentalControlServiceCommand::decode(request.command_id) else {
         return unsupported_service_command("IParentalControlService", request.command_id);
     };
-    match command {
-        // Initialize was split from factory command 1 in Horizon 4.0.0.
+    // These requests have no arguments. Plain CMIF packets can still carry
+    // alignment bytes after the header. Only domain payloads have an exact size.
+    if has_ipc_descriptors(hipc) || (request.domain.is_some() && !request.data.is_empty()) {
+        return parental_control_service_response(
+            factory,
+            request.token,
+            HorizonIpcResult::CMIF_INVALID_IN_HEADER,
+            &[],
+        );
+    }
+    if command != ParentalControlServiceCommand::Initialize && !service.is_initialized() {
+        return parental_control_service_response(
+            factory,
+            request.token,
+            HorizonIpcResult::SF_PRECONDITION_VIOLATION,
+            &[],
+        );
+    }
+    let data: &[u8] = match command {
         // https://switchbrew.org/w/index.php?title=Parental_Control_services&oldid=14435
         ParentalControlServiceCommand::Initialize => {
-            if !request.data.is_empty() || has_ipc_descriptors(hipc) {
-                return parental_control_service_response(
-                    factory,
-                    request.token,
-                    HorizonIpcResult::CMIF_INVALID_IN_HEADER,
-                    &[],
-                );
-            }
             service.initialize();
             log::debug!(
                 "pctl initialized IParentalControlService for process {}",
                 service.process_id()
             );
-            parental_control_service_response(
-                factory,
-                request.token,
-                HorizonIpcResult::SUCCESS,
-                &[],
-            )
+            &[]
         }
-        // Nixe currently has no configured parental-control profile. This is
-        // an explicit unrestricted policy, so the real permission command
-        // succeeds; it is not a blanket success fallback for unknown pctl
-        // methods. A future profile implementation must evaluate title age,
-        // communication, play-timer, and temporary-unlock state here.
+        // No parental profile is configured. Checking permission starts a
+        // communication session, while querying availability leaves it alone.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/pctl/parental_control_service.cpp
         ParentalControlServiceCommand::CheckFreeCommunicationPermission => {
-            if !request.data.is_empty() || has_ipc_descriptors(hipc) {
-                return parental_control_service_response(
-                    factory,
-                    request.token,
-                    HorizonIpcResult::CMIF_INVALID_IN_HEADER,
-                    &[],
-                );
-            }
-            if !service.is_initialized() {
-                return parental_control_service_response(
-                    factory,
-                    request.token,
-                    HorizonIpcResult::SF_PRECONDITION_VIOLATION,
-                    &[],
-                );
-            }
-            parental_control_service_response(
-                factory,
-                request.token,
-                HorizonIpcResult::SUCCESS,
-                &[],
-            )
+            service.set_free_communication(true);
+            &[]
         }
-        // IsRestrictionEnabled is the guest-visible policy query. Returning
-        // false is the exact representation of Nixe's current unrestricted
-        // profile, so age ratings never gate launch at this boundary.
-        // The command returns one u8 bool with no input:
+        ParentalControlServiceCommand::EndFreeCommunication => {
+            service.set_free_communication(false);
+            &[]
+        }
+        ParentalControlServiceCommand::IsFreeCommunicationAvailable => &[],
         // https://github.com/switchbrew/libnx/blob/dbcc1beafc6b47b5ffbeb8ba82463a7d45da40bb/nx/source/services/pctl.c#L91-L93
-        ParentalControlServiceCommand::IsRestrictionEnabled => {
-            if !request.data.is_empty() || has_ipc_descriptors(hipc) {
-                return parental_control_service_response(
-                    factory,
-                    request.token,
-                    HorizonIpcResult::CMIF_INVALID_IN_HEADER,
-                    &[],
-                );
-            }
-            if !service.is_initialized() {
-                return parental_control_service_response(
-                    factory,
-                    request.token,
-                    HorizonIpcResult::SF_PRECONDITION_VIOLATION,
-                    &[],
-                );
-            }
-            parental_control_service_response(
-                factory,
-                request.token,
-                HorizonIpcResult::SUCCESS,
-                &[0],
-            )
-        }
-    }
+        ParentalControlServiceCommand::IsRestrictionEnabled => &[0],
+    };
+    parental_control_service_response(factory, request.token, HorizonIpcResult::SUCCESS, data)
 }
 
 fn parental_control_service_response(
@@ -289,5 +254,58 @@ fn parental_control_response(
         ))
     } else {
         Ok((encode_response(token, result, data, None)?, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ending_communication_on_a_clone_leaves_the_service_initialized() {
+        let service = ParentalControlSession::new(1, true);
+        let send = |command: u32, target: &ParentalControlSession| {
+            let mut packet = [0; 40];
+            packet[0] = 4;
+            packet[4] = 8;
+            packet[16..20].copy_from_slice(b"SFCI");
+            packet[24..28].copy_from_slice(&command.to_le_bytes());
+            let hipc = HipcRequest::decode(&packet).unwrap();
+            let request = CmifRequest::decode(&hipc, false).unwrap();
+            assert_eq!(
+                dispatch_parental_control_service(None, target, request, &hipc).unwrap(),
+                semantic_success(0, false, &[], &[], &[], None).unwrap()
+            );
+        };
+        send(1001, &service);
+        assert!(service.free_communication());
+        send(1017, &service.clone());
+        send(1018, &service);
+        assert!(!service.free_communication());
+        send(1017, &service);
+    }
+
+    #[test]
+    fn availability_checks_the_initialized_policy_and_returns_no_payload() {
+        let mut packet = [0; 40];
+        packet[0] = 4;
+        packet[4] = 8;
+        packet[16..20].copy_from_slice(b"SFCI");
+        packet[24..28].copy_from_slice(&1018u32.to_le_bytes());
+        let hipc = HipcRequest::decode(&packet).unwrap();
+        let service = ParentalControlSession::new(1, false);
+        let query = || {
+            let request = CmifRequest::decode(&hipc, false).unwrap();
+            dispatch_parental_control_service(None, &service, request, &hipc).unwrap()
+        };
+        assert_eq!(
+            query(),
+            cmif_error(0, HorizonIpcResult::SF_PRECONDITION_VIOLATION).unwrap()
+        );
+        service.initialize();
+        assert_eq!(
+            query(),
+            semantic_success(0, false, &[], &[], &[], None).unwrap()
+        );
     }
 }

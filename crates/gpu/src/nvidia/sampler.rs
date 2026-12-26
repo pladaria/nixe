@@ -41,6 +41,8 @@ pub fn decode_sampler(
         2 => Ok(AddressMode::ClampToEdge),
         3 => Ok(AddressMode::ClampToBorder),
         4 => Ok(AddressMode::Clamp),
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/textures/texture.h#L310
+        5 => Ok(AddressMode::MirrorClampToEdge),
         _ => Err(DescriptorError {
             descriptor,
             field: "address mode",

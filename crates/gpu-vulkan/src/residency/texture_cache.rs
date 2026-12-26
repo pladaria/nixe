@@ -293,11 +293,20 @@ impl CachedImage {
 }
 impl TextureCache {
     pub(super) fn region_gpu_modified(&self, address: u64, bytes: u64) -> bool {
+        self.region_gpu_modified_except(address, bytes, None)
+    }
+    pub(super) fn region_gpu_modified_except(
+        &self,
+        address: u64,
+        bytes: u64,
+        except: Option<ImageId>,
+    ) -> bool {
         for page in address >> PAGE_BITS..(address + bytes).div_ceil(1 << PAGE_BITS) {
             if let Some(images) = self.image_pages.get(&page) {
                 for &id in images {
                     let entry = self.get(id);
-                    if entry.gpu_modified
+                    if Some(id) != except
+                        && entry.gpu_modified
                         && entry
                             .maps
                             .iter()

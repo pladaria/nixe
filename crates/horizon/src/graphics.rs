@@ -322,6 +322,7 @@ impl VideoSystem {
         kernel: &Arc<nixe_scheduler::SchedulerState>,
         presenter: Option<FrameMailbox>,
         mme_jit: bool,
+        gpu_clock: nixe_gpu::GpuClock,
         initialize: impl FnOnce() -> Result<(E, R), nixe_gpu::BackendRuntimeError> + Send + 'static,
         frontend: impl FnOnce(std::rc::Rc<std::cell::RefCell<Option<E>>>) -> L + Send + 'static,
     ) -> Result<(Self, R), nixe_gpu::BackendRuntimeError>
@@ -333,8 +334,14 @@ impl VideoSystem {
                 ImageRequest = nixe_gpu_maxwell::PresentationImageRequest,
             >,
     {
-        let (nvdrv, report) =
-            NvDrvSession::with_gpu_frontend(device_memory, kernel, mme_jit, initialize, frontend)?;
+        let (nvdrv, report) = NvDrvSession::with_gpu_frontend(
+            device_memory,
+            kernel,
+            mme_jit,
+            gpu_clock,
+            initialize,
+            frontend,
+        )?;
         Ok((Self::with_nvdrv(kernel, presenter, nvdrv), report))
     }
 

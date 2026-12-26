@@ -194,8 +194,8 @@ impl EnvironmentMetadata {
 
 pub trait Environment {
     fn metadata(&self) -> &EnvironmentMetadata;
-    /// Only speculative compilation without a vertex layout needs input hints.
-    fn predict_vertex_inputs(&self) -> bool {
+    /// Only speculative compilation without live bindings needs input hints.
+    fn predict_shader_inputs(&self) -> bool {
         false
     }
     /// NVN2 compute programs locate their storage table per shader.
@@ -231,6 +231,9 @@ pub trait Environment {
             (left << key.shift_left) | (right << key.sec_shift_left),
         ))
     }
+    /// A sampling instruction can supply the dimension missing from a query.
+    /// This hint never replaces a live descriptor or a recorded observation.
+    fn suggest_texture_type(&mut self, _handle: TextureHandle, _kind: TextureType) {}
     fn read_texture_type(&mut self, raw_handle: TextureHandle) -> Result<TextureType>;
     fn read_texture_pixel_format(
         &mut self,
@@ -488,8 +491,11 @@ macro_rules! record_texture {
 }
 
 impl<E: Environment> Environment for RecordingEnvironment<'_, E> {
-    fn predict_vertex_inputs(&self) -> bool {
-        self.source.predict_vertex_inputs()
+    fn predict_shader_inputs(&self) -> bool {
+        self.source.predict_shader_inputs()
+    }
+    fn suggest_texture_type(&mut self, handle: TextureHandle, kind: TextureType) {
+        self.source.suggest_texture_type(handle, kind);
     }
     fn is_cbuf_storage_pointer(&mut self, key: CbufWordKey) -> Result<bool> {
         if let Some(&value) = self.snapshot.observations.storage_pointer_types.get(&key) {

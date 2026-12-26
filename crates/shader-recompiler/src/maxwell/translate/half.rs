@@ -350,14 +350,7 @@ impl Visitor<'_> {
                 self.set_predicate::<0>(results[1])
             }
         } else {
-            let mask = if mode { 0x3c00 } else { 0xffff };
-            let low = self
-                .emit
-                .select(results[0], Value::U32(mask), Value::U32(0))?;
-            let high = self
-                .emit
-                .select(results[1], Value::U32(mask << 16), Value::U32(0))?;
-            let result = self.emit.bitwise_or(low, high)?;
+            let result = crate::frontend::half::pack_comparison(&mut self.emit, results, mode)?;
             self.write(result)
         }
     }

@@ -75,6 +75,8 @@ enum ServiceKind {
     NativeAudioDevice,
     AudioMixer,
     StreamPlay,
+    ScreenshotApplication,
+    AlbumApplication,
     AudioRenderer,
     Opus,
     PlayReport,
@@ -82,6 +84,7 @@ enum ServiceKind {
     NvDrv,
     LogManager,
     ErrorContextWriter,
+    RuntimeLoader,
     ParentalControl,
     NetworkInterface,
     Semantic(IpcService),
@@ -114,6 +117,8 @@ impl ServiceKind {
             b"auddmg:u" => Some(Self::NativeAudioDevice),
             b"audsmx:u" => Some(Self::AudioMixer),
             b"stpl:u" => Some(Self::StreamPlay),
+            b"caps:su" => Some(Self::ScreenshotApplication),
+            b"caps:u" => Some(Self::AlbumApplication),
             b"audren:u" => Some(Self::AudioRenderer),
             b"hwopus" => Some(Self::Opus),
             b"prepo:u" => Some(Self::PlayReport),
@@ -122,6 +127,7 @@ impl ServiceKind {
             // Public ECTX application-writer service registration:
             // https://github.com/eden-emulator/mirror/blob/master/src/core/hle/service/glue/ectx.cpp
             b"ectx:aw" => Some(Self::ErrorContextWriter),
+            b"ldr:ro" => Some(Self::RuntimeLoader),
             b"pctl" | b"pctl:a" | b"pctl:r" | b"pctl:s" => Some(Self::ParentalControl),
             b"nifm:u" => Some(Self::NetworkInterface),
             _ => ViServiceKind::from_name(name)
@@ -331,6 +337,12 @@ fn connect_service(
                 crate::sysmix::MixerObject::Manager,
             )))
         }
+        ServiceKind::ScreenshotApplication => {
+            process.return_service(HorizonIpcObject::ScreenshotApplication(Default::default()))
+        }
+        ServiceKind::AlbumApplication => {
+            process.return_service(HorizonIpcObject::AlbumApplication(Default::default()))
+        }
         ServiceKind::StreamPlay => {
             if process.cpu().platform() != nixe_cpu::platform::TargetPlatform::Switch2 {
                 return Err(IpcWireError::UnsupportedService(
@@ -368,6 +380,9 @@ fn connect_service(
         }
         ServiceKind::ErrorContextWriter => {
             process.return_service(HorizonIpcObject::ErrorContextWriter(Default::default()))
+        }
+        ServiceKind::RuntimeLoader => {
+            process.return_service(HorizonIpcObject::RuntimeLoader(Default::default()))
         }
         ServiceKind::ParentalControl => process.return_service(HorizonIpcObject::ParentalControl(
             ParentalControlFactorySession::new(),

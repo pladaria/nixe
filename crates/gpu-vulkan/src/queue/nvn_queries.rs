@@ -36,7 +36,7 @@ impl NvnSamples {
     pub(super) fn pause(&mut self, dispatch: &mut crate::dispatch::Dispatch) {
         if std::mem::take(&mut self.active) {
             let bank = self.bank.as_ref().unwrap();
-            dispatch.end_occlusion(bank.pool, bank.used - 1);
+            dispatch.end_query(bank.pool, bank.used - 1);
         }
     }
 }
@@ -107,7 +107,7 @@ impl VulkanDevice {
         };
         bank.used = 0;
         bank.copied = 0;
-        self.dispatch.reset_occlusion_pool(bank.pool, QUERIES);
+        self.dispatch.reset_query_pool(bank.pool, 0..QUERIES, true);
         queries.bank = Some(bank);
         Ok(())
     }
@@ -118,7 +118,7 @@ impl VulkanDevice {
             return;
         }
         let bank = queries.bank.as_mut().expect("prepared NVN sample bank");
-        self.dispatch.begin_occlusion(
+        self.dispatch.begin_query(
             bank.pool,
             bank.used,
             self.profile.core.occlusion_query_precise != 0,

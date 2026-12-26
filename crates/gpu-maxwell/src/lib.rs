@@ -77,7 +77,7 @@ pub use profile::{
     MaxwellMemoryCapabilities, MaxwellProfileValidationError, MaxwellShaderCapabilities,
     MaxwellShaderProgramHeaderVersion, MaxwellShaderProgramHeaderVersionRange, MaxwellTopology,
     MaxwellVirtualAddressCapabilities, MaxwellZCullCapabilities, SWITCH_1_GM20B_PROFILE,
-    ShaderVersion, maxwell_gpu_timestamp,
+    ShaderVersion, maxwell_gpu_timestamp, report_timestamp,
 };
 pub use pushbuffer::dispatch::{
     MAXWELL_LEGACY_MEM_OP_A_METHOD, MAXWELL_LEGACY_MEM_OP_B_METHOD, MAXWELL_SET_OBJECT_METHOD,

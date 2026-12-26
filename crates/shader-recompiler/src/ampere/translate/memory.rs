@@ -1,6 +1,87 @@
 use super::*;
 use crate::ir::{GLOBAL_COHERENT, Opcode as O};
 
+// @SIMPLIFICATION: LDGSTS groups complete synchronously. The source predicate
+// disables only the global load, unlike the outer execution predicate.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L1757-L1787
+pub(super) fn global_to_shared(
+    code: &mut CodeBlock<'_>,
+    metadata: &crate::environment::EnvironmentMetadata,
+    i: Instruction,
+) -> Result<()> {
+    let mode = i.bits(64, 32);
+    let promoted = mode & !0x0780003f == 0x08101d40;
+    let descriptor = mode & !0x0380007e == 0x0c101c00;
+    if (!promoted && !descriptor) || i.bits(44, 4) != 0 || i.bits(24, 1) != 0 {
+        return Err(unsupported("Native global-to-shared copy mode"));
+    }
+    let mut visitor = Visitor {
+        metadata,
+        emit: Emitter::new(code.ir, code.current)?,
+        instruction: i,
+    };
+    let pred = Pred::new(i.bits(87, 3) as u8)?;
+    let enabled = visitor
+        .emit
+        .get_pred(pred, i.bits(if promoted { 90 } else { 70 }, 1) != 0)?;
+    let base = visitor.reg(i.bits(16, 8))?;
+    let offset = (i.bits(48, 16) as i16 as i32) << 4;
+    let shared = visitor.emit.i_add(base, Value::U32(offset as u32))?;
+    let global = visitor.address_pair(i.bits(24, 8), false)?;
+    let offset = (i.bits(32, 12) as i32) << 20 >> 20;
+    let global = visitor.emit.i_add(global, Value::U64(offset as u64))?;
+    let copy = |emit: &mut Emitter<'_>, load: bool| -> Result<()> {
+        let value = if load {
+            emit.emit(O::LoadGlobal128, &[global], 0)?
+        } else {
+            emit.composite_construct(&[Value::U32(0); 4])?
+        };
+        emit.write_shared(128, shared, value)?;
+        Ok(())
+    };
+    if let Value::U1(load) = enabled {
+        return copy(&mut visitor.emit, load);
+    }
+    let disabled = visitor.emit.logical_not(enabled)?;
+    let yes = visitor.emit.condition_ref(enabled)?;
+    let no = visitor.emit.condition_ref(disabled)?;
+    code.if_then(yes, |ir, block| copy(&mut Emitter::new(ir, block)?, true))?;
+    code.if_then(no, |ir, block| copy(&mut Emitter::new(ir, block)?, false))
+}
+
+#[test]
+fn disabled_ldgsts_zero_fills_without_loading_global_memory() -> Result<()> {
+    let mut ir = crate::ir::Ir::new()?;
+    let block = ir.new_block()?;
+    let mut code = CodeBlock {
+        ir: &mut ir,
+        current: block,
+        syntax: &mut Vec::new(),
+    };
+    // LDGSTS.E.BYPASS.128 [R13], desc[UR8][R2.64], !PT
+    global_to_shared(
+        &mut code,
+        &Default::default(),
+        Instruction(0x0003e200_0f901c48_00000000_020d7fae),
+    )?;
+    assert_eq!(code.current, block);
+    let instructions = ir.block(block)?.instructions();
+    assert!(
+        instructions
+            .iter()
+            .all(|&id| ir.inst(id).unwrap().opcode() != O::LoadGlobal128)
+    );
+    let store = ir.inst(*instructions.last().unwrap())?;
+    assert_eq!(store.opcode(), O::WriteSharedU128);
+    let Value::Inst(zero) = store.arg(1)? else {
+        panic!("expected zero vector")
+    };
+    for component in 0..4 {
+        assert_eq!(ir.inst(zero)?.arg(component)?, Value::U32(0));
+    }
+    Ok(())
+}
+
 impl Visitor<'_> {
     pub(super) fn local_memory(&mut self) -> Result<()> {
         // LDL/STL use invocation-private byte addresses, with an optional
@@ -389,22 +470,10 @@ impl Visitor<'_> {
         let size = i.bits(73, 3);
         let words = if size <= 4 { 1 } else { 1 << (size - 4) };
         let data = i.bits(32, 8);
-        let uniform = i.opcode() == 0x986;
-        let uniform_mask = 0x04000e3f | if self.strong_gpu() { 0x4000 } else { 0 };
-        if size > 6
-            || (data != 255 && (!data.is_multiple_of(words) || data + words > 255))
-            || i.bits(64, 32) & !(if uniform { uniform_mask } else { 0xe00 })
-                != if uniform { 0x0810a100 } else { 0x0010a100 }
-        {
-            return Err(unsupported("Native global store size/addressing mode"));
+        if size > 6 || (data != 255 && (!data.is_multiple_of(words) || data + words > 255)) {
+            return Err(unsupported("Native global store size/data registers"));
         }
-        let base = if uniform {
-            self.uniform_address(i.bits(64, 6), i.bits(24, 8), i.bits(90, 1) != 0)?
-        } else {
-            self.address_pair(i.bits(24, 8), false)?
-        };
-        let immediate = ((i.bits(40, 24) as i32) << 8 >> 8) as u64;
-        let address = self.emit.i_add(base, Value::U64(immediate))?;
+        let address = self.global_address()?;
         let mut values = [Value::U32(0); 4];
         for (word, value) in values[..words as usize].iter_mut().enumerate() {
             *value = self.reg(if data == 255 { 255 } else { data + word as u32 })?;
@@ -445,27 +514,47 @@ impl Visitor<'_> {
     pub(super) fn global_load_address(&mut self) -> Result<Value> {
         let i = self.instruction;
         let size = i.bits(73, 3);
-        let address_reg = Reg(i.bits(24, 8) as u8);
         let dest = Reg(i.bits(16, 8) as u8);
         let words = if size <= 4 { 1 } else { 1 << (size - 4) };
-        let uniform = i.opcode() == 0x981;
-        let uniform_mask = 0x04002e0f | if self.strong_gpu() { 0x4000 } else { 0 };
         if size > 6
-            || (!uniform && (i.bits(32, 8) != 0 || i.bits(64, 32) & !0x2e0f != 0x001e8100))
-            || (uniform && (i.bits(38, 2) != 0 || i.bits(64, 32) & !uniform_mask != 0x081e8100))
             || (dest != Reg::RZ
                 && (u32::from(dest.0) % words != 0 || u32::from(dest.0) + words > 255))
         {
-            return Err(unsupported(
-                "Native global load format/address/predicate mode",
-            ));
+            return Err(unsupported("Native global load size/destination"));
         }
-        let base = if uniform {
-            // The uniform pair is the base; Ra adds a 32- or 64-bit offset.
-            // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L2018-L2058
-            self.uniform_address(i.bits(32, 6), u32::from(address_reg.0), i.bits(90, 1) != 0)?
-        } else {
-            self.address_pair(u32::from(address_reg.0), false)?
+        self.global_address()
+    }
+
+    fn global_address(&mut self) -> Result<Value> {
+        let i = self.instruction;
+        let ra = i.bits(24, 8);
+        let mode = i.bits(64, 32);
+        let strong = if self.strong_gpu() { 0x4000 } else { 0 };
+        // In desc[URn][Ra.64] the uniform pair specifies a cache policy.
+        // Ra already contains the full address. Only the additive forms
+        // use the uniform value as a base.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L2084-L2098
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L2153-L2162
+        let base = match i.opcode() {
+            0x381 if i.bits(32, 8) == 0 && mode & !0x2e0f == 0x001e8100 => {
+                self.address_pair(ra, false)?
+            }
+            0x386 if mode & !0xe00 == 0x0010a100 => self.address_pair(ra, false)?,
+            0x981 if i.bits(38, 2) == 0 => {
+                let ur = i.bits(32, 6);
+                if (mode & !0xe0f == 0x0c1e1100 || mode == 0x0c1ebd00) && ur & 1 == 0 {
+                    self.address_pair(ra, false)?
+                } else if mode & !(0x04002e0f | strong) == 0x081e8100 {
+                    self.uniform_address(ur, ra, i.bits(90, 1) != 0)?
+                } else {
+                    return Err(unsupported("Native global load descriptor mode"));
+                }
+            }
+            0x986 if mode & !0xe3e == 0x0c101100 => self.address_pair(ra, false)?,
+            0x986 if mode & !(0x04000e3f | strong) == 0x0810a100 => {
+                self.uniform_address(i.bits(64, 6), ra, i.bits(90, 1) != 0)?
+            }
+            _ => return Err(unsupported("Native global address mode")),
         };
         let offset = ((i.bits(40, 24) as i32) << 8 >> 8) as u64;
         self.emit.i_add(base, Value::U64(offset))
