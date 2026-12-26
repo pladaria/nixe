@@ -21,6 +21,7 @@ mod indirect;
 mod atomics;
 
 mod global;
+mod range_table;
 
 mod emit;
 

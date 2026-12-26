@@ -73,7 +73,10 @@ pub(super) async fn dispatch_control(
         (CmifControlCommand::ConvertCurrentObjectToDomain, HorizonIpcObject::Nim(session)) => {
             write_domain_conversion(process, request.token, session.domain.convert()).await?;
         }
-        (CmifControlCommand::ConvertCurrentObjectToDomain, HorizonIpcObject::Ngc(session)) => {
+        (
+            CmifControlCommand::ConvertCurrentObjectToDomain,
+            HorizonIpcObject::Ngc(session) | HorizonIpcObject::Nsd(session),
+        ) => {
             write_domain_conversion(process, request.token, session.domain.convert()).await?;
         }
         (CmifControlCommand::ConvertCurrentObjectToDomain, HorizonIpcObject::Nfp(session)) => {
@@ -296,6 +299,7 @@ pub(super) async fn dispatch_control(
             | HorizonIpcObject::Nim(_)
             | HorizonIpcObject::Chat(_)
             | HorizonIpcObject::Nfp(_)
+            | HorizonIpcObject::Nsd(_)
             | HorizonIpcObject::Ngc(_)
             | HorizonIpcObject::AudioDevice(_)
             | HorizonIpcObject::NativeAudioDevice(_)
@@ -326,7 +330,7 @@ pub(super) async fn dispatch_control(
                 HorizonIpcObject::Bcat(_) => 0x1000,
                 HorizonIpcObject::Nfp(_) => 0x1000,
                 HorizonIpcObject::Nim(_) => 0x1000,
-                HorizonIpcObject::Ngc(_) => 0x1000,
+                HorizonIpcObject::Ngc(_) | HorizonIpcObject::Nsd(_) => 0x1000,
                 HorizonIpcObject::SemanticService(session)
                     if session.service() == crate::IpcService::FileSystem =>
                 {

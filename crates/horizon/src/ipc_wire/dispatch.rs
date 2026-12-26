@@ -45,7 +45,7 @@ impl HorizonIpcObject {
             Self::Chat(session) => session.domain.is_domain(),
             Self::NativeAudioDevice(session) => session.domain.is_domain(),
             Self::AudioMixer(session) => session.domain.is_domain(),
-            Self::Ngc(session) => session.domain.is_domain(),
+            Self::Ngc(session) | Self::Nsd(session) => session.domain.is_domain(),
             _ => false,
         }
     }
@@ -112,6 +112,7 @@ impl HorizonIpcObject {
             Self::OpusDecoder(_) => "IHardwareOpusDecoder",
             Self::Hid(_) => "hid",
             Self::Ngc(_) => "ngc:u",
+            Self::Nsd(_) => "nsd:u",
             Self::Nim(session) => session
                 .target(domain_object)
                 .map_or("nim:eca", |object| object.name()),
@@ -350,6 +351,9 @@ pub(crate) async fn execute_request(
             services::dispatch_chat(process, session, request, hipc)?
         }
         HorizonIpcObject::Ngc(session) => services::dispatch_ngc(session, request, hipc)?,
+        HorizonIpcObject::Nsd(session) => {
+            services::dispatch_nsd(process, session, request, hipc).await?
+        }
         HorizonIpcObject::Nfp(session) => {
             services::dispatch_nfp(process, session, &resources.system.hid, request, hipc).await?
         }

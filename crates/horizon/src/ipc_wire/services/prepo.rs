@@ -49,6 +49,7 @@ pub(in crate::ipc_wire) async fn dispatch_play_report(
         None => {}
     }
     match request.command_id {
+        10500 => return reply(send_report_with_user(&request, hipc)),
         10200 | 10300 | 10400 => {
             if !request.has_payload_size(0) || has_ipc_descriptors(hipc) {
                 return reply(HorizonIpcResult::CMIF_INVALID_IN_HEADER);
@@ -152,4 +153,59 @@ async fn log_report(process: &Request) -> Result<(), IpcWireError> {
     }
     log::debug!("[guest] [SaveReport] {name:?} {fields}");
     Ok(())
+}
+
+// SDK 22.2.8 passes the report in a copied handle and its name in an X
+// descriptor. The 40 inline bytes include the user ID and a process ID slot.
+// https://switchbrew.org/wiki/BCAT_services#prepo:a,_prepo:a2,_prepo:m,_prepo:u,_prepo:s
+fn send_report_with_user(request: &CmifRequest<'_>, hipc: &HipcRequest<'_>) -> HorizonIpcResult {
+    if !request.has_payload_size(40)
+        || hipc.pid.is_none()
+        || hipc.copy_handles.len() != 1
+        || !hipc.move_handles.is_empty()
+        || !matches!(hipc.send_statics.as_slice(), [name] if name.index == 0)
+        || !hipc.send_buffers.is_empty()
+        || !hipc.receive_buffers.is_empty()
+        || !hipc.exchange_buffers.is_empty()
+        || !matches!(hipc.receive_statics, ReceiveStatics::None)
+    {
+        return HorizonIpcResult::CMIF_INVALID_IN_HEADER;
+    }
+    // @SIMPLIFICATION: reject transmission immediately while offline.
+    // PlayReportImpl::Send constructs an already completed AsyncContext
+    // from a failed result. No service object or upload is outstanding.
+    HorizonIpcResult::NIFM_COMMUNICATION_DISABLED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_send_rejects_transmission_without_reading_the_report() {
+        let request = CmifRequest {
+            command_type: 6,
+            command_id: 10500,
+            token: 0,
+            context: Some(0),
+            data: &[0; 40],
+            domain: None,
+        };
+        let mut hipc = HipcRequest::decode(&[0; 8]).unwrap();
+        hipc.pid = Some(1);
+        hipc.send_statics.push(SendStaticDescriptor {
+            address: 0x4000,
+            size: 12,
+            index: 0,
+        });
+        assert_eq!(
+            send_report_with_user(&request, &hipc),
+            HorizonIpcResult::CMIF_INVALID_IN_HEADER
+        );
+        hipc.copy_handles.push(123);
+        assert_eq!(
+            send_report_with_user(&request, &hipc),
+            HorizonIpcResult::NIFM_COMMUNICATION_DISABLED
+        );
+    }
 }

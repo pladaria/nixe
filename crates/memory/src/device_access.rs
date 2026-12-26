@@ -100,7 +100,10 @@ impl AtomicAccess {
         self.after();
         AccessResult::Atomic { previous, written }
     }
-    pub(crate) fn update(self, current: u128) -> (u128, bool) {
+    /// Compute the replacement and write condition for a width-truncated
+    /// value, including a subfield of a wider compare-exchange operation.
+    /// The caller must supply a valid atomic width and perform synchronization.
+    pub fn update(self, current: u128) -> (u128, bool) {
         let mask = u128::MAX >> (128 - u32::from(self.bytes) * 8);
         match self.operation {
             AtomicOperation::CompareExchange {

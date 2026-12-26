@@ -64,6 +64,7 @@ enum ServiceKind {
     Nim,
     Chat,
     Ngc,
+    Nsd,
     SharedFont,
     Irs,
     Time,
@@ -112,6 +113,7 @@ impl ServiceKind {
             b"acc:u0" => Some(Self::Account),
             b"bsd:u" => Some(Self::Bsd),
             b"ssl" => Some(Self::Ssl),
+            b"nsd:u" => Some(Self::Nsd),
             b"audout:u" => Some(Self::AudioOut),
             b"aud:u" => Some(Self::AudioUser),
             b"auddmg:u" => Some(Self::NativeAudioDevice),
@@ -278,8 +280,11 @@ fn connect_service(
             crate::ChatSession::new(crate::chat::ChatObject::Service),
         )),
         ServiceKind::Nfp => process.return_service(HorizonIpcObject::Nfp(crate::NfpSession::new())),
+        ServiceKind::Nsd => {
+            process.return_service(HorizonIpcObject::Nsd(crate::object::RootSession::default()))
+        }
         ServiceKind::Ngc => {
-            process.return_service(HorizonIpcObject::Ngc(crate::object::NgcSession::default()))
+            process.return_service(HorizonIpcObject::Ngc(crate::object::RootSession::default()))
         }
         ServiceKind::Bcat => {
             let saves =

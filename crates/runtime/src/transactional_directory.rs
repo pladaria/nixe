@@ -22,9 +22,19 @@ pub struct TransactionalDirectory {
     used: u64,
     _lock: File,
     writers: Arc<AtomicUsize>,
+    _temporary_root: Option<tempfile::TempDir>,
 }
 
 impl TransactionalDirectory {
+    /// Keep all generations private to this volume, including committed data.
+    pub fn temporary(capacity: u64) -> io::Result<Self> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("data"))?;
+        let mut volume = Self::open(root.path().to_owned(), capacity)?;
+        volume._temporary_root = Some(root);
+        Ok(volume)
+    }
+
     pub fn open(base: PathBuf, capacity: u64) -> io::Result<Self> {
         let lock = OpenOptions::new()
             .read(true)
@@ -70,6 +80,7 @@ impl TransactionalDirectory {
             used,
             _lock: lock,
             writers: Arc::new(AtomicUsize::new(0)),
+            _temporary_root: None,
         })
     }
 

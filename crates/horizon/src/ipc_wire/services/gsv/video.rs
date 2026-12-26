@@ -325,6 +325,8 @@ pub(super) async fn dispatch(
             let codec = match name {
                 b"video/vp9" => 9,
                 b"video/avc" => 3,
+                // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/host1x/nx2_video_decoder.cpp#L41-L44
+                b"video/av1" | b"video/av01" => 10,
                 _ => {
                     return Err(IpcWireError::GraphicsService(
                         format!("unsupported video MIME {}", String::from_utf8_lossy(name)).into(),

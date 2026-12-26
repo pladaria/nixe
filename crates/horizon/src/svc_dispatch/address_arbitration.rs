@@ -13,9 +13,11 @@ impl HorizonSvcDispatcher {
     ) -> ExceptionDispatchOutcome<HorizonSvcFault> {
         let address = read_register(context.thread().state(), 0);
         let kind = read_register(context.thread().state(), 1) as u32;
-        let value = read_register(context.thread().state(), 2) as u32 as i32;
+        let value = read_register(context.thread().state(), 2);
         let timeout = read_register(context.thread().state(), 3) as i64;
-        if let Some(code) = validate_address(address, kind) {
+        // https://switchbrew.org/wiki/19.0.0#Kernel
+        let width = if kind == 3 { 8 } else { 4 };
+        if let Some(code) = validate_address(address, kind, width) {
             result(context, code);
             return resume();
         }
@@ -24,8 +26,12 @@ impl HorizonSvcDispatcher {
         } else {
             MemoryPermissions::READ
         };
-        let word = match AddressWord::capture(context, address, permissions) {
-            Ok(word) => word,
+        let range = match context.process().memory().space().capture_scalar(
+            GuestVirtualAddress::new(address),
+            width,
+            permissions,
+        ) {
+            Ok((range, _)) => range,
             Err(error) => return address_word_fault(context, 0x34, std::sync::Arc::new(error)),
         };
         let waits = context.process().address_waits().clone();
@@ -39,6 +45,28 @@ impl HorizonSvcDispatcher {
                     immediate: 0x34,
                     fault,
                 };
+                if kind == 3 {
+                    // WaitIfEqual64 shares the same address queue and signal
+                    // operation as the 32-bit waits. Compare all of X2.
+                    let range: nixe_memory::CapturedMemory = range.into();
+                    let mut bytes = [0; 8];
+                    let read = range[0]
+                        .allocation()
+                        .machine()
+                        .read_captured_into(&range, 0, &mut bytes)
+                        .map_err(|error| fault(std::sync::Arc::new(error)))?;
+                    if let nixe_memory::Access::Pending(pending) = read {
+                        match super::access::wait_access(context, 0x34, pending)? {
+                            nixe_memory::AccessResult::Read(data) if data.len() == bytes.len() => {
+                                bytes.copy_from_slice(&data);
+                            }
+                            _ => return Err(runtime_fault("64-bit address wait read completion")),
+                        }
+                    }
+                    return Ok(u64::from_le_bytes(bytes) == value);
+                }
+                let word = AddressWord::from_range(range);
+                let value = value as i32;
                 let mut observed =
                     super::access::wait_io(context, word.read_owned()).map_err(fault)?;
                 loop {
@@ -105,7 +133,7 @@ impl HorizonSvcDispatcher {
         let kind = read_register(context.thread().state(), 1) as u32;
         let value = read_register(context.thread().state(), 2) as u32 as i32;
         let count = read_register(context.thread().state(), 3) as u32 as i32;
-        if let Some(code) = validate_address(address, kind) {
+        if let Some(code) = validate_address(address, kind, 4) {
             result(context, code);
             return resume();
         }
@@ -180,12 +208,12 @@ fn signal_replacement(kind: u32, value: i32, count: i32, empty: bool, more: bool
     }
 }
 
-fn validate_address(address: u64, kind: u32) -> Option<HorizonKernelResult> {
+fn validate_address(address: u64, kind: u32, width: u8) -> Option<HorizonKernelResult> {
     if (KERNEL_ADDRESS_START..KERNEL_ADDRESS_END).contains(&address) {
         Some(HorizonKernelResult::INVALID_CURRENT_MEMORY)
-    } else if !address.is_multiple_of(4) {
+    } else if !address.is_multiple_of(u64::from(width)) {
         Some(HorizonKernelResult::INVALID_ADDRESS)
-    } else if kind > 2 {
+    } else if kind > 2 && (kind, width) != (3, 8) {
         Some(HorizonKernelResult::INVALID_ENUM_VALUE)
     } else {
         None
@@ -194,7 +222,26 @@ fn validate_address(address: u64, kind: u32) -> Option<HorizonKernelResult> {
 
 #[cfg(test)]
 mod tests {
-    use super::signal_replacement;
+    use super::{HorizonKernelResult, signal_replacement, validate_address};
+
+    #[test]
+    fn wait_if_equal_64_requires_eight_byte_alignment_and_is_not_a_signal() {
+        assert_eq!(validate_address(8, 3, 8), None);
+        assert_eq!(
+            validate_address(4, 3, 8),
+            Some(HorizonKernelResult::INVALID_ADDRESS)
+        );
+        assert_eq!(validate_address(4, 2, 4), None);
+        assert_eq!(
+            validate_address(8, 3, 4),
+            Some(HorizonKernelResult::INVALID_ENUM_VALUE)
+        );
+        assert_eq!(
+            validate_address(8, 4, 8),
+            Some(HorizonKernelResult::INVALID_ENUM_VALUE)
+        );
+    }
+
     #[test]
     fn conditional_signal_updates_match_bounded_and_unbounded_wait_counts() {
         for (kind, count, empty, more, expected) in [

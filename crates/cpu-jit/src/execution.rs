@@ -296,7 +296,7 @@ impl Core {
         } else {
             None
         };
-        let word = if call.exit.kind == 1
+        let word = if matches!(call.exit.kind, 1 | 4)
             || (call.exit.kind == 3 && !matches!(call.exit.detail, 3..=7 | 9))
         {
             match callbacks.cache.fetch(

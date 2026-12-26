@@ -1,4 +1,5 @@
 //! Process/vCPU execution with memory dependencies resolved by native callbacks.
+mod lse;
 use crate::{
     JitError, JitRunRequest,
     execution::{Configuration, Core, Event},
@@ -216,6 +217,23 @@ impl Process {
     }
 }
 impl Thread {
+    #[cold]
+    fn memory_fault(
+        &self,
+        state: &mut crate::ThreadState,
+        failure: MemoryAccessFailure,
+    ) -> CpuFault {
+        state.discard();
+        match failure {
+            // Native interruption is control flow, not a memory failure.
+            // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/core/arm/dynarmic/arm_dynarmic_64.cpp#L437-L439
+            MemoryAccessFailure::Stopped => self.process.stopped_fault(),
+            MemoryAccessFailure::Memory(error) => {
+                crate::unavailable_state_fault(self.process.fail(error).to_string())
+            }
+        }
+    }
+
     /// Kernel accesses on this core share native memory dependency cancellation.
     pub fn read_memory(
         &self,
@@ -299,20 +317,10 @@ impl Thread {
                 state.discard();
                 return Err(process.stopped_fault());
             }
-            let boundary = match self.core.run(worker, timer, process) {
-                Ok(boundary) => boundary,
-                Err(MemoryAccessFailure::Stopped) => {
-                    // Native interruption is control flow, not a memory failure.
-                    // https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/core/arm/dynarmic/arm_dynarmic_64.cpp#L437-L439
-                    state.discard();
-                    return Err(process.stopped_fault());
-                }
-                Err(MemoryAccessFailure::Memory(error)) => {
-                    let error = process.fail(error);
-                    state.discard();
-                    return Err(crate::unavailable_state_fault(error.to_string()));
-                }
-            };
+            let boundary = self
+                .core
+                .run(worker, timer, process)
+                .map_err(|error| self.memory_fault(state, error))?;
             if boundary.preempted {
                 return Ok(crate::report(CpuExit::Safepoint, state));
             }
@@ -374,11 +382,18 @@ impl Thread {
                     source,
                     immediate: event.detail,
                 },
-                4 => CpuExit::ArchitecturalException {
-                    source,
-                    kind: ExceptionKind::DataAbort,
-                    syndrome: None,
-                },
+                4 => {
+                    if lse::unaligned(process, state, source, event.word)
+                        .map_err(|error| self.memory_fault(state, error))?
+                    {
+                        continue;
+                    }
+                    CpuExit::ArchitecturalException {
+                        source,
+                        kind: ExceptionKind::DataAbort,
+                        syndrome: None,
+                    }
+                }
                 3 => match event.detail {
                     8 => CpuExit::ArchitecturalException {
                         source,

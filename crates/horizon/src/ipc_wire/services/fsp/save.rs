@@ -93,25 +93,28 @@ pub(in crate::ipc_wire::services) async fn open_save_data(
     let user = u128::from_le_bytes(request.data[16..32].try_into().unwrap());
     let id = u64::from_le_bytes(request.data[32..40].try_into().unwrap());
     let index = u16::from_le_bytes(request.data[42..44].try_into().unwrap());
-    if request.data[0] != 1 || id != 0 || request.data[41] != 0 {
-        return Err(unsupported("save space, static ID or rank is unsupported"));
+    if id != 0 || request.data[41] != 0 {
+        return Err(unsupported("save static ID or rank is unsupported"));
     }
     log::debug!(
         "fsp-srv open save data: program={program:#018x} type={} index={index} user_specified={}",
         request.data[40],
         user != 0,
     );
-    let (kind, slot) = match request.data[40] {
-        SaveDataSystem::ACCOUNT if user != 0 && index == 0 => ("account", user),
-        SaveDataSystem::DEVICE if user == 0 && index == 0 => ("device", 0),
-        SaveDataSystem::CACHE if user == 0 => ("cache", u128::from(index)),
+    let volume = match (request.data[0], request.data[40]) {
+        (1, SaveDataSystem::ACCOUNT) if user != 0 && index == 0 => {
+            saves.open(program, "account", user)
+        }
+        (1, SaveDataSystem::DEVICE) if user == 0 && index == 0 => saves.open(program, "device", 0),
+        (1, SaveDataSystem::CACHE) if user == 0 => saves.open(program, "cache", u128::from(index)),
+        (3, SaveDataSystem::TEMPORARY) if user == 0 && index == 0 => saves.open_temporary(program),
         _ => {
             return Err(unsupported(
-                "save-data type, index or user identity is unsupported",
+                "save space, type, index or user identity is unsupported",
             ));
         }
     };
-    let volume = match saves.open(program, kind, slot) {
+    let volume = match volume {
         Ok(volume) => volume,
         Err(error) => return semantic_error(request.token, Some(session), save_error(error)),
     };

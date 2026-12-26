@@ -60,11 +60,13 @@ fn emit_code(
 ) -> Result<(Box<[u32]>, StageLayout)> {
     let mut ctx = EmitContext::new(profile, runtime, program, layout)?;
     ctx.fix_bloom_effects = settings.fix_bloom_effects;
-    let physical = program
-        .info
-        .storage_buffers_descriptors
-        .iter()
-        .any(|d| matches!(d.address, crate::artifact::StorageAddress::Table(_)));
+    let physical = program.info.storage_buffers_descriptors.iter().any(|d| {
+        matches!(
+            d.address,
+            crate::artifact::StorageAddress::Table(_)
+                | crate::artifact::StorageAddress::Ranges { .. }
+        )
+    });
     if physical && !profile.support_buffer_device_address {
         return Err(CompileError::new(
             FailureCategory::Unsupported,

@@ -123,11 +123,9 @@ pub const fn emission_route(opcode: O) -> EmissionRoute {
         | O::BitCastU64F64
         | O::BitCastF16U16
         | O::BitCastF64U64
-        | O::GlobalAtomicIAdd32
         | O::GlobalAtomicSMin32
         | O::GlobalAtomicUMin32
         | O::GlobalAtomicSMax32
-        | O::GlobalAtomicUMax32
         | O::GlobalAtomicInc32
         | O::GlobalAtomicDec32
         | O::GlobalAtomicAnd32
@@ -197,6 +195,8 @@ pub const fn emission_route(opcode: O) -> EmissionRoute {
         | O::WritePhysical64
         | O::WritePhysical128
         | O::LoadGlobal32
+        | O::GlobalAtomicIAdd32
+        | O::GlobalAtomicUMax32
         | O::LoadGlobal64
         | O::LoadGlobal128
         | O::WriteGlobal32

@@ -246,6 +246,8 @@ pub struct Objects {
     pub write_global_func_u32: Id,
     pub write_global_func_u32x2: Id,
     pub write_global_func_u32x4: Id,
+    pub add_global: Id,
+    pub max_global: Id,
     pub input_position: Id,
     pub output_point_size: Id,
     pub output_position: Id,

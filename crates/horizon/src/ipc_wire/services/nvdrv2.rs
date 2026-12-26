@@ -158,31 +158,31 @@ pub(in crate::ipc_wire) async fn dispatch_nvdrv2(
                 (NvDrv2Device::ChannelGpu(channel), _) => {
                     channel::ioctl(session, fd, channel, ioctl, &input, &mut output)?
                 }
-                (NvDrv2Device::TsgGpu(tsg), 0xc0045401 | 0xc018540b)
+                (NvDrv2Device::TsgGpu(tsg), 0xc0045401 | 0xc0045402 | 0xc018540b)
                     if input.len() == output.len()
-                        && input.len() == if ioctl == 0xc0045401 { 4 } else { 24 } =>
+                        && input.len() == if ioctl == 0xc018540b { 24 } else { 4 } =>
                 {
-                    // https://switchbrew.org/wiki/NV_services#NVGPU_TSG_IOCTL_BIND_CHANNEL_EX
                     let target = request_u32(&input, 0).unwrap();
-                    let subcontext = if input.len() == 24 {
-                        request_u32(&input, 4).unwrap()
-                    } else {
-                        0
-                    };
-                    if subcontext >= 64 {
-                        return Err(IpcWireError::Malformed("TSG subcontext out of range"));
-                    }
                     let files = session.state.lock().unwrap();
                     let Some(NvDrv2Device::ChannelGpu(channel)) = files.files.get(&target).cloned()
                     else {
-                        return Err(IpcWireError::Malformed("TSG bind requires a channel fd"));
+                        return Err(IpcWireError::Malformed("TSG requires a channel fd"));
                     };
                     drop(files);
                     let mut channel = channel.lock().unwrap();
-                    if channel.group.is_some() {
-                        return Err(IpcWireError::Malformed("GPU channel already grouped"));
+                    if ioctl == 0xc0045402 {
+                        channel::unbind_tsg(&mut channel, tsg)?;
+                    } else {
+                        // https://switchbrew.org/wiki/NV_services#NVGPU_TSG_IOCTL_BIND_CHANNEL_EX
+                        let subcontext = request_u32(&input, 4).unwrap_or(0);
+                        if subcontext >= 64 {
+                            return Err(IpcWireError::Malformed("TSG subcontext out of range"));
+                        }
+                        if channel.group.is_some() {
+                            return Err(IpcWireError::Malformed("GPU channel already grouped"));
+                        }
+                        channel.group = Some((tsg.clone(), subcontext));
                     }
-                    channel.group = Some((tsg.clone(), subcontext));
                     output.copy_from_slice(&input);
                 }
                 (NvDrv2Device::TsgGpu(tsg), 0x00005403 | 0x00005404)
@@ -278,13 +278,16 @@ pub(in crate::ipc_wire) async fn dispatch_nvdrv2(
                     let bytes: Vec<_> = items.into_iter().flat_map(u32::to_le_bytes).collect();
                     extra[..count].copy_from_slice(&bytes[..count]);
                 }
-                (NvDrv2Device::ControlGpu, 0xc0e04705)
+                (NvDrv2Device::ControlGpu, 0xc0e04705 | 0xc0e84705)
                     if input.len() >= 16 && output.len() == input.len() =>
                 {
+                    // SDK 22.2.8 reserves 0xd8 bytes for characteristics. Report
+                    // only the 0xd0-byte profile this driver actually provides.
+                    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/nvdrv/devices/nvhost_ctrl_gpu.cpp#L302
                     let requested = request_u64(&input, 0).unwrap();
                     output.copy_from_slice(&input);
-                    output[..8].copy_from_slice(&0xd0_u64.to_le_bytes());
                     let properties = crate::gsv::characteristics::encode();
+                    output[..8].copy_from_slice(&(properties.len() as u64).to_le_bytes());
                     let count = requested.min(properties.len() as u64) as usize;
                     let embedded = count.min(output.len() - 16);
                     output[16..16 + embedded].copy_from_slice(&properties[..embedded]);

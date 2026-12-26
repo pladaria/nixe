@@ -20,17 +20,27 @@ mod worker;
 pub(crate) use worker::RenderError;
 
 pub(crate) const PARAMETER_SIZE: usize = 0x34;
-pub(crate) const CURRENT_REVISION: u32 = 15;
+
+// @SPECULATIVE: the native REv16 ABI uses the same feature set as REv15.
+// The legacy REV ABI still tops out at 15, including on Switch 2.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/audio_core/common/feature_support.h#L18-L23
+fn current_revision(revision: u32) -> u32 {
+    if revision & 0xffffff == 0x764552 {
+        16
+    } else {
+        15
+    }
+}
 
 pub(crate) fn revision_number(revision: u32) -> Option<u32> {
-    // Both platforms use the same revision numbers; Ounce distinguishes the
-    // ABI with a lowercase v. Higher revisions need their actual DSP features.
     // https://switchbrew.org/wiki/Audio_services#BehaviorInfo_Revision
     if !matches!(revision & 0xffffff, 0x564552 | 0x764552) {
         return None;
     }
     let number = (revision >> 24).checked_sub(u32::from(b'0'))?;
-    (1..=CURRENT_REVISION).contains(&number).then_some(number)
+    (1..=current_revision(revision))
+        .contains(&number)
+        .then_some(number)
 }
 
 pub(crate) fn revision_for_platform(
@@ -318,6 +328,26 @@ mod tests {
         for revision in [7, 8, 9, 15] {
             assert_eq!(params.work_buffer_size(revision), Some(0x4a000));
         }
+    }
+
+    #[test]
+    fn revision_16_requires_the_native_switch_2_audio_abi() {
+        use nixe_cpu::platform::TargetPlatform::{Switch1, Switch2};
+        let native = u32::from_le_bytes(*b"REv@");
+        assert_eq!(revision_for_platform(native, Switch2), Some(16));
+        assert_eq!(revision_for_platform(native, Switch1), None);
+        assert_eq!(
+            revision_for_platform(u32::from_le_bytes(*b"REvA"), Switch2),
+            None
+        );
+        assert_eq!(
+            revision_for_platform(u32::from_le_bytes(*b"REV@"), Switch2),
+            None
+        );
+        assert_eq!(
+            revision_for_platform(u32::from_le_bytes(*b"REV?"), Switch1),
+            Some(15)
+        );
     }
 
     #[test]

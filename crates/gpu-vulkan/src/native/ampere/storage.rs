@@ -74,6 +74,9 @@ impl NativeExecution<'_> {
         if let StorageAddress::Table(span) = slot.address {
             return self.ampere_pointer_table(memory, constants, stage, slot, input, span);
         }
+        if let StorageAddress::Ranges { direct, indirect } = slot.address {
+            return self.ampere_range_table(memory, constants, stage, slot, direct, indirect);
+        }
         let (base, size) = constants
             .get(slot.cbuf as usize)
             .copied()
@@ -213,6 +216,102 @@ impl NativeExecution<'_> {
 }
 
 impl NativeExecution<'_> {
+    fn ampere_range_table(
+        &mut self,
+        memory: &mut impl RenderMemory,
+        constants: &[Option<(u64, u32)>],
+        stage: usize,
+        slot: &StorageSlot,
+        direct: u32,
+        indirect: u32,
+    ) -> Result<(), VulkanError> {
+        use nixe_gpu::native::GuestBufferRange;
+        let (base, size) = constants
+            .get(slot.cbuf as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| compilation("indexed storage uses a disabled constant buffer"))?;
+        let first = u64::from(slot.offset);
+        let last = (direct | indirect)
+            .checked_ilog2()
+            .ok_or_else(|| compilation("empty indexed storage table"))?;
+        let length = u64::from(last) * 16 + 8;
+        let table = base
+            .checked_add(first)
+            .filter(|_| first + length <= u64::from(size))
+            .ok_or_else(|| compilation("indexed storage exceeds its constant buffer"))?;
+        let mut words = vec![0; length as usize];
+        shader::read_into(&mut self.residency, memory, table, &mut words)?;
+        let source = memory
+            .buffer_range(table, length, false)
+            .map_err(compilation)?;
+        let mut guests = Vec::new();
+        let mut targets = Vec::new();
+        for (field, mut mask) in [(false, direct), (true, indirect)] {
+            while mask != 0 {
+                let at = mask.trailing_zeros() as usize * 16;
+                mask &= mask - 1;
+                let mut address = u64::from_le_bytes(words[at..at + 8].try_into().unwrap());
+                if field && address != 0 && memory.image_device_address(address)?.is_some() {
+                    address = u64::from_le_bytes(shader::read::<8>(
+                        &mut self.residency,
+                        memory,
+                        address,
+                    )?);
+                }
+                guests.push(address);
+                // A slot can be null or carry non-pointer data on a different
+                // branch. Never publish an unmapped guest word as a device pointer.
+                if address == 0 || memory.image_device_address(address)?.is_none() {
+                    targets.push(None);
+                    continue;
+                }
+                // @SIMPLIFICATION Use the same contiguous bound as bare
+                // storage bindings when the guest supplies no byte count.
+                let bytes = memory
+                    .buffer_layout_size(address, BARE_STORAGE_BYTES)
+                    .map_err(compilation)?;
+                let range = memory
+                    .buffer_range(address, bytes, false)
+                    .map_err(compilation)?;
+                if !address.is_multiple_of(4)
+                    || range.size == 0
+                    || address.checked_add(range.size).is_none()
+                {
+                    return Err(compilation("invalid indexed storage target"));
+                }
+                targets.push(Some(GuestBufferRange {
+                    address: range.device,
+                    size: range.size.min(bytes),
+                }));
+            }
+        }
+        let binding = self.residency.range_table(&targets, &guests)?;
+        self.residency
+            .runtime
+            .buffer_bindings
+            .channel
+            .storage_buffers[stage][slot.slot] = Some(StorageBuffer {
+            key: StorageBufferKey {
+                descriptor: [table, length],
+                size_hint: None,
+                address_space: memory.image_space_id(),
+                mapping_generation: memory.mapping_generation(),
+                written: slot.written,
+            },
+            source: GuestBufferRange {
+                address: source.device,
+                size: source.size,
+            },
+            gpu_address: table,
+            write_bytes: source.size,
+            native: Some(crate::residency::StorageBufferBinding::PointerTable(
+                Arc::new(binding),
+            )),
+        });
+        Ok(())
+    }
+
     fn ampere_pointer_table(
         &mut self,
         memory: &mut impl RenderMemory,

@@ -114,6 +114,25 @@ impl EmitContext<'_> {
     }
     pub(super) fn buffer_instruction(&mut self, ir: &Ir, id: InstId) -> Result<Option<Id>> {
         let opcode = ir.inst(id)?.opcode();
+        if matches!(opcode, O::GlobalAtomicIAdd32 | O::GlobalAtomicUMax32) {
+            let function = if opcode == O::GlobalAtomicIAdd32 {
+                self.objects.add_global
+            } else {
+                self.objects.max_global
+            };
+            if function == Id::NONE {
+                return Err(unsupported("Global atomic requires bounded native ranges"));
+            }
+            let address = self.def(ir, ir.inst(id)?.arg(0)?)?;
+            let value = self.def(ir, ir.inst(id)?.arg(1)?)?;
+            return self
+                .op(
+                    Op::FunctionCall,
+                    self.types.u32[0],
+                    &[function, address, value],
+                )
+                .map(Some);
+        }
         let physical = match opcode {
             O::LoadPhysical32 => Some((32, false)),
             O::LoadPhysical64 => Some((64, false)),

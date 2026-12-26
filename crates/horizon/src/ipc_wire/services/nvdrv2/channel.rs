@@ -3,6 +3,24 @@
 use super::*;
 use std::sync::{Arc, Mutex};
 
+// https://switchbrew.org/wiki/NV_services#NVGPU_TSG_IOCTL_UNBIND_CHANNEL
+pub(super) fn unbind_tsg(
+    channel: &mut crate::gsv::channel::Channel,
+    tsg: &Arc<Mutex<crate::gsv::Tsg>>,
+) -> Result<(), IpcWireError> {
+    if !channel
+        .group
+        .as_ref()
+        .is_some_and(|(owner, _)| Arc::ptr_eq(owner, tsg))
+    {
+        return Err(IpcWireError::Malformed(
+            "GPU channel does not belong to this TSG",
+        ));
+    }
+    channel.group = None;
+    Ok(())
+}
+
 pub(super) async fn submit(
     process: &Request,
     session: &crate::NvDrv2Session,
@@ -262,4 +280,24 @@ pub(super) fn ioctl(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_owning_tsg_can_detach_a_channel() {
+        let owner = Arc::new(Mutex::new(crate::gsv::Tsg::default()));
+        let other = Arc::new(Mutex::new(crate::gsv::Tsg::default()));
+        let mut channel = crate::gsv::channel::Channel {
+            group: Some((owner.clone(), 3)),
+            ..Default::default()
+        };
+        assert!(unbind_tsg(&mut channel, &other).is_err());
+        assert_eq!(channel.group.as_ref().unwrap().1, 3);
+        unbind_tsg(&mut channel, &owner).unwrap();
+        assert!(channel.group.is_none());
+        assert!(unbind_tsg(&mut channel, &owner).is_err());
+    }
 }

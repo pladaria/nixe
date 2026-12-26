@@ -12,6 +12,20 @@ pub(super) struct Parameters {
     float: Option<([f32; 3], [f32; 2])>,
 }
 impl Parameters {
+    pub(super) fn pair(raw: &[u8], revision: u32) -> [Self; 2] {
+        std::array::from_fn(|i| {
+            if revision >= 15 {
+                Self::decode_float(&raw[i * 0x18..][..0x18])
+            } else {
+                Self::decode(&raw[i * 0xc..][..0xc])
+            }
+        })
+    }
+
+    pub(super) fn enabled(self) -> bool {
+        self.enabled
+    }
+
     pub(super) fn q14(feed: [i16; 3], feedback: [i16; 2]) -> Self {
         Self {
             enabled: true,

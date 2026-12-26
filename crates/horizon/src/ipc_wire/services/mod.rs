@@ -25,8 +25,10 @@ mod nim;
 pub(super) use nim::dispatch_nim;
 mod nfp;
 mod ngc;
+mod nsd;
 pub(super) use nfp::dispatch_nfp;
 pub(super) use ngc::dispatch_ngc;
+pub(super) use nsd::dispatch_nsd;
 mod bsd;
 mod caps;
 mod chat;
@@ -99,3 +101,39 @@ pub(super) use time::{
     dispatch_steady_clock, dispatch_system_clock, dispatch_time, dispatch_timezone,
 };
 pub(super) use vi::{dispatch_vi, vi_object_name};
+
+impl crate::object::RootSession {
+    fn validate_request(
+        &self,
+        request: &prelude::CmifRequest<'_>,
+    ) -> Result<(), crate::HorizonIpcResult> {
+        use prelude::{DomainRequest, HorizonIpcResult};
+        match &request.domain {
+            Some(DomainRequest::SendMessage {
+                object_id: 1,
+                input_objects,
+            }) if input_objects.is_empty() => Ok(()),
+            Some(DomainRequest::SendMessage { object_id: 1, .. }) => {
+                Err(HorizonIpcResult::CMIF_INVALID_IN_HEADER)
+            }
+            Some(_) => Err(HorizonIpcResult::CMIF_TARGET_NOT_FOUND),
+            None if self.domain.is_domain() => Err(HorizonIpcResult::CMIF_INVALID_IN_HEADER),
+            None => Ok(()),
+        }
+    }
+
+    fn error(
+        &self,
+        token: u32,
+        result: crate::HorizonIpcResult,
+    ) -> Result<(Vec<u8>, Option<u32>), prelude::IpcWireError> {
+        if self.domain.is_domain() {
+            Ok((
+                prelude::encode_domain_response(token, result, &[], &[], &[])?,
+                None,
+            ))
+        } else {
+            prelude::cmif_error(token, result)
+        }
+    }
+}

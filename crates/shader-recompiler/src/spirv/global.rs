@@ -131,6 +131,13 @@ impl EmitContext<'_> {
         if !info.uses_global_memory || !self.profile.support_int64 {
             return Ok(());
         }
+        if info
+            .storage_buffers_descriptors
+            .iter()
+            .any(|d| matches!(d.address, crate::artifact::StorageAddress::Ranges { .. }))
+        {
+            return self.define_range_accessors(info);
+        }
         self.objects.load_global_func_u32 = self.global_access(info, K::U32, false)?;
         self.objects.write_global_func_u32 = self.global_access(info, K::U32, true)?;
         self.objects.load_global_func_u32x2 = self.global_access(info, K::U32x2, false)?;

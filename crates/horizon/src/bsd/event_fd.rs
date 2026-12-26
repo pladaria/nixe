@@ -14,6 +14,12 @@ pub(crate) const INVAL: u32 = 22;
 const MFILE: u32 = 24;
 const MAX_COUNTER: u64 = u64::MAX - 1;
 const NONBLOCK: u32 = 0x800;
+const EFD_SEMAPHORE: u32 = 1;
+// @SPECULATIVE: the native SDK also requests bit 1 together with NONBLOCK
+// for local wakeups. Treat it as close-on-exec. Descriptors are scoped to
+// one BSD client and never inherited across a process launch.
+const EFD_CLOEXEC: u32 = 2;
+const EFD_NONBLOCK: u32 = 4;
 
 #[derive(Debug, Default)]
 pub(crate) struct Descriptors(Mutex<BTreeMap<i32, Arc<EventFd>>>);
@@ -25,7 +31,7 @@ impl Descriptors {
         initial: u64,
         flags: u32,
     ) -> Result<i32, u32> {
-        if initial > MAX_COUNTER || flags & !5 != 0 {
+        if initial > MAX_COUNTER || flags & !(EFD_SEMAPHORE | EFD_CLOEXEC | EFD_NONBLOCK) != 0 {
             return Err(INVAL);
         }
         let mut table = self.0.lock().unwrap();
@@ -36,8 +42,12 @@ impl Descriptors {
                 kernel: kernel.clone(),
                 state: Mutex::new(State {
                     counter: initial,
-                    semaphore: flags & 1 != 0,
-                    flags: if flags & 4 != 0 { NONBLOCK } else { 0 },
+                    semaphore: flags & EFD_SEMAPHORE != 0,
+                    flags: if flags & EFD_NONBLOCK != 0 {
+                        NONBLOCK
+                    } else {
+                        0
+                    },
                     closed: false,
                     changed: None,
                 }),
@@ -166,5 +176,23 @@ impl EventFd {
             }
             _ => Err(INVAL),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_wakeup_fd_is_nonblocking_and_drains_the_counter() {
+        let descriptors = Descriptors::default();
+        let kernel = crate::test_memory::kernel();
+        let fd = descriptors.create(&kernel, 0, 0x6).unwrap();
+        let event = descriptors.get(fd).unwrap();
+        assert!(matches!(event.access(None), Err(AGAIN)));
+        assert!(matches!(event.access(Some(3)), Ok(Access::Ready(8))));
+        assert!(matches!(event.access(None), Ok(Access::Ready(3))));
+        assert!(matches!(event.access(None), Err(AGAIN)));
+        assert_eq!(descriptors.create(&kernel, 0, 0x8), Err(INVAL));
     }
 }

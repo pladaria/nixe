@@ -252,13 +252,15 @@ fn ampere_pointer_fields_require_a_matching_guard_and_a_fixed_offset()
         passes::global_memory_to_storage,
         types::{ByteOffset, CbufIndex},
     };
-    for (same_guard, dynamic, accepted) in [
-        (true, false, true),
-        (false, false, false),
-        (true, true, false),
+    for (stage, same_guard, dynamic, accepted) in [
+        (Stage::Compute, true, false, true),
+        (Stage::Fragment, true, false, true),
+        (Stage::Compute, false, false, false),
+        (Stage::Compute, true, true, false),
+        (Stage::Fragment, true, true, false),
     ] {
         let mut ir = Ir::new()?;
-        let mut program = Program::new(Stage::Compute);
+        let mut program = Program::new(stage);
         let [head, load, join, access] = guarded_access(&mut ir, &mut program)?;
         let mut e = Emitter::new(&mut ir, head)?;
         let lane = e.emit(O::LaneId, &[], 0)?;
@@ -300,7 +302,7 @@ fn ampere_pointer_fields_require_a_matching_guard_and_a_fixed_offset()
         let mut env = SnapshotEnvironment::new(
             EnvironmentMetadata {
                 isa: ShaderIsa::Ampere,
-                stage: Stage::Compute,
+                stage,
                 ..Default::default()
             },
             Observations {
@@ -326,6 +328,65 @@ fn ampere_pointer_fields_require_a_matching_guard_and_a_fixed_offset()
         } else {
             assert_eq!(ir.inst(read)?.opcode(), O::LoadGlobal32);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn bounded_global_loads_stores_and_atomics_validate() -> nixe_shader_recompiler::Result<()> {
+    use nixe_shader_recompiler::artifact::{StorageAddress, StorageBufferDescriptor};
+    let mut ir = Ir::new()?;
+    let block = ir.new_block()?;
+    let address = V::U64(0x10_0000_0000);
+    let data = ir.append(block, O::LoadGlobal64, &[address], 0)?;
+    ir.append(block, O::WriteGlobal64, &[address, V::Inst(data)], 0)?;
+    for op in [O::GlobalAtomicIAdd32, O::GlobalAtomicUMax32] {
+        ir.append(block, op, &[address, V::U32(4)], 0)?;
+    }
+    let mut program = Program::new(Stage::Compute);
+    program.blocks.push(block);
+    program.syntax = vec![N::Block(block), N::Return];
+    program.execution.workgroup_size = [32, 1, 1];
+    program.info.uses_int64 = true;
+    program.info.uses_global_memory = true;
+    program.info.stores_global_memory = true;
+    program.info.used_storage_buffer_types = Type::U32 | Type::U32x2 | Type::U32x4;
+    for is_written in [false, true] {
+        program
+            .info
+            .storage_buffers_descriptors
+            .push(StorageBufferDescriptor {
+                count: 1,
+                is_written,
+                address: StorageAddress::Ranges {
+                    direct: 0b110,
+                    indirect: 1,
+                },
+                ..Default::default()
+            })?;
+    }
+    let shader = emit_spirv(
+        &mut ir,
+        program,
+        &Profile {
+            support_int64: true,
+            support_buffer_device_address: true,
+            support_descriptor_aliasing: true,
+            ..profile()
+        },
+        &RuntimeInfo::default(),
+        &CompilerSettings::default(),
+        &mut Bindings::default(),
+    )?;
+    validate(&shader, "bounded-global");
+    let ops = operations(&shader.words);
+    for expected in [
+        Op::AtomicIAdd,
+        Op::AtomicUMax,
+        Op::ULessThanEqual,
+        Op::ConvertUToPtr,
+    ] {
+        assert!(ops.iter().any(|(op, _)| *op == expected));
     }
     Ok(())
 }
@@ -754,6 +815,55 @@ fn ampere_immediate_uniform_wide_multiply_reads_before_overwriting_the_pair()
     }
     assert_eq!(product, Some(V::U32(0xaaaaaaab)));
     assert_eq!(writes, [V::U32(10), V::U32(11)]);
+    Ok(())
+}
+
+#[test]
+fn ampere_uniform_byte_permutation_reads_and_writes_only_uniforms()
+-> nixe_shader_recompiler::Result<()> {
+    use nixe_shader_recompiler::{
+        ampere::translate::AmpereTranslator,
+        frontend::asl::{CodeBlock, CodeTranslator},
+    };
+    // UPRMT UR4, UR7, 0x8880, URZ sign-extends the low byte.
+    let mut env = ampere_vertex(&[0x000fce00_0800003f_00008880_07047896]);
+    let mut ir = Ir::new()?;
+    let current = ir.new_block()?;
+    AmpereTranslator.translate(
+        &mut env,
+        &mut CodeBlock {
+            ir: &mut ir,
+            current,
+            syntax: &mut Vec::new(),
+        },
+        ProgramOffset(0x80),
+        ProgramOffset(0x90),
+    )?;
+    let mut registers = Vec::new();
+    let mut signed = 0;
+    for &id in ir.block(current)?.instructions() {
+        let inst = ir.inst(id)?;
+        match inst.opcode() {
+            O::GetRegister | O::SetRegister => panic!("unexpected general register"),
+            O::GetUniformRegister | O::SetUniformRegister => {
+                registers.push((inst.opcode(), inst.arg(0)?))
+            }
+            O::BitFieldSExtract => {
+                assert_eq!(inst.arg(1)?, V::U32(7));
+                assert_eq!(inst.arg(2)?, V::U32(1));
+                signed += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        registers,
+        [
+            (O::GetUniformRegister, V::U32(7)),
+            (O::SetUniformRegister, V::U32(4))
+        ]
+    );
+    assert_eq!(signed, 3);
     Ok(())
 }
 

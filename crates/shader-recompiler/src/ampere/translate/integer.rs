@@ -70,11 +70,17 @@ impl Visitor<'_> {
 
     pub(super) fn permute_bytes(&mut self) -> Result<()> {
         let i = self.instruction;
-        if i.bits(48, 16) != 0 || i.bits(72, 24) != 0 {
+        // UPRMT uses the same immediate selectors and the uniform register file.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L350-L384
+        let uniform = i.opcode() == 0x896;
+        if i.bits(48, 16) != 0
+            || i.bits(72, 24) != u32::from(uniform) << 19
+            || (uniform && (i.bits(12, 4) != 7 || i.bits(16, 8) >= 63))
+        {
             return Err(unsupported("Native byte permutation mode"));
         }
-        let a = self.reg(i.bits(24, 8))?;
-        let b = self.reg(i.bits(64, 8))?;
+        let a = self.register(i.bits(24, 8), uniform)?;
+        let b = self.register(i.bits(64, 8), uniform)?;
         let mut result = Value::U32(0);
         // Each nibble selects one byte of b:a, optionally replicating its sign.
         // https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-prmt
@@ -93,7 +99,7 @@ impl Visitor<'_> {
                 self.emit
                     .bit_field_insert(result, value, Value::U32(byte * 8), Value::U32(8))?;
         }
-        self.write(result)
+        self.write_register(result, uniform)
     }
     pub(super) fn bit_scan(&mut self) -> Result<()> {
         let i = self.instruction;
@@ -636,6 +642,24 @@ impl Visitor<'_> {
         }
         Ok(())
     }
+    // F2IP.U8.F32 Rd, Ra, Rb, RZ packs two already scaled floats. Read
+    // both registers before updating Rd, which can alias either input.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L2203-L2236
+    pub(super) fn f2ip(&mut self) -> Result<()> {
+        let i = self.instruction;
+        if i.bits(40, 24) != 0 || !matches!(i.bits(64, 32), 0x04ff | 0xc4ff) {
+            return Err(unsupported("Native packed float-to-byte mode"));
+        }
+        let b = self.operand(1)?;
+        let lo = self.float_to_integer(b, 8, false)?;
+        let a = self.operand(0)?;
+        let hi = self.float_to_integer(a, 8, false)?;
+        let packed = self
+            .emit
+            .bit_field_insert(lo, hi, Value::U32(8), Value::U32(8))?;
+        self.write(packed)
+    }
+
     pub(super) fn f2i(&mut self) -> Result<()> {
         let i = self.instruction;
         let uniform = i.opcode() == 0xd05;
@@ -655,6 +679,19 @@ impl Visitor<'_> {
             return Err(unsupported("Native float-to-integer format"));
         }
         let value = self.operand(1)?;
+        let bits = if byte {
+            8
+        } else if short {
+            16
+        } else {
+            32
+        };
+        let converted = self.float_to_integer(value, bits, i.bits(72, 1) != 0)?;
+        self.write(converted)
+    }
+
+    fn float_to_integer(&mut self, value: Value, bits: u32, signed: bool) -> Result<Value> {
+        let i = self.instruction;
         let control = FpControl {
             fmz_mode: if i.bits(80, 1) != 0 {
                 FmzMode::FTZ
@@ -669,16 +706,15 @@ impl Visitor<'_> {
             2 => self.emit.fp_ceil(value, control)?,
             _ => self.emit.fp_trunc(value, control)?,
         };
-        let signed = i.bits(72, 1) != 0;
         // Convert only a representable value. In particular 2^31 and 2^32
         // round above the corresponding integer maxima in F32.
-        let (min, max, saturation) = if byte && signed {
+        let (min, max, saturation) = if bits == 8 && signed {
             (-128.0f32, 127.0f32, i8::MAX as u32)
-        } else if byte {
+        } else if bits == 8 {
             (0.0, 255.0, u8::MAX as u32)
-        } else if short && signed {
+        } else if bits == 16 && signed {
             (-32768.0, 32767.0, i16::MAX as u32)
-        } else if short {
+        } else if bits == 16 {
             (0.0, 65535.0, u16::MAX as u32)
         } else if signed {
             (-2147483648.0f32, 2147483520.0f32, i32::MAX as u32)
@@ -697,9 +733,7 @@ impl Visitor<'_> {
             self.emit
                 .fp_clamp(value, Value::F32(min.to_bits()), Value::F32(max.to_bits()))?;
         let converted = self.emit.convert_f_to_i(32, signed, bounded)?;
-        let value = self
-            .emit
-            .select(overflow, Value::U32(saturation), converted)?;
-        self.write(value)
+        self.emit
+            .select(overflow, Value::U32(saturation), converted)
     }
 }

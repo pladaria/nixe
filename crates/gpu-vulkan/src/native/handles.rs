@@ -103,7 +103,10 @@ impl<F: FnMut(HandleWord) -> Result<u32, VulkanError>> HandleMemory for HandleRe
             )?;
             if descriptor.count != 1
                 || binding >= MAX_SSBOS
-                || matches!(descriptor.address, StorageAddress::Table(_))
+                || matches!(
+                    descriptor.address,
+                    StorageAddress::Table(_) | StorageAddress::Ranges { .. }
+                )
             {
                 return Err(VulkanError::InvalidResource(
                     "texture handle storage pointer array unsupported",

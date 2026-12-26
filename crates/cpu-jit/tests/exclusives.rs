@@ -29,6 +29,12 @@ fn x(i: u8) -> A64Register {
     A64Register::General(A64GeneralRegister::new(i).unwrap())
 }
 fn fixture(code: &[u32]) -> (Arc<AddressSpace>, Arc<JitProcess>) {
+    platform_fixture(TargetPlatform::Switch1, code)
+}
+fn platform_fixture(
+    platform: TargetPlatform,
+    code: &[u32],
+) -> (Arc<AddressSpace>, Arc<JitProcess>) {
     let machine = Machine::new(2 * PAGE_SIZE).unwrap();
     let account = machine.account(2 * PAGE_SIZE).unwrap();
     let executable = account.allocate(PAGE_SIZE).unwrap();
@@ -62,9 +68,9 @@ fn fixture(code: &[u32]) -> (Arc<AddressSpace>, Arc<JitProcess>) {
             .unwrap();
     }
     let process = JitProcess::new(
-        ProcessCpuContext::for_platform(TargetPlatform::Switch1, memory.identity()),
+        ProcessCpuContext::for_platform(platform, memory.identity()),
         memory.clone(),
-        19_200_000,
+        u64::from(platform.counter_frequency()),
         None,
     )
     .unwrap();
@@ -94,6 +100,89 @@ fn run(jit: &mut JitThread, state: &mut ThreadState) -> CpuExit {
             .stop;
         if !matches!(stop, CpuExit::Safepoint) || std::time::Instant::now() >= deadline {
             return stop;
+        }
+    }
+}
+
+#[test]
+fn switch2_ldadd_returns_the_old_word_and_preserves_adjacent_bytes() {
+    // LDADD W0, W1, [X1] aliases the base with the output register.
+    let (memory, process) = platform_fixture(TargetPlatform::Switch2, &[0xb8200021, 0xd4000001]);
+    let mut jit = process.create_thread().unwrap();
+    for offset in [1, 7, 11] {
+        memory
+            .write_value(DATA, 16, u128::MAX)
+            .unwrap()
+            .into_ready()
+            .unwrap();
+        let mut registers = state();
+        registers.write_x(x(1), DATA.get() + offset);
+        assert!(matches!(
+            run(&mut jit, &mut registers),
+            CpuExit::SupervisorCall { .. }
+        ));
+        assert_eq!(registers.read_x(x(1)), u64::from(u32::MAX));
+        let expected = !(u128::from(u32::MAX) << (offset * 8)) | (6_u128 << (offset * 8));
+        assert_eq!(
+            memory.read_value(ALIAS, 16).unwrap().into_ready().unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn switch2_ldadd_crossing_a_sixteen_byte_boundary_faults_before_writing() {
+    let (memory, process) = platform_fixture(TargetPlatform::Switch2, &[0xb8200021, 0xd4000001]);
+    let mut registers = state();
+    registers.write_x(x(1), DATA.get() + 13);
+    assert!(matches!(
+        run(&mut process.create_thread().unwrap(), &mut registers),
+        CpuExit::ArchitecturalException {
+            kind: nixe_cpu::exception::ExceptionKind::DataAbort,
+            ..
+        }
+    ));
+    assert_eq!(registers.read_x(x(1)), DATA.get() + 13);
+    assert_eq!(
+        memory.read_value(DATA, 16).unwrap().into_ready().unwrap(),
+        0
+    );
+}
+
+#[test]
+fn switch2_unaligned_cas_and_casp_compare_only_the_requested_field() {
+    // CASAL W0, W2, [X1] and CASPL W0, W1, W2, W3, [X4].
+    for (word, pair) in [(0x88e0fc22, false), (0x0820fc82, true)] {
+        let (memory, process) = platform_fixture(TargetPlatform::Switch2, &[word, 0xd4000001]);
+        let mut jit = process.create_thread().unwrap();
+        let old = 0x1234_5678_89ab_cdef_u64;
+        let initial = 0xdead | (u128::from(old) << 16);
+        for equal in [true, false] {
+            memory
+                .write_value(DATA, 16, initial)
+                .unwrap()
+                .into_ready()
+                .unwrap();
+            let mut registers = state();
+            registers.write_x(x(0), old ^ u64::from(!equal));
+            registers.write_x(x(1), if pair { old >> 32 } else { DATA.get() + 2 });
+            registers.write_x(x(2), 5);
+            registers.write_x(x(3), 9);
+            registers.write_x(x(4), DATA.get() + 2);
+            assert!(matches!(
+                run(&mut jit, &mut registers),
+                CpuExit::SupervisorCall { .. }
+            ));
+            assert_eq!(registers.read_x(x(0)), old & 0xffff_ffff);
+            if pair {
+                assert_eq!(registers.read_x(x(1)), old >> 32);
+            }
+            let high = if pair { 9 } else { old >> 32 };
+            let updated = (u128::from(high) << 48) | 0x5_dead;
+            assert_eq!(
+                memory.read_value(DATA, 16).unwrap().into_ready().unwrap(),
+                if equal { updated } else { initial }
+            );
         }
     }
 }

@@ -252,6 +252,7 @@ impl Decoder {
         let name = match codec {
             3 => "H.264",
             9 => "VP9",
+            10 => "AV1",
             _ => return Err(format!("unsupported video codec {codec}")),
         };
         if let Some(uuid) = device {

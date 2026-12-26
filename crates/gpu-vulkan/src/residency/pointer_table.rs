@@ -16,6 +16,25 @@ impl Residency<'_> {
         padding: u64,
         start: i32,
     ) -> Result<PointerTableBinding, VulkanError> {
+        self.translated_table(targets, padding, start, None)
+    }
+
+    pub(crate) fn range_table(
+        &mut self,
+        targets: &[Option<GuestBufferRange>],
+        guest_addresses: &[u64],
+    ) -> Result<PointerTableBinding, VulkanError> {
+        assert_eq!(targets.len(), guest_addresses.len());
+        self.translated_table(targets, 0, 0, Some(guest_addresses))
+    }
+
+    fn translated_table(
+        &mut self,
+        targets: &[Option<GuestBufferRange>],
+        padding: u64,
+        start: i32,
+        guest_addresses: Option<&[u64]>,
+    ) -> Result<PointerTableBinding, VulkanError> {
         if !self.runtime.device.profile().buffer_device_address {
             return Err(VulkanError::InvalidResource(
                 "indirect pointer tables require buffer device addresses",
@@ -74,10 +93,12 @@ impl Residency<'_> {
                     )
                 });
             }
-            let mut bytes = vec![0u8; padding as usize + targets.len() * 8];
-            for (target, bytes) in targets
+            let stride = if guest_addresses.is_some() { 24 } else { 8 };
+            let mut bytes = vec![0u8; padding as usize + targets.len() * stride];
+            for (i, (target, bytes)) in targets
                 .iter()
-                .zip(bytes[padding as usize..].chunks_exact_mut(8))
+                .zip(bytes[padding as usize..].chunks_exact_mut(stride))
+                .enumerate()
             {
                 let Some(target) = target else { continue };
                 let index = merged.partition_point(|range| range.address <= target.address) - 1;
@@ -87,7 +108,14 @@ impl Residency<'_> {
                 let native = native.checked_add_signed(-i64::from(start)).ok_or(
                     VulkanError::InvalidResource("native indirect pointer overflow"),
                 )?;
-                bytes.copy_from_slice(&native.to_le_bytes());
+                if let Some(guests) = guest_addresses {
+                    if !native.is_multiple_of(4) || native.checked_add(target.size).is_none() {
+                        return Err(VulkanError::InvalidResource("invalid native shader range"));
+                    }
+                    bytes[..8].copy_from_slice(&guests[i].to_le_bytes());
+                    bytes[8..16].copy_from_slice(&target.size.to_le_bytes());
+                }
+                bytes[stride - 8..].copy_from_slice(&native.to_le_bytes());
             }
             let alignment = self
                 .runtime

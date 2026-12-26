@@ -257,6 +257,12 @@ pub(super) async fn dispatch(
             NOTICE.call_once(|| log::warn!("GSV DisplaySession command 301: speculative success with zeroed output; semantics undocumented"));
             output.resize(32 * 4, 0);
         }
+        (354, 8) if display.is_open(request_u64(data, 0).unwrap()) => {
+            // SDK 22.2.8 QueryDisplayRefreshRate decodes a u64 bitmask.
+            // Bits 0 and 1 select 60 and 120 Hz respectively. Leave the
+            // separate boolean at bit 63 clear, as for command 103.
+            output.extend_from_slice(&1_u64.to_le_bytes());
+        }
         (351, 16) => {
             // @SPECULATIVE: Switchbrew lists this command without a signature
             // or semantics. The observed SDK request contains two u64 words.

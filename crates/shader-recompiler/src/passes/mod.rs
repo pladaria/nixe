@@ -1,4 +1,6 @@
 mod cleanup;
+mod dynamic_storage;
+pub(crate) use dynamic_storage::add_range_tables;
 mod fold;
 mod fold_patterns;
 mod info;

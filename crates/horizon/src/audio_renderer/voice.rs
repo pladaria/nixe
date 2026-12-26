@@ -90,13 +90,7 @@ impl VoiceParameters {
             resources: std::array::from_fn(|i| word(raw, 0x140 + shift + i * 4) as usize),
             flags: raw[0x15c + shift],
             quality: raw[0x15e + shift],
-            biquads: std::array::from_fn(|i| {
-                if revision >= 15 {
-                    super::biquad::Parameters::decode_float(&raw[0x24 + i * 0x18..0x3c + i * 0x18])
-                } else {
-                    super::biquad::Parameters::decode(&raw[0x24 + i * 0xc..0x30 + i * 0xc])
-                }
-            }),
+            biquads: super::biquad::Parameters::pair(&raw[0x24..], revision),
         }
     }
 }
@@ -496,7 +490,7 @@ impl Voice {
                     .get(self.params.splitter)
                     .ok_or_else(|| RenderError::from("rendering: invalid voice splitter ID"))?;
                 // Destinations are interleaved by source channel. Decode and
-                // apply voice gain once, then fan out without copying PCM.
+                // apply voice gain once, then filter each active route independently.
                 for &id in info
                     .destinations
                     .iter()
@@ -511,9 +505,22 @@ impl Voice {
                         continue;
                     };
                     let begin = offsets[destination.mix] * samples;
-                    let end = begin + word(target.as_slice(), 8) as usize * samples;
+                    let outputs = word(target.as_slice(), 8) as usize;
+                    let end = begin + outputs * samples;
+                    let input = if let Some(filters) = &mut destination.filters {
+                        if !(0..outputs).any(|i| {
+                            destination.volumes[i] != 0.0 || destination.previous[i] != 0.0
+                        }) {
+                            continue;
+                        }
+                        scratch.filtered.clone_from(&scratch.output);
+                        filters.process(revision, &mut scratch.filtered);
+                        &scratch.filtered
+                    } else {
+                        &scratch.output
+                    };
                     mix_ramp(
-                        &scratch.output,
+                        input,
                         &mut mix[begin..end],
                         &destination.volumes,
                         &destination.previous,
@@ -555,6 +562,7 @@ fn mix_ramp(
 pub(super) struct VoiceScratch {
     decoded: Vec<i16>,
     output: Vec<i32>,
+    filtered: Vec<i32>,
     bytes: Vec<u8>,
 }
 #[allow(clippy::too_many_arguments)]

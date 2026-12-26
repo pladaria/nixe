@@ -159,6 +159,22 @@ pub(in crate::ipc_wire) async fn dispatch_gsv(
             state.process = Some(owner);
             Ok(encode_tipc_response(0, &[], &[], &[])?)
         }
+        126 => {
+            if !request.data.is_empty() || has_ipc_descriptors(hipc) {
+                return Err(IpcWireError::Malformed("GSV session query has no inputs"));
+            }
+            let state = session.state.lock().unwrap();
+            if !state.context_created
+                || !matches!(state.boot, Some(crate::gsv::GsvBoot::Remote { .. }))
+            {
+                return Err(IpcWireError::Malformed("GSV remote context missing"));
+            }
+            // @SPECULATIVE: SDK 22.2.8 BootWithRemoteMemory sends command 120
+            // only for a reply of exactly 1. The server criterion is unknown.
+            // Use the ordinary remote boot path observed with Lichii's GetSessionFlag.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/nx2_gsv.h#L4474
+            Ok(encode_tipc_response(0, &0u32.to_le_bytes(), &[], &[])?)
+        }
         301 => {
             if !request.data.is_empty() || has_ipc_descriptors(hipc) {
                 return Err(IpcWireError::Malformed("display context has no inputs"));
@@ -171,13 +187,12 @@ pub(in crate::ipc_wire) async fn dispatch_gsv(
             Ok(encode_tipc_response(0, &[], &[], &[])?)
         }
         305 => {
-            // @SPECULATIVE: 3.1 is documented; observed 3.2 clients use the
-            // same native display session with additional commands.
-
+            // @SPECULATIVE: 3.2 and 3.4 (SDK 22.2.8) use the same session
+            // creation ABI as 3.1. Validate individual commands on dispatch.
             if request.data.len() != 8
                 || !matches!(
                     request_u64(request.data, 0),
-                    Some(0x300010000 | 0x300020000)
+                    Some(0x300010000 | 0x300020000 | 0x300040000)
                 )
                 || has_ipc_descriptors(hipc)
             {

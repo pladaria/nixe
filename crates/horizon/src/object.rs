@@ -61,7 +61,8 @@ pub enum HorizonIpcObject {
     Nfp(crate::NfpSession),
     Nim(crate::NimSession),
     Chat(crate::ChatSession),
-    Ngc(NgcSession),
+    Ngc(RootSession),
+    Nsd(RootSession),
     SharedFont(crate::SharedFontSession),
     Irs(IrsSession),
     HidAppletResource(HidAppletResource),
@@ -182,12 +183,12 @@ pub struct ErrorContextWriterSession {
     pub(crate) domain: DomainSession<()>,
 }
 
-/// NGC's content-version interface retains its CMIF session identity.
+/// CMIF session for a service exposing only its root object.
 #[derive(Clone, Debug)]
-pub struct NgcSession {
+pub struct RootSession {
     pub(crate) domain: DomainSession<()>,
 }
-impl Default for NgcSession {
+impl Default for RootSession {
     fn default() -> Self {
         Self {
             domain: DomainSession::new(),

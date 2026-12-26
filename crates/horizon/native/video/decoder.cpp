@@ -15,15 +15,29 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 }
 
+static const AVCodec* find_decoder(uint32_t codec_id) noexcept {
+    switch (codec_id) {
+    case 3:
+        return avcodec_find_decoder(AV_CODEC_ID_H264);
+    case 9:
+        return avcodec_find_decoder(AV_CODEC_ID_VP9);
+    case 10:
+        // FFmpeg's native AV1 decoder requires hardware acceleration.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/host1x/ffmpeg.cpp#L188-L194
+        if (const auto* codec = avcodec_find_decoder_by_name("libdav1d"))
+            return codec;
+        return avcodec_find_decoder(AV_CODEC_ID_AV1);
+    default:
+        return nullptr;
+    }
+}
+
 extern "C" {
 const char* nixe_video_error() noexcept { return native_error.c_str(); }
 Decoder* nixe_decoder_create(uint32_t codec_id, const uint8_t* uuid) noexcept {
     try {
         auto decoder = std::make_unique<Decoder>();
-        const auto id = codec_id == 3   ? AV_CODEC_ID_H264
-                        : codec_id == 9 ? AV_CODEC_ID_VP9
-                                        : AV_CODEC_ID_NONE;
-        const AVCodec* codec = avcodec_find_decoder(id);
+        const AVCodec* codec = find_decoder(codec_id);
         if (!codec)
             throw std::runtime_error("requested FFmpeg decoder unavailable");
         decoder->context = avcodec_alloc_context3(codec);
@@ -190,10 +204,7 @@ int nixe_video_hardware_supported(uint32_t codec_id,
     try {
         if (CudaDevice::get().find_device(uuid) < 0)
             return 0;
-        const auto id = codec_id == 3   ? AV_CODEC_ID_H264
-                        : codec_id == 9 ? AV_CODEC_ID_VP9
-                                        : AV_CODEC_ID_NONE;
-        const auto* codec = avcodec_find_decoder(id);
+        const auto* codec = find_decoder(codec_id);
         if (!codec)
             throw std::runtime_error("requested FFmpeg decoder unavailable");
         for (int i = 0;; ++i) {

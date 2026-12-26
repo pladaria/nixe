@@ -133,7 +133,7 @@ impl RenderBuffers {
                     continue;
                 }
                 for (input, &destination_id) in info.destinations.iter().enumerate() {
-                    let destination = &state.splitters.destinations[destination_id];
+                    let destination = &mut state.splitters.destinations[destination_id];
                     if !destination.in_use || destination.mix == super::splitter::UNUSED_MIX {
                         continue;
                     }
@@ -141,8 +141,23 @@ impl RenderBuffers {
                     else {
                         continue;
                     };
-                    let src = state.mix_offsets[id] + input % count;
-                    for output in 0..word(target.as_slice(), 8) as usize {
+                    let mut src = state.mix_offsets[id] + input % count;
+                    let outputs = word(target.as_slice(), 8) as usize;
+                    let end = self.samples.len();
+                    if let Some(filters) = &mut destination.filters {
+                        if volume == 0.0 || destination.volumes[..outputs].iter().all(|v| *v == 0.0)
+                        {
+                            continue;
+                        }
+                        // Use one temporary mix buffer so siblings always
+                        // receive the original samples. Retain its capacity.
+                        self.samples
+                            .extend_from_within(src * samples..(src + 1) * samples);
+                        filters
+                            .process(params.revision_number().unwrap(), &mut self.samples[end..]);
+                        src = end / samples;
+                    }
+                    for output in 0..outputs {
                         mix_add(
                             &mut self.samples,
                             src,
@@ -152,6 +167,7 @@ impl RenderBuffers {
                             precision,
                         )?;
                     }
+                    self.samples.truncate(end);
                 }
             } else if let Some(dest) = state.mixes.get(dest_id).and_then(Option::as_ref) {
                 let dest_count = word(dest.as_slice(), 8) as usize;
@@ -505,6 +521,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(output, [100, 150, -100, -150]);
+
+        // A single REV12 destination update filters the direct left route.
+        // Its sibling still receives the unfiltered input through submix 2.
+        let mut update = [0; 0xb0];
+        update[..4].copy_from_slice(b"SNDH");
+        update[8] = 1;
+        let route = &mut update[0x20..];
+        route[..4].copy_from_slice(b"SNDD");
+        route[8..12].copy_from_slice(&1_f32.to_le_bytes());
+        route[0x6c] = 1;
+        route[0x6e..0x70].copy_from_slice(&8192_i16.to_le_bytes());
+        route[0x84] = 1;
+        state.splitters.update(&update, 12, 1, 4, 3).unwrap();
+        raw[48..52].copy_from_slice(b"REV<");
+        buffers.samples.fill(0);
+        buffers.samples[4..8].copy_from_slice(&[100, -100, 200, -200]);
+        buffers
+            .mix_and_output(
+                &RenderMemory::testing(),
+                &mut state,
+                &RendererParameters::decode(&raw),
+                &mut output,
+                1.0,
+            )
+            .unwrap();
+        assert_eq!(output, [75, 150, -75, -150]);
         // A destination back into the producer must fail at the update boundary.
         state.splitters.destinations[2].mix = 1;
         assert!(matches!(

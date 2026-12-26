@@ -28,6 +28,30 @@ impl Instruction {
     pub fn opcode(self) -> u32 {
         self.bits(0, 12)
     }
+    /// FMUL, FADD and FFMA always write one GPR, including the forms
+    /// that read a uniform register.
+    pub(super) fn is_fp32_arithmetic(self) -> bool {
+        matches!(
+            self.opcode(),
+            0x220
+                | 0x820
+                | 0xa20
+                | 0xc20
+                | 0x221
+                | 0x421
+                | 0x621
+                | 0x821
+                | 0xa21
+                | 0xe21
+                | 0x223
+                | 0x423
+                | 0x623
+                | 0x823
+                | 0xa23
+                | 0xc23
+                | 0xe23
+        )
+    }
     pub fn condition(self) -> Result<Condition> {
         // Reconvergence membership does not predicate an invocation effect.
         if matches!(self.opcode(), 0x941 | 0x942 | 0x945) {

@@ -54,6 +54,10 @@ fn operations(ir: &Ir, block: BlockId, opcode: I) -> Vec<InstId> {
 
 fn execute(op: Opcode, word: u64, inputs: &[(usize, u32)]) -> [u32; 256] {
     let (ir, block) = compile(op, word).unwrap();
+    evaluate(&ir, block, inputs)
+}
+
+fn evaluate(ir: &Ir, block: BlockId, inputs: &[(usize, u32)]) -> [u32; 256] {
     let mut registers = [0u32; 256];
     for &(index, value) in inputs {
         registers[index] = value;
@@ -139,6 +143,10 @@ fn execute(op: Opcode, word: u64, inputs: &[(usize, u32)]) -> [u32; 256] {
                 ((bits << (32 - n)) as i32 >> (32 - n)) as u32 as u64
             }
             I::BitFieldUExtract => (x >> y) & (u32::MAX >> (32 - z)) as u64,
+            I::BitFieldInsert => {
+                let mask = ((1u64 << args[3]) - 1) << z;
+                (x & !mask) | ((y << z) & mask)
+            }
             I::IEqual => (x == y) as u64,
             I::IAdd32 => (x as u32).wrapping_add(y as u32) as u64,
             I::ISub32 => (x as u32).wrapping_sub(y as u32) as u64,
@@ -157,6 +165,52 @@ fn execute(op: Opcode, word: u64, inputs: &[(usize, u32)]) -> [u32; 256] {
         values.insert(id, result);
     }
     registers
+}
+
+#[test]
+fn ampere_f2ip_rounds_and_saturates_both_bytes_before_overwriting_ra()
+-> nixe_shader_recompiler::Result<()> {
+    use nixe_shader_recompiler::{
+        ampere::translate::AmpereTranslator,
+        environment::{EnvironmentMetadata, Observations, ShaderIsa, SnapshotEnvironment},
+        frontend::asl::{CodeBlock, CodeTranslator},
+    };
+    for (mode, expected) in [(0x04ff, 0x0402), (0xc4ff, 0x0302)] {
+        let mut env = SnapshotEnvironment::new(
+            EnvironmentMetadata {
+                isa: ShaderIsa::Ampere,
+                stage: Stage::Compute,
+                ..Default::default()
+            },
+            Observations {
+                // F2IP.U8.F32 R40, R40, R39, RZ
+                instructions: [
+                    (ProgramOffset(0), 0x00000027_28287243),
+                    (ProgramOffset(8), 0x000fc400_00000000 | mode),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        );
+        let mut ir = Ir::new()?;
+        let current = ir.new_block()?;
+        AmpereTranslator.translate(
+            &mut env,
+            &mut CodeBlock {
+                ir: &mut ir,
+                current,
+                syntax: &mut Vec::new(),
+            },
+            ProgramOffset(0),
+            ProgramOffset(16),
+        )?;
+        let pack =
+            |a: f32, b: f32| evaluate(&ir, current, &[(40, a.to_bits()), (39, b.to_bits())])[40];
+        assert_eq!(pack(3.5, 2.5), expected);
+        assert_eq!(pack(300.0, -2.5), 0xff00);
+        assert_eq!(pack(f32::NAN, f32::INFINITY), 0x00ff);
+    }
+    Ok(())
 }
 
 #[test]

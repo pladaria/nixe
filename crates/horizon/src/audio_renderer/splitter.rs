@@ -2,7 +2,10 @@
 //! https://github.com/eden-emulator/mirror/blob/master/src/audio_core/renderer/splitter/splitter_context.cpp
 //! https://github.com/eden-emulator/mirror/blob/master/src/audio_core/renderer/splitter/splitter_info.cpp
 //! https://github.com/eden-emulator/mirror/blob/master/src/audio_core/renderer/splitter/splitter_destinations_data.h
-use super::update::{UpdateError, word};
+use super::{
+    biquad,
+    update::{UpdateError, word},
+};
 
 pub(super) const UNUSED_MIX: usize = i32::MAX as usize;
 pub(super) const UNUSED_SPLITTER: usize = u32::MAX as usize;
@@ -25,6 +28,24 @@ pub(super) struct Destination {
     pub(super) volumes: [f32; 24],
     pub(super) previous: [f32; 24],
     pub(super) used: bool,
+    pub(super) filters: Option<Box<Filters>>,
+}
+
+// Each destination runs its cascade once per input block. Every audible
+// output of that destination shares the result, including during gain ramps.
+// https://git.ryujinx.app/projects/Ryubing/-/blob/eaff2d332fb3010e2e4a43a5f3168432deae3395/src/Ryujinx.Audio/Renderer/Server/CommandGenerator.cs#L179
+#[derive(Debug, Default)]
+pub(super) struct Filters {
+    params: [biquad::Parameters; 2],
+    states: [biquad::State; 2],
+}
+
+impl Filters {
+    pub(super) fn process(&mut self, revision: u32, samples: &mut [i32]) {
+        for (state, params) in self.states.iter_mut().zip(self.params) {
+            state.process(params, revision, samples);
+        }
+    }
 }
 
 impl Default for Destination {
@@ -35,6 +56,7 @@ impl Default for Destination {
             volumes: [0.0; 24],
             previous: [0.0; 24],
             used: false,
+            filters: None,
         }
     }
 }
@@ -127,13 +149,22 @@ impl Splitters {
                 return Err(UpdateError::Invalid);
             }
             let in_use = data[flags] != 0;
-            if in_use && revision >= 12 {
-                let filter_size = if revision >= 15 { 0x18 } else { 0xc };
-                if data[0x6c] != 0 || data[0x6c + filter_size] != 0 {
-                    return Err(UpdateError::Unsupported(
-                        "RequestUpdate: splitter biquad processing is not implemented".into(),
-                    ));
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/audio_core/renderer/splitter/splitter_destinations_data.h#L54-L84
+            if destination.mix != mix {
+                destination.filters = None;
+            }
+            if in_use && revision >= 12 && (data[0x6c] != 0 || data[0x6c + (flags - 0x6c) / 2] != 0)
+            {
+                let params = biquad::Parameters::pair(&data[0x6c..flags], revision);
+                let filters = destination.filters.get_or_insert_with(Box::default);
+                for (state, param) in filters.states.iter_mut().zip(params) {
+                    if !param.enabled() {
+                        *state = biquad::State::Inactive;
+                    }
                 }
+                filters.params = params;
+            } else {
+                destination.filters = None;
             }
             changed |= destination.mix != mix || destination.in_use != in_use;
             destination.mix = mix;
@@ -230,7 +261,45 @@ mod tests {
     }
 
     #[test]
-    fn malformed_destinations_and_unsupported_active_processing_fail_explicitly() {
+    fn destination_filters_cascade_and_retain_history_until_disabled() {
+        for revision in [12, 15, 16] {
+            let (mut raw, flags) = packet(revision);
+            let mut splitters = Splitters::default();
+            // First stage halves the sample, second stage delays it by one.
+            let first = 0x40 + 0x6c;
+            let second = first + (flags - 0x6c) / 2;
+            raw[first] = 1;
+            raw[second] = 1;
+            if revision >= 15 {
+                put(&mut raw, first + 4, 0.5_f32.to_bits());
+                put(&mut raw, second + 8, 1.0_f32.to_bits());
+            } else {
+                put(&mut raw, first + 2, 8192);
+                put(&mut raw, second + 4, 16384);
+            }
+            let mut run = |packet: &[u8]| {
+                splitters.update(packet, revision, 1, 1, 1).unwrap();
+                let mut samples = [20, 40];
+                if let Some(filters) = &mut splitters.destinations[0].filters {
+                    filters.process(revision, &mut samples);
+                }
+                samples
+            };
+            assert_eq!(run(&raw), [0, 10]);
+            assert_eq!(run(&raw), [20, 10]);
+            raw[second] = 0;
+            assert_eq!(run(&raw), [10, 20]);
+            raw[second] = 1;
+            assert_eq!(run(&raw), [0, 10]);
+            raw[0x40 + flags] = 0;
+            assert_eq!(run(&raw), [20, 40]);
+            raw[0x40 + flags] = 1;
+            assert_eq!(run(&raw), [0, 10]);
+        }
+    }
+
+    #[test]
+    fn malformed_destinations_fail_explicitly() {
         let (raw, _) = packet(9);
         for offset in [0, 0x20, 0x40, 0x24, 0x30, 0x44, 0xa8] {
             let mut bad = raw.clone();
@@ -246,12 +315,5 @@ mod tests {
             Splitters::default().update(&short, 9, 1, 1, 1),
             Err(UpdateError::Invalid)
         ));
-        for revision in [12, 15] {
-            let (mut raw, _) = packet(revision);
-            raw[0xac] = 1;
-            assert!(
-                matches!(Splitters::default().update(&raw, revision, 1, 1, 1), Err(UpdateError::Unsupported(detail)) if detail.contains("biquad"))
-            );
-        }
     }
 }

@@ -44,6 +44,9 @@ pub enum StorageAddress {
     Field(u32),
     /// Dense array of pointers translated to physical device addresses.
     Table(PointerTableSpan),
+    /// Bit i selects a pointer at cbuf_offset + 16*i, or its first field.
+    /// The backend binds guest address, physical address and byte length.
+    Ranges { direct: u32, indirect: u32 },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

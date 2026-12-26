@@ -12,10 +12,11 @@ use nixe_loader_title::ApplicationControlProperty;
 
 static CREATION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 type OpenVolumes = BTreeMap<(u64, &'static str, u128), Weak<Mutex<TransactionalDirectory>>>;
+type SaveVolume = Arc<Mutex<TransactionalDirectory>>;
 
 const METADATA_MAGIC: &[u8; 8] = b"NIXESAV1";
 
-/// Persistent save-data access with the launch application's creation settings.
+/// Save-data access with the launch application's creation settings.
 #[derive(Clone, Debug)]
 pub struct SaveDataSystem {
     root: PathBuf,
@@ -26,6 +27,8 @@ pub struct SaveDataSystem {
     device_journal: i64,
     cache_size: i64,
     cache_journal: i64,
+    temporary_size: i64,
+    temporary: Arc<Mutex<Option<SaveVolume>>>,
     volumes: Arc<Mutex<OpenVolumes>>,
 }
 
@@ -46,6 +49,7 @@ impl SaveDataSystem {
     // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/file_sys/fs_save_data_types.h#L31-L39
     pub(crate) const ACCOUNT: u8 = 1;
     pub(crate) const DEVICE: u8 = 3;
+    pub(crate) const TEMPORARY: u8 = 4;
     pub(crate) const CACHE: u8 = 5;
 
     /// Uses NACP declarations when available, otherwise explicit fallback sizes
@@ -58,7 +62,7 @@ impl SaveDataSystem {
         const FALLBACK_SIZE: i64 = 0xF000_0000;
         if nacp.is_none() {
             log::warn!(
-                "control.nacp is missing, using {FALLBACK_SIZE} bytes each for data and journal of account, device and default cache storage (logical capacity, no preallocation)"
+                "control.nacp is missing, using {FALLBACK_SIZE} bytes for temporary storage and each data and journal area of account, device and default cache storage (logical capacity, no preallocation)"
             );
         }
         Self {
@@ -70,6 +74,8 @@ impl SaveDataSystem {
             device_journal: nacp.map_or(FALLBACK_SIZE, |c| c.device_save_data_journal_size),
             cache_size: nacp.map_or(FALLBACK_SIZE, |c| c.cache_storage_size),
             cache_journal: nacp.map_or(FALLBACK_SIZE, |c| c.cache_storage_journal_size),
+            temporary_size: nacp.map_or(FALLBACK_SIZE, |c| c.temporary_storage_size),
+            temporary: Arc::default(),
             volumes: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -101,12 +107,33 @@ impl SaveDataSystem {
         })
     }
 
+    // Keep the scratch volume alive across remounts within one launch. Never
+    // resolve temporary storage through another application's persistent path.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/file_sys/savedata_factory.cpp#L18-L22
+    pub(crate) fn open_temporary(&self, program_id: u64) -> io::Result<SaveVolume> {
+        if (program_id != 0 && program_id != self.program_id) || self.temporary_size <= 0 {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let mut volume = self
+            .temporary
+            .lock()
+            .map_err(|_| io::Error::other("temporary storage lock poisoned"))?;
+        if let Some(open) = volume.as_ref() {
+            return Ok(open.clone());
+        }
+        let open = Arc::new(Mutex::new(TransactionalDirectory::temporary(
+            self.temporary_size as u64,
+        )?));
+        *volume = Some(open.clone());
+        Ok(open)
+    }
+
     pub(crate) fn open(
         &self,
         program_id: u64,
         kind: &'static str,
         slot: u128,
-    ) -> io::Result<Arc<Mutex<TransactionalDirectory>>> {
+    ) -> io::Result<SaveVolume> {
         // Zero refers to the caller's application; an explicit ID selects that
         // application's existing save.
         // https://switchbrew.org/wiki/Filesystem_services#SaveDataAttribute
@@ -265,6 +292,44 @@ fn ensure_volume(path: &Path, size: u64, journal: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_storage_survives_remounts_but_not_relaunches() {
+        let directory = tempfile::tempdir().unwrap();
+        let launch = || SaveDataSystem::new(directory.path().to_owned(), 42, None);
+        let mut saves = launch();
+        saves.temporary_size = 4096;
+        assert_eq!(
+            saves.open_temporary(43).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let root = {
+            let volume = saves.open_temporary(0).unwrap();
+            let mut volume = volume.lock().unwrap();
+            assert_eq!(volume.capacity(), 4096);
+            let path = volume.working_directory().to_owned();
+            fs::write(path.join("scratch"), b"abc").unwrap();
+            volume.record_resize("/scratch", 0, 3);
+            volume.commit().unwrap();
+            path.parent().unwrap().to_owned()
+        };
+        let remount = saves.clone().open_temporary(42).unwrap();
+        assert_eq!(remount.lock().unwrap().free_space(), 4093);
+        let next = launch().open_temporary(0).unwrap();
+        assert!(
+            !next
+                .lock()
+                .unwrap()
+                .working_directory()
+                .join("scratch")
+                .exists()
+        );
+        drop(saves);
+        assert!(root.exists());
+        drop(remount);
+        assert!(!root.exists());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn only_the_callers_default_cache_is_created_on_demand() {

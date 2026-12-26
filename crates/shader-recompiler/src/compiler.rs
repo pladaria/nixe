@@ -244,10 +244,7 @@ impl Compiler {
         if env.metadata().isa == crate::environment::ShaderIsa::Ampere && p.info.uses_global_memory
         {
             if p.info.nvn_buffer_used == 0 {
-                return Err(CompileError::new(
-                    FailureCategory::Unsupported,
-                    "Native global address has neither a tracked pointer pair nor NVN bounds",
-                ));
+                passes::add_range_tables(&self.ir, &mut p, host)?;
             }
             if !host.support_int64 {
                 return Err(CompileError::new(

@@ -334,6 +334,7 @@ impl Visitor<'_> {
             }
             0x304 => self.f2f(),
             0x305 | 0xb05 | 0xd05 => self.f2i(),
+            0x243 => self.f2ip(),
             0x230 | 0x430 | 0x630 | 0x231 | 0x431 | 0x631 | 0x831 | 0xa31 | 0x232 | 0x832
             | 0xa32 => self.half_arithmetic(),
             0x23e | 0xa3e => self.pack_floats(),
@@ -353,7 +354,7 @@ impl Visitor<'_> {
             0x923 if self.metadata.stage.uses_mesh_pipeline() => self.mesh_stage_memory(),
             0x923 => self.geometry_vertex_index(),
             0x927 => self.mesh_stage_memory(),
-            0x816 => self.permute_bytes(),
+            0x816 | 0x896 => self.permute_bytes(),
             0x245 | 0x845 | 0x906 | 0xa45 | 0xc45 => self.i2fp(),
             0x306 | 0xd06 => self.i2f_narrow(),
             0x308 | 0x908 | 0xb08 | 0xd08 => self.mufu(),
@@ -410,8 +411,7 @@ impl Visitor<'_> {
                     .set_reg(Reg(i.bits(16, 8) as u8), value)
                     .map(|_| ())
             }
-            0x220 | 0x820 | 0xa20 | 0xc20 | 0x221 | 0x421 | 0x621 | 0x821 | 0xa21 | 0xe21
-            | 0x223 | 0x423 | 0x623 | 0x823 | 0xa23 | 0xc23 | 0xe23 => {
+            _ if i.is_fp32_arithmetic() => {
                 let op = i.opcode() & 0x1ff;
                 if op == 0x20 {
                     let scale = i.bits(84, 3);

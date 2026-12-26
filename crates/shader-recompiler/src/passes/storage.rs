@@ -245,8 +245,9 @@ pub fn global_memory_to_storage(
                 },
             };
             let Some(address) = address else {
+                // Graphics and compute can both fetch pointers from fixed
+                // fields. Classify them before looking for indexed tables.
                 if isa == ShaderIsa::Ampere
-                    && program.stage == crate::Stage::Compute
                     && matches!(op, O::LoadStorage32 | O::LoadStorage64 | O::LoadStorage128)
                     && let Some((load, base)) = loaded_word(ir, block, low, 0)?
                     && let Some((upper, _)) = loaded_word(ir, block, high, 1)?
