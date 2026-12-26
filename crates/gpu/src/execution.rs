@@ -9,6 +9,17 @@ use nixe_memory::{AccessOperation, AccessResult, AllocationRange, DeviceAccessRe
 
 use crate::{BackendRuntimeError, ResidentImage};
 
+/// Timing policy for guest GPU report timestamps in HLE and LLE.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuClock {
+    /// Shorten reported GPU durations to compensate for host stalls.
+    #[default]
+    Boost,
+    /// Use unscaled time in the native units of the guest GPU.
+    Accurate,
+}
+
 /// Owner-local execution of accepted physical memory operations. The caller
 /// consumes returned bytes before delegating native work; it never calls its
 /// own asynchronous device endpoint.

@@ -467,7 +467,7 @@ impl NativeAdmission<'_> {
     pub fn read_captured<E: From<MemoryError>>(
         &self,
         ranges: &[crate::AllocationRange],
-        mut flush: impl FnMut(crate::NativeReadArea) -> Result<(), E>,
+        mut flush: impl FnMut(crate::PendingAccess) -> Result<(), E>,
     ) -> Result<u128, E> {
         assert!(
             !self.is_active(),
@@ -489,7 +489,7 @@ impl NativeAdmission<'_> {
                 self.resolve_physical_read::<E>(&binding.device, extent, |address, bytes| {
                     let mut area = binding.interface.on_cpu_read(address, bytes);
                     if !area.preemptive {
-                        flush(area)?;
+                        flush(binding.interface.request_cpu_read(ranges.to_vec(), area)?)?;
                         area.preemptive = true;
                     }
                     Ok(Some(area))
@@ -657,6 +657,7 @@ mod tests {
                     start: address,
                     end: address + bytes,
                     preemptive: true,
+                    requires_image_copy: false,
                 }
             } else {
                 NativeReadArea::pages(address, bytes)

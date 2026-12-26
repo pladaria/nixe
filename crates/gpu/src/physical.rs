@@ -818,14 +818,8 @@ impl Footprint {
             WriteDomain::Image(image) => (image.base, image.dimensions()?.1),
             _ => return Err(MemoryError::Invalid("empty resource write domain")),
         };
-        if base
-            .checked_add(bytes)
-            .is_none_or(|end| end > mapping.bytes())
-        {
-            return Err(MemoryError::Invalid(
-                "resource footprint exceeds its physical mapping",
-            ));
-        }
+        base.checked_add(bytes)
+            .ok_or(MemoryError::Invalid("resource footprint address overflows"))?;
         let (start, end) = match domain {
             WriteDomain::Buffer { start, bytes } => (start, start + bytes),
             WriteDomain::Image(image) => {
@@ -842,6 +836,14 @@ impl Footprint {
                 )
             }
         };
+        // A cropped DMA retains the surface strides but only maps through
+        // the last byte of the selected rectangle. The unused tail need
+        // not be backed by guest memory.
+        if end > mapping.bytes() {
+            return Err(MemoryError::Invalid(
+                "resource footprint exceeds its physical mapping",
+            ));
+        }
         Ok(Arc::new(Self {
             mapping,
             domain,
@@ -1820,6 +1822,54 @@ mod tests {
                 assert_eq!((decoded_x, decoded_y), (x, y));
             }
         }
+    }
+
+    #[test]
+    fn cropped_dma_needs_only_the_mapping_through_its_last_byte() {
+        use nixe_memory::{Machine, PAGE_SIZE};
+        let machine = Machine::new(PAGE_SIZE).unwrap();
+        let allocation = machine
+            .account(PAGE_SIZE)
+            .unwrap()
+            .allocate(PAGE_SIZE)
+            .unwrap();
+        let layout = ImageFootprint::packed_rect(
+            [192, 32],
+            0,
+            1,
+            ImageStorage::BlockLinear {
+                row_alignment_log2: 0,
+                block_height_log2: 1,
+                block_depth_log2: 0,
+            },
+            ByteRect {
+                x: 48,
+                y: 6,
+                width: 33,
+                height: 5,
+            },
+        );
+        let end = layout.offset(80, 10) + 1;
+        assert!(end < layout.storage_bytes().unwrap());
+        let crop = |bytes| {
+            let range = AllocationRange::new(allocation.pin(), 0, bytes).unwrap();
+            Footprint::new(
+                PhysicalMapping::new(&[range]).unwrap(),
+                WriteDomain::Image(layout),
+            )
+        };
+        let plane = crop(end).unwrap();
+        assert_eq!(plane.bounds(), layout.offset(48, 6)..end);
+        let span = &plane.mapping().spans()[0];
+        let mut copied = 0;
+        plane
+            .visit(0, span.start, span.bytes, |run| {
+                copied += run.bytes;
+                true
+            })
+            .unwrap();
+        assert_eq!(copied, 33 * 5);
+        assert!(crop(end - 1).is_err());
     }
 
     #[test]

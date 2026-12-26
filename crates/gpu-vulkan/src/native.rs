@@ -7,6 +7,7 @@ use ash::vk;
 use nixe_gpu::{BackendRuntimeError, FrontendSubmissionId, GpuExecution, ResidentImage, native::*};
 use rustc_hash::FxHashMap as HashMap;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
+mod handles;
 mod nvn;
 mod pipeline_cache;
 pub(crate) mod pipeline_resources;
@@ -1128,6 +1129,9 @@ impl nixe_gpu::GpuPresentation for NativeGpuExecution {
             q.ticket(q.scheduled)
         };
         if action.is_some() || flushes.is_some_and(|f| f.textures != 0 || f.buffers) {
+            if action.is_some() {
+                n.residency.queue_nvn_readbacks(work);
+            }
             let work = visibility
                 .filter(|ticket| ticket.tick() > work.tick())
                 .unwrap_or(work);

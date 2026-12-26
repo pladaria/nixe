@@ -56,17 +56,29 @@ unsafe fn copy_barrier(context: &worker::Context, after: bool) {
     }
 }
 impl Dispatch {
-    pub(crate) fn reset_occlusion_pool(&mut self, pool: vk::QueryPool, count: u32) {
+    pub(crate) fn reset_query_pool(
+        &mut self,
+        pool: vk::QueryPool,
+        range: std::ops::Range<u32>,
+        upload: bool,
+    ) {
         self.recorder.record(move |context| {
             unsafe {
-                context
-                    .device
-                    .cmd_reset_query_pool(context.upload, pool, 0, count)
+                context.device.cmd_reset_query_pool(
+                    if upload {
+                        context.upload
+                    } else {
+                        context.command
+                    },
+                    pool,
+                    range.start,
+                    range.end - range.start,
+                )
             };
             Ok(())
         });
     }
-    pub(crate) fn begin_occlusion(&mut self, pool: vk::QueryPool, index: u32, precise: bool) {
+    pub(crate) fn begin_query(&mut self, pool: vk::QueryPool, index: u32, precise: bool) {
         self.recorder.record(move |context| {
             let flags = if precise {
                 vk::QueryControlFlags::PRECISE
@@ -81,7 +93,7 @@ impl Dispatch {
             Ok(())
         });
     }
-    pub(crate) fn end_occlusion(&mut self, pool: vk::QueryPool, index: u32) {
+    pub(crate) fn end_query(&mut self, pool: vk::QueryPool, index: u32) {
         self.recorder.record(move |context| {
             unsafe { context.device.cmd_end_query(context.command, pool, index) };
             Ok(())
@@ -143,13 +155,14 @@ impl Dispatch {
             });
         }
     }
-    pub(crate) fn prepare_occlusion_results(
+    pub(crate) fn prepare_query_results(
         &mut self,
         pool: vk::QueryPool,
         first: u32,
         count: u32,
         buffer: vk::Buffer,
-        bytes: u64,
+        stride: u64,
+        padded_bytes: u64,
     ) {
         self.recorder.record(move |context| {
             unsafe {
@@ -162,22 +175,28 @@ impl Dispatch {
                     context.command,
                     &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&before)),
                 );
-                let used = u64::from(count) * 8;
-                if used < bytes {
-                    context
-                        .device
-                        .cmd_fill_buffer(context.command, buffer, used, bytes - used, 0);
+                let used = u64::from(count) * stride;
+                if used < padded_bytes {
+                    context.device.cmd_fill_buffer(
+                        context.command,
+                        buffer,
+                        used,
+                        padded_bytes - used,
+                        0,
+                    );
                 }
-                context.device.cmd_copy_query_pool_results(
-                    context.command,
-                    pool,
-                    first,
-                    count,
-                    buffer,
-                    0,
-                    8,
-                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                );
+                if count != 0 {
+                    context.device.cmd_copy_query_pool_results(
+                        context.command,
+                        pool,
+                        first,
+                        count,
+                        buffer,
+                        0,
+                        stride,
+                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                    );
+                }
                 let after = vk::MemoryBarrier2::default()
                     .src_stage_mask(
                         vk::PipelineStageFlags2::ALL_TRANSFER

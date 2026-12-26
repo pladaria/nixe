@@ -45,6 +45,25 @@ fn descriptor_count(base: u32, shift: u32, limit: u32) -> u32 {
     }
     limit.min(1 + (bytes - base - 8) / (1 << shift))
 }
+// A loop can carry the same byte offset back to its own phi. Once identities
+// have folded, the sole distinct input still gives the table's actual stride.
+fn table_offset(ir: &Ir, offset: Value) -> Result<Value> {
+    let Some(phi) = node(ir, offset, O::Phi)? else {
+        return Ok(offset);
+    };
+    let mut source = None;
+    for i in 0..ir.inst(phi)?.num_args() {
+        let value = arg(ir, phi, i)?;
+        if value == offset {
+            continue;
+        }
+        if source.is_some_and(|previous| previous != value) {
+            return Ok(offset);
+        }
+        source = Some(value);
+    }
+    Ok(source.unwrap_or(offset))
+}
 pub(super) struct Tracker<'a> {
     pub env: &'a mut dyn Environment,
     pub caches: &'a mut EnvironmentCaches<InstId, Value>,
@@ -146,7 +165,11 @@ impl<'a> Tracker<'a> {
             }
             let inst = ir.inst(id)?;
             let op = inst.opcode();
-            if memory_load(op)
+            // A split handle needs both the image and sampler. If candidate()
+            // could not combine them, let the handle program evaluate the full
+            // expression instead of mistaking one operand for the whole handle.
+            if op == O::BitwiseOr32
+                || memory_load(op)
                 || super::texture_table::indexed(op).is_some()
                 || super::texture_table::sampled(op)
                 || super::texture_table::storage(op)
@@ -245,7 +268,7 @@ impl<'a> Tracker<'a> {
         let Value::U32(index) = arg(ir, id, 0)? else {
             return Ok(None);
         };
-        let offset = arg(ir, id, 1)?;
+        let offset = table_offset(ir, arg(ir, id, 1)?)?;
         if let Value::U32(offset) = offset {
             return Ok(Some(direct(CbufIndex(index), ByteOffset(offset))));
         }
@@ -254,7 +277,9 @@ impl<'a> Tracker<'a> {
                 (Value::U32(base), dynamic) | (dynamic, Value::U32(base)) => (base, dynamic),
                 _ => return Ok(None),
             }
-        } else if node(ir, offset, O::ShiftLeftLogical32)?.is_some() {
+        } else if node(ir, offset, O::ShiftLeftLogical32)?.is_some()
+            || node(ir, offset, O::LoadSharedU32)?.is_some()
+        {
             (0, offset)
         } else {
             return Ok(None);

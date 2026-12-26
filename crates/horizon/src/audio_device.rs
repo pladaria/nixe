@@ -53,6 +53,7 @@ pub struct AudioDeviceSession {
     backend: Arc<dyn AudioBackend>,
     pub(crate) output_event: ReadableEventObject,
     pub(crate) input_event: ReadableEventObject,
+    pub(crate) device_change_event: ReadableEventObject,
     _applet_resource_user_id: u64,
 }
 
@@ -73,12 +74,17 @@ impl AudioDeviceSession {
         // The virtual console has no connected input route. Its notification is
         // separate and unsignalled; this does not advertise microphone support.
         let (_, input_event) = EventObject::create_pair(kernel);
+        // Notification tracks changes to the device set, independently of
+        // initial output readiness. The virtual device list is fixed.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/audio/audio_device.cpp#L151-L165
+        let (_, device_change_event) = EventObject::create_pair(kernel);
         Ok(Self {
             state,
             revision,
             backend,
             output_event,
             input_event,
+            device_change_event,
             _applet_resource_user_id: applet_resource_user_id,
         })
     }

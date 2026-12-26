@@ -9,6 +9,7 @@ use crate::{
     session::SessionId,
     types::ProgramOffset,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -23,7 +24,7 @@ pub type FlowGraph = flow::FlowGraph<Location, ()>;
 /// Initial code capture and IR translation share this exact host-policy CFG.
 pub struct Analysis {
     pub(crate) graph: FlowGraph,
-    pub(crate) compatible: Option<Vec<[u32; 4]>>,
+    pub(crate) compatible: Option<Compatibility>,
     pub(crate) nvidia_vertex: bool,
 }
 impl Analysis {
@@ -45,7 +46,7 @@ pub fn analyze(env: &mut impl Environment) -> Result<FlowGraph> {
 pub(crate) fn analyze_for_host(
     env: &mut impl Environment,
     nvidia_vertex: bool,
-) -> Result<(FlowGraph, Option<Vec<[u32; 4]>>)> {
+) -> Result<(FlowGraph, Option<Compatibility>)> {
     let entry = env.metadata().entry_address()?;
     let exit_handler = super::geometry::analyze(env)?;
     let mut graph = FlowGraph {
@@ -59,19 +60,19 @@ pub(crate) fn analyze_for_host(
         dispatcher: None,
     };
     let mut function = 0;
-    let mut vertex = None;
+    let mut compatible = None;
     while function < graph.functions.len() {
         let recognized = analyze_function(
             env,
             &mut graph,
             FunctionId(function),
             exit_handler.as_ref(),
-            nvidia_vertex && function == 0,
+            nvidia_vertex,
         )?;
-        vertex = vertex.or(recognized);
+        compatible = compatible.or(recognized);
         function += 1;
     }
-    Ok((graph, vertex))
+    Ok((graph, compatible))
 }
 
 fn analyze_function(
@@ -79,8 +80,8 @@ fn analyze_function(
     graph: &mut FlowGraph,
     function: FunctionId,
     exit_handler: Option<&super::geometry::ExitHandler>,
-    identify_vertex: bool,
-) -> Result<Option<Vec<[u32; 4]>>> {
+    nvidia_vertex: bool,
+) -> Result<Option<Compatibility>> {
     let entry = graph.functions[function.0].entrypoint.0;
     let mut calls = BTreeMap::new();
     let mut code = BTreeMap::new();
@@ -442,9 +443,51 @@ fn analyze_function(
             _ => block.branch_true = Some(successor(end)?),
         }
     }
-    Ok(if identify_vertex {
-        super::vertex_compatibility::match_program(&code, entry)
+    Ok(if function.0 == 0 {
+        match_program(&code, entry, env.metadata(), nvidia_vertex)
     } else {
         None
     })
+}
+
+pub(crate) enum Compatibility {
+    MaxwellVertex(Vec<[u32; 4]>),
+    PaddedFeatureRows,
+}
+
+fn match_program(
+    code: &BTreeMap<ProgramOffset, Instruction>,
+    entry: ProgramOffset,
+    metadata: &crate::environment::EnvironmentMetadata,
+    nvidia_vertex: bool,
+) -> Option<Compatibility> {
+    let digest = match (nvidia_vertex, code.len()) {
+        (true, 1735) => "9cc77b96501725005d5414e543d778e883d9446de4000f38a110cca801e8d11f",
+        (true, 1274) => "70eefc072ac99a19b090c998016978fc45d00ef8c90a65844b8c58a9e3a2d2f1",
+        (false, 1187)
+            if metadata.stage == crate::Stage::Compute
+                && metadata.workgroup_size == [256, 1, 1] =>
+        {
+            "7b44449682382b361a762ef734cea1125d57b98eae066bc27474d52547d72840"
+        }
+        _ => return None,
+    };
+    let mut hash = Sha256::new();
+    for (i, (&pc, insn)) in code.iter().enumerate() {
+        if entry.0.checked_add(i as u32 * 16) != Some(pc.0) {
+            return None;
+        }
+        hash.update(insn.0.to_le_bytes());
+    }
+    if format!("{:x}", hash.finalize()) != digest {
+        return None;
+    }
+    if !nvidia_vertex {
+        return Some(Compatibility::PaddedFeatureRows);
+    }
+    Some(Compatibility::MaxwellVertex(
+        code.values()
+            .map(|insn| std::array::from_fn(|i| (insn.0 >> (i * 32)) as u32))
+            .collect(),
+    ))
 }

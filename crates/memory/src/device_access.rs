@@ -189,6 +189,9 @@ pub struct NativeReadArea {
     pub start: u64,
     pub end: u64,
     pub preemptive: bool,
+    /// Scheduling hint only. The owner revalidates the image version and
+    /// mapping when executing the read.
+    pub requires_image_copy: bool,
 }
 impl NativeReadArea {
     pub fn pages(address: u64, bytes: u64) -> Self {
@@ -196,6 +199,7 @@ impl NativeReadArea {
             start: address / crate::PAGE_SIZE * crate::PAGE_SIZE,
             end: (address + bytes).div_ceil(crate::PAGE_SIZE) * crate::PAGE_SIZE,
             preemptive: true,
+            requires_image_copy: false,
         }
     }
     #[inline]

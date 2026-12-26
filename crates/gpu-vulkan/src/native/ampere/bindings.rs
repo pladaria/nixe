@@ -8,20 +8,16 @@ use super::graphics::delta::Reuse;
 use super::inputs::{self, Inputs, Observation};
 use super::reads::ReadSlot;
 use super::*;
+use crate::native::handles::HandleWord;
 use crate::native::pipeline_resources::{HandleSource, ImageHandle, PipelineResources};
 use crate::native::sampled::{ImageBindings, SampledKey, selected_slots};
 use crate::residency::texture_bindings::{
     BoundDescriptor, DescriptorMapping, DescriptorSource, ImageDescriptor, SamplerDescriptor,
 };
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Handle {
-    primary: ImageHandle,
-    secondary: Option<ImageHandle>,
-}
 struct Entry {
     word: usize,
     stage: u8,
-    expression: Handle,
+    expression: HandleSource,
     key: SampledKey,
 }
 /// Header observations live for a compatible sequence of draws, not one
@@ -75,6 +71,7 @@ pub(super) struct ResourceBindings {
     // In expression order, one slot per primary word, immediately followed
     // by its secondary word when present.
     words: Box<[ReadSlot<4>]>,
+    computed: Box<[u32]>,
     dirty_handles: u64,
     image_entries: Vec<usize>,
     pub bindings: ImageBindings,
@@ -95,6 +92,7 @@ impl ResourceBindings {
             inputs,
             entries: Vec::new(),
             words: Default::default(),
+            computed: vec![0; resources.computed_handle_count].into_boxed_slice(),
             dirty_handles: 0,
             image_entries: Vec::with_capacity(resources.texture_count),
             bindings: ImageBindings::new(resources),
@@ -116,38 +114,29 @@ impl ResourceBindings {
             // and texture handles consume values retained from the last draw.
             // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp#L1545-L1568
             for image in &resources.images {
-                let HandleSource::Direct { primary, secondary } = image.handle else {
-                    return Err(compilation(
-                        "native computed texture handles are not implemented",
-                    ));
-                };
-                let entry =
-                    result.add_entry(stage as u8, Handle { primary, secondary }, image.sampler);
+                let entry = result.add_entry(stage as u8, image.handle, image.sampler);
                 result.image_entries.push(entry);
             }
         }
         for (stage, resources) in resources.stages.iter().enumerate() {
             for texel in &resources.texels {
-                let HandleSource::Direct { primary, secondary } = texel.handle else {
-                    return Err(compilation(
-                        "native computed texel handles are not implemented",
-                    ));
-                };
-                let entry = result.add_entry(stage as u8, Handle { primary, secondary }, false);
+                let entry = result.add_entry(stage as u8, texel.handle, false);
                 result.texels[stage].push(entry);
             }
         }
         let mut word_count = 0;
         for entry in &mut result.entries {
-            entry.word = word_count;
-            word_count += 1 + usize::from(entry.expression.secondary.is_some());
+            if let HandleSource::Direct { secondary, .. } = entry.expression {
+                entry.word = word_count;
+                word_count += 1 + usize::from(secondary.is_some());
+            }
         }
         result.words = std::iter::repeat_with(ReadSlot::default)
             .take(word_count)
             .collect();
         Ok(result)
     }
-    fn add_entry(&mut self, stage: u8, handle: Handle, sampler: bool) -> usize {
+    fn add_entry(&mut self, stage: u8, handle: HandleSource, sampler: bool) -> usize {
         // Image and texel slots can consume the same guest word. Keep one
         // actual input location for all of those bindings.
         if let Some(index) = self
@@ -160,9 +149,11 @@ impl ResourceBindings {
             return index;
         }
         let index = self.entries.len();
-        self.binds[stage as usize] |= 1 << handle.primary.cbuf;
-        if let Some(secondary) = handle.secondary {
-            self.binds[stage as usize] |= 1 << secondary.cbuf;
+        if let HandleSource::Direct { primary, secondary } = handle {
+            self.binds[stage as usize] |= 1 << primary.cbuf;
+            if let Some(secondary) = secondary {
+                self.binds[stage as usize] |= 1 << secondary.cbuf;
+            }
         }
         self.entries.push(Entry {
             word: 0,
@@ -321,6 +312,43 @@ impl ResourceBindings {
         if self.entries.is_empty() {
             return Ok(Some(true));
         }
+        // Resolve all computed inputs before recording descriptor revisions.
+        // A coherent storage read may publish a write to another input.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_compute_pipeline.cpp#L506-L514
+        if !self.computed.is_empty() {
+            let alignment = execution
+                .residency
+                .device()
+                .profile()
+                .limits
+                .min_storage_buffer_offset_alignment;
+            for (stage, inputs) in resources.stages.iter().enumerate() {
+                if inputs.handle_info.is_none() {
+                    continue;
+                }
+                let banks = constants(stage as u8);
+                inputs.evaluate_handles(&mut self.computed, alignment, |word| {
+                    let address = match word {
+                        HandleWord::Constant(cbuf, offset) => {
+                            if banks.get(cbuf as usize).is_some_and(Option::is_none) {
+                                return Ok(0);
+                            }
+                            textures::constant_address(
+                                banks,
+                                ImageHandle {
+                                    cbuf,
+                                    offset,
+                                    shift: 0,
+                                },
+                            )?
+                        }
+                        HandleWord::Global(address) => address,
+                    };
+                    shader::read::<4>(&mut execution.residency, memory, address)
+                        .map(u32::from_le_bytes)
+                })?;
+            }
+        }
         let identity = Self::identity(execution, memory, compute);
         let retained = serial.is_some();
         let force = self.bindings.begin(identity, retained);
@@ -341,36 +369,41 @@ impl ResourceBindings {
         let mut reuse_images = keep_headers;
         for index in selected_slots(self.entries.len(), !keep_headers, self.dirty_handles) {
             let entry = &mut self.entries[index];
-            let mut words = self.words[entry.word..].iter_mut();
-            let Handle { primary, secondary } = entry.expression;
-            let first = words.next().unwrap();
-            let mut second = secondary.map(|source| (source, words.next().unwrap()));
-            let mut changed = !keep_headers;
-            if !retained || !first.retained(memory) {
-                changed |= first.update(
-                    &mut execution.residency,
-                    memory,
-                    textures::constant_address(constants(entry.stage), primary)?,
-                )?;
-            }
-            if let Some((source, ref mut word)) = second
-                && (!retained || !word.retained(memory))
-            {
-                changed |= word.update(
-                    &mut execution.residency,
-                    memory,
-                    textures::constant_address(constants(entry.stage), source)?,
-                )?;
-            }
-            // A write can cover a handle without changing it. The journal
-            // already excluded writes to the headers selected by this entry.
-            if !changed {
-                continue;
-            }
-            let mut handle = u32::from_le_bytes(first.bytes) << primary.shift;
-            if let Some((source, word)) = second {
-                handle |= u32::from_le_bytes(word.bytes) << source.shift;
-            }
+            let handle = match entry.expression {
+                HandleSource::Program { slot, .. } => self.computed[slot],
+                HandleSource::Direct { primary, secondary } => {
+                    let mut words = self.words[entry.word..].iter_mut();
+                    let first = words.next().unwrap();
+                    let mut second = secondary.map(|source| (source, words.next().unwrap()));
+                    let mut changed = !keep_headers;
+                    if !retained || !first.retained(memory) {
+                        changed |= first.update(
+                            &mut execution.residency,
+                            memory,
+                            textures::constant_address(constants(entry.stage), primary)?,
+                        )?;
+                    }
+                    if let Some((source, ref mut word)) = second
+                        && (!retained || !word.retained(memory))
+                    {
+                        changed |= word.update(
+                            &mut execution.residency,
+                            memory,
+                            textures::constant_address(constants(entry.stage), source)?,
+                        )?;
+                    }
+                    // A write can cover a handle without changing it. The journal
+                    // already excluded writes to the headers selected by this entry.
+                    if !changed {
+                        continue;
+                    }
+                    let mut handle = u32::from_le_bytes(first.bytes) << primary.shift;
+                    if let Some((source, word)) = second {
+                        handle |= u32::from_le_bytes(word.bytes) << source.shift;
+                    }
+                    handle
+                }
+            };
             let (tic, tsc) = textures::indices(linked, handle);
             if !keep_headers || entry.key.image != tic {
                 reuse_images = false;
@@ -521,10 +554,12 @@ impl ResourceBindings {
         binds: [u32; 5],
         writes: &crate::residency::DrawWrites<'_>,
     ) -> Reuse {
-        if groups
-            .into_iter()
-            .enumerate()
-            .any(|(stage, group)| group.is_some_and(|g| binds[g as usize] & self.binds[stage] != 0))
+        // The uniform journal cannot prove that data read through a shader
+        // storage pointer is unchanged. Re-evaluate those programs on every draw.
+        if !self.computed.is_empty()
+            || groups.into_iter().enumerate().any(|(stage, group)| {
+                group.is_some_and(|g| binds[g as usize] & self.binds[stage] != 0)
+            })
         {
             return Reuse::Full;
         }
@@ -535,7 +570,13 @@ impl ResourceBindings {
         self.dirty_handles = 0;
         for (index, entry) in self.entries.iter().enumerate() {
             let mut valid = self.words[entry.word].retain(memory, identity, writes);
-            if entry.expression.secondary.is_some() {
+            if matches!(
+                entry.expression,
+                HandleSource::Direct {
+                    secondary: Some(_),
+                    ..
+                }
+            ) {
                 valid &= self.words[entry.word + 1].retain(memory, identity, writes);
             }
             if !valid {
@@ -806,6 +847,7 @@ mod tests {
             dimension: TextureDimension::Two,
             sampler,
             depth: false,
+            mixed_depth: false,
             storage_format: None,
         };
         let mut stages: [StageResources; 6] = Default::default();

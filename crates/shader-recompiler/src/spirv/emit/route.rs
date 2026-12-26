@@ -296,9 +296,11 @@ pub const fn emission_route(opcode: O) -> EmissionRoute {
         | O::FPNeg16
         | O::FPNeg32
         | O::FPNeg64
+        | O::FPRecipSqrt16
         | O::FPRecipSqrt32
         | O::FPRecipSqrt64
-        | O::FPSqrt
+        | O::FPSqrt16
+        | O::FPSqrt32
         | O::FPSin
         | O::FPExp2
         | O::FPCos

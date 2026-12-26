@@ -139,6 +139,30 @@ impl Visitor<'_> {
         };
         self.write_register(result, uniform_destination)
     }
+    pub(super) fn idp(&mut self) -> Result<()> {
+        // IDP.2A.LO.U16.U8 multiplies packed halfwords by the two low
+        // bytes of B and accumulates the products modulo 2^32.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L856-L868
+        let i = self.instruction;
+        if i.bits(40, 24) != 0 || i.bits(72, 24) != 0x10 {
+            return Err(unsupported("Native packed dot product mode"));
+        }
+        let a = self.reg(i.bits(24, 8))?;
+        let b = self.reg(i.bits(32, 8))?;
+        let mut sum = self.reg(i.bits(64, 8))?;
+        for lane in 0..2 {
+            let x = self
+                .emit
+                .bit_field_extract(a, Value::U32(16 * lane), Value::U32(16), false)?;
+            let y = self
+                .emit
+                .bit_field_extract(b, Value::U32(8 * lane), Value::U32(8), false)?;
+            let product = self.emit.i_mul(x, y)?;
+            sum = self.emit.i_add(sum, product)?;
+        }
+        self.write(sum)
+    }
+
     pub(super) fn imad(&mut self) -> Result<()> {
         let i = self.instruction;
         let uniform = matches!(i.opcode(), 0x2a4 | 0x4a4 | 0x8a4);

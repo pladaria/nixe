@@ -79,6 +79,17 @@ impl TransactionalDirectory {
     }
 
     #[must_use]
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// Include pending changes in the same quota used to admit writes.
+    #[must_use]
+    pub fn free_space(&self) -> u64 {
+        self.capacity.saturating_sub(self.used)
+    }
+
+    #[must_use]
     pub fn can_resize(&self, old: u64, new: u64) -> bool {
         self.used
             .checked_sub(old)

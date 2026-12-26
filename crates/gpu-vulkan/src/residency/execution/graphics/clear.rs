@@ -76,8 +76,12 @@ impl VulkanDevice {
         }
         self.prepare_samples(self.submission.samples.enabled)?;
         self.prepare_nvn_render_pass_samples()?;
+        self.prepare_statistics()?;
         let render_pass =
             self.begin_render_pass(&targets.framebuffer, pass, targets.area, values)?;
+        if let Some(stats) = &mut self.submission.pipeline_stats {
+            stats.begin(&mut self.dispatch);
+        }
         self.submission.statistics.rendering_scopes += 1;
         let index = self
             .submission

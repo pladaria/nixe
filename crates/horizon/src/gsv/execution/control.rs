@@ -117,6 +117,7 @@ impl Endpoint {
     pub fn progress<E: ampere::Rasterizer + nixe_gpu::GpuPresentation>(
         &self,
         renderer: &mut E,
+        clock: &mut ampere::ReportClock,
     ) -> Result<()> {
         loop {
             let Some(request) = self.inbox.lock().unwrap().requests.pop_front() else {
@@ -125,21 +126,22 @@ impl Endpoint {
             match request {
                 Request::Access(request) => renderer.queue_device_access(request),
                 Request::Present(present) => {
-                    let Presentation { frame, reply, .. } = *present;
-                    let image = ampere::Rasterizer::composite(
-                        renderer,
-                        frame.image.clone(),
-                        frame.interval,
-                    )?;
-                    if let Some(presenter) = &self.presenter {
-                        let sequence = self.frame_sequence.fetch_add(1, Ordering::Relaxed);
-                        presenter.publish(Arc::new(nixe_video::PresentationFrame::new(
-                            image, sequence,
-                        )));
+                    let Presentation {
+                        mut frame, reply, ..
+                    } = *present;
+                    if let Some(source) = frame.image.take() {
+                        let image =
+                            ampere::Rasterizer::composite(renderer, source, frame.interval)?;
+                        clock.presented();
+                        if let Some(presenter) = &self.presenter {
+                            let sequence = self.frame_sequence.fetch_add(1, Ordering::Relaxed);
+                            presenter.publish(Arc::new(nixe_video::PresentationFrame::new(
+                                image, sequence,
+                            )));
+                        }
+                        // Composite retained both images on its own ticket.
+                        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/due_composites.h#L42-L54
                     }
-                    // Composite submitted the copy and retained both images on
-                    // its own ticket. Display release must not gate guest fences.
-                    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/due_composites.h#L42-L54
                     frame.submitted();
                     reply.finish();
                     Ok(())
@@ -259,7 +261,7 @@ mod tests {
             let mut finished = std::pin::pin!(completion.wait());
             let free = Arc::new(AtomicU32::new(0b110));
             let frame = Frame {
-                image: nixe_gpu::native::NativePresentationImage {
+                image: Some(nixe_gpu::native::NativePresentationImage {
                     crop: nixe_gpu::FrameCrop {
                         left: 0,
                         top: 0,
@@ -277,7 +279,7 @@ mod tests {
                     extent: [1, 1],
                     format: nixe_gpu::PresentationImageFormat::Rgba8,
                     allow_canonical_import: false,
-                },
+                }),
                 _pool: Arc::new(image::Pool {
                     preference: [0; 16],
                     count: 1,

@@ -17,9 +17,10 @@ impl NativeGpuExecution {
     pub fn precompile_ampere(
         &mut self,
         stop: &Arc<std::sync::atomic::AtomicBool>,
+        identity: Option<&str>,
         scan: impl FnOnce(
             &mut dyn FnMut(&[u8], [u32; 3], u32, u32),
-            &mut dyn FnMut(&[u8], &[u8]),
+            &mut dyn FnMut(&[u8], &[u8], bool),
         ) -> bool,
     ) {
         use crate::cache::Precompiled;
@@ -31,16 +32,36 @@ impl NativeGpuExecution {
         let resolution = configuration.settings.resolution_info;
         let scale = [resolution.up_scale, resolution.down_shift];
         let cache = &mut self.ampere.pipelines;
-        let loaded = cache
+        let mut reserved: std::collections::HashSet<_> = cache
             .compute
             .pipelines
             .keys()
             .filter_map(|&(id, up, down)| ([up, down] == scale).then_some(id))
             .collect();
-        compiler.precompile_romfs(
+        // NativeObjects owns each Vulkan pipeline for the renderer's lifetime.
+        // Reserve recorded dispatches before building speculative ones. This
+        // pass reads only the archive index, never the captured environments.
+        if let Some(directory) = compiler.disk_directory()
+            && let Ok(archive) = crate::cache::archive::EnvironmentArchive::open(
+                directory,
+                compiler.clone(),
+                &profile,
+            )
+        {
+            archive.load(stop, scale, |record| {
+                // Check the entire profile-specific key, including the tag.
+                if let Some(id) = record.key().last_chunk().copied().map(u64::from_le_bytes)
+                    && record.key() == graphics::compute_key(id, &profile)
+                {
+                    reserved.insert(id);
+                }
+            });
+        }
+        cache.catalog = compiler.precompile_romfs(
             stop,
             configuration,
-            loaded,
+            identity,
+            reserved,
             &profile,
             template,
             scan,
@@ -66,6 +87,9 @@ impl NativeGpuExecution {
         let mut configuration = self.residency.device().profile().shader_compiler.clone();
         configuration.settings.resolution_info = self.residency.access().resolution();
         let profile = self.residency.device().profile_handle();
+        // After the first complete catalog build, use the normal recent-session
+        // policy. Older graphics recipes can warm on workers or on first draw.
+        let precompile = precompile && self.ampere.pipelines.catalog.is_none();
         self.ampere
             .pipelines
             .load(&compiler, &profile, configuration, precompile, stop, || {
@@ -251,6 +275,27 @@ impl model::Rasterizer for NativeGpuExecution {
             Ok(None)
         }
     }
+    fn try_fill_memory(
+        &mut self,
+        source: model::Source,
+        address: u64,
+        bytes: u64,
+        word: u32,
+        memory: &mut impl RenderMemory,
+    ) -> model::Result<bool> {
+        let range = memory.buffer_range(address, bytes, false)?;
+        if range.size != bytes {
+            return Ok(false);
+        }
+        self.ampere.delta.invalidate();
+        nixe_gpu::OwnerMemory::invalidate_gpu_cache(self)
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        self.execution()
+            .record(FrontendSubmissionId::new(source.submission), |native| {
+                native.residency.dma_buffer_fill(range.device, bytes, word)
+            })
+            .map_err(|e| e.to_string().into())
+    }
     fn copy_memory(
         &mut self,
         source: model::Source,
@@ -350,8 +395,7 @@ impl model::Rasterizer for NativeGpuExecution {
                         registers,
                         memory,
                     )?;
-                    native.residency.record_early_downloads()?;
-                    native.residency.poll_early_downloads()?;
+                    native.residency.read_ahead_after_dispatch()?;
                 }
                 // Preserve publication of earlier query values at the QMD
                 // boundary without issuing a device-wide WFI.
@@ -359,18 +403,28 @@ impl model::Rasterizer for NativeGpuExecution {
             })
             .map_err(|e| e.to_string().into())
     }
-    fn reset_samples_passed(&mut self, source: model::Source) -> model::Result<()> {
+    fn reset_counter(
+        &mut self,
+        source: model::Source,
+        counter: model::GraphicsCounter,
+    ) -> model::Result<()> {
         self.ampere.delta.invalidate();
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.flush_ampere_work()?;
-                native.residency.device_mut().reset_samples_passed()
+                let device = native.residency.device_mut();
+                if counter == model::GraphicsCounter::SamplesPassed {
+                    device.reset_samples_passed()
+                } else {
+                    device.reset_statistic(counter, native.compiler)
+                }
             })
             .map_err(|e| e.to_string().into())
     }
-    fn report_samples_passed(
+    fn report_counter(
         &mut self,
         source: model::Source,
+        counter: model::GraphicsCounter,
         target: &[nixe_memory::AllocationRange],
         short: bool,
         timestamp: u64,
@@ -381,7 +435,7 @@ impl model::Rasterizer for NativeGpuExecution {
                 native.flush_ampere_work()?;
                 native
                     .residency
-                    .report_samples_passed(target, short, timestamp)
+                    .report_counter(counter, target, short, timestamp)
             })
             .map_err(|e| e.to_string().into())
     }

@@ -254,26 +254,18 @@ impl NativeExecution<'_> {
     pub(in crate::native) fn depth_comparison_description(
         &self,
         description: nixe_gpu::ImageDescription,
-    ) -> Result<nixe_gpu::ImageDescription, VulkanError> {
+    ) -> Option<nixe_gpu::ImageDescription> {
         if self
             .residency
             .device()
             .supports_depth_comparison(format(description.format()))
         {
-            return Ok(description);
+            return Some(description);
         }
         // The guest can compare single-channel color texels. Vulkan needs
         // a comparison-capable format, so synchronize an equal-bit depth alias.
         // https://github.com/Lucas-blip-png/dkb-pc-recomp/blob/fac48bcdc5ec0edd6296bc3672bdebb540d5958d/runtime/vk_exec_draw.c#L1993
-        depth_alias(description).ok_or_else(|| {
-            VulkanError::Compilation(
-                format!(
-                    "unsupported comparison image format {:?}",
-                    description.format()
-                )
-                .into(),
-            )
-        })
+        depth_alias(description)
     }
 
     pub(in crate::native) fn guest_sampler(
@@ -285,6 +277,9 @@ impl NativeExecution<'_> {
             nixe_gpu::AddressMode::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
             nixe_gpu::AddressMode::Repeat => vk::SamplerAddressMode::REPEAT,
             nixe_gpu::AddressMode::MirroredRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
+            nixe_gpu::AddressMode::MirrorClampToEdge => {
+                vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE
+            }
             nixe_gpu::AddressMode::ClampToBorder => vk::SamplerAddressMode::CLAMP_TO_BORDER,
             // Clamp selects the border only for linear magnification.
             // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/video_core/renderer_vulkan/maxwell_to_vk.cpp
@@ -612,4 +607,48 @@ pub(crate) fn storage_format(
         F::R32G32_UINT => vk::Format::R32G32_UINT,
         F::R32G32B32A32_UINT => vk::Format::R32G32B32A32_UINT,
     }
+}
+
+#[test]
+fn mirror_clamp_uses_a_distinct_native_sampler_without_a_border()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nixe_gpu::AddressMode;
+    use nixe_memory::{Machine, device_memory::DeviceMemory};
+    let mut bytes = [0; 32];
+    bytes[0] = 5 | (2 << 3) | (1 << 6);
+    bytes[4] = 0x62; // Linear minification and magnification, nearest mip.
+    let mut sampler = nixe_gpu::nvidia::decode_sampler(0, bytes).unwrap();
+    assert_eq!(
+        sampler.address_modes,
+        [
+            AddressMode::MirrorClampToEdge,
+            AddressMode::ClampToEdge,
+            AddressMode::MirroredRepeat
+        ]
+    );
+    assert_eq!(sampler.border_color, None);
+    let Some(device) = crate::test_device::device_for_test(ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let supported = device.profile().sampler_mirror_clamp_to_edge;
+    let validation = device.validation_monitor();
+    let mut gpu = NativeGpuExecution::new(
+        DeviceMemory::new(Machine::new(16 << 20)?, 32),
+        device,
+        CacheConfiguration::default(),
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let result = gpu.execution().guest_sampler(&sampler, false);
+    if supported {
+        let mirror = result?;
+        assert_eq!(mirror, gpu.execution().guest_sampler(&sampler, false)?);
+        sampler.address_modes[0] = AddressMode::ClampToEdge;
+        assert_ne!(mirror, gpu.execution().guest_sampler(&sampler, false)?);
+    } else {
+        assert!(matches!(result, Err(VulkanError::InvalidResource(_))));
+    }
+    drop(gpu);
+    validation.check()?;
+    Ok(())
 }

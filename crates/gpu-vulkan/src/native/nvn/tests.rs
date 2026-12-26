@@ -117,7 +117,7 @@ fn nvn2_sample_reports_keep_the_native_buffer_batch() -> Result<(), Box<dyn std:
         64 << 20,
         BufferDownloadPolicy::OnRead,
     )?;
-    gpu.use_nvn2_report_clock(|| 17);
+    gpu.use_nvn2_report_clock(nixe_gpu::GpuClock::Accurate, || 17);
     {
         let mut native = gpu.execution();
         // A first-time buffer upload ends rendering. Start the queries only
@@ -466,6 +466,7 @@ fn counter_comparison_snapshots_device_writes_in_queue_order()
         64 << 20,
         BufferDownloadPolicy::OnRead,
     )?;
+    gpu.use_nvn_report_clock(nixe_gpu::GpuClock::Boost, || 1_000_000_000);
     let target = Texture {
         address: framebuffer,
         width: 8,

@@ -269,16 +269,19 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
                     session.set_cpu_boost_mode(0);
                     applet_data(request.token, &[])
                 }
-                CommonStateGetterCommand::GetEventHandle => {
-                    let handle = match process.return_handle(session.message_event()) {
-                        Ok(handle) => handle,
-                        Err(_) => {
-                            return Err(IpcWireError::HostResourceExhausted(
-                                "installing the common-state message event handle",
-                            ));
-                        }
+                CommonStateGetterCommand::GetEventHandle
+                | CommonStateGetterCommand::GetDefaultDisplayResolutionChangeEvent => {
+                    // Command 61 copies the operation-mode change event.
+                    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/am/service/common_state_getter.cpp#L174-L179
+                    let event = if command == CommonStateGetterCommand::GetEventHandle {
+                        session.message_event()
+                    } else {
+                        session.display_resolution_change_event()
                     };
-                    log::debug!("appletOE returned message event handle {handle:#x}");
+                    let handle = process.return_handle(event).map_err(|_| {
+                        IpcWireError::HostResourceExhausted("installing the common-state event handle")
+                    })?;
+                    log::debug!("ICommonStateGetter returned {command:?} handle {handle:#x}");
                     Ok((
                         encode_domain_response(
                             request.token,
@@ -323,6 +326,13 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
         AppletObject::SelfController => {
             let Some(command) = SelfControllerCommand::decode(request.command_id) else {
                 return unsupported_service_command("ISelfController", request.command_id);
+            };
+            let set_flag = |setter: fn(&AppletSession, bool)| {
+                let Some(enabled) = applet_request_bool(request.data, hipc) else {
+                    return applet_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+                };
+                setter(session, enabled);
+                applet_data(request.token, &[])
             };
             match command {
                 SelfControllerCommand::SetRtcScreenSharingAudioEnabled => {
@@ -490,24 +500,10 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
                 // These state-mutating command layouts follow pinned libnx:
                 // https://github.com/switchbrew/libnx/blob/dbcc1beafc6b47b5ffbeb8ba82463a7d45da40bb/nx/source/services/applet.c#L1113-L1125
                 SelfControllerCommand::SetOperationModeChangedNotification => {
-                    let Some(enabled) = applet_request_bool(request.data, hipc) else {
-                        return applet_error(
-                            request.token,
-                            HorizonIpcResult::CMIF_INVALID_IN_HEADER,
-                        );
-                    };
-                    session.set_operation_mode_changed_notification(enabled);
-                    applet_data(request.token, &[])
+                    set_flag(AppletSession::set_operation_mode_changed_notification)
                 }
                 SelfControllerCommand::SetPerformanceModeChangedNotification => {
-                    let Some(enabled) = applet_request_bool(request.data, hipc) else {
-                        return applet_error(
-                            request.token,
-                            HorizonIpcResult::CMIF_INVALID_IN_HEADER,
-                        );
-                    };
-                    session.set_performance_mode_changed_notification(enabled);
-                    applet_data(request.token, &[])
+                    set_flag(AppletSession::set_performance_mode_changed_notification)
                 }
                 // https://switchbrew.org/wiki/Applet_Manager_services#SetIdleTimeDetectionExtension
                 // u32: Disabled (0), Extended (1), ExtendedUnsafe (2).
@@ -569,28 +565,19 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
                 // https://github.com/switchbrew/libnx/blob/dbcc1beafc6b47b5ffbeb8ba82463a7d45da40bb/nx/source/services/applet.c
                 // https://switchbrew.org/wiki/AM_services#SetRestartMessageEnabled
                 SelfControllerCommand::SetRestartMessageEnabled => {
-                    let Some(enabled) = applet_request_bool(request.data, hipc) else {
-                        return applet_error(
-                            request.token,
-                            HorizonIpcResult::CMIF_INVALID_IN_HEADER,
-                        );
-                    };
-                    session.set_restart_message_enabled(enabled);
-                    applet_data(request.token, &[])
+                    set_flag(AppletSession::set_restart_message_enabled)
                 }
                 // SetOutOfFocusSuspendingEnabled completes the focus policy set by
                 // command 13. It has no immediate scheduling effect while the
                 // emulated application remains permanently in focus.
                 // https://github.com/switchbrew/libnx/blob/dbcc1beafc6b47b5ffbeb8ba82463a7d45da40bb/nx/source/services/applet.c#L518-L553
                 SelfControllerCommand::SetOutOfFocusSuspendingEnabled => {
-                    let Some(enabled) = applet_request_bool(request.data, hipc) else {
-                        return applet_error(
-                            request.token,
-                            HorizonIpcResult::CMIF_INVALID_IN_HEADER,
-                        );
-                    };
-                    session.set_out_of_focus_suspending_enabled(enabled);
-                    applet_data(request.token, &[])
+                    set_flag(AppletSession::set_out_of_focus_suspending_enabled)
+                }
+                // Host screenshots do not generate Horizon album notifications.
+                // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/am/service/self_controller.cpp#L405-L415
+                SelfControllerCommand::SetAlbumImageTakenNotificationEnabled => {
+                    set_flag(AppletSession::set_album_image_taken_notification_enabled)
                 }
                 // https://switchbrew.org/wiki/AM_services#SetAlbumImageOrientation
                 // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/core/hle/service/am/service/self_controller.cpp#L228-L236
@@ -649,7 +636,33 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
             let Some(command) = ApplicationFunctionsCommand::decode(request.command_id) else {
                 return unsupported_service_command("IApplicationFunctions", request.command_id);
             };
+            let mut copy_event = |event: nixe_runtime::ReadableEventObject| {
+                if !request.data.is_empty() || has_ipc_descriptors(hipc) {
+                    return applet_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+                }
+                let handle = process.return_handle(event).map_err(IpcWireError::Handle)?;
+                Ok((
+                    encode_domain_response(
+                        request.token,
+                        HorizonIpcResult::SUCCESS,
+                        &[],
+                        &[handle],
+                        &[],
+                    )?,
+                    Some(handle),
+                ))
+            };
             match command {
+                // Copied, manual-clear system event, with no input payload.
+                // https://github.com/switchbrew/libnx/blob/master/nx/source/services/applet.c
+                ApplicationFunctionsCommand::GetGpuErrorDetectedSystemEvent => {
+                    copy_event(session.gpu_error_detected_event())
+                }
+                // The event stays unsignaled for the lifetime of the offline channel.
+                // https://switchbrew.org/wiki/AM_services#GetFriendInvitationStorageChannelEvent
+                ApplicationFunctionsCommand::GetFriendInvitationStorageChannelEvent => {
+                    copy_event(session.friend_invitation_event())
+                }
                 ApplicationFunctionsCommand::TryPopFromFriendInvitationStorageChannel => {
                     if !request.data.is_empty() || has_ipc_descriptors(hipc) {
                         return applet_error(
@@ -663,31 +676,13 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
                     applet_error(request.token, HorizonIpcResult::AM_NO_DATA_IN_CHANNEL)
                 }
                 ApplicationFunctionsCommand::GetOperationModeRefreshEvent => {
-                    if !request.data.is_empty() || has_ipc_descriptors(hipc) {
-                        return applet_error(
-                            request.token,
-                            HorizonIpcResult::CMIF_INVALID_IN_HEADER,
-                        );
-                    }
                     // The ABI is documented: no input/output bytes, one copy handle.
                     // https://switchbrew.org/wiki/20.0.0
                     // @SPECULATIVE: the event's meaning is undocumented. Follow
                     // the reference's operation-mode refresh event. It remains
                     // idle while the application's launch-time mode is unchanged.
                     // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/core/hle/service/am/service/application_functions.cpp
-                    let handle = process
-                        .return_handle(session.operation_mode_refresh_event())
-                        .map_err(IpcWireError::Handle)?;
-                    Ok((
-                        encode_domain_response(
-                            request.token,
-                            HorizonIpcResult::SUCCESS,
-                            &[],
-                            &[handle],
-                            &[],
-                        )?,
-                        Some(handle),
-                    ))
+                    copy_event(session.operation_mode_refresh_event())
                 }
                 ApplicationFunctionsCommand::Query320 | ApplicationFunctionsCommand::Query321 => {
                     if process.cpu().platform() != nixe_cpu::platform::TargetPlatform::Switch2 {
@@ -931,6 +926,28 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
                     }
                     applet_data(request.token, &0_i32.to_le_bytes())
                 }
+                // https://switchbrew.org/wiki/AM_services#CreateMovieWriter
+                // nn::album::InitializeMovieWriter supplies its transfer buffer
+                // size and a copy of the transfer memory handle.
+                ApplicationFunctionsCommand::CreateMovieWriter => {
+                    let Some((memory, size)) = transfer_buffer(process, hipc, request.data) else {
+                        return applet_error(
+                            request.token,
+                            HorizonIpcResult::CMIF_INVALID_IN_HEADER,
+                        );
+                    };
+                    let writer = crate::object::MovieWriter {
+                        _work_memory: memory,
+                        _work_size: size,
+                        shim_version: Default::default(),
+                    };
+                    applet_child(
+                        session,
+                        request.token,
+                        AppletObject::AppletMovieWriter(writer.into()),
+                        "am::IMovieWriter",
+                    )
+                }
                 ApplicationFunctionsCommand::SetGamePlayRecordingState => {
                     if !request.has_payload_size(4) || has_ipc_descriptors(hipc) {
                         return applet_error(
@@ -964,9 +981,9 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
                             detail: "pseudo-device seed is unavailable: supply control.nacp metadata",
                         }),
                     )?;
-                    // Eden hashes only the title's real NACP seed, then sets
-                    // RFC 4122 variant/version bits. Hardware also hashes a
-                    // system seed; do not invent one for this implementation.
+                    // @SIMPLIFICATION Hash the launcher's per-title seed and set
+                    // RFC 4122 variant/version bits. Offline games need a stable
+                    // ID, so we omit the hardware's additional system seed.
                     // https://switchbrew.org/wiki/AM_services#GetPseudoDeviceId
                     // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/core/hle/service/am/service/application_functions.cpp
                     // https://git.eden-emu.dev/eden-emu/eden/src/commit/d85005b2b27ebdbe785316886cdf04c2894d550e/src/common/uuid.cpp
@@ -977,30 +994,36 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
                     id[8] = (id[8] & 0x3f) | 0x80;
                     applet_data(request.token, &id)
                 }
-                // Copied, manual-clear system event, with no input payload.
-                // https://github.com/switchbrew/libnx/blob/master/nx/source/services/applet.c
-                ApplicationFunctionsCommand::GetGpuErrorDetectedSystemEvent => {
-                    if !request.data.is_empty() || has_ipc_descriptors(hipc) {
-                        return applet_error(
-                            request.token,
-                            HorizonIpcResult::CMIF_INVALID_IN_HEADER,
-                        );
-                    }
-                    let handle = process
-                        .return_handle(session.gpu_error_detected_event())
-                        .map_err(IpcWireError::Handle)?;
-                    Ok((
-                        encode_domain_response(
-                            request.token,
-                            HorizonIpcResult::SUCCESS,
-                            &[],
-                            &[handle],
-                            &[],
-                        )?,
-                        Some(handle),
-                    ))
-                }
             }
+        }
+        // SDK .text SHA-256 81835da5c26e76203fb93954e7e32c1a0f85ca69a4ad9819f1f1fe220c47eb64
+        // nn::album::InitializeMovieWriter (+0x1a1e78 and +0x1a1eb0) opens
+        // the GRC child, then passes nn::capsrv::GetShimLibraryVersion() to it.
+        // The two command-0 proxies are at +0x1bf334 and +0x1bf4fc.
+        // https://switchbrew.org/wiki/GRC_services#IMovieWriter
+        AppletObject::AppletMovieWriter(writer) => {
+            if request.command_id != 0 {
+                return unsupported_service_command("am::IMovieWriter", request.command_id);
+            }
+            if !request.data.is_empty() || has_ipc_descriptors(hipc) {
+                return applet_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+            }
+            applet_child(
+                session,
+                request.token,
+                AppletObject::GrcMovieWriter(writer),
+                "grcsrv::IMovieWriter",
+            )
+        }
+        AppletObject::GrcMovieWriter(writer) => {
+            if request.command_id != 0 {
+                return unsupported_service_command("grcsrv::IMovieWriter", request.command_id);
+            }
+            if request.data.len() != 8 || has_ipc_descriptors(hipc) {
+                return applet_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
+            }
+            *writer.shim_version.lock().unwrap() = request_u64(request.data, 0);
+            applet_data(request.token, &[])
         }
         AppletObject::LibraryAppletCreator => {
             let Some(command) = LibraryAppletCreatorCommand::decode(request.command_id) else {
@@ -1084,33 +1107,19 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
                     if request.data.len() < 16
                         || request.data[0] > 1
                         || request.data[16..].iter().any(|b| *b != 0)
-                        || hipc.copy_handles.len() != 1
-                        || hipc.pid.is_some()
-                        || !hipc.move_handles.is_empty()
-                        || !hipc.send_buffers.is_empty()
-                        || !hipc.receive_buffers.is_empty()
-                        || !hipc.exchange_buffers.is_empty()
-                        || !hipc.send_statics.is_empty()
-                        || !matches!(hipc.receive_statics, ReceiveStatics::None)
                     {
                         return applet_error(
                             request.token,
                             HorizonIpcResult::CMIF_INVALID_IN_HEADER,
                         );
                     }
-                    let Some(memory) = process.copy_handle::<TransferMemoryObject>(0) else {
+                    let Some((memory, size)) = transfer_buffer(process, hipc, &request.data[8..16])
+                    else {
                         return applet_error(
                             request.token,
                             HorizonIpcResult::CMIF_INVALID_IN_HEADER,
                         );
                     };
-                    let size = request_u64(request.data, 8).unwrap();
-                    if size == 0 || size > memory.size() || size > usize::MAX as u64 {
-                        return applet_error(
-                            request.token,
-                            HorizonIpcResult::CMIF_INVALID_IN_HEADER,
-                        );
-                    }
                     let id = session
                         .create_transfer_storage(
                             memory.clone(),
@@ -1593,6 +1602,27 @@ pub(in crate::ipc_wire) async fn dispatch_applet(
     }
 }
 
+fn transfer_buffer(
+    process: &Request,
+    hipc: &HipcRequest<'_>,
+    size_bytes: &[u8],
+) -> Option<(std::sync::Arc<TransferMemoryObject>, u64)> {
+    if hipc.copy_handles.len() != 1
+        || hipc.pid.is_some()
+        || !hipc.move_handles.is_empty()
+        || !hipc.send_buffers.is_empty()
+        || !hipc.receive_buffers.is_empty()
+        || !hipc.exchange_buffers.is_empty()
+        || !hipc.send_statics.is_empty()
+        || !matches!(hipc.receive_statics, ReceiveStatics::None)
+    {
+        return None;
+    }
+    let size = u64::from_le_bytes(size_bytes.try_into().ok()?);
+    let memory = process.copy_handle::<TransferMemoryObject>(0)?;
+    (size != 0 && size <= memory.size() && size <= usize::MAX as u64).then_some((memory, size))
+}
+
 fn applet_child(
     session: &AppletSession,
     token: u32,
@@ -1635,6 +1665,8 @@ pub(in crate::ipc_wire) fn applet_object_name(object: &AppletObject) -> &'static
         AppletObject::Root => "IApplicationProxyService",
         AppletObject::Proxy(kind) => applet_proxy_name(*kind),
         AppletObject::ApplicationFunctions => "IApplicationFunctions",
+        AppletObject::AppletMovieWriter(_) => "am::IMovieWriter",
+        AppletObject::GrcMovieWriter(_) => "grcsrv::IMovieWriter",
         AppletObject::HomeMenuFunctions => "IHomeMenuFunctions",
         AppletObject::GlobalStateController => "IGlobalStateController",
         AppletObject::ApplicationCreator => "IApplicationCreator",
@@ -1724,6 +1756,10 @@ mod tests {
 
     #[test]
     fn application_function_ids_decode_to_semantic_commands() {
+        assert_eq!(
+            ApplicationFunctionsCommand::decode(300),
+            Some(ApplicationFunctionsCommand::CreateMovieWriter)
+        );
         assert_eq!(
             ApplicationFunctionsCommand::decode(1),
             Some(ApplicationFunctionsCommand::PopLaunchParameter)

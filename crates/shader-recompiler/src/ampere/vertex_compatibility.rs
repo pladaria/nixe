@@ -1,7 +1,7 @@
 //! Two Ampere vertex programs stop the NVIDIA graphics queue with the direct
 //! translation. Lower their original words through the Maxwell frontend. The
 //! surrounding pipeline and resource observations still belong to the guest draw.
-use super::instruction::{Instruction, unsupported};
+use super::instruction::unsupported;
 use crate::{
     Environment, Result,
     environment::{CbufWordKey, EnvironmentMetadata, HandleKey, ShaderIsa},
@@ -10,34 +10,6 @@ use crate::{
         TextureType,
     },
 };
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-
-pub(super) fn match_program(
-    code: &BTreeMap<ProgramOffset, Instruction>,
-    entry: ProgramOffset,
-) -> Option<Vec<[u32; 4]>> {
-    let digest = match code.len() {
-        1735 => "9cc77b96501725005d5414e543d778e883d9446de4000f38a110cca801e8d11f",
-        1274 => "70eefc072ac99a19b090c998016978fc45d00ef8c90a65844b8c58a9e3a2d2f1",
-        _ => return None,
-    };
-    let mut hash = Sha256::new();
-    for (i, (&pc, insn)) in code.iter().enumerate() {
-        if entry.0.checked_add(i as u32 * 16) != Some(pc.0) {
-            return None;
-        }
-        hash.update(insn.0.to_le_bytes());
-    }
-    if format!("{:x}", hash.finalize()) != digest {
-        return None;
-    }
-    Some(
-        code.values()
-            .map(|insn| std::array::from_fn(|i| (insn.0 >> (i * 32)) as u32))
-            .collect(),
-    )
-}
 
 pub(crate) struct VertexEnvironment<'a, E> {
     source: &'a mut E,
@@ -73,8 +45,11 @@ impl<'a, E: Environment> VertexEnvironment<'a, E> {
 }
 
 impl<E: Environment> Environment for VertexEnvironment<'_, E> {
-    fn predict_vertex_inputs(&self) -> bool {
-        self.source.predict_vertex_inputs()
+    fn predict_shader_inputs(&self) -> bool {
+        self.source.predict_shader_inputs()
+    }
+    fn suggest_texture_type(&mut self, handle: TextureHandle, kind: TextureType) {
+        self.source.suggest_texture_type(handle, kind);
     }
     fn metadata(&self) -> &EnvironmentMetadata {
         &self.metadata

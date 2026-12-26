@@ -90,7 +90,10 @@ pub(super) fn build_native(
                 _ => unreachable!("RomFS has one or two contributors"),
             };
             RomFsArchive::from_tree(mods.overlay_romfs(tree)?)
-                .map(|romfs| ReadOnlyMount::new(provenance, Some(content), romfs))
+                .map(|romfs| {
+                    ReadOnlyMount::new(provenance, Some(content), romfs)
+                        .with_romfs_overlay(mods.has_romfs())
+                })
                 .map_err(|error| LaunchError::load(LaunchStage::PrimaryFileSystem, path, error))
         })
         .transpose()?;

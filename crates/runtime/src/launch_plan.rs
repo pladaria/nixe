@@ -226,6 +226,7 @@ pub enum MountProvenance {
 pub struct ReadOnlyMount {
     provenance: MountProvenance,
     content_id: Option<ContentIdentity>,
+    has_overlay: bool,
     romfs: Arc<RomFsArchive>,
 }
 
@@ -238,6 +239,7 @@ impl ReadOnlyMount {
         Self {
             provenance,
             content_id,
+            has_overlay: false,
             romfs: Arc::new(romfs),
         }
     }
@@ -247,6 +249,14 @@ impl ReadOnlyMount {
     /// Returns source content identity, or `None` for an NRO asset.
     pub const fn content_identity(&self) -> Option<&ContentIdentity> {
         self.content_id.as_ref()
+    }
+    pub(crate) fn with_romfs_overlay(mut self, present: bool) -> Self {
+        self.has_overlay = present;
+        self
+    }
+    /// Loose mod files can change independently of the installed package.
+    pub fn romfs_identity(&self) -> Option<&ContentIdentity> {
+        self.content_id.as_ref().filter(|_| !self.has_overlay)
     }
     pub fn romfs(&self) -> &RomFsArchive {
         &self.romfs

@@ -36,7 +36,8 @@ impl Visitor<'_> {
         let i = self.instruction;
         let destination = i.bits(16, 8);
         let addend = i.bits(64, 8);
-        if i.bits(32, 32) > 63
+        let immediate = i.opcode() == 0x8a5;
+        if (!immediate && i.bits(32, 32) > 63)
             || i.bits(64, 32) & !0xff != 0x0f8e0000
             || destination >= 62
             || destination & 1 != 0
@@ -45,7 +46,11 @@ impl Visitor<'_> {
             return Err(unsupported("Native uniform wide multiply mode"));
         }
         let a = self.ureg(i.bits(24, 8))?;
-        let b = self.ureg(i.bits(32, 8))?;
+        let b = if immediate {
+            Value::U32(i.bits(32, 32))
+        } else {
+            self.ureg(i.bits(32, 8))?
+        };
         let product = self.emit.i_mul_extended(a, b, false)?;
         let product_low = self.emit.composite_extract(product, 0)?;
         let product_high = self.emit.composite_extract(product, 1)?;

@@ -236,9 +236,11 @@ opcodes! {
     FPNeg64: F64, [F64], false;
     FPRecip32: F32, [F32], false;
     FPRecip64: F64, [F64], false;
+    FPRecipSqrt16: F16, [F16], false;
     FPRecipSqrt32: F32, [F32], false;
     FPRecipSqrt64: F64, [F64], false;
-    FPSqrt: F32, [F32], false;
+    FPSqrt16: F16, [F16], false;
+    FPSqrt32: F32, [F32], false;
     FPSin: F32, [F32], false;
     FPExp2: F32, [F32], false;
     FPCos: F32, [F32], false;

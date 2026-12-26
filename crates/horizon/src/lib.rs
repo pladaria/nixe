@@ -47,6 +47,8 @@ mod nvdrv;
 mod nvn_backend;
 mod object;
 mod parcel;
+mod ro;
+pub use ro::RuntimeLoaderSession;
 mod save_data;
 mod shared_font;
 mod system_memory;

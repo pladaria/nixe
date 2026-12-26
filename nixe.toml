@@ -107,6 +107,10 @@ vsync = true
 nvidia_smooth_motion = false
 
 [gpu]
+# GPU report timestamps in HLE and LLE. "accurate" uses the native clock.
+# "boost" (default) divides Switch 1 ticks by 256. On Switch 2 it divides
+# only the time since the last guest frame presentation by 4.
+gpu_clock = "boost"
 # Internal render resolution: 1.0 (native), 1.5, 2.0 or 3.0.
 # 1.5: 720p => 1080p, 1080p => 1440p
 # 2.0: 720p => 1440p, 1080p => 2160p
@@ -127,14 +131,22 @@ nvn_hle = false
 # draws/dispatches, then omit them until ready; required resource producers wait.
 # False waits for every pipeline and renders all work.
 async_shaders = true
-# Switch 2 LLE prepares recorded pipelines and RomFS compute shaders at startup.
-# Devices with fast graphics linking also prepare BNSH and BAHS graphics pairs.
-# Later launches reuse SPIR-V from disk and recreate Vulkan objects in parallel.
-# Trades startup time and memory for fewer first-use stalls.
-# Defaults to false when omitted. Independent of async_shaders.
-precompile_shaders = true
+# Switch 2 LLE only. False restores cached compute and recent graphics pipelines
+# without compiling. Missing pipelines are built on first use. Drivers without
+# pipeline creation cache control defer all such builds until first use.
+# True rebuilds recorded pipelines and also precompiles RomFS compute shaders
+# and graphics pairs when fast linking is available. The first run can take
+# tens of minutes. Independent of async_shaders.
+precompile_shaders = false
 # Per-title shader environments and Vulkan driver caches, relative to this file.
 cache_directory = "./storage/cache/gpu"
+
+# Override individual settings using the exact display name from `cargo cli list`.
+# Quote names with spaces or dots, e.g. [title_overrides."Mario Kart World".gpu].
+# Overrides also apply when launching by ID. Unspecified settings are inherited.
+# The version, library, system.keys and system.preferred_languages are global.
+[title_overrides.StarFox.gpu]
+gpu_clock = "accurate"
 
 # Use `cargo cli input` to get your controller's SDL gamepad information
 # Controllers fill player slots in SDL enumeration order (first = Player 1).

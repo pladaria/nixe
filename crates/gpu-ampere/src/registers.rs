@@ -90,6 +90,14 @@ impl Registers {
             ] {
                 registers.set(method, value);
             }
+            // @SPECULATIVE Per-target blends use independent alpha equations
+            // until the guest explicitly selects the color equation. Native
+            // mask passes set zero RGB factors and accumulate coverage in alpha.
+            // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc797.h
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L6980-L7012
+            for target in 0..8 {
+                registers.set(0x1e00 + target * 32, 1);
+            }
         }
         if class == Class::TwoD {
             // The 2D context starts with one slice, as the driver's transfer
@@ -283,4 +291,22 @@ pub(crate) const fn fixed_graphics_method(method: u32) -> bool {
         | 0x133c..=0x1390 | 0x13ac | 0x1518 | 0x1538 | 0x153c | 0x1594..=0x15a4
         | 0x15d0 | 0x1644 | 0x1684 | 0x1918..=0x1920 | 0x193c | 0x194c
         | 0x197c | 0x19bc | 0x19c4 | 0x1a00..=0x1a1c | 0x1e00..=0x1ef8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separate_alpha_resets_per_target_and_can_be_disabled_individually() {
+        let mut registers = Registers::new(Class::ThreeD);
+        assert_eq!(registers.get(0x133c), 0);
+        for target in 0..8 {
+            assert_eq!(registers.get(0x1e00 + target * 32), 1);
+        }
+
+        assert!(registers.set(0x1e00, 0));
+        assert_eq!(registers.get(0x1e00), 0);
+        assert_eq!(registers.get(0x1e20), 1);
+    }
 }

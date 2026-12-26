@@ -53,7 +53,30 @@ pub fn run(mut arguments: Arguments) -> Result<(), String> {
             std::io::Error::last_os_error()
         );
     }
-    let config = load_config(arguments.config_path.take(), arguments.log_level_override)?;
+    let mut config = load_config(arguments.config_path.take(), arguments.log_level_override)?;
+    log::info!("scanning configured title library");
+    let scan_started = Instant::now();
+    let mut library = Library::scan(&config)?;
+    log::debug!(
+        "configured title library scanned in {:?}",
+        scan_started.elapsed()
+    );
+    let identifier = &arguments.identifier;
+    library.prepare_for_launch(identifier, &config.library)?;
+    let title = library
+        .find(identifier)
+        .ok_or_else(|| format!("unknown title ID or name: {identifier}"))?;
+    log::info!("selected {}: {}", title.identifier, title.name);
+
+    if let Some(settings) = config.title_override(&title.name) {
+        config = settings.clone();
+        crate::logging::set_level(
+            arguments
+                .log_level_override
+                .unwrap_or_else(|| config.diagnostics.log_level.into()),
+        );
+        log::info!("applied title overrides for {:?}", title.name);
+    }
     // SAFETY: main defers tracing for this command. No window, signal handler,
     // machine, profiler or worker has started, so environment access is exclusive.
     let smooth_motion = unsafe {
@@ -63,7 +86,8 @@ pub fn run(mut arguments: Arguments) -> Result<(), String> {
     };
     #[cfg(feature = "execution-trace")]
     nixe_memory::trace::start().map_err(|e| format!("cannot start execution trace: {e}"))?;
-    let launch = resolve_launch(&arguments.identifier, &config)?;
+    let launch = resolve_launch(&library, title, &config)?;
+    drop(library);
     let machine_profile = HorizonMachineProfile::for_platform(launch.plan.platform());
     let memory = nixe_memory::Machine::new(machine_profile.physical_memory_capacity())
         .map_err(|error| error.to_string())?;
@@ -94,10 +118,10 @@ struct ResolvedLaunch {
 }
 
 fn resolve_launch(
-    identifier: &str,
+    library: &Library,
+    title: &nixe_cli::library::LibraryTitle,
     config: &nixe_config::NixeConfig,
 ) -> Result<ResolvedLaunch, String> {
-    log::info!("scanning configured title library");
     std::fs::create_dir_all(&config.filesystem.sd_card).map_err(|error| {
         format!(
             "cannot create configured SD-card directory {}: {error}",
@@ -111,18 +135,6 @@ fn resolve_launch(
         )
     })?;
     log::debug!("SD card host directory: {}", sd_card_root.display());
-    let scan_started = Instant::now();
-    let mut library = Library::scan(config)?;
-    log::debug!(
-        "configured title library scanned in {:?}",
-        scan_started.elapsed()
-    );
-    library.prepare_for_launch(identifier, &config.library)?;
-    let title = library
-        .find(identifier)
-        .ok_or_else(|| format!("unknown title ID or name: {identifier}"))?;
-    log::info!("selected {}: {}", title.identifier, title.name);
-
     let plan_started = Instant::now();
     let plan = match &title.source {
         LibraryTitleSource::Installed(title) => {
@@ -309,6 +321,7 @@ fn run_machine(
         shared_fonts: nixe_horizon::SharedFontSession::new(
             process.memory().system_account(),
             config.system.font.clone(),
+            plan.platform(),
         )?,
         system_archives: nixe_horizon::SystemArchives::new(config.system.dictionary.clone()),
         application_language: match plan.application_control() {
@@ -350,7 +363,16 @@ fn run_machine(
         application_display_version: plan.display_version().map(str::to_owned),
         application_pseudo_device_seed: plan
             .application_control()
-            .map(|control| control.seed_for_pseudo_device_id),
+            .map(|control| control.seed_for_pseudo_device_id)
+            .or_else(|| {
+                // @SIMPLIFICATION Packages without a NACP still have a validated
+                // NPDM program ID. It gives offline titles a stable seed across
+                // launches and updates. Preserve any explicit NACP seed, even zero.
+                // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/am/service/application_functions.cpp#L371-L389
+                let program_id = plan.packaged_identity()?.npdm().program_id();
+                log::warn!("control.nacp is missing, using NPDM program ID {program_id:016X} as the pseudo-device seed");
+                Some(program_id)
+            }),
         save_data: plan.packaged_identity().map(|identity| {
             SaveDataSystem::new(
                 config.filesystem.save_data.clone(),
@@ -455,6 +477,8 @@ fn run_machine(
     );
     let vsync = config.video.vsync;
     let mme_jit = config.gpu.mme_jit;
+    let gpu_clock = config.gpu.gpu_clock;
+    log::info!("GPU report clock: {gpu_clock:?}");
     let progress = frontend.as_ref().map(WindowFrontend::compilation_progress);
     let cache_directory = config
         .gpu
@@ -482,24 +506,20 @@ fn run_machine(
             };
             let cache_load_stop = Arc::clone(&frontend_stop_requested);
             let nvn_report_clock = hle.then_some(report_clock);
-            let ampere = nixe_horizon::AmpereGraphics::new(memory, presenter, mme_jit, move || {
+            let initialize = move || {
                 let mut renderer = nixe_gpu_vulkan::NativeGpuExecution::new(
                     native_memory,
                     device,
                     cache_configuration,
                     u64::MAX,
-                    if hle {
-                        nixe_gpu_vulkan::BufferDownloadPolicy::OnRead
-                    } else {
-                        nixe_gpu_vulkan::BufferDownloadPolicy::ReadAhead
-                    },
+                    nixe_gpu_vulkan::BufferDownloadPolicy::ReadAhead,
                 )
                 .map_err(|e| nixe_gpu::BackendRuntimeError::Backend(e.to_string().into()))?;
                 if let Some(events) = nvn_events {
                     renderer.use_nvn_events(events);
                 }
                 if let Some(clock) = nvn_report_clock {
-                    renderer.use_nvn2_report_clock(move || clock.elapsed_ns());
+                    renderer.use_nvn2_report_clock(gpu_clock, move || clock.scheduler_time_ns());
                 }
                 if let Some(client) = native_presentation {
                     renderer.attach_presentation(client, vsync).map_err(|e| {
@@ -509,19 +529,29 @@ fn run_machine(
                 if hle {
                     renderer.load_nvn_disk_resources(&cache_load_stop);
                 } else {
-                    renderer.load_ampere_disk_resources(&cache_load_stop, precompile);
+                    // Populate the shared shader libraries before restoring
+                    // recorded draws, so those draws can link against them.
                     if let Some(mount) = shader_source {
-                        renderer.precompile_ampere(&cache_load_stop, |compute, graphics| {
-                            mount
-                                .romfs()
-                                .visit_shaders(&cache_load_stop, compute, graphics)
-                        });
+                        let identity = mount.romfs_identity().map(|id| format!("{id:?}"));
+                        renderer.precompile_ampere(
+                            &cache_load_stop,
+                            identity.as_deref(),
+                            |compute, graphics| {
+                                mount
+                                    .romfs()
+                                    .visit_shaders(&cache_load_stop, compute, graphics)
+                            },
+                        );
                     }
+                    renderer.load_ampere_disk_resources(&cache_load_stop, precompile);
                 }
                 let _ =
                     diagnostics_sender.send((renderer.cache_monitor(), renderer.frame_metrics()));
                 Ok(renderer)
-            });
+            };
+            let ampere = nixe_horizon::AmpereGraphics::new(
+                memory, presenter, mme_jit, gpu_clock, initialize,
+            );
             horizon_environment.ampere_graphics = Some(ampere);
             log::info!("Ampere command engines, native shaders and Vulkan presentation enabled");
             None
@@ -560,13 +590,17 @@ fn run_machine(
                     device,
                     cache_configuration,
                     u64::MAX, // Residency derives headroom from the device heap budget.
-                    nixe_gpu_vulkan::BufferDownloadPolicy::OnRead,
+                    nixe_gpu_vulkan::BufferDownloadPolicy::ReadAhead,
                 )
                 .map_err(|error| {
                     nixe_gpu::BackendRuntimeError::Backend(error.to_string().into())
                 })?;
                 if let Some(events) = nvn_events {
                     renderer.use_nvn_events(events);
+                }
+                if hle {
+                    renderer
+                        .use_nvn_report_clock(gpu_clock, move || report_clock.scheduler_time_ns());
                 }
                 if let Some(client) = native_presentation {
                     renderer
@@ -584,6 +618,7 @@ fn run_machine(
                 &kernel,
                 presenter,
                 mme_jit,
+                gpu_clock,
                 initialize,
                 maxwell,
             )

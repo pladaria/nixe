@@ -493,11 +493,10 @@ fn build_packaged(
                 .map_err(|error| LaunchError::load(LaunchStage::Modifications, path, error))?;
             let romfs = nixe_loader_content::RomFsArchive::from_tree(mods.overlay_romfs(tree)?)
                 .map_err(|error| LaunchError::load(LaunchStage::Modifications, path, error))?;
-            Some(ReadOnlyMount::new(
-                mount.provenance(),
-                mount.content_identity().copied(),
-                romfs,
-            ))
+            Some(
+                ReadOnlyMount::new(mount.provenance(), mount.content_identity().copied(), romfs)
+                    .with_romfs_overlay(true),
+            )
         }
         mount => mount,
     };

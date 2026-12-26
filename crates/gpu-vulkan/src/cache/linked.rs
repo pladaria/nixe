@@ -116,9 +116,12 @@ impl Store {
         h.update((key.len() as u64).to_le_bytes());
         h.update(key);
         h.update(inputs);
+        self.linked(h.finalize().into())
+    }
+    pub(super) fn linked(&self, id: Hash) -> LinkedEntry {
         LinkedEntry {
             root: self.root.clone(),
-            id: h.finalize().into(),
+            id,
         }
     }
 }
@@ -130,9 +133,38 @@ pub(super) struct LoadedStages(std::sync::Mutex<std::collections::HashMap<Hash, 
 #[derive(Clone)]
 pub(crate) struct LinkedEntry {
     root: Arc<PathBuf>,
-    id: Hash,
+    pub(super) id: Hash,
 }
 impl LinkedEntry {
+    pub(super) fn read_catalog(&self) -> Option<Vec<u8>> {
+        let file = path(&self.root, &self.id).with_extension("catalog");
+        let mut bytes = Vec::new();
+        fs::File::open(file)
+            .ok()?
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > LIMIT {
+            return None;
+        }
+        let end = bytes.len().checked_sub(32)?;
+        if self.checksum(&bytes[..end]) != bytes[end..] {
+            return None;
+        }
+        bytes.truncate(end);
+        Some(bytes)
+    }
+    pub(super) fn write_catalog(&self, mut bytes: Vec<u8>) -> io::Result<()> {
+        fs::create_dir_all(&*self.root)?;
+        bytes.extend(self.checksum(&bytes));
+        if bytes.len() as u64 > LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        save(
+            &path(&self.root, &self.id).with_extension("catalog"),
+            &bytes,
+        )
+    }
     pub(super) fn load<T>(
         &self,
         loaded: &LoadedStages,

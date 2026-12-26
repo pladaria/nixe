@@ -560,6 +560,8 @@ pub enum AddressMode {
     ClampToBorder,
     /// Clamp coordinates, with border contributions under linear filtering.
     Clamp,
+    /// Reflect once about zero, then clamp to the edge of the image.
+    MirrorClampToEdge,
 }
 
 /// Immutable logical sampler description.

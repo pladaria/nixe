@@ -80,6 +80,7 @@ impl IpcResultCode {
     pub const NO_SPACE: Self = Self(12);
     pub const WRITE_FILE_NOT_CLOSED: Self = Self(13);
     pub const TARGET_LOCKED: Self = Self(14);
+    pub const NO_PURCHASED_PRODUCT: Self = Self(15);
 
     pub(crate) const fn semantic_id(self) -> u32 {
         self.0
@@ -125,6 +126,12 @@ pub enum IpcRequest {
         path: String,
     },
     CommitFileSystem,
+    GetFreeSpaceSize {
+        path: String,
+    },
+    GetTotalSpaceSize {
+        path: String,
+    },
     GetFileSystemAttribute,
     GetFileSize,
     ReadFile {
@@ -164,6 +171,10 @@ pub enum IpcRequest {
         mounted: bool,
     },
     CheckAddOnContentMountStatus,
+    CreatePurchaseEventManager,
+    SetDefaultDeliveryTarget,
+    GetPurchasedEvent,
+    PopPurchasedProductInfo,
 }
 
 /// Typed response returned on a successful semantic dispatch.
@@ -202,6 +213,14 @@ pub(crate) fn dispatch_semantic_object(
     request: IpcRequest,
 ) -> Result<IpcResponse, IpcResultCode> {
     match object {
+        SemanticIpcObject::PurchaseEventManager(event) => match request {
+            // @SIMPLIFICATION The default recipient is the caller. In offline
+            // mode there are no receipts to filter or route to it.
+            IpcRequest::SetDefaultDeliveryTarget => Ok(IpcResponse::None),
+            IpcRequest::GetPurchasedEvent => Ok(IpcResponse::Event(event.clone())),
+            IpcRequest::PopPurchasedProductInfo => Err(IpcResultCode::NO_PURCHASED_PRODUCT),
+            _ => Err(IpcResultCode::INVALID_COMMAND),
+        },
         SemanticIpcObject::ReadOnlyFileSystem(filesystem) => {
             dispatch_filesystem(filesystem, request)
         }
@@ -338,6 +357,14 @@ pub(crate) fn dispatch_session(
             // https://github.com/alula/Ryujinx/blob/master/src/Ryujinx.HLE/HOS/Services/Ns/Aoc/IAddOnContentManager.cs
             Ok(IpcResponse::None)
         }
+        (IpcService::AddOnContent, IpcRequest::CreatePurchaseEventManager) => {
+            // Offline purchases never arrive. Every copy of the event handle
+            // from this manager observes the same unsignaled event.
+            let (_, event) = EventObject::create_pair(kernel);
+            Ok(IpcResponse::Object(
+                SemanticIpcObject::PurchaseEventManager(event),
+            ))
+        }
         (IpcService::AddOnContent, IpcRequest::GetAddOnContentListChangedEvent) => {
             let (_writable, readable) = EventObject::create_pair(kernel);
             Ok(IpcResponse::Event(readable))
@@ -384,6 +411,7 @@ fn dispatch_filesystem(
 fn dispatch_file(file: &ReadOnlyFile, request: IpcRequest) -> Result<IpcResponse, IpcResultCode> {
     match request {
         IpcRequest::GetFileSize => Ok(IpcResponse::Size(file.size())),
+        IpcRequest::FlushFile => Ok(IpcResponse::None),
         IpcRequest::ReadFile { offset, size } => {
             if offset >= file.size() {
                 return Ok(IpcResponse::Data(Vec::new()));
@@ -620,6 +648,16 @@ fn dispatch_host_filesystem(
                 ReadOnlyDirectory::new(Arc::from(path), entries.into()),
             )))
         }
+        IpcRequest::GetFreeSpaceSize { path } => {
+            normalize_host_path(&path)?;
+            let volume = save.as_ref().ok_or(IpcResultCode::INVALID_COMMAND)?;
+            Ok(IpcResponse::Size(volume.free_space()))
+        }
+        IpcRequest::GetTotalSpaceSize { path } => {
+            normalize_host_path(&path)?;
+            let volume = save.as_ref().ok_or(IpcResultCode::INVALID_COMMAND)?;
+            Ok(IpcResponse::Size(volume.capacity()))
+        }
         IpcRequest::CommitFileSystem => {
             if let Some(volume) = save.as_mut() {
                 if volume.has_open_writers() {
@@ -719,14 +757,16 @@ fn dispatch_host_file(
             Ok(IpcResponse::None)
         }
         IpcRequest::FlushFile => {
-            if !file.writable() {
-                return Err(IpcResultCode::ACCESS_DENIED);
+            // IFile::Flush is valid after reads. Only a writable handle can
+            // have pending writes to synchronize with the host.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/file_sys/fsa/fs_i_file.h#L52-L54
+            if file.writable() {
+                file.file()
+                    .lock()
+                    .map_err(|_| IpcResultCode::INTERNAL_STATE)?
+                    .sync_data()
+                    .map_err(map_host_io_error)?;
             }
-            file.file()
-                .lock()
-                .map_err(|_| IpcResultCode::INTERNAL_STATE)?
-                .sync_data()
-                .map_err(map_host_io_error)?;
             Ok(IpcResponse::None)
         }
         IpcRequest::SetFileSize { size } => {
@@ -1072,6 +1112,95 @@ mod tests {
     }
 
     #[test]
+    fn read_only_save_file_allows_flush_but_denies_mutations() {
+        let (directory, process) = save_test_process();
+        let base = directory.path().join("volume");
+        std::fs::create_dir_all(base.join("data")).unwrap();
+        std::fs::write(base.join("data/progress"), b"save").unwrap();
+        let volume = nixe_runtime::TransactionalDirectory::open(base, 4).unwrap();
+        let filesystem =
+            HostDirectoryFileSystem::from_save(Arc::new(std::sync::Mutex::new(volume)));
+        let mounts = process.mounts();
+        let IpcResponse::Object(SemanticIpcObject::HostFile(file)) = dispatch_host_filesystem(
+            mounts,
+            &filesystem,
+            IpcRequest::OpenFile {
+                path: "/progress".into(),
+                mode: FILE_OPEN_READ,
+            },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let dispatch = |request| dispatch_host_file(mounts, &file, request);
+        assert!(matches!(
+            dispatch(IpcRequest::ReadFile { offset: 0, size: 4 }),
+            Ok(IpcResponse::Data(bytes)) if bytes == b"save"
+        ));
+        assert!(matches!(
+            dispatch(IpcRequest::FlushFile),
+            Ok(IpcResponse::None)
+        ));
+        for request in [
+            IpcRequest::WriteFile {
+                offset: 0,
+                data: vec![0],
+                flush: true,
+            },
+            IpcRequest::SetFileSize { size: 0 },
+        ] {
+            assert!(matches!(
+                dispatch(request),
+                Err(IpcResultCode::ACCESS_DENIED)
+            ));
+        }
+    }
+
+    #[test]
+    fn save_space_queries_follow_uncommitted_changes_and_preserve_capacity() {
+        let (directory, process) = save_test_process();
+        let base = directory.path().join("volume");
+        std::fs::create_dir_all(base.join("data")).unwrap();
+        std::fs::write(base.join("data/progress"), b"save").unwrap();
+        let capacity = 0xf000_0000;
+        let volume = nixe_runtime::TransactionalDirectory::open(base, capacity).unwrap();
+        let filesystem =
+            HostDirectoryFileSystem::from_save(Arc::new(std::sync::Mutex::new(volume)));
+        let dispatch = |request| dispatch_host_filesystem(process.mounts(), &filesystem, request);
+        let check = |free| {
+            assert!(matches!(
+                dispatch(IpcRequest::GetFreeSpaceSize { path: "/".into() }),
+                Ok(IpcResponse::Size(size)) if size == free
+            ));
+            assert!(matches!(
+                dispatch(IpcRequest::GetTotalSpaceSize { path: "/".into() }),
+                Ok(IpcResponse::Size(size)) if size == capacity
+            ));
+        };
+        check(capacity - 4);
+        dispatch(IpcRequest::CreateFile {
+            path: "/replay".into(),
+            size: 12,
+            option: 0,
+        })
+        .unwrap();
+        check(capacity - 16);
+        dispatch(IpcRequest::DeleteFile {
+            path: "/progress".into(),
+        })
+        .unwrap();
+        check(capacity - 12);
+        dispatch(IpcRequest::CommitFileSystem).unwrap();
+        check(capacity - 12);
+        assert!(matches!(
+            dispatch(IpcRequest::GetFreeSpaceSize {
+                path: "/../".into()
+            }),
+            Err(IpcResultCode::INVALID_ARGUMENT)
+        ));
+    }
+
+    #[test]
     fn save_files_enforce_quota_and_publish_only_after_writers_close() {
         use nixe_runtime::TransactionalDirectory;
         let (directory, process) = save_test_process();
@@ -1336,6 +1465,15 @@ mod tests {
         fn read_at(&self, _offset: u64, _buffer: &mut [u8]) -> Result<(), StorageError> {
             panic!("semantic storage dispatch must defer payload transfer to the wire boundary")
         }
+    }
+
+    #[test]
+    fn immutable_file_flush_needs_no_storage_access() {
+        let file = ReadOnlyFile::new(Arc::from("/asset"), 4, Arc::new(SizedStorage(4)));
+        assert!(matches!(
+            dispatch_file(&file, IpcRequest::FlushFile),
+            Ok(IpcResponse::None)
+        ));
     }
 
     #[test]

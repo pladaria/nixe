@@ -50,6 +50,22 @@ pub(super) async fn decode(
                 path: read_path(process, hipc).await?,
             }))
         }
+        // Both space queries take a path pointer and return an inline 64-bit size.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/filesystem/fsp/fs_i_filesystem.cpp#L142-L155
+        FileSystemCommand::GetFreeSpaceSize | FileSystemCommand::GetTotalSpaceSize => {
+            let SemanticIpcObject::HostDirectoryFileSystem(fs) = object else {
+                return Ok(None);
+            };
+            if fs.save_volume().is_none() {
+                return Ok(None);
+            }
+            let path = read_path(process, hipc).await?;
+            Ok(Some(if command == FileSystemCommand::GetFreeSpaceSize {
+                IpcRequest::GetFreeSpaceSize { path }
+            } else {
+                IpcRequest::GetTotalSpaceSize { path }
+            }))
+        }
         FileSystemCommand::Commit => {
             if !request.has_payload_size(0) || crate::ipc_wire::io::has_ipc_descriptors(hipc) {
                 return Ok(None);

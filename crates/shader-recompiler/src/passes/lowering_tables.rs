@@ -9,6 +9,8 @@ pub(super) fn fp16(op: Opcode) -> Opcode {
         Opcode::FPFma16 => Opcode::FPFma32,
         Opcode::FPMul16 => Opcode::FPMul32,
         Opcode::FPNeg16 => Opcode::FPNeg32,
+        Opcode::FPRecipSqrt16 => Opcode::FPRecipSqrt32,
+        Opcode::FPSqrt16 => Opcode::FPSqrt32,
         Opcode::FPRoundEven16 => Opcode::FPRoundEven32,
         Opcode::FPSaturate16 => Opcode::FPSaturate32,
         Opcode::FPClamp16 => Opcode::FPClamp32,

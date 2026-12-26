@@ -187,6 +187,126 @@ fn dma_gathers_gpu_written_aliases_before_overlapping_rows() -> Result<(), Vulka
 }
 
 #[test]
+fn mirrored_buffer_copy_invalidates_an_already_sampled_pitch_image() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(8192)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let src = 0x10000;
+    let dst = src + 4096;
+    let _mapping = memory.map(
+        src,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 8192)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let storage = ImageStorage::Pitch { row_pitch: 256 };
+    let image = r.insert_guest_image(
+        &info(
+            dst,
+            ImageFormat::R32Uint,
+            64,
+            16,
+            ImageMemoryLayout {
+                storage,
+                layer_stride: 4096,
+            },
+        ),
+        &SPACE,
+    )?;
+    r.prepare_image(image, false, false)?;
+    assert!(r.texture_cache.get(image).synchronized);
+    let layout = ImageFootprint::packed_rect(
+        [64, 1],
+        0,
+        4,
+        storage,
+        ByteRect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 1,
+        },
+    );
+    let surface = |address| MemoryCopySurface {
+        address,
+        bytes: 256,
+        layout,
+    };
+    let copy = MemoryCopy {
+        source: surface(src),
+        destination: surface(dst),
+    };
+    r.device_buffer(src, 256, vk::BufferUsageFlags::TRANSFER_SRC, true, false)?;
+    assert!(r.accelerate_dma(&copy, &SPACE)?);
+    assert!(!r.texture_cache.get(image).synchronized);
+    r.prepare_image(image, false, false)?;
+    assert!(r.texture_cache.get(image).synchronized);
+    drop(r);
+    drop(cache);
+    validation.check()?;
+    Ok(())
+}
+
+#[test]
+fn dma_word_fill_mirrors_ram_and_only_imports_dirty_edges() -> Result<(), VulkanError> {
+    use nixe_memory::PAGE_SIZE;
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let len = 18 * PAGE_SIZE;
+    let allocation = machine.account(4 << 20)?.allocate(len)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let backing = AllocationRange::new(allocation.pin(), 0, len)?;
+    let (base, alias) = (0x10000, 0x50000);
+    let _original = memory.map(base, Arc::from([backing.clone()]), true)?;
+    let _alias = memory.map(alias, Arc::from([backing]), true)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut r = cache.access();
+    let word = 0x1234_5678u32;
+    assert!(!r.dma_buffer_fill(base, len, word)?);
+    let usage = vk::BufferUsageFlags::TRANSFER_DST;
+    let a = r.device_buffer(base, len, usage, true, false)?;
+    let b = r.device_buffer(alias, len, usage, true, false)?;
+    assert!(!r.dma_buffer_fill(base + 1, len - 4, word)?);
+    r.fill_buffer(a.buffer, a.offset + PAGE_SIZE, PAGE_SIZE, 0xbad)?;
+    r.write_direct_memory(base, &[1; 4])?;
+    r.write_direct_memory(base + len - 4, &[2; 4])?;
+    let uploaded = r.runtime.statistics.cpu_uploaded_bytes;
+    assert!(r.dma_buffer_fill(base + 4, len - 8, word)?);
+    r.flush_inline_writes();
+    assert!(!r.buffer_cache.gpu_modified_ranges.intersects(base, len));
+    let mut expected = word.to_le_bytes().repeat(len as usize / 4);
+    expected[..4].fill(1);
+    expected[len as usize - 4..].fill(2);
+    let mut ram = vec![0; len as usize];
+    memory.reader().read_block_unsafe(alias, &mut ram)?;
+    assert_eq!(ram, expected);
+    assert_eq!(r.read_buffer(a.buffer, a.offset, len)?, expected);
+    assert_eq!(r.runtime.statistics.cpu_uploaded_bytes - uploaded, 8);
+    assert_eq!(r.read_buffer(b.buffer, b.offset, len)?, expected);
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
 fn mirrored_dma_destinations_require_native_readback() -> Result<(), VulkanError> {
     use nixe_memory::device_memory::DeviceMemoryInterface;
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
@@ -1014,10 +1134,22 @@ fn nvn_fence_stages_repeated_reads_without_publishing_stale_texels() -> Result<(
         }
 
         clear(&mut r, 0x1122_3344)?;
+        assert!(
+            r.texture_cache
+                .flush_area::<true>(address, 4)
+                .unwrap()
+                .requires_image_copy
+        );
         r.stage_nvn_readbacks(true)?;
         let fence = r.flush()?;
         r.stage_nvn_readbacks(false)?;
         assert!(!r.has_recorded_work());
+        assert!(
+            !r.texture_cache
+                .flush_area::<true>(address, 4)
+                .unwrap()
+                .requires_image_copy
+        );
         assert_eq!(read_ram()?, 0x5060_7080);
         r.download_texture_memory(address, 4, true)?;
         assert_eq!(r.device().submission.scheduled, fence.tick());
@@ -1027,6 +1159,12 @@ fn nvn_fence_stages_repeated_reads_without_publishing_stale_texels() -> Result<(
         r.stage_nvn_readbacks(true)?;
         let prefix = r.flush()?;
         clear(&mut r, 0xface_2080)?;
+        assert!(
+            r.texture_cache
+                .flush_area::<true>(address, 4)
+                .unwrap()
+                .requires_image_copy
+        );
         r.stage_nvn_readbacks(false)?;
         let fence = r.flush()?;
         assert_eq!(fence.tick(), prefix.tick() + 1);
@@ -1039,9 +1177,73 @@ fn nvn_fence_stages_repeated_reads_without_publishing_stale_texels() -> Result<(
         r.stage_nvn_readbacks(false)?;
         let fence = r.flush()?;
         clear(&mut r, 0x99aa_bbcc)?;
+        r.runtime
+            .device
+            .wait_for_work(fence, std::time::Duration::MAX)?;
+        r.texture_cache
+            .publish_nvn_readbacks(fence, &r.buffer_cache)?;
+        assert_eq!(read_ram()?, 0xface_2080);
         r.download_texture_memory(address, 4, true)?;
         assert_eq!(r.device().submission.scheduled, fence.tick() + 1);
         assert_eq!(read_ram()?, 0x99aa_bbcc);
+
+        // An older fence cannot consume a replacement snapshot. The matching
+        // fence must publish it before its CPU signal, without another submit.
+        clear(&mut r, 0x1122_5566)?;
+        r.stage_nvn_readbacks(false)?;
+        let latest = r.flush()?;
+        r.texture_cache
+            .publish_nvn_readbacks(fence, &r.buffer_cache)?;
+        assert_eq!(read_ram()?, 0x99aa_bbcc);
+        r.queue_nvn_readbacks(latest);
+        let reader = memory.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        r.runtime.fences.queue(
+            Some(latest),
+            None,
+            Some(Box::new(move |result| {
+                let mut word = [0; 4];
+                reader
+                    .reader()
+                    .read_block_unsafe(address, &mut word)
+                    .unwrap();
+                send.send(u32::from_le_bytes(word)).unwrap();
+                result
+            })),
+        )?;
+        drop(r);
+        cache.runtime.fences.wait_pending()?;
+        assert_eq!(receive.try_recv().unwrap(), 0x1122_5566);
+        r = cache.access();
+        assert!(!r.texture_cache.get(image).gpu_modified);
+        assert_eq!(r.device().submission.scheduled, latest.tick());
+
+        // A second device address for this physical page requires the
+        // ordered reactive path even if the snapshot itself is complete.
+        let alias = memory.map(
+            0x30000,
+            Arc::from([AllocationRange::new(
+                allocation.pin(),
+                index as u64 * 4096,
+                4096,
+            )?]),
+            true,
+        )?;
+        clear(&mut r, 0x7788_99aa)?;
+        r.stage_nvn_readbacks(false)?;
+        let shared = r.flush()?;
+        r.runtime
+            .device
+            .wait_for_work(shared, std::time::Duration::MAX)?;
+        r.texture_cache
+            .publish_nvn_readbacks(shared, &r.buffer_cache)?;
+        assert_eq!(read_ram()?, 0x1122_5566);
+        r.download_texture_memory(address, 4, true)?;
+        assert_eq!(read_ram()?, 0x7788_99aa);
+        assert_eq!(r.device().submission.scheduled, shared.tick());
+        drop(r);
+        drop(alias);
+        r = cache.access();
 
         clear(&mut r, 0x0102_0304)?;
         r.stage_nvn_readbacks(false)?;
@@ -1049,6 +1251,12 @@ fn nvn_fence_stages_repeated_reads_without_publishing_stale_texels() -> Result<(
         let bytes = 0xddcc_bbaau32.to_le_bytes();
         memory.write_block_unsafe(address, WriteSource::Bytes(&bytes))?;
         r.texture_cache.write_memory(address, 4);
+        r.runtime
+            .device
+            .wait_for_work(fence, std::time::Duration::MAX)?;
+        r.texture_cache
+            .publish_nvn_readbacks(fence, &r.buffer_cache)?;
+        assert_eq!(read_ram()?, u32::from_le_bytes(bytes));
         r.prepare_image(image, false, false)?;
         r.download_texture_memory(address, 4, true)?;
         assert_eq!(r.device().submission.scheduled, fence.tick() + 1);

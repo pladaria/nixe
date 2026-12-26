@@ -59,6 +59,7 @@ impl Instruction {
                     | 0x4a4
                     | 0x8a4
                     | 0x2a5
+                    | 0x8a5
                     | 0x899
                     | 0x299
                     | 0x499
@@ -83,7 +84,10 @@ impl Instruction {
         // branch mode, not part of the signed displacement from the next PC.
         // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L4035-L4067
         let mode = self.bits(32, 2);
-        if (mode != 0 && !(self.opcode() == 0x947 && mode == 1 && self.bits(92, 13) == 0))
+        let masked = self.opcode() == 0x947 && mode >= 2 && self.bits(24, 8) < 64;
+        if (mode != 0
+            && !masked
+            && !(self.opcode() == 0x947 && mode == 1 && self.bits(92, 13) == 0))
             || self.bits(82, 5)
                 != if matches!(self.opcode(), 0x944 | 0x950) {
                     16
@@ -91,11 +95,12 @@ impl Instruction {
                     0
                 }
             || (self.opcode() != 0x947 && self.bits(87, 4) != 7)
-            || self.bits(91, 1) != u32::from(self.opcode() == 0x958)
+            || self.bits(91, 1) != u32::from(self.opcode() == 0x958 || masked)
         {
-            return Err(unsupported(
-                "Native branch convergence/extra predicate mode",
-            ));
+            return Err(unsupported(format!(
+                "Native branch convergence/extra predicate mode at {:#x}: instruction={:032x}",
+                pc.0, self.0
+            )));
         }
         let raw = ((self.0 >> 32) & ((1u128 << 50) - 1)) as u64 & !3;
         let relative = ((raw << 14) as i64) >> 14;
@@ -109,6 +114,14 @@ impl Instruction {
     /// Use the existing predicate-before block for their conjunction, without
     /// inventing a temporary predicate register or rewriting shader instructions.
     pub fn control_predicates(self) -> Result<(Condition, Condition)> {
+        // @SIMPLIFICATION Structured subgroup execution uses the converged
+        // path of the compiler's shuffle sequences. BRA.DIV falls through
+        // and BRA.CONV keeps both predicates, bypassing the WARPSYNC helper.
+        // This does not model independent hardware lane scheduling.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L4035-L4054
+        if self.opcode() == 0x947 && self.bits(32, 2) == 2 {
+            return Ok((Condition::always(true), Condition::always(false)));
+        }
         let primary = self.condition()?;
         let secondary = if matches!(self.opcode(), 0x947 | 0x94d) {
             Condition {

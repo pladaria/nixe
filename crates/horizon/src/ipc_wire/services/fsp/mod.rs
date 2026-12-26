@@ -9,7 +9,7 @@ mod filesystem;
 mod save;
 mod storage;
 pub(super) use data_storage::open_data_storage;
-pub(super) use save::open_save_data;
+pub(super) use save::{cache_storage_size, open_save_data};
 
 use crate::ipc_wire::request::Request;
 
@@ -40,6 +40,7 @@ pub(in crate::ipc_wire) fn object_name(object: &SemanticIpcObject) -> &'static s
             }
         }
         SemanticIpcObject::ReadOnlyDirectory(_) => "IDirectory",
+        SemanticIpcObject::PurchaseEventManager(_) => "IPurchaseEventManager",
     }
 }
 
@@ -105,6 +106,9 @@ pub(super) async fn decode_object_request(
         }
         SemanticIpcObject::ReadOnlyStorage(_) => storage::decode(request, hipc).await,
         SemanticIpcObject::ReadOnlyDirectory(_) => directory::decode(request, hipc).await,
+        SemanticIpcObject::PurchaseEventManager(_) => {
+            Ok(super::aoc::decode_purchase_request(request, hipc))
+        }
     }
 }
 

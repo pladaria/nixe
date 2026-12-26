@@ -109,7 +109,7 @@ impl Visitor<'_> {
         let strong = store && !bindless && mode == 0x10a000;
         let mask = i.bits(72, 4);
         if mask == 0
-            || (store && (mask != 15 || i.bits(16, 8) != 0))
+            || (store && (!matches!(mask, 1 | 3 | 15) || i.bits(16, 8) != 0))
             || mode
                 != if store {
                     if strong { 0x10a000 } else { 0x100000 }
@@ -134,8 +134,15 @@ impl Visitor<'_> {
         };
         let register = Reg(i.bits(if store { 32 } else { 16 }, 8) as u8);
         if store {
-            let mut values = [Value::None; 4];
-            for (index, value) in values.iter_mut().enumerate() {
+            // SUST.P consumes one, two or four registers. SPIR-V still needs
+            // a four-component texel for single- and dual-channel images.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/maxwell/translate/impl/surface_load_store.cpp
+            let mut values = [Value::U32(0); 4];
+            for (index, value) in values
+                .iter_mut()
+                .take(mask.count_ones() as usize)
+                .enumerate()
+            {
                 *value = self.emit.get_reg(register.offset(index as i32)?)?;
             }
             let color = self.emit.composite_construct(&values)?;
@@ -163,4 +170,27 @@ impl Visitor<'_> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn formatted_2d_stores_only_read_the_selected_data_registers() -> Result<()> {
+    use crate::ir::{Ir, Opcode};
+    for (mask, count) in [(1u128, 1), (3, 2), (15, 4)] {
+        let mut ir = Ir::new()?;
+        let block = ir.new_block()?;
+        Visitor {
+            metadata: &Default::default(),
+            emit: Emitter::new(&mut ir, block)?,
+            instruction: Instruction(0x000fe200_0010a000_60005a04_06007b9b | mask << 72),
+        }
+        .surface_memory()?;
+        let reads = ir
+            .block(block)?
+            .instructions()
+            .iter()
+            .filter(|&&id| ir.inst(id).unwrap().opcode() == Opcode::GetRegister)
+            .count();
+        assert_eq!(reads, 2 + count); // two coordinates plus the payload
+    }
+    Ok(())
 }

@@ -119,12 +119,40 @@ impl Compiler {
         }
         Ok(result)
     }
+    // A replay miss is a successful lookup with no executable. All other
+    // failures retain the normal Vulkan error and partial-handle cleanup.
+    // https://docs.vulkan.org/refpages/latest/refpages/source/VkPipelineCreateFlagBits.html
+    pub(super) fn created_pipeline(
+        &self,
+        result: Result<Vec<vk::Pipeline>, (Vec<vk::Pipeline>, vk::Result)>,
+        flags: vk::PipelineCreateFlags,
+        operation: &'static str,
+    ) -> Result<Option<vk::Pipeline>, CompileError> {
+        match result {
+            Ok(handles) => Ok(Some(handles[0])),
+            Err((handles, error)) => {
+                for handle in handles {
+                    unsafe {
+                        self.owner.device.destroy_pipeline(handle, None);
+                    }
+                }
+                if error == vk::Result::PIPELINE_COMPILE_REQUIRED
+                    && flags.contains(vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED)
+                {
+                    return Ok(None);
+                }
+                Err(VulkanError::vk(operation, error).into())
+            }
+        }
+    }
     pub(super) fn compute(
         &self,
         modules: &ShaderModules,
         layout: &PipelineLayout,
         metrics: &mut PipelineMetrics,
-    ) -> Result<vk::Pipeline, CompileError> {
+        driver: &DriverCache,
+        flags: vk::PipelineCreateFlags,
+    ) -> Result<Option<vk::Pipeline>, CompileError> {
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(modules.handles[0].1)
@@ -140,19 +168,13 @@ impl Compiler {
         if self.feedback {
             info = info.push_next(&mut feedback_info);
         }
-        let handle = unsafe {
+        info.flags |= flags;
+        let result = unsafe {
             self.owner
                 .device
-                .create_compute_pipelines(self.driver.handle, &[info], None)
-        }
-        .map_err(|(handles, error)| {
-            for handle in handles {
-                unsafe {
-                    self.owner.device.destroy_pipeline(handle, None);
-                }
-            }
-            CompileError::from(VulkanError::vk("native compute pipeline", error))
-        })?[0];
+                .create_compute_pipelines(driver.handle, &[info], None)
+        };
+        let handle = self.created_pipeline(result, flags, "native compute pipeline")?;
         feedback_metrics(metrics, feedback);
         Ok(handle)
     }
@@ -162,7 +184,9 @@ impl Compiler {
         layout: &PipelineLayout,
         s: &StaticGraphicsState,
         metrics: &mut PipelineMetrics,
-    ) -> Result<vk::Pipeline, CompileError> {
+        driver: &DriverCache,
+        flags: vk::PipelineCreateFlags,
+    ) -> Result<Option<vk::Pipeline>, CompileError> {
         let modules;
         let handles = match parts {
             Parts::Full(code) | Parts::Shaders(code) => {
@@ -403,19 +427,13 @@ impl Compiler {
         if self.feedback {
             info = info.push_next(&mut feedback_info);
         }
-        let handle = unsafe {
+        info.flags |= flags;
+        let result = unsafe {
             self.owner
                 .device
-                .create_graphics_pipelines(self.driver.handle, &[info], None)
-        }
-        .map_err(|(handles, error)| {
-            for handle in handles {
-                unsafe {
-                    self.owner.device.destroy_pipeline(handle, None);
-                }
-            }
-            CompileError::from(VulkanError::vk("native graphics pipeline", error))
-        })?[0];
+                .create_graphics_pipelines(driver.handle, &[info], None)
+        };
+        let handle = self.created_pipeline(result, flags, "native graphics pipeline")?;
         feedback_metrics(metrics, feedback);
         Ok(handle)
     }
@@ -456,6 +474,7 @@ impl PipelineCompiler {
         &self,
         shader: &ShaderArtifact,
         pass: LibraryPass,
+        driver: &DriverCache,
     ) -> Result<Option<bool>, CompileError> {
         let compiler = &self.compiler;
         let cache = compiler.libraries.get().unwrap();
@@ -478,7 +497,16 @@ impl PipelineCompiler {
         let mut hit = None;
         slot.get_or_init(|| {
             let mut metrics = PipelineMetrics::default();
-            let handle = compiler.graphics(Parts::Shaders(&code), &layout, state, &mut metrics)?;
+            let handle = compiler
+                .graphics(
+                    Parts::Shaders(&code),
+                    &layout,
+                    state,
+                    &mut metrics,
+                    driver,
+                    vk::PipelineCreateFlags::empty(),
+                )?
+                .expect("unconditional library creation");
             hit = Some(metrics.application_cache_hit);
             Ok(handle)
         })
@@ -492,11 +520,12 @@ impl PipelineCompiler {
     pub(in crate::cache) fn warm_compute(
         &self,
         shader: &Arc<ShaderArtifact>,
+        driver: &DriverCache,
     ) -> Result<(NativePipeline, bool), CompileError> {
         let pipeline = self.prepare(&PipelineRecipe::Compute(shader.clone()), false)?;
-        let executable = self
-            .compiler
-            .build(&pipeline, Parts::Full(&shader.prepare_code()?))?;
+        let executable =
+            self.compiler
+                .build(&pipeline, Parts::Full(&shader.prepare_code()?), driver)?;
         let hit = executable.metrics.application_cache_hit;
         pipeline.complete(Ok(executable), &self.compiler.failure);
         Ok((pipeline, hit))
@@ -553,13 +582,14 @@ mod tests {
         let mut dual = GraphicsState::color(vk::Format::B10G11R11_UFLOAT_PACK32);
         dual.colors = Arc::new([dual.colors[0]; 2]);
         compiler.start_libraries([&state, &dual, &wide].map(|s| compiler.normalize_graphics(s)))?;
+        let driver = compiler.catalog_driver(device.profile())?;
         for pass in [
             LibraryPass::Primary,
             LibraryPass::DualHdr,
             LibraryPass::Rgba16,
         ] {
-            assert!(compiler.warm_graphics(&shader, pass)?.is_some());
-            assert_eq!(compiler.warm_graphics(&shader, pass)?, None);
+            assert!(compiler.warm_graphics(&shader, pass, &driver)?.is_some());
+            assert_eq!(compiler.warm_graphics(&shader, pass, &driver)?, None);
         }
         let build = |s: &GraphicsState, shader: &Arc<ShaderArtifact>| -> Result<_, CompileError> {
             compiler.request_with_layout(

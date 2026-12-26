@@ -161,10 +161,15 @@ impl Process {
         &self,
         access: Result<nixe_memory::Access<nixe_memory::AccessResult>, MemoryError>,
     ) -> Result<nixe_memory::AccessResult, MemoryAccessFailure> {
-        let mut pending = match access.map_err(MemoryAccessFailure::from)? {
-            nixe_memory::Access::Ready(value) => return Ok(value),
-            nixe_memory::Access::Pending(pending) => pending,
-        };
+        match access? {
+            nixe_memory::Access::Ready(value) => Ok(value),
+            nixe_memory::Access::Pending(pending) => self.resolve_pending_access(pending),
+        }
+    }
+    pub(crate) fn resolve_pending_access(
+        &self,
+        mut pending: nixe_memory::PendingAccess,
+    ) -> Result<nixe_memory::AccessResult, MemoryAccessFailure> {
         if let Some(result) = pending.poll() {
             return result.map_err(|error| MemoryAccessFailure::Memory(self.fail(error)));
         }

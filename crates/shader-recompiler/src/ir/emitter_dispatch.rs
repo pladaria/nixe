@@ -451,6 +451,7 @@ impl Emitter<'_> {
 
     pub fn fp_recip_sqrt(&mut self, value: Value) -> Result<Value> {
         match self.ir.value_type(value)? {
+            Type::F16 => self.emit(Opcode::FPRecipSqrt16, &[value], 0),
             Type::F32 => self.emit(Opcode::FPRecipSqrt32, &[value], 0),
             Type::F64 => self.emit(Opcode::FPRecipSqrt64, &[value], 0),
             _ => Err(Self::invalid("Unsupported operand type")),
@@ -458,7 +459,11 @@ impl Emitter<'_> {
     }
 
     pub fn fp_sqrt(&mut self, value: Value) -> Result<Value> {
-        self.emit(Opcode::FPSqrt, &[value], 0)
+        match self.ir.value_type(value)? {
+            Type::F16 => self.emit(Opcode::FPSqrt16, &[value], 0),
+            Type::F32 => self.emit(Opcode::FPSqrt32, &[value], 0),
+            _ => Err(Self::invalid("Unsupported operand type")),
+        }
     }
 
     pub fn fp_saturate(&mut self, value: Value) -> Result<Value> {

@@ -40,6 +40,8 @@ pub enum HorizonIpcObject {
     Bsd(BsdSession),
     Ssl(SslSession),
     AudioUser,
+    ScreenshotApplication(Arc<Mutex<Option<u64>>>),
+    AlbumApplication(Arc<Mutex<Option<u64>>>),
     StreamPlay,
     StreamPlayUser(Arc<Mutex<Option<SharedMemoryObject>>>),
     AudioOutManager(crate::AudioOutManagerSession),
@@ -78,6 +80,8 @@ pub enum HorizonIpcObject {
     /// Application writer for error contexts. Command semantics are dispatched
     /// separately from establishing the service connection.
     ErrorContextWriter(ErrorContextWriterSession),
+    /// The last clone of this session releases the process's RO registration.
+    RuntimeLoader(Arc<crate::RuntimeLoaderSession>),
     ParentalControl(ParentalControlFactorySession),
     ParentalControlService(ParentalControlSession),
     NetworkInterface(NetworkInterfaceManagerSession),
@@ -86,9 +90,10 @@ pub enum HorizonIpcObject {
     SemanticObject(SemanticIpcObject),
 }
 
-/// Filesystem objects dispatched by the bounded semantic IPC layer.
+/// Content service objects dispatched by the bounded semantic IPC layer.
 #[derive(Clone, Debug)]
 pub enum SemanticIpcObject {
+    PurchaseEventManager(ReadableEventObject),
     ReadOnlyFileSystem(ReadOnlyFileSystem),
     ReadOnlyStorage(ReadOnlyStorage),
     HostDirectoryFileSystem(HostDirectoryFileSystem),
@@ -515,6 +520,7 @@ impl ParentalControlFactorySession {
 pub struct ParentalControlSession {
     process_id: u64,
     initialized: Arc<AtomicBool>,
+    free_communication: Arc<AtomicBool>,
 }
 
 impl ParentalControlSession {
@@ -522,6 +528,7 @@ impl ParentalControlSession {
         Self {
             process_id,
             initialized: Arc::new(AtomicBool::new(initialized)),
+            free_communication: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -535,6 +542,15 @@ impl ParentalControlSession {
 
     pub(crate) fn is_initialized(&self) -> bool {
         self.initialized.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_free_communication(&self, active: bool) {
+        self.free_communication.store(active, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn free_communication(&self) -> bool {
+        self.free_communication.load(Ordering::Acquire)
     }
 }
 
@@ -1420,6 +1436,46 @@ impl TimeServiceSession {
         self.state.shared_memory.clone()
     }
 
+    pub(crate) const CLOCK_SNAPSHOT_SIZE: usize = 0xd0;
+
+    // Both contexts refer to Nixe's single steady source. Sample it once so
+    // crossing a second boundary cannot skew the two calendar conversions.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/psc/time/common.h#L80-L95
+    pub(crate) fn clock_snapshot(&self, time_type: u8) -> Result<Vec<u8>, crate::HorizonIpcResult> {
+        let (user, network, steady) = {
+            let contexts = self
+                .state
+                .clock_contexts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                contexts[SystemClockKind::User.index()],
+                contexts[SystemClockKind::Network.index()],
+                self.state.steady_seconds(),
+            )
+        };
+        let timezone = self.timezone_service();
+        let rule = timezone.timezone_rule()?;
+        let mut data = vec![0; Self::CLOCK_SNAPSHOT_SIZE];
+        for (i, context) in [user, network].into_iter().enumerate() {
+            let timestamp = context
+                .offset
+                .checked_add(steady)
+                .ok_or(crate::HorizonIpcResult::TIME_OVERFLOWED)?;
+            let calendar = rule.calendar(timestamp)?;
+            data[i * 0x20..][..0x20].copy_from_slice(&context.encode());
+            data[0x40 + i * 8..][..8].copy_from_slice(&timestamp.to_le_bytes());
+            data[0x50 + i * 8..][..8].copy_from_slice(&calendar[..8]);
+            data[0x60 + i * 0x18..][..0x18].copy_from_slice(&calendar[8..]);
+        }
+        data[0x90..0x98].copy_from_slice(&steady.to_le_bytes());
+        data[0x98..0xa8].copy_from_slice(&TIME_SOURCE_ID);
+        data[0xa8..0xcc].copy_from_slice(&self.state.location_name);
+        // Automatic network correction (0xcc) is disabled for offline clocks.
+        data[0xcd] = time_type;
+        Ok(data)
+    }
+
     pub(crate) fn calculate_monotonic_system_clock_base_time_point(
         &self,
         encoded_context: [u8; 0x20],
@@ -1483,8 +1539,7 @@ pub struct SteadyClockSession {
 
 impl SteadyClockSession {
     pub(crate) fn time_point(&self) -> (i64, [u8; 16]) {
-        let seconds = i64::try_from(self.state.clock.elapsed().as_secs()).unwrap_or(i64::MAX);
-        (seconds, TIME_SOURCE_ID)
+        (self.state.steady_seconds(), TIME_SOURCE_ID)
     }
 }
 
@@ -1668,12 +1723,23 @@ impl LibraryAppletMode {
     }
 }
 
+/// AM and GRC each expose an IMovieWriter. Either domain object keeps
+/// the same transfer memory alive, even after the guest closes its handle.
+#[derive(Debug)]
+pub(crate) struct MovieWriter {
+    pub(crate) _work_memory: Arc<nixe_runtime::TransferMemoryObject>,
+    pub(crate) _work_size: u64,
+    pub(crate) shim_version: Mutex<Option<u64>>,
+}
+
 /// Object kinds hosted by the application applet-service domain.
 #[derive(Clone, Debug)]
 pub(crate) enum AppletObject {
     Root,
     Proxy(AppletProxyKind),
     ApplicationFunctions,
+    AppletMovieWriter(Arc<MovieWriter>),
+    GrcMovieWriter(Arc<MovieWriter>),
     HomeMenuFunctions,
     GlobalStateController,
     ApplicationCreator,
@@ -1982,6 +2048,7 @@ struct AppletDomain {
     next_object_id: u32,
     objects: BTreeMap<u32, AppletObject>,
     operation_mode: OperationMode,
+    display_resolution_change_event: ReadableEventObject,
     operation_mode_refresh_event: ReadableEventObject,
     operation_mode_changed_notification: bool,
     performance_mode_changed_notification: bool,
@@ -1994,6 +2061,7 @@ struct AppletDomain {
     restart_message_enabled: bool,
     idle_time_detection_extension: u32,
     album_image_orientation: u32,
+    album_image_taken_notification_enabled: bool,
     request_exit_to_library_applet_at_execute_next_program_enabled: bool,
     focus_policy: AppletFocusPolicy,
     foreground_rights_acquired: bool,
@@ -2007,6 +2075,7 @@ struct AppletDomain {
     accumulated_suspended_tick_changed_event: ReadableEventObject,
     accumulated_suspended_ticks: u64,
     gpu_error_detected_event: ReadableEventObject,
+    friend_invitation_event: ReadableEventObject,
     active_library_applet: Option<ActiveLibraryApplet>,
 }
 
@@ -2060,9 +2129,13 @@ impl AppletSession {
         let (_, suspended_tick_event_reader) = nixe_runtime::EventObject::create_pair(kernel);
         // Unsupported GPU behavior stops execution before it can be reported
         // as a hardware fault. No emulated GPU error is initially present.
+        let (_, friend_invitation_event) = nixe_runtime::EventObject::create_pair(kernel);
         let (_, gpu_error_event_reader) = nixe_runtime::EventObject::create_pair(kernel);
-        // The operation mode is fixed at launch. Keep a distinct, stable event
-        // across session clones; no mode transition has occurred to signal it.
+        // The launch mode determines the guest resolution for this session.
+        // Keep separate change and refresh events so clearing one cannot
+        // consume the other. Host window resizes affect neither event.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/am/lifecycle_manager.cpp#L151-L161
+        let (_, display_resolution_change_event) = nixe_runtime::EventObject::create_pair(kernel);
         let (_, operation_mode_refresh_event) = nixe_runtime::EventObject::create_pair(kernel);
         let session = Self {
             kernel: kernel.clone(),
@@ -2071,6 +2144,7 @@ impl AppletSession {
                 next_object_id: APPLET_ROOT_OBJECT_ID + 1,
                 objects,
                 operation_mode,
+                display_resolution_change_event,
                 operation_mode_refresh_event,
                 operation_mode_changed_notification: false,
                 performance_mode_changed_notification: false,
@@ -2083,6 +2157,7 @@ impl AppletSession {
                 restart_message_enabled: false,
                 idle_time_detection_extension: 0,
                 album_image_orientation: 0,
+                album_image_taken_notification_enabled: false,
                 request_exit_to_library_applet_at_execute_next_program_enabled: false,
                 focus_policy: AppletFocusPolicy::default(),
                 foreground_rights_acquired: false,
@@ -2096,6 +2171,7 @@ impl AppletSession {
                 accumulated_suspended_tick_changed_event: suspended_tick_event_reader,
                 accumulated_suspended_ticks: 0,
                 gpu_error_detected_event: gpu_error_event_reader,
+                friend_invitation_event,
                 active_library_applet: None,
             })),
         };
@@ -2116,6 +2192,14 @@ impl AppletSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .operation_mode
+    }
+
+    pub(crate) fn display_resolution_change_event(&self) -> ReadableEventObject {
+        self.domain
+            .lock()
+            .unwrap()
+            .display_resolution_change_event
+            .clone()
     }
 
     pub(crate) fn operation_mode_refresh_event(&self) -> ReadableEventObject {
@@ -2629,6 +2713,14 @@ impl AppletSession {
             .clone()
     }
 
+    pub(crate) fn friend_invitation_event(&self) -> ReadableEventObject {
+        self.domain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .friend_invitation_event
+            .clone()
+    }
+
     pub(crate) fn accumulated_suspended_tick_changed_event(&self) -> ReadableEventObject {
         self.domain
             .lock()
@@ -2658,6 +2750,13 @@ impl AppletSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         domain.focus_policy.out_of_focus_suspending_enabled = enabled;
+    }
+
+    pub(crate) fn set_album_image_taken_notification_enabled(&self, enabled: bool) {
+        self.domain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .album_image_taken_notification_enabled = enabled;
     }
 
     pub(crate) fn set_album_image_orientation(&self, orientation: u32) {
@@ -2959,6 +3058,18 @@ mod applet_tests {
     }
 
     #[test]
+    fn display_resolution_event_is_stable_and_independent_of_other_notifications() {
+        for mode in [OperationMode::Console, OperationMode::Handheld] {
+            let session = AppletSession::new(&crate::test_memory::kernel(), mode);
+            let event = session.display_resolution_change_event();
+            assert!(event.same_identity(&session.clone().display_resolution_change_event()));
+            assert!(!event.same_identity(&session.operation_mode_refresh_event()));
+            assert!(!event.same_identity(&session.message_event()));
+            assert!(!event.is_signalled());
+        }
+    }
+
+    #[test]
     fn applet_message_event_tracks_queue_occupancy() {
         let session = AppletSession::new(&crate::test_memory::kernel(), OperationMode::Handheld);
         let event = session.message_event();
@@ -3069,6 +3180,29 @@ mod applet_tests {
         let mut bytes = vec![0; 8];
         crate::test_memory::run(backing.read_into(0xff8, &mut bytes)).unwrap();
         assert_eq!(&bytes, b"retained");
+    }
+
+    #[test]
+    fn movie_writer_keeps_its_work_memory_until_both_interfaces_close() {
+        let session = AppletSession::new(&crate::test_memory::kernel(), OperationMode::Console);
+        session.convert_to_domain();
+        let memory = crate::test_memory::transfer(&[0; 0x1000]);
+        let weak = Arc::downgrade(&memory);
+        let writer = Arc::new(MovieWriter {
+            _work_size: memory.size(),
+            _work_memory: memory,
+            shim_version: Default::default(),
+        });
+        let am = session
+            .insert_object(AppletObject::AppletMovieWriter(writer.clone()))
+            .unwrap();
+        let grc = session
+            .insert_object(AppletObject::GrcMovieWriter(writer))
+            .unwrap();
+        assert!(session.close_object(am));
+        assert!(weak.upgrade().is_some());
+        assert!(session.close_object(grc));
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
@@ -3293,6 +3427,39 @@ mod performance_tests {
 mod time_tests {
     use super::*;
     use nixe_runtime::{VirtualClock, VirtualClockMode};
+
+    #[test]
+    fn clock_snapshot_keeps_both_calendars_and_the_offline_clock_source() {
+        let service = TimeEnvironment::new(
+            &crate::test_memory::machine().account(0x10000).unwrap(),
+            VirtualClock::new(VirtualClockMode::Fixed {
+                unix_seconds: 1_704_067_200,
+            }),
+            "Europe/Madrid",
+        )
+        .unwrap()
+        .create_service();
+        let user = service.system_clock(SystemClockKind::User);
+        let network = service.system_clock(SystemClockKind::Network);
+        // Move only the user clock into summer to distinguish both UTC offsets.
+        crate::test_memory::run(user.set_current_time(1_719_792_000)).unwrap();
+        let data = service.clock_snapshot(1).unwrap();
+        assert_eq!(data.len(), 0xd0);
+        assert_eq!(&data[..0x20], &user.context());
+        assert_eq!(&data[0x20..0x40], &network.context());
+        assert_eq!(&data[0x40..0x48], &user.current_time().to_le_bytes());
+        assert_eq!(&data[0x48..0x50], &network.current_time().to_le_bytes());
+        assert_eq!(&data[0x52..0x55], &[7, 1, 2]);
+        assert_eq!(&data[0x5a..0x5d], &[1, 1, 1]);
+        assert_eq!(&data[0x74..0x78], &7200_i32.to_le_bytes());
+        assert_eq!(&data[0x8c..0x90], &3600_i32.to_le_bytes());
+        assert_eq!(&data[0x98..0xa8], &TIME_SOURCE_ID);
+        assert_eq!(
+            &data[0xa8..0xcc],
+            &service.timezone_service().location_name()
+        );
+        assert_eq!(&data[0xcc..], &[0, 1, 0, 0]);
+    }
 
     #[test]
     fn fixed_time_is_shared_by_every_clock_and_encoded_for_libnx() {

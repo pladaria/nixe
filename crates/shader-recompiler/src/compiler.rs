@@ -131,21 +131,26 @@ impl Compiler {
                 let crate::ampere::flow::Analysis {
                     graph, compatible, ..
                 } = analysis;
-                if let Some(words) = compatible {
+                use crate::ampere::flow::Compatibility;
+                if let Some(Compatibility::MaxwellVertex(words)) = compatible {
                     let mut vertex =
                         crate::ampere::vertex_compatibility::VertexEnvironment::new(env, &words)?;
                     let syntax = self.maxwell_syntax(&mut vertex, &host)?;
                     return self.finish_translation(&mut vertex, &host, settings, syntax);
                 }
                 let mut tree = StatementTree::from_flow(&graph)?;
-                build_asl(
+                let syntax = build_asl(
                     env,
                     &mut self.ir,
                     &graph,
                     &mut tree,
                     &host,
                     &mut crate::ampere::translate::AmpereTranslator,
-                )?
+                )?;
+                if matches!(compatible, Some(Compatibility::PaddedFeatureRows)) {
+                    passes::guard_feature_rows(&mut self.ir, &syntax)?;
+                }
+                syntax
             }
         };
         self.finish_translation(env, &host, settings, syntax)

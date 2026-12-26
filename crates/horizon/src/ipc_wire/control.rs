@@ -276,9 +276,12 @@ pub(super) async fn dispatch_control(
         (
             CmifControlCommand::CloneCurrentObject | CmifControlCommand::CloneCurrentObjectEx,
             HorizonIpcObject::NvDrv2(_)
+            | HorizonIpcObject::RuntimeLoader(_)
             | HorizonIpcObject::Csrng
             | HorizonIpcObject::AudioOutManager(_)
             | HorizonIpcObject::AudioUser
+            | HorizonIpcObject::ScreenshotApplication(_)
+            | HorizonIpcObject::AlbumApplication(_)
             | HorizonIpcObject::StreamPlay
             | HorizonIpcObject::StreamPlayUser(_)
             | HorizonIpcObject::AudioOut(_)
@@ -314,6 +317,8 @@ pub(super) async fn dispatch_control(
                 // A zero budget rejects enumeration in nn::sf before dispatch.
                 // https://github.com/switchbrew/libnx/blob/dbcc1beafc6b47b5ffbeb8ba82463a7d45da40bb/nx/source/services/acc.c#L77-L81
                 HorizonIpcObject::Hid(_) | HorizonIpcObject::Account(_) => 0x100,
+                // GetClockSnapshot requires a fixed-size HIPC output pointer.
+                HorizonIpcObject::Time(_) => 0x100,
                 HorizonIpcObject::OpusManager(_) | HorizonIpcObject::AudioCodec(_) => 0x120,
                 HorizonIpcObject::NativeAudioDevice(_) => 0x100,
                 HorizonIpcObject::PlayReport(_) | HorizonIpcObject::Csrng => 0x1000,

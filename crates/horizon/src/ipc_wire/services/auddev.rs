@@ -59,7 +59,7 @@ pub(in crate::ipc_wire) async fn dispatch_audio_device(
             None,
         );
     }
-    if !matches!(command, 0..=8 | 10..=14) {
+    if !matches!(command, 0..=8 | 10..=18) {
         return unsupported_service_command("IAudioDevice", command);
     }
     if command == 13 && !hipc.send_buffers.is_empty() {
@@ -87,6 +87,7 @@ pub(in crate::ipc_wire) async fn dispatch_audio_device(
             && (!hipc.send_statics.is_empty()
                 || !matches!(hipc.receive_statics, ReceiveStatics::None)))
         || (matches!(command, 1 | 7) && !request.has_payload_size(4))
+        || (matches!(command, 15..=18) && !request.has_payload_size(8))
     {
         return cmif_error(request.token, HorizonIpcResult::CMIF_INVALID_IN_HEADER);
     }
@@ -169,12 +170,17 @@ pub(in crate::ipc_wire) async fn dispatch_audio_device(
             None,
         );
     }
-    if matches!(command, 4 | 11 | 12) {
-        let event = if command == 11 {
-            &session.input_event
-        } else {
-            &session.output_event
-        };
+    // Acquire returns a copy of the session event. Release does not close
+    // the client's handle. A fixed device set needs no host subscription.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/hle/service/audio/audio_device.cpp#L37-L40
+    let event = match command {
+        4 | 12 => Some(&session.output_event),
+        11 => Some(&session.input_event),
+        15 | 17 => Some(&session.device_change_event),
+        16 | 18 => return semantic_success(request.token, false, &[], &[], &[], None),
+        _ => None,
+    };
+    if let Some(event) = event {
         let handle = process
             .return_handle(event.clone())
             .map_err(IpcWireError::Handle)?;

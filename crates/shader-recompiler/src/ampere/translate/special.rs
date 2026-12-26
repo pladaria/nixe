@@ -1,6 +1,37 @@
 use super::*;
 
 impl Visitor<'_> {
+    pub(super) fn csmtest(&mut self) -> Result<()> {
+        use crate::ir::FlowTest;
+
+        // SM87 CSMTEST (nvdisasm): .R/.A/.RA, a 28-bit clip mask, two
+        // predicate destinations and a separate predicate input. Only AND PT.
+        // https://docs.nvidia.com/cuda/cuda-binary-utilities/#instruction-set-reference
+        let i = self.instruction;
+        if i.bits(16, 16) != 0
+            || i.bits(60, 2) != 0
+            || i.bits(62, 2) == 0
+            || i.bits(64, 12) != 0
+            || i.bits(79, 2) != 0
+            || i.bits(87, 9) != 7
+        {
+            return Err(unsupported("Native CSMTEST mode"));
+        }
+        // @SIMPLIFICATION: leave clipping to the host rasterizer. There is
+        // no guest clip accumulator, so never claim a trivial reject that
+        // would let the shader exit before producing its vertex outputs.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h#L1432-L1444
+        let test = match i.bits(76, 3) {
+            0 => FlowTest::F,
+            6 => FlowTest::FCSM_TR,
+            _ => return Err(unsupported("Native CSMTEST condition")),
+        };
+        let result = self.emit.get_flow_test_result(test)?;
+        self.emit
+            .set_pred(Pred::new(i.bits(81, 3) as u8)?, result)?;
+        self.emit.set_pred(Pred::new(i.bits(84, 3) as u8)?, result)
+    }
+
     pub(super) fn match_all(&mut self) -> Result<()> {
         let i = self.instruction;
         let source = i.bits(24, 8);

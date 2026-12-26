@@ -183,6 +183,7 @@ impl SubmissionFailure {
 struct Notification {
     sequence: u64,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    submit: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -291,14 +292,29 @@ impl SubmissionProgress {
             self.report_device_loss(operation, Some(tick));
         }
     }
-    pub fn bind_wakeup(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+    pub fn bind_wakeup(
+        &self,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        submit: Arc<dyn Fn() + Send + Sync>,
+    ) {
         let failed = {
             let mut state = self.notification.lock().unwrap();
             state.wake = Some(Arc::clone(&wake));
+            state.submit = Some(submit);
             self.failure.get().is_some()
         };
         if failed {
             wake();
+        }
+    }
+    /// Only the owner can seal an open tick. Once queued for recording,
+    /// another flush cannot advance it, even if vkQueueSubmit is slow.
+    pub fn request_submission(&self, tick: u64) {
+        if tick > self.scheduled() {
+            let submit = self.notification.lock().unwrap().submit.clone();
+            if let Some(submit) = submit {
+                submit();
+            }
         }
     }
     pub fn completed(&self) -> u64 {
@@ -334,6 +350,7 @@ impl SubmissionProgress {
         if self.cancelled() {
             return Err(VulkanError::QueueStopped);
         }
+        self.request_submission(tick);
         Ok(false)
     }
     fn wake_command(&self) {
@@ -573,7 +590,7 @@ mod tests {
         let progress = SubmissionProgress::default();
         progress.fail(1, NativeFailure::Panicked);
         let (sent, received) = std::sync::mpsc::channel();
-        progress.bind_wakeup(Arc::new(move || sent.send(()).unwrap()));
+        progress.bind_wakeup(Arc::new(move || sent.send(()).unwrap()), Arc::new(|| {}));
         received.recv_timeout(Duration::from_secs(1)).unwrap();
     }
 }

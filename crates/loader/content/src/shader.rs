@@ -1,5 +1,6 @@
 //! NVN2 shader programs in the effective RomFS. No guest launch state is inferred here.
 //! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/shader_warm/shader_archives.cpp
+mod pdat;
 use crate::{
     RomFsArchive, RomFsFile,
     binary::{read_i32, read_u16, read_u32, read_u64},
@@ -46,21 +47,38 @@ impl RomFsArchive {
 
     /// The callback borrows program bytes only while their container is resident.
     /// A partial read must not be recorded as a successful cache build.
+    /// The last graphics argument predicts a minus-one-to-one clip depth.
+    /// @SPECULATIVE PDAT programs observed in Kirby use zero-to-one depth,
+    /// while the BNSH/BAHS programs in Mario Kart World use minus-one-to-one.
+    /// Neither archive encodes the live viewport state. Validate it at draw time.
     pub fn visit_shaders(
         &self,
         stop: &AtomicBool,
         mut compute: impl FnMut(&[u8], [u32; 3], u32, u32),
-        mut graphics: impl FnMut(&[u8], &[u8]),
+        mut graphics: impl FnMut(&[u8], &[u8], bool),
     ) -> bool {
         let mut complete = true;
-        for file in self.files().iter().filter(|file| candidate(file.path())) {
+        for file in self.files() {
             if stop.load(Ordering::Relaxed) {
                 return false;
+            }
+            if file.path().ends_with("/assets.cat") {
+                if let Err(error) = pdat::visit(self, file, stop, &mut compute, &mut |v, f| {
+                    graphics(v, f, false)
+                }) {
+                    log::warn!("cannot scan shader catalog {}: {error}", file.path());
+                    complete = false;
+                }
+                continue;
+            }
+            if !candidate(file.path()) {
+                continue;
             }
             match self.shader_archive(file) {
                 Ok(data) => {
                     // Embedded BNSH offsets are relative to the BNSH, even in
                     // nested SARC, FSHA and effect sets. Skip validated allocations.
+                    let mut graphics = |v: &[u8], f: &[u8]| graphics(v, f, true);
                     let mut rest = data.as_slice();
                     while let Some(at) = memchr::memchr(b'B', rest) {
                         let head = &rest[at..];
@@ -298,13 +316,13 @@ mod tests {
         assert!(rom.visit_shaders(
             &AtomicBool::new(false),
             |code, g, s, l| values.push((code[0], g, s, l)),
-            |_, _| unreachable!()
+            |_, _, _| unreachable!()
         ));
         assert_eq!(values, [(0, [32, 2, 1], 512, 64), (1, [32, 2, 1], 512, 64)]);
         assert!(!rom.visit_shaders(
             &AtomicBool::new(true),
             |_, _, _, _| unreachable!(),
-            |_, _| unreachable!()
+            |_, _, _| unreachable!()
         ));
     }
     #[test]

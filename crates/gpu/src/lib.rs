@@ -20,7 +20,7 @@ mod presentation;
 mod resource;
 mod runtime;
 pub use execution::{
-    FenceAction, GpuExecution, GpuPresentation, MemoryAccess, NvnQueueWork, OwnerMemory,
+    FenceAction, GpuClock, GpuExecution, GpuPresentation, MemoryAccess, NvnQueueWork, OwnerMemory,
     ReportTarget, nvn_fence_action,
 };
 mod tessellation;

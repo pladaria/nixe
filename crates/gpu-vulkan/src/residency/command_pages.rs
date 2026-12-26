@@ -18,7 +18,15 @@ struct Copy {
     version: u64,
     begin: usize,
     end: usize,
-    ticket: crate::ReadbackTicket,
+    state: CopyState,
+}
+enum CopyState {
+    Pending(WorkTicket),
+    Recorded(crate::ReadbackTicket),
+}
+pub(super) struct CommandSource {
+    buffer: Arc<AllocatedBuffer>,
+    offset: u64,
 }
 impl CommandPages {
     pub(super) fn draw_write(
@@ -74,8 +82,12 @@ impl CommandPages {
         if copy.version != version || offset < copy.begin || offset + output.len() > copy.end {
             return Ok(CommandRead::Unknown);
         }
-        let Some(bytes) = copy.ticket.try_completed()? else {
-            return Ok(CommandRead::Pending(copy.ticket.work().tick()));
+        let ticket = match &copy.state {
+            CopyState::Pending(work) => return Ok(CommandRead::Pending(work.tick())),
+            CopyState::Recorded(ticket) => ticket,
+        };
+        let Some(bytes) = ticket.try_completed()? else {
+            return Ok(CommandRead::Pending(ticket.work().tick()));
         };
         output.copy_from_slice(&bytes[offset..offset + output.len()]);
         Ok(CommandRead::Copied)
@@ -157,10 +169,21 @@ impl Residency<'_> {
 
     pub(super) fn copy_command_pages(
         &mut self,
-        mut requests: CommandCopyRequests,
+        requests: CommandCopyRequests,
     ) -> Result<(), VulkanError> {
+        // DMA publishes its snapshots immediately.
+        if self.queue_command_page_copies(requests)? {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn queue_command_page_copies(
+        &mut self,
+        mut requests: CommandCopyRequests,
+    ) -> Result<bool, VulkanError> {
         requests.0.sort_by_key(|&(_, physical, _)| physical);
-        let mut copied = false;
+        let mut queued = false;
         let pages = &self.caches.command_pages.pages;
         for (i, &(buffer, physical, address)) in requests.0.iter().enumerate() {
             // Multiple outputs may touch the same physical page. Copy the
@@ -188,44 +211,67 @@ impl Residency<'_> {
             if self.has_ordered_nonbuffer_read(begin, bytes) {
                 continue;
             }
-            let source = self.buffer_cache.buffers[buffer].native.clone();
-            let source_offset = begin - address;
-            let version = self.runtime.device_memory.command_version(physical);
-            let (slice, ticket) = self
-                .runtime
-                .device
-                .submission
-                .reserve_readback_aligned(PAGE, 64)?;
-            let device = &mut self.runtime.device;
+            // No reader can consume a snapshot before its submission completes.
+            // Keep the latest source per physical page until the tick is sealed.
+            // Retain the allocation itself across buffer merges and retirement.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/buffer_cache/buffer_cache.h#L3621-L3657
+            self.runtime.command_sources.insert(
+                physical,
+                CommandSource {
+                    buffer: Arc::clone(&self.buffer_cache.buffers[buffer].native),
+                    offset,
+                },
+            );
+            pages.lock().unwrap().entry(physical).or_default().copy = Some(Copy {
+                version: self.runtime.device_memory.command_version(physical),
+                begin: (begin - address) as usize,
+                end: (end - address) as usize,
+                state: CopyState::Pending(self.runtime.device.current_work()),
+            });
+            queued = true;
+        }
+        Ok(queued)
+    }
+
+    pub(super) fn record_command_page_copies(&mut self) -> Result<(), VulkanError> {
+        let pages = &self.caches.command_pages.pages;
+        let device = &mut self.runtime.device;
+        for (physical, source) in self.runtime.command_sources.drain() {
+            // Reserve outside the reader lock. Staging pressure can require a
+            // wait for earlier submissions. Draws can invalidate pending copies.
+            let (slice, ticket) = device.submission.reserve_readback_aligned(PAGE, 64)?;
+            let (start, bytes) = {
+                let mut pages = pages.lock().unwrap();
+                let page = pages.get_mut(&physical).expect("queued command page");
+                let Some(copy) = &mut page.copy else {
+                    continue;
+                };
+                if self.runtime.device_memory.command_page_state(physical) != (copy.version, false)
+                {
+                    page.copy = None;
+                    continue;
+                }
+                debug_assert!(
+                    matches!(copy.state, CopyState::Pending(work) if work == ticket.work())
+                );
+                copy.state = CopyState::Recorded(ticket);
+                (copy.begin as u64, (copy.end - copy.begin) as u64)
+            };
             let destination = device.submission.staging_buffer(&slice).handle;
-            device.submission.retain_buffer(&source);
-            self.runtime.barriers.emit(device)?;
+            device.submission.retain_buffer(&source.buffer);
             unsafe {
                 device.dispatch.cmd_copy_buffer(
-                    source.handle,
+                    source.buffer.handle,
                     destination,
                     &[vk::BufferCopy::default()
-                        .src_offset(offset)
-                        .dst_offset(slice.offset + source_offset)
+                        .src_offset(source.offset)
+                        .dst_offset(slice.offset + start)
                         .size(bytes)],
                     true,
                 );
             }
             crate::transfer::host_read_barrier(device, destination, slice.offset, PAGE);
-            pages.lock().unwrap().entry(physical).or_default().copy = Some(Copy {
-                version,
-                begin: source_offset as usize,
-                end: (source_offset + bytes) as usize,
-                ticket,
-            });
             self.runtime.statistics.native_readback_bytes += bytes;
-            copied = true;
-        }
-        if copied {
-            // This seals the copy, not a guest semaphore publication.
-            // The waiting frontend refreshes the same native timeline.
-            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L3963
-            self.flush()?;
         }
         Ok(())
     }

@@ -68,6 +68,7 @@ pub struct RunnableProcess {
     pub(crate) agl: Option<agl::Compaction>,
     pub(crate) nvn: Option<nvn::NvnHooks>,
     process_id: u64,
+    program_id: Option<u64>,
     state: Mutex<ProcessState>,
     generation: std::sync::atomic::AtomicU64,
     active_requests: std::sync::atomic::AtomicUsize,
@@ -115,6 +116,11 @@ impl RunnableProcess {
     #[must_use]
     pub const fn process_id(&self) -> u64 {
         self.process_id
+    }
+
+    /// Packaged program identity from the launch plan, independent of the kernel PID.
+    pub const fn program_id(&self) -> Option<u64> {
+        self.program_id
     }
 
     pub(crate) const fn assign_process_id(&mut self, id: nixe_scheduler::ProcessId) {

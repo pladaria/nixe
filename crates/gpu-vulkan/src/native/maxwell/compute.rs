@@ -48,13 +48,12 @@ impl crate::native::pipeline_cache::ComputePipeline {
         );
         let computed = &mut memo.computed_handles;
         if !computed.is_empty() {
-            super::handles::HandleReader::new(
+            super::handles::HandleBuffers::Compute(launch).evaluate(
                 execution,
                 space,
                 &self.resources.stages[5],
-                super::handles::HandleBuffers::Compute(launch),
-            )
-            .evaluate(computed)?;
+                computed,
+            )?;
         }
         for slot in &self.resources.stages[5].uniforms {
             let (address, size) = launch.constant_buffer(slot.slot as u8).map_err(|reason| {

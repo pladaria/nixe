@@ -76,18 +76,16 @@ pub(in crate::ipc_wire) async fn dispatch_service(
         None => Target::Root,
     };
 
-    if matches!(target, Target::Root)
-        && session.service() == IpcService::FileSystem
-        && request.command_id == 51
-    {
-        return fsp::open_save_data(process, session, request, hipc, save_data).await;
-    }
-
-    if matches!(target, Target::Root)
-        && session.service() == IpcService::FileSystem
-        && request.command_id == 202
-    {
-        return fsp::open_data_storage(process, session, request, hipc, system_archives).await;
+    if matches!(target, Target::Root) && session.service() == IpcService::FileSystem {
+        match request.command_id {
+            34 => return fsp::cache_storage_size(session, request, hipc, save_data),
+            51 => return fsp::open_save_data(process, session, request, hipc, save_data).await,
+            202 => {
+                return fsp::open_data_storage(process, session, request, hipc, system_archives)
+                    .await;
+            }
+            _ => {}
+        }
     }
 
     dispatch_command(
@@ -108,9 +106,13 @@ pub(in crate::ipc_wire) async fn dispatch_plain_object(
     request: CmifRequest<'_>,
     hipc: &HipcRequest<'_>,
 ) -> Result<(Vec<u8>, Option<u32>), IpcWireError> {
+    let service = match object {
+        SemanticIpcObject::PurchaseEventManager(_) => IpcService::AddOnContent,
+        _ => IpcService::FileSystem,
+    };
     dispatch_command(
         process,
-        IpcService::FileSystem,
+        service,
         None,
         Target::Object(object.clone()),
         request,

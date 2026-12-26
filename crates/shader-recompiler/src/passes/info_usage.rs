@@ -43,6 +43,8 @@ pub(super) fn simple_usages(info: &mut ShaderInfo, op: O) {
             | O::FPFma16
             | O::FPMul16
             | O::FPNeg16
+            | O::FPRecipSqrt16
+            | O::FPSqrt16
             | O::FPRoundEven16
             | O::FPSaturate16
             | O::FPClamp16

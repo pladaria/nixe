@@ -3,7 +3,7 @@
 mod condition;
 mod macros;
 use crate::{Class, ConstantBinding, DirtyFlags, Registers, Result, Source, compute, registers};
-use nixe_gpu::native::GraphicsDirty as D;
+use nixe_gpu::native::{GraphicsCounter, GraphicsDirty as D};
 use nixe_gpu::ordered::{ENGINE, LOCATION, ORIGIN, WordEncoding, Words};
 use std::sync::Arc;
 
@@ -44,6 +44,7 @@ pub trait PreparationHost {
     fn set_source(&mut self, source: Source);
     fn invalidate_draw_reuse(&mut self);
     fn copy(&mut self, operation: &nixe_gpu::native::MemoryCopy) -> Result<()>;
+    fn try_fill(&mut self, address: u64, bytes: u64, word: u32) -> Result<bool>;
     fn read_into(&mut self, address: u64, destination: &mut [u8]) -> Result<()>;
     fn read_qmd(&mut self, address: u64) -> Result<compute::Descriptor>;
     fn write(
@@ -74,8 +75,9 @@ pub trait PreparationHost {
         operation: u32,
         signed: bool,
     ) -> Result<()>;
-    fn reset_samples_passed(&mut self) -> Result<()>;
-    fn report_samples_passed(&mut self, address: u64, short: bool) -> Result<()>;
+    fn reset_counter(&mut self, counter: GraphicsCounter) -> Result<()>;
+    fn report_counter(&mut self, counter: GraphicsCounter, address: u64, short: bool)
+    -> Result<()>;
     fn barrier(&mut self) -> Result<()>;
     fn fragment_barrier(&mut self, before_depth: bool) -> Result<()>;
     fn invalidate_caches(&mut self, wait_for_idle: bool) -> Result<()>;
@@ -114,8 +116,8 @@ impl<H: PreparationHost> compute::ScheduleHost for QmdExecution<'_, H> {
 /// Executable transfer with all launch registers consumed by its producer.
 /// Ordering and report timestamps remain on the preparation owner.
 pub enum Transfer {
-    Copy {
-        copy: Option<nixe_gpu::native::MemoryCopy>,
+    Dma {
+        operation: Option<crate::dma::Operation>,
         report: Option<(u64, u32, bool)>,
     },
     Blit(Option<crate::blit::Blit>),
@@ -128,11 +130,11 @@ impl Transfer {
         // @SIMPLIFICATION: DISABLE_PLC controls hardware compression. Native
         // copies operate on decoded storage and need no separate PLC state.
         // https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/class/clc7b5.h
-        if flags & !0x0600_039f != 0 || flags & 3 == 3 || flags & 0x18 > 0x10 {
+        if flags & !0x0600_079f != 0 || flags & 3 == 3 || flags & 0x18 > 0x10 {
             return Err("unsupported DMA launch flags".into());
         }
-        Ok(Self::Copy {
-            copy: (flags & 3 != 0)
+        Ok(Self::Dma {
+            operation: (flags & 3 != 0)
                 .then(|| crate::dma::decode(regs, flags))
                 .transpose()?,
             report: (flags & 0x18 != 0).then(|| {
@@ -146,9 +148,11 @@ impl Transfer {
     }
     pub fn writes(&self) -> crate::MemoryWrites {
         match self {
-            Self::Copy { copy, report } => crate::writes::placed(
-                copy.as_ref()
-                    .map_or((0, 0), |c| (c.destination.address, c.destination.bytes)),
+            Self::Dma { operation, report } => crate::writes::placed(
+                operation.as_ref().map_or((0, 0), |op| {
+                    let dst = op.destination();
+                    (dst.address, dst.bytes)
+                }),
                 report.map_or((0, 0), |(a, _, long)| (a, if long { 16 } else { 4 })),
             ),
             Self::Blit(Some(blit)) => crate::MemoryWrites::Range {
@@ -392,12 +396,9 @@ impl Preparation {
     ) -> Result<()> {
         self.flush(host)?;
         match transfer {
-            Transfer::Copy { copy, report } => {
-                if let Some(copy) = copy {
-                    if host.stopped() {
-                        return Err("DMA copy cancelled".into());
-                    }
-                    host.copy(copy)?;
+            Transfer::Dma { operation, report } => {
+                if let Some(operation) = operation {
+                    operation.execute(host)?;
                 }
                 host.barrier()?;
                 if let Some((address, payload, long)) = *report {
@@ -675,20 +676,37 @@ impl Preparation {
                         return Err("unsupported graphics semaphore operation/flags".into());
                     }
                     let report = (value >> 23) & 31;
-                    if report == 21 {
-                        if value & !0x1a80_f007 != 0 || value & 3 != 2 || (value >> 12) & 15 != 15 {
-                            return Err("unsupported sample-count report operation/location".into());
+                    if report != 0 && report != 20 {
+                        use GraphicsCounter::*;
+                        let (counter, location) = match report {
+                            1 => (InputVertices, 1),
+                            3 => (InputPrimitives, 1),
+                            5 => (VertexInvocations, 2),
+                            7 => (GeometryInvocations, 6),
+                            9 => (GeometryPrimitives, 6),
+                            15 => (ClippingInvocations, 4),
+                            17 => (ClippingPrimitives, 4),
+                            19 => (FragmentInvocations, 10),
+                            21 => (SamplesPassed, 15),
+                            27 => (TessellationPatches, 8),
+                            29 => (TessellationInvocations, 9),
+                            _ => {
+                                return Err(format!(
+                                    "graphics query report {report:#x} not implemented"
+                                )
+                                .into());
+                            }
+                        };
+                        let stage = (value >> 12) & 15;
+                        if value & 0x13 != 2 || (stage != location && stage != 15) {
+                            return Err("unsupported counter report operation/location".into());
                         }
-                        // DisableFlush changes cache maintenance, not the query
-                        // result or ordering. The shared query path already
-                        // establishes the result-buffer dependency explicitly.
-                        return host.report_samples_passed(
+                        // DisableFlush does not change the result-buffer dependency.
+                        return host.report_counter(
+                            counter,
                             regs.address(0x1b00, 0x1b04),
                             value & (1 << 28) != 0,
                         );
-                    }
-                    if report != 0 && report != 20 {
-                        return Err("graphics query report not implemented".into());
                     }
                     host.barrier()?;
                     let Some(address) = regs.report_destination(value) else {
@@ -709,14 +727,31 @@ impl Preparation {
                     return host.report(address, bytes);
                 }
                 0x1530 => {
-                    // Clear the actual occlusion accumulator. Z-cull metadata
-                    // has no separate host representation to clear.
+                    // CLEAR_REPORT_VALUE and SET_REPORT_SEMAPHORE_D use
+                    // different selectors for the same accumulators.
                     // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/3d/clc797.h
-                    return match value {
-                        1 => host.reset_samples_passed(),
-                        2 => Ok(()),
-                        _ => Err(format!("unsupported graphics counter reset {value:#x}").into()),
-                    };
+                    use GraphicsCounter::*;
+                    return host.reset_counter(match value {
+                        1 => SamplesPassed,
+                        0x12 => InputVertices,
+                        0x13 => InputPrimitives,
+                        0x15 => VertexInvocations,
+                        0x16 => TessellationPatches,
+                        0x17 => TessellationInvocations,
+                        0x1a => GeometryInvocations,
+                        0x1b => GeometryPrimitives,
+                        0x1c => ClippingInvocations,
+                        0x1d => ClippingPrimitives,
+                        0x1e => FragmentInvocations,
+                        // The remaining defined counters have no backing
+                        // state to clear. Their reads are still unsupported.
+                        2..=4 | 9 | 0x10 | 0x11 | 0x18 | 0x1f => return Ok(()),
+                        _ => {
+                            return Err(
+                                format!("unsupported graphics counter reset {value:#x}").into()
+                            );
+                        }
+                    });
                 }
                 0x2310 => {
                     validate_firmware_write(value)?;
@@ -971,12 +1006,18 @@ mod primitive_tests {
         source: Source,
         constant_batches: usize,
         constant_uploads: Vec<(Source, u32, Vec<u8>)>,
+        writes: Vec<(u64, Vec<u8>)>,
+        fills: Vec<(u64, u64, u32)>,
     }
     impl PreparationHost for Host {
         fn set_source(&mut self, source: Source) {
             self.source = source;
         }
         fn invalidate_draw_reuse(&mut self) {}
+        fn try_fill(&mut self, address: u64, bytes: u64, word: u32) -> Result<bool> {
+            self.fills.push((address, bytes, word));
+            Ok(true)
+        }
         fn copy(&mut self, _: &nixe_gpu::native::MemoryCopy) -> Result<()> {
             unreachable!()
         }
@@ -989,11 +1030,13 @@ mod primitive_tests {
 
         fn write(
             &mut self,
-            _: u64,
-            _: &[u8],
-            _: Option<&std::sync::Arc<crate::IndirectSnapshot>>,
+            address: u64,
+            bytes: &[u8],
+            grid: Option<&std::sync::Arc<crate::IndirectSnapshot>>,
         ) -> Result<()> {
-            unreachable!()
+            assert!(grid.is_none());
+            self.writes.push((address, bytes.to_vec()));
+            Ok(())
         }
         fn write_deferred(
             &mut self,
@@ -1026,10 +1069,10 @@ mod primitive_tests {
         fn reduce_report(&mut self, _: u64, _: u32, _: u32, _: bool) -> Result<()> {
             unreachable!()
         }
-        fn reset_samples_passed(&mut self) -> Result<()> {
+        fn reset_counter(&mut self, _: GraphicsCounter) -> Result<()> {
             unreachable!()
         }
-        fn report_samples_passed(&mut self, _: u64, _: bool) -> Result<()> {
+        fn report_counter(&mut self, _: GraphicsCounter, _: u64, _: bool) -> Result<()> {
             unreachable!()
         }
         fn barrier(&mut self) -> Result<()> {
@@ -1074,6 +1117,87 @@ mod primitive_tests {
         fn clear(&mut self, _: Source, _: &Registers, _: &mut GraphicsState) -> Result<()> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn dma_fill_uses_the_constant_without_reading_the_source() -> Result<()> {
+        let mut regs = Registers::new(Class::Copy);
+        regs.set(0x40c, 0x2000);
+        regs.set(0x418, 1);
+        regs.set(0x708, 0x34444);
+        let transfer = Transfer::decode(&regs, 0x586)?;
+        assert_eq!(
+            transfer.writes(),
+            crate::MemoryWrites::Range {
+                address: 0x2000,
+                bytes: 4
+            }
+        );
+        let mut host = Host::default();
+        let mut preparation = Preparation::new(BackState::new(false));
+        preparation.transfer(Source::default(), &transfer, &mut host)?;
+        assert_eq!(host.writes, [(0x2000, vec![0; 4])]);
+        assert_eq!(host.idle_barriers, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dma_fill_combines_packed_rows_only_for_repeating_words() -> Result<()> {
+        let mut regs = Registers::new(Class::Copy);
+        regs.set(0x40c, 0x2000);
+        regs.set(0x414, 4096);
+        regs.set(0x418, 2048);
+        regs.set(0x41c, 2);
+        regs.set(0x700, 0xabcd);
+        regs.set(0x708, 0x10004);
+        let mut host = Host::default();
+        let mut preparation = Preparation::new(BackState::new(false));
+        preparation.transfer(
+            Source::default(),
+            &Transfer::decode(&regs, 0x786)?,
+            &mut host,
+        )?;
+        assert_eq!(host.fills, [(0x2000, 8192, 0xabcd_abcd)]);
+        assert!(host.writes.is_empty());
+
+        regs.set(0x414, 4100);
+        preparation.transfer(
+            Source::default(),
+            &Transfer::decode(&regs, 0x786)?,
+            &mut host,
+        )?;
+        assert_eq!(host.writes.len(), 2);
+        assert_eq!(host.writes[1].0, 0x3004);
+        regs.set(0x708, 0x20004);
+        preparation.transfer(
+            Source::default(),
+            &Transfer::decode(&regs, 0x586)?,
+            &mut host,
+        )?;
+        assert_eq!(host.writes[2].1, [0xcd, 0xab, 0].repeat(2048));
+        assert_eq!(host.fills.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dma_fill_counts_elements_and_leaves_pitch_padding_untouched() -> Result<()> {
+        let mut regs = Registers::new(Class::Copy);
+        regs.set(0x40c, 0x2000);
+        regs.set(0x414, 32);
+        regs.set(0x418, 2);
+        regs.set(0x41c, 2);
+        regs.set(0x700, 0x1234);
+        regs.set(0x704, 0x5678);
+        regs.set(0x708, 0x0101_0054);
+        let transfer = Transfer::decode(&regs, 0x786)?;
+        let mut host = Host::default();
+        let mut preparation = Preparation::new(BackState::new(false));
+        preparation.transfer(Source::default(), &transfer, &mut host)?;
+        let row = [0x34, 0x12, 0x78, 0x56].repeat(2);
+        assert_eq!(host.writes, [(0x2000, row.clone()), (0x2020, row)]);
+        regs.set(0x708, 0x0101_0004);
+        assert!(Transfer::decode(&regs, 0x786).is_err());
+        Ok(())
     }
 
     #[test]

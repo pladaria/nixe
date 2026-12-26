@@ -53,7 +53,7 @@ impl NativeExecution<'_> {
             ShaderTexture::Null => None,
             ShaderTexture::Cached(view) => Some(self.prepare_shader_texture_view(view)?),
             ShaderTexture::Missing(kind) => {
-                Some(self.create_shader_texture_view(compute, space, index, kind, slot.depth)?)
+                self.create_shader_texture_view(compute, space, index, kind, slot)?
             }
         };
         if self.residency.texture_cache.has_deleted_images {
@@ -184,6 +184,22 @@ impl NativeExecution<'_> {
                 })
             }
         };
+        // @SIMPLIFICATION: StarFox binds a single RGBA8 texel in an unused
+        // shadow slot. Limit the null Dref view to that placeholder shape.
+        // Normal samples of the same TIC still see the original color view.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/pipeline_helper.h#L422-L459
+        if slot.depth {
+            let image = selected.info.image.description;
+            if image.format() == nixe_gpu::ImageFormat::Rgba8Unorm
+                && image.dimension() == nixe_gpu::ImageDimension::Two
+                && image.samples() == nixe_gpu::SampleCount::One
+                && image.extent().width == 1
+                && image.extent().height == 1
+                && image.array_layers() == 1
+            {
+                return Ok(ShaderTexture::Null);
+            }
+        }
         let view = selected.views[kind];
         Ok(
             match view.and_then(|selection| {
@@ -203,8 +219,8 @@ impl NativeExecution<'_> {
         space: &impl nixe_gpu::native::ImageAddressSpace,
         index: u32,
         view_kind: usize,
-        depth: bool,
-    ) -> Result<ImageViewId, VulkanError> {
+        slot: &pipeline_resources::ImageSlot,
+    ) -> Result<Option<ImageViewId>, VulkanError> {
         let bank = usize::from(compute);
         // Committing storage can change the mapping after admission.
         let nixe_gpu::nvidia::SampledImageInfo {
@@ -222,8 +238,24 @@ impl NativeExecution<'_> {
             .unwrap()
             .info
             .clone();
-        if depth {
-            info.description = self.depth_comparison_description(info.description)?;
+        if slot.depth {
+            let Some(description) = self.depth_comparison_description(info.description) else {
+                // @SIMPLIFICATION A mixed array is bound in full for both
+                // color and shadow instructions. Treat color-only elements
+                // as unused in the shadow array, keeping their color views.
+                // Native comparisons and equal-bit depth aliases take precedence.
+                if slot.mixed_depth && !info.description.format().is_depth_stencil() {
+                    return Ok(None);
+                }
+                return Err(failed(format_args!(
+                    "unsupported comparison image format {:?}, TIC={index} descriptor={} handle={:?} image={:?}",
+                    info.description.format(),
+                    slot.descriptor,
+                    slot.handle,
+                    info.description
+                )));
+            };
+            info.description = description;
         }
         let (image, base) = self.find_or_insert_image(&info, space)?;
         let mut description = info.description;
@@ -276,7 +308,7 @@ impl NativeExecution<'_> {
             .as_mut()
             .unwrap()
             .views[view_kind] = Some(selection);
-        self.prepare_shader_texture_view(view)
+        self.prepare_shader_texture_view(view).map(Some)
     }
     pub(in crate::native) fn sampler_for_view(
         &mut self,

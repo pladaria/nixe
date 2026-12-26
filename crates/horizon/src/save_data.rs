@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, Weak};
 use nixe_loader_title::ApplicationControlProperty;
 
 static CREATION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-type OpenVolumes = BTreeMap<(u64, String, u128), Weak<Mutex<TransactionalDirectory>>>;
+type OpenVolumes = BTreeMap<(u64, &'static str, u128), Weak<Mutex<TransactionalDirectory>>>;
 
 const METADATA_MAGIC: &[u8; 8] = b"NIXESAV1";
 
@@ -24,6 +24,8 @@ pub struct SaveDataSystem {
     account_journal: i64,
     device_size: i64,
     device_journal: i64,
+    cache_size: i64,
+    cache_journal: i64,
     volumes: Arc<Mutex<OpenVolumes>>,
 }
 
@@ -40,47 +42,43 @@ impl From<io::Error> for SaveDataError {
 }
 
 impl SaveDataSystem {
+    // Shared by AM size queries and FSP mounts. Type 2 is BCAT.
+    // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/file_sys/fs_save_data_types.h#L31-L39
+    pub(crate) const ACCOUNT: u8 = 1;
+    pub(crate) const DEVICE: u8 = 3;
+    pub(crate) const CACHE: u8 = 5;
+
     /// Uses NACP declarations when available, otherwise explicit fallback sizes
-    /// for account/device saves. Sizes are logical capacities, not preallocation.
+    /// for saves and default cache storage. No space is preallocated.
     #[must_use]
     pub fn new(root: PathBuf, program_id: u64, nacp: Option<&ApplicationControlProperty>) -> Self {
-        let (account_size, account_journal, device_size, device_journal) = match nacp {
-            Some(nacp) => (
-                nacp.user_account_save_data_size,
-                nacp.user_account_save_data_journal_size,
-                nacp.device_save_data_size,
-                nacp.device_save_data_journal_size,
-            ),
-            None => {
-                // @SPECULATIVE: without control.nacp, save requirements are
-                // unknown. Allow account/device saves with 3.75 GiB for data
-                // and journal each; these are emulator policy, not title metadata.
-                // Existing volumes keep their persisted sizes and contents.
-                // Missing-metadata size policy reference:
-                // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/core/hle/service/filesystem/save_data_controller.cpp
-                const FALLBACK_SIZE: i64 = 0xF000_0000;
-                log::warn!(
-                    "application save-data fallback: account/device data and journal sizes are each {FALLBACK_SIZE} bytes (logical capacity, no preallocation); reason: control.nacp is missing and the title's save requirements are unknown"
-                );
-                (FALLBACK_SIZE, FALLBACK_SIZE, FALLBACK_SIZE, FALLBACK_SIZE)
-            }
-        };
+        // @SPECULATIVE: without control.nacp, allow 3.75 GiB for data and
+        // journal each. Existing volumes keep their persisted sizes.
+        // https://github.com/zortos293/Lichii/blob/21d62e43caa178aeb04e74585b3aad622b278b84/src/core/hle/service/filesystem/save_data_controller.cpp
+        const FALLBACK_SIZE: i64 = 0xF000_0000;
+        if nacp.is_none() {
+            log::warn!(
+                "control.nacp is missing, using {FALLBACK_SIZE} bytes each for data and journal of account, device and default cache storage (logical capacity, no preallocation)"
+            );
+        }
         Self {
             root,
             program_id,
-            account_size,
-            account_journal,
-            device_size,
-            device_journal,
+            account_size: nacp.map_or(FALLBACK_SIZE, |c| c.user_account_save_data_size),
+            account_journal: nacp.map_or(FALLBACK_SIZE, |c| c.user_account_save_data_journal_size),
+            device_size: nacp.map_or(FALLBACK_SIZE, |c| c.device_save_data_size),
+            device_journal: nacp.map_or(FALLBACK_SIZE, |c| c.device_save_data_journal_size),
+            cache_size: nacp.map_or(FALLBACK_SIZE, |c| c.cache_storage_size),
+            cache_journal: nacp.map_or(FALLBACK_SIZE, |c| c.cache_storage_journal_size),
             volumes: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
-    fn path(&self, program_id: u64, kind: &str, user: u128) -> PathBuf {
+    fn path(&self, program_id: u64, kind: &str, slot: u128) -> PathBuf {
         self.root
             .join(format!("{program_id:016x}"))
             .join(kind)
-            .join(format!("{user:032x}"))
+            .join(format!("{slot:032x}"))
     }
 
     pub(crate) fn bcat_directory(&self) -> PathBuf {
@@ -106,18 +104,18 @@ impl SaveDataSystem {
     pub(crate) fn open(
         &self,
         program_id: u64,
-        kind: &str,
-        user: u128,
+        kind: &'static str,
+        slot: u128,
     ) -> io::Result<Arc<Mutex<TransactionalDirectory>>> {
         // Zero refers to the caller's application; an explicit ID selects that
-        // application's existing save. Opening never creates a missing save.
+        // application's existing save.
         // https://switchbrew.org/wiki/Filesystem_services#SaveDataAttribute
         let program_id = if program_id == 0 {
             self.program_id
         } else {
             program_id
         };
-        let key = (program_id, kind.to_owned(), user);
+        let key = (program_id, kind, slot);
         let mut volumes = self
             .volumes
             .lock()
@@ -125,19 +123,41 @@ impl SaveDataSystem {
         if let Some(volume) = volumes.get(&key).and_then(Weak::upgrade) {
             return Ok(volume);
         }
-        let path = self.path(program_id, kind, user);
-        let (capacity, _) = read_volume_sizes(&path)?;
+        let path = self.path(program_id, kind, slot);
+        // Materialize the caller's default cache on its first mount. Never
+        // create a foreign volume or assume a capacity for additional indices.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/file_sys/savedata_factory.cpp#L68-L86
+        let capacity = match read_volume_sizes(&path) {
+            Ok((size, _)) => size,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && kind == "cache"
+                    && slot == 0
+                    && program_id == self.program_id
+                    && self.cache_size > 0
+                    && self.cache_journal >= 0 =>
+            {
+                let size = self.cache_size as u64;
+                ensure_volume(&path, size, self.cache_journal as u64)?;
+                size
+            }
+            Err(error) => return Err(error),
+        };
         let volume = Arc::new(Mutex::new(TransactionalDirectory::open(path, capacity)?));
         volumes.insert(key, Arc::downgrade(&volume));
         Ok(volume)
+    }
+
+    pub(crate) fn cache_sizes(&self, index: u16) -> io::Result<(u64, u64)> {
+        read_volume_sizes(&self.path(self.program_id, "cache", u128::from(index)))
     }
 
     /// Query the actual logical capacities; metadata preferences only apply
     /// before a volume exists, as with launch-time save creation.
     pub(crate) fn sizes(&self, kind: u8, user: u128) -> Result<(u64, u64), SaveDataError> {
         let (kind, user, size, journal) = match kind {
-            1 => ("account", user, self.account_size, self.account_journal),
-            3 => ("device", 0, self.device_size, self.device_journal),
+            Self::ACCOUNT => ("account", user, self.account_size, self.account_journal),
+            Self::DEVICE => ("device", 0, self.device_size, self.device_journal),
             _ => {
                 return Err(SaveDataError::Unsupported(
                     "application save-data type is not implemented",
@@ -245,6 +265,27 @@ fn ensure_volume(path: &Path, size: u64, journal: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_callers_default_cache_is_created_on_demand() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut saves = SaveDataSystem::new(directory.path().to_owned(), 42, None);
+        saves.cache_size = 16384;
+        saves.cache_journal = 4096;
+        saves.prepare_for_launch().unwrap();
+        assert!(!saves.path(42, "cache", 0).exists());
+        assert!(
+            matches!(saves.open(43, "cache", 0), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        );
+        let cache = saves.open(0, "cache", 0).unwrap();
+        let device = saves.open(0, "device", 0).unwrap();
+        assert!(!Arc::ptr_eq(&cache, &device));
+        assert_eq!(saves.cache_sizes(0).unwrap(), (16384, 4096));
+        assert!(
+            matches!(saves.open(0, "cache", 1), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        );
+        assert!(!saves.path(42, "cache", 1).exists());
+    }
 
     #[test]
     fn creation_is_persistent_and_ensure_preserves_existing_contents_and_sizes() {

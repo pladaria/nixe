@@ -7,6 +7,7 @@ const SOURCES: &[&str] = &[
     "../shader-recompiler/Cargo.toml",
     "../shader-recompiler/src",
     "../loader/content/src/shader.rs",
+    "../loader/content/src/shader",
     "../gpu/src/shader_compilation.rs",
     "../gpu/src/shader_encoding.rs",
     "../gpu/src/shader_identity.rs",
