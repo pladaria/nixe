@@ -170,6 +170,23 @@ impl NativeGpuExecution {
         }
         nixe_gpu::OwnerMemory::invalidate_gpu_cache(self).map_err(BackendRuntimeError::Memory)?;
         let caches = Arc::clone(&self.residency.caches);
+        let window = caches.open_read_window();
+        let result = self.replay_nvn_commands(queue, commands, cursor, &window)?;
+        // Close admission and detach the tail in one step. This also covers
+        // short lists, event suspension and a read racing the last record.
+        for request in window.close() {
+            self.queue_device_access(request)?;
+        }
+        Ok(result)
+    }
+
+    fn replay_nvn_commands(
+        &mut self,
+        queue: u64,
+        commands: &mut nixe_nvn::Submission,
+        cursor: &mut nixe_nvn::SubmissionCursor,
+        window: &crate::residency::cache_owners::ReadWindow<'_>,
+    ) -> Result<scheduler::Replay, BackendRuntimeError> {
         let mut n = self.execution();
         n.residency.invalidate_nvn_uniforms();
         n.state.nvn.conditions.begin_list();
@@ -188,15 +205,26 @@ impl NativeGpuExecution {
         while let Some(record) = commands.next_record(cursor) {
             if records == RECORDS_PER_RESIDENCY_CHECK {
                 records = 0;
-                if caches
-                    .waiting_cpu_accesses
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    != 0
-                {
+                if window.has_cache_waiters() {
                     // Release residency between complete operations. The recorder retains
                     // the resources used so far and continues with the same Vulkan batch.
                     drop(n);
                     std::thread::yield_now();
+                    n = self.execution();
+                }
+                // A suspended core needs the producers recorded so far. Let
+                // the normal owner prepare that prefix while the list state
+                // remains live, then continue recording during the CPU wait.
+                let reads = window.take_pending();
+                if !reads.is_empty() {
+                    if order != 0 {
+                        n.residency.order_nvn(order).map_err(runtime)?;
+                        order = 0;
+                    }
+                    drop(n);
+                    for request in reads {
+                        self.queue_device_access(request)?;
+                    }
                     n = self.execution();
                 }
             }

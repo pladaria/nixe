@@ -647,7 +647,9 @@ impl nixe_memory::PreparedRead for ReadCompletion {
                 self.caches
                     .timeline
                     .wait(&self.caches.progress, end.work().tick())?;
-                self.caches.buffer_cache.lock().publish_reads_through(end)?;
+                self.caches
+                    .lock_for_cpu(&self.caches.buffer_cache)
+                    .publish_reads_through(end)?;
             }
             Ok(())
         };

@@ -1134,10 +1134,22 @@ fn nvn_fence_stages_repeated_reads_without_publishing_stale_texels() -> Result<(
         }
 
         clear(&mut r, 0x1122_3344)?;
+        assert!(
+            r.texture_cache
+                .flush_area::<true>(address, 4)
+                .unwrap()
+                .requires_image_copy
+        );
         r.stage_nvn_readbacks(true)?;
         let fence = r.flush()?;
         r.stage_nvn_readbacks(false)?;
         assert!(!r.has_recorded_work());
+        assert!(
+            !r.texture_cache
+                .flush_area::<true>(address, 4)
+                .unwrap()
+                .requires_image_copy
+        );
         assert_eq!(read_ram()?, 0x5060_7080);
         r.download_texture_memory(address, 4, true)?;
         assert_eq!(r.device().submission.scheduled, fence.tick());
@@ -1147,6 +1159,12 @@ fn nvn_fence_stages_repeated_reads_without_publishing_stale_texels() -> Result<(
         r.stage_nvn_readbacks(true)?;
         let prefix = r.flush()?;
         clear(&mut r, 0xface_2080)?;
+        assert!(
+            r.texture_cache
+                .flush_area::<true>(address, 4)
+                .unwrap()
+                .requires_image_copy
+        );
         r.stage_nvn_readbacks(false)?;
         let fence = r.flush()?;
         assert_eq!(fence.tick(), prefix.tick() + 1);

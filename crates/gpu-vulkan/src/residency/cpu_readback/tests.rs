@@ -1164,3 +1164,67 @@ fn command_batch_publishes_draw_pages_once_across_aliases() -> Result<(), Vulkan
     drop(cache);
     validation.check()
 }
+
+#[test]
+fn replay_reads_publish_the_recorded_prefix_and_release_all_waiters() -> Result<(), VulkanError> {
+    use nixe_memory::{PAGE_SIZE, device_memory::DeviceMemoryInterface};
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(PAGE_SIZE)?.allocate(PAGE_SIZE)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let base = 0x10000;
+    let range = AllocationRange::new(allocation.pin(), 0, PAGE_SIZE)?;
+    let _mapping = memory.map(base, Arc::from([range.clone()]), true)?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let caches = Arc::clone(&cache.caches);
+    let window = caches.open_read_window();
+    let mut r = cache.access();
+    let b = r.device_buffer(
+        base,
+        PAGE_SIZE,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+        false,
+    )?;
+    r.fill_buffer(b.buffer, b.offset, 4, 0x12345678)?;
+    drop(r);
+    let area = caches.on_cpu_read(base, 4);
+    assert!(!area.preemptive);
+    let read = || caches.request_cpu_read(vec![range.clone()], area);
+    let mut first = read()?;
+    assert!(first.poll().is_none());
+    for request in window.take_pending() {
+        cache.access().queue_device_access(request)?;
+    }
+    let Some(Ok(AccessResult::ReadPrepared(completion))) = first.poll() else {
+        panic!("prefix read waited for the end of replay")
+    };
+    completion.finish()?;
+    let mut bytes = [0; 4];
+    memory.reader().read_block_unsafe(base, &mut bytes)?;
+    assert_eq!(u32::from_le_bytes(bytes), 0x12345678);
+    assert!(window.take_pending().is_empty());
+
+    let cancelled = read()?;
+    drop(cancelled);
+    let tail = window.close();
+    assert_eq!(tail.len(), 1);
+    assert!(tail[0].is_cancelled());
+    drop(tail);
+    // No endpoint is installed outside replay.
+    assert!(read().is_err());
+    let aborted = caches.open_read_window();
+    let mut pending = read()?;
+    drop(aborted);
+    assert!(matches!(pending.poll(), Some(Err(_))));
+    assert!(read().is_err());
+    validation.check()
+}

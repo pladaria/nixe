@@ -155,6 +155,7 @@ impl TextureCache {
             start: address,
             end,
             preemptive: true,
+            requires_image_copy: false,
         };
         let mut found = false;
         let mut exact_read = false;
@@ -195,6 +196,16 @@ impl TextureCache {
                         self.views[view].downloaded = true;
                     }
                     entry.forced_flushed = true;
+                }
+                if REACTIVE && !preemptive && !area.requires_image_copy {
+                    area.requires_image_copy = !self.nvn_readbacks.iter().any(|read| {
+                        read.image == id
+                            && read.snapshot.as_ref().is_some_and(|snapshot| {
+                                snapshot.version == entry.modification_tick
+                                    && snapshot.mapping_generation
+                                        == self.device_memory.generation()
+                            })
+                    });
                 }
                 area.preemptive &= preemptive;
             }

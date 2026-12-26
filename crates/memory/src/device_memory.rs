@@ -76,6 +76,13 @@ pub trait DeviceMemoryInterface: Send + Sync + std::fmt::Debug {
     /// must not be marked flushed until on_cpu_read requests its publication.
     fn try_on_cpu_read(&self, address: u64, bytes: u64) -> Option<crate::NativeReadArea>;
     fn on_cpu_read(&self, address: u64, bytes: u64) -> crate::NativeReadArea;
+    /// Request publication of an existing producer after suspending the core.
+    /// The rasterizer may have a shorter route to the active recording owner.
+    fn request_cpu_read(
+        &self,
+        ranges: Vec<AllocationRange>,
+        area: crate::NativeReadArea,
+    ) -> Result<crate::PendingAccess, MemoryError>;
     fn invalidate_region(&self, address: u64, bytes: u64);
     fn unmap_memory(&self, address: u64, bytes: u64);
     /// A rounded write journal cannot represent partial stores to mixed-authority image pages.
