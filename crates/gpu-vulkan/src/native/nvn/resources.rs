@@ -102,6 +102,8 @@ formats! {
 0x38=>Rgba8Srgb/A8B8G8R8_SRGB,
 0x3d=>Rgb10a2Unorm/A2B10G10R10_UNORM,
 0x3f=>Rg11b10Ufloat/B10G11R11_FLOAT,
+// https://github.com/seedds/nxnative/blob/a366365/dm/gfx/nvn/include/nvn.h#L461
+0x40=>Rgb9e5Ufloat/E5B9G9R9_FLOAT,
 0x41=>Bc1RgbUnorm/BC1_RGBA_UNORM,
 0x42=>Bc1RgbaUnorm/BC1_RGBA_UNORM,
 0x44=>Bc3RgbaUnorm/BC3_UNORM,
@@ -275,6 +277,7 @@ impl SampledImage {
 pub(super) struct SampledMode {
     pub arrayed: bool,
     pub depth: bool,
+    pub mixed_depth: bool,
 }
 pub(super) fn null_binding(native: &mut NativeExecution<'_>) -> Result<HostBinding, VulkanError> {
     // A combined descriptor still requires a valid sampler with a null image view.
@@ -296,7 +299,7 @@ pub(super) fn descriptor_view(
     input: &nixe_nvn::Sampled,
     mode: SampledMode,
     writable: bool,
-) -> Result<ImageViewId, VulkanError> {
+) -> Result<Option<ImageViewId>, VulkanError> {
     let texture_id = input.descriptor_ids()[0];
     let epoch = (
         native.residency.device_memory().generation(),
@@ -322,22 +325,23 @@ pub(super) fn descriptor_view(
         selected.views.fill(None);
     }
     let index = usize::from(mode.arrayed) | (usize::from(mode.depth) << 1);
-    Ok(match selected.views[index] {
+    Ok(Some(match selected.views[index] {
         Some((generation, view)) if generation == epoch => view,
         _ => {
             let mut info = selected.info.clone();
             if mode.depth {
-                let description = native
-                    .depth_comparison_description(info.description)
-                    .ok_or_else(|| {
-                        VulkanError::Compilation(
-                            format!(
-                                "unsupported comparison image format {:?}",
-                                info.description.format()
-                            )
-                            .into(),
-                        )
-                    })?;
+                let Some(description) = native.depth_comparison_description(info.description)
+                else {
+                    // @SIMPLIFICATION A computed table can contain unrelated color
+                    // entries. Null only the unusable comparison, preserving aliases.
+                    if mode.mixed_depth && !info.description.format().is_depth_stencil() {
+                        return Ok(None);
+                    }
+                    return Err(error(format!(
+                        "unsupported comparison image format {:?}",
+                        info.description.format()
+                    )));
+                };
                 if description != info.description {
                     let alias = Rc::make_mut(&mut info);
                     alias.description = description;
@@ -361,7 +365,7 @@ pub(super) fn descriptor_view(
                 .views[index] = Some((epoch, view));
             view
         }
-    })
+    }))
 }
 pub(super) fn binding(
     native: &mut NativeExecution<'_>,
@@ -369,7 +373,9 @@ pub(super) fn binding(
     mode: SampledMode,
 ) -> Result<HostBinding, VulkanError> {
     let sampler_id = input.descriptor_ids()[1];
-    let view = descriptor_view(native, input, mode, false)?;
+    let Some(view) = descriptor_view(native, input, mode, false)? else {
+        return null_binding(native);
+    };
     let format = native.residency.image_view_description(view)?.format;
     let mut description = input.sampler;
     if !mode.depth {

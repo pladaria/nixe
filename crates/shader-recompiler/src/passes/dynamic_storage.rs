@@ -1,7 +1,9 @@
 //! Finite arrays of native storage pointers in Ampere constant buffers.
 //! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp#L1122-L1200
 use super::{
-    fold::arg, handle_control_flow::conditional_phi, storage::low_address,
+    fold::{arg, node},
+    handle_control_flow::conditional_phi,
+    storage::low_address,
     storage_table::storage_opcode,
 };
 use crate::{
@@ -184,9 +186,53 @@ fn unsupported(p: &Program, message: impl Into<String>) -> CompileError {
     error
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Access {
+    #[default]
+    Read,
+    RecordTail,
+    Write,
+}
+
+// Prove the low four address bits without bounding the runtime index.
+// The high half of the 64-bit add and any carry cannot affect these bits.
+fn record_tail_store(ir: &Ir, store: InstId, pointer: InstId) -> Result<bool> {
+    if ir.inst(store)?.opcode() != O::WriteGlobal32 {
+        return Ok(false);
+    }
+    let Some((lo, _, offset)) = low_address(ir, store)? else {
+        return Ok(false);
+    };
+    if !matches!(offset & 15, 8 | 12) {
+        return Ok(false);
+    }
+    let Some(add) = node(ir, lo, O::IAdd32)? else {
+        return Ok(false);
+    };
+    for i in 0..2 {
+        let Some(base) = node(ir, arg(ir, add, i)?, O::CompositeExtractU32x2)? else {
+            continue;
+        };
+        if arg(ir, base, 0)? != Value::Inst(pointer) || arg(ir, base, 1)? != Value::U32(0) {
+            continue;
+        }
+        let Some(low) = node(ir, arg(ir, add, 1 - i)?, O::CompositeExtractU32x2)? else {
+            continue;
+        };
+        if arg(ir, low, 1)? == Value::U32(0)
+            && let Some(mul) = node(ir, arg(ir, low, 0)?, O::UMulExtended32)?
+            && let Value::U32(scale) = arg(ir, mul, 1)?
+            && scale.is_multiple_of(16)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // Map the dynamic source of every remaining memory operation. Only accept
 // one level of indirection through an unmodified pointer's first field.
-fn candidate_slots(ir: &Ir, p: &Program) -> Result<BTreeMap<(u32, Slots, bool), bool>> {
+fn candidate_slots(ir: &Ir, p: &Program) -> Result<BTreeMap<(u32, Slots, bool), Access>> {
     let mut owners = BTreeMap::new();
     let mut globals = Vec::new();
     for &block in &p.post_order {
@@ -223,9 +269,12 @@ fn candidate_slots(ir: &Ir, p: &Program) -> Result<BTreeMap<(u32, Slots, bool), 
                         "storage load does not resolve to a direct buffer's first pointer field",
                     ));
                 };
-                *candidates
+                let entry = candidates
                     .entry((bank, Slots::single(offset), true))
-                    .or_default() |= written;
+                    .or_default();
+                if written {
+                    *entry = Access::Write;
+                }
                 continue;
             }
             let field = ir.inst(pair)?.opcode() == O::LoadGlobal64;
@@ -251,8 +300,16 @@ fn candidate_slots(ir: &Ir, p: &Program) -> Result<BTreeMap<(u32, Slots, bool), 
                         "cannot bound the aligned pointer slots in constant buffer {bank}"
                     )));
                 };
+                let mode = if !written {
+                    Access::Read
+                } else if !field && record_tail_store(ir, id, pair)? {
+                    Access::RecordTail
+                } else {
+                    Access::Write
+                };
                 for offset in slots {
-                    *candidates.entry((bank, offset, field)).or_default() |= written;
+                    let entry = candidates.entry((bank, offset, field)).or_default();
+                    *entry = mode.max(*entry);
                 }
             }
         }
@@ -283,15 +340,29 @@ pub(crate) fn add_range_tables(
             "Native graphics address has neither a tracked pointer pair nor NVN bounds",
         ));
     }
+    let candidates = candidate_slots(ir, program)?;
+    // Fixed selections within the declared table already have exact bounds.
+    // Keep using ordinary descriptors when they cover every candidate.
+    if candidates.keys().all(|&(bank, slots, field)| {
+        !field
+            && slots.stride == 0
+            && program.info.uses_nvn_descriptor(&StorageBufferDescriptor {
+                cbuf_index: CbufIndex(bank),
+                cbuf_offset: ByteOffset(slots.start),
+                ..Default::default()
+            })
+    }) {
+        return super::add_nvn_storage_buffers(program);
+    }
     if !host.support_buffer_device_address {
         return Err(unsupported(
             program,
             "Native range tables require host buffer device addresses",
         ));
     }
-    let candidates = candidate_slots(ir, program)?;
     let mut groups = BTreeMap::<_, (u32, u32)>::new();
-    for ((bank, slots, field), written) in candidates {
+    for ((bank, slots, field), access) in candidates {
+        let written = access != Access::Read;
         let offset = slots.start;
         if slots.stride != 0 {
             program
@@ -306,7 +377,10 @@ pub(crate) fn add_range_tables(
                         stride: slots.stride,
                         indirect: field,
                     },
-                    ..Default::default()
+                    write_extent: crate::artifact::StorageWriteExtent {
+                        record_tail_only: access == Access::RecordTail,
+                        ..Default::default()
+                    },
                 })?;
             continue;
         }
@@ -395,8 +469,8 @@ mod tests {
                 assert_eq!(
                     slots?,
                     BTreeMap::from([
-                        ((0, Slots::single(96), true), false),
-                        ((0, Slots::single(112), true), false)
+                        ((0, Slots::single(96), true), Access::Read),
+                        ((0, Slots::single(112), true), Access::Read)
                     ])
                 );
             } else {
@@ -427,6 +501,83 @@ mod tests {
             }]))
         );
         assert_eq!(offsets(&ir, block, misaligned)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn only_word_stores_in_the_second_half_preserve_record_heads() -> Result<()> {
+        let classify = |scale, second, offset| -> Result<bool> {
+            let mut ir = Ir::new()?;
+            let block = ir.new_block()?;
+            let mut e = Emitter::new(&mut ir, block)?;
+            let lane = e.emit(O::LaneId, &[], 0)?;
+            let index = e.emit(O::ShiftLeftLogical32, &[lane, Value::U32(4)], 0)?;
+            let ptr = e.emit(O::GetCbufU32x2, &[Value::U32(4), index], 0)?;
+            let mul = e.emit(O::UMulExtended32, &[lane, Value::U32(scale)], 0)?;
+            let delta = e.emit(O::CompositeExtractU32x2, &[mul, Value::U32(0)], 0)?;
+            let lo = e.emit(O::CompositeExtractU32x2, &[ptr, Value::U32(0)], 0)?;
+            let hi = e.emit(O::CompositeExtractU32x2, &[ptr, Value::U32(1)], 0)?;
+            let lo = e.i_add(delta, lo)?;
+            let pair = e.emit(O::CompositeConstructU32x2, &[lo, hi], 0)?;
+            let base = e.emit(O::PackUint2x32, &[pair], 0)?;
+            for (op, at) in [(O::WriteGlobal32, 8), (second, offset)] {
+                let address = e.emit(O::IAdd64, &[base, Value::U64(at)], 0)?;
+                e.emit(op, &[address, Value::U32(1)], 0)?;
+            }
+            let mut p = Program::new(Stage::Compute);
+            p.post_order.push(block);
+            p.info.uses_global_memory = true;
+            let host = HostTranslateInfo {
+                support_buffer_device_address: true,
+                ..Default::default()
+            };
+            add_range_tables(&ir, &mut p, &host)?;
+            let tables = &p.info.storage_buffers_descriptors;
+            assert_eq!(tables.len(), 1);
+            assert!(tables[0].is_written);
+            Ok(tables[0].write_extent.record_tail_only)
+        };
+        assert!(classify(16, O::WriteGlobal32, 12)?);
+        assert!(classify(32, O::WriteGlobal32, 24)?);
+        assert!(!classify(8, O::WriteGlobal32, 12)?);
+        assert!(!classify(16, O::WriteGlobal32, 4)?);
+        assert!(!classify(16, O::GlobalAtomicIAdd32, 12)?);
+        Ok(())
+    }
+
+    #[test]
+    fn declared_storage_does_not_cover_a_runtime_uniform_pointer() -> Result<()> {
+        let mut ir = Ir::new()?;
+        let block = ir.new_block()?;
+        let mut e = Emitter::new(&mut ir, block)?;
+        let lane = e.emit(O::LaneId, &[], 0)?;
+        let scaled = e.emit(O::ShiftLeftLogical32, &[lane, Value::U32(4)], 0)?;
+        let offset = e.i_add(scaled, Value::U32(64))?;
+        let pair = e.emit(O::GetCbufU32x2, &[Value::U32(4), offset], 0)?;
+        let pointer = pack(&mut e, pair)?;
+        e.emit(O::GlobalAtomicIAdd32, &[pointer, Value::U32(1)], 0)?;
+        let mut p = Program::new(Stage::Compute);
+        p.post_order.push(block);
+        p.info.uses_global_memory = true;
+        p.info.nvn_buffer_base = 80;
+        p.info.nvn_buffer_used = 0x1f;
+        let host = HostTranslateInfo {
+            support_buffer_device_address: true,
+            ..Default::default()
+        };
+        add_range_tables(&ir, &mut p, &host)?;
+        let d = &p.info.storage_buffers_descriptors;
+        assert_eq!(d.len(), 1);
+        assert!(d[0].is_written);
+        assert_eq!(d[0].cbuf_index.0, 4);
+        assert_eq!(d[0].cbuf_offset.0, 64);
+        assert_eq!(
+            d[0].address,
+            StorageAddress::StridedRanges {
+                stride: 16,
+                indirect: false
+            }
+        );
         Ok(())
     }
 

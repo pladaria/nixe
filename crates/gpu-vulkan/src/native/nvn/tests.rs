@@ -95,6 +95,46 @@ fn nvn_sample_publication_preserves_strided_records_and_exact_read_ranges()
 }
 
 #[test]
+fn buffer_clear_is_visible_to_indirect_arguments_and_preserves_neighbors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(device) = support::device_for_test(ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+        true,
+    )?;
+    memory.write_block_unsafe(address, nixe_memory::WriteSource::Bytes(&[0x5a; 16]))?;
+    let mut gpu = NativeGpuExecution::new(
+        memory,
+        device,
+        CacheConfiguration::default(),
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut native = gpu.execution();
+    native.issue_nvn(
+        1,
+        Operation::ClearBuffer {
+            address: address + 4,
+            bytes: 8,
+            value: 0x78563412,
+        },
+        &mut selections::Queue::default(),
+    )?;
+    let data: [u8; 16] = read_device(&mut native.residency, address)?;
+    assert_eq!(&data[0..4], &[0x5a; 4]);
+    assert_eq!(&data[4..12], &0x7856341278563412u64.to_le_bytes());
+    assert_eq!(&data[12..16], &[0x5a; 4]);
+    Ok(())
+}
+
+#[test]
 fn nvn2_sample_reports_keep_the_native_buffer_batch() -> Result<(), Box<dyn std::error::Error>> {
     let Some(device) = support::device_for_test(ApiPreference::Auto) else {
         return Ok(());

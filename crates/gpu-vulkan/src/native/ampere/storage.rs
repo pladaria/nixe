@@ -2,7 +2,7 @@
 use super::reads::ReadSlot;
 use super::*;
 use crate::{
-    native::pipeline_resources::StorageSlot,
+    native::pipeline_resources::{StorageSlot, range_slots},
     residency::{StorageBuffer, StorageBufferKey},
 };
 use nixe_shader_recompiler::artifact::{PointerTableSpan, StorageAddress};
@@ -215,29 +215,6 @@ impl NativeExecution<'_> {
     }
 }
 
-fn range_slots(address: StorageAddress, available: u32) -> Result<Vec<(bool, usize)>, VulkanError> {
-    let mut slots = Vec::new();
-    match address {
-        StorageAddress::Ranges { direct, indirect } => {
-            for (field, mut mask) in [(false, direct), (true, indirect)] {
-                while mask != 0 {
-                    slots.push((field, mask.trailing_zeros() as usize * 16));
-                    mask &= mask - 1;
-                }
-            }
-        }
-        StorageAddress::StridedRanges { stride, indirect }
-            if stride >= 8 && stride.is_multiple_of(8) =>
-        {
-            for at in (0..available.saturating_sub(7)).step_by(stride as usize) {
-                slots.push((indirect, at as usize));
-            }
-        }
-        _ => return Err(compilation("invalid indexed storage table")),
-    }
-    Ok(slots)
-}
-
 impl NativeExecution<'_> {
     fn ampere_range_table(
         &mut self,
@@ -262,18 +239,35 @@ impl NativeExecution<'_> {
         let length = last as u64 + 8;
         let table = base
             .checked_add(first)
-            .filter(|_| first + length <= u64::from(size))
+            .filter(|&table| {
+                first + length <= u64::from(size) && table.checked_add(length).is_some()
+            })
             .ok_or_else(|| compilation("indexed storage exceeds its constant buffer"))?;
-        let mut words = vec![0; length as usize];
-        shader::read_into(&mut self.residency, memory, table, &mut words)?;
+        // A mask is relative to the start of a constant-buffer block. Its
+        // prefix and holes can contain GPU-written dispatch parameters. Only
+        // synchronize the selected pointer words. Keep large strided arrays
+        // on the bulk read path.
+        let mut words = Vec::new();
+        if matches!(slot.address, StorageAddress::StridedRanges { .. }) {
+            words.resize(length as usize, 0);
+            shader::read_into(&mut self.residency, memory, table, &mut words)?;
+        }
         let source = memory
             .buffer_range(table, length, false)
             .map_err(compilation)?;
         let mut guests = Vec::with_capacity(slots.len());
         let mut targets = Vec::with_capacity(slots.len());
         for (field, at) in slots {
-            let mut address = u64::from_le_bytes(words[at..at + 8].try_into().unwrap());
-            if field && address != 0 && memory.image_device_address(address)?.is_some() {
+            let mut address = u64::from_le_bytes(if words.is_empty() {
+                shader::read::<8>(&mut self.residency, memory, table + at as u64)?
+            } else {
+                words[at..at + 8].try_into().unwrap()
+            });
+            if field
+                && address != 0
+                && let Some(device) = memory.image_device_address(address)?
+            {
+                self.residency.observe_pointer_field(device);
                 address =
                     u64::from_le_bytes(shader::read::<8>(&mut self.residency, memory, address)?);
             }
@@ -303,7 +297,11 @@ impl NativeExecution<'_> {
                 size: range.size.min(bytes),
             }));
         }
-        let binding = self.residency.range_table(&targets, &guests)?;
+        let mut binding = self.residency.range_table(&targets, &guests)?;
+        if slot.write_extent.record_tail_only {
+            self.residency
+                .restrict_record_writes(&mut binding, &targets);
+        }
         self.residency
             .runtime
             .buffer_bindings
@@ -452,6 +450,18 @@ impl NativeExecution<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_table_skips_the_dispatch_header_and_keeps_each_pointer_kind() {
+        let address = StorageAddress::Ranges {
+            direct: (1 << 6) | (1 << 9),
+            indirect: (1 << 2) | (1 << 6),
+        };
+        assert_eq!(
+            range_slots(address, 0x100).unwrap(),
+            [(false, 0x60), (false, 0x90), (true, 0x20), (true, 0x60)]
+        );
+    }
 
     #[test]
     fn runtime_pointer_tables_only_include_complete_slots() {

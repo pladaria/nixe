@@ -429,6 +429,14 @@ pub fn mesh_tasks(c: &Call) -> Result<u64> {
     record(c, op::MESH_TASKS, &[pair(first as u64, count as u64)])
 }
 
+pub fn mesh_tasks_indirect(c: &Call) -> Result<u64> {
+    let address = c.args[1];
+    if address == 0 || !address.is_multiple_of(4) {
+        return Err("invalid NVN2 indirect mesh task address");
+    }
+    record(c, op::MESH_TASKS_INDIRECT, &[address])
+}
+
 pub fn dispatch_indirect(c: &Call) -> Result<u64> {
     record(c, op::DISPATCH_INDIRECT, &[c.args[1]])
 }
@@ -593,6 +601,7 @@ macro_rules! buffer_binding {
     };
 }
 simple!(barrier, BARRIER, 1);
+simple!(clear_buffer, CLEAR_BUFFER, 3);
 pub fn primitive_restart(c: &Call) -> Result<u64> {
     // The boolean is an NVNboolean and the restart index is a 32-bit int.
     // https://github.com/seedds/nxnative/blob/a366365/dm/gfx/nvn/hle_nvn.c#L3814
@@ -609,11 +618,28 @@ simple!(deferred, DEFERRED, 4);
 simple!(report, REPORT, 2);
 simple!(reset_counter, RESET_COUNTER, 1);
 pub fn textures(c: &Call) -> Result<u64> {
-    let count = c.args[3] as u32 as usize;
+    bind_array(c, op::TEXTURES, c.args[2] as u32, 1)
+}
+
+pub fn images(c: &Call) -> Result<u64> {
+    bind_array(c, op::TEXTURES, image_row(c.args[2] as u32, c.args[3] as u32)?, 1)
+}
+
+pub fn storage_buffers(c: &Call) -> Result<u64> {
+    bind_array(c, op::STORAGE, c.args[2] as u32, 2)
+}
+
+pub fn uniform_buffers(c: &Call) -> Result<u64> {
+    bind_array(c, op::UNIFORM, c.args[2] as u32, 2)
+}
+
+// A texture/image handle is one word, a buffer range is (address, size).
+fn bind_array(c: &Call, tag: u32, row: u32, stride: usize) -> Result<u64> {
+    let count = c.args[3] as u32 as usize * stride;
     if count != 0
-        && let Some(dst) = reserve(c, op::TEXTURES, 1 + count)?
+        && let Some(dst) = reserve(c, tag, 1 + count)?
     {
-        c.write(dst, &pair(c.args[1], c.args[2]))?;
+        c.write(dst, &pair(c.args[1], row.into()))?;
         unsafe { core::ptr::copy(c.args[4] as *const u64, (dst + 8) as *mut u64, count) };
     }
     Ok(0)
@@ -637,8 +663,9 @@ pub fn signal_event(c: &Call) -> Result<u64> {
     )
 }
 
-pub fn compute_overlap(_: &Call) -> Result<u64> {
-    // @SIMPLIFICATION Vulkan schedules graphics and compute on the ordered queue.
+pub fn compute_scheduling_hint(_: &Call) -> Result<u64> {
+    // @SIMPLIFICATION The ordered Vulkan queue cannot prioritize individual
+    // dispatches or control their overlap. Barriers still order memory access.
     Ok(0)
 }
 
@@ -814,12 +841,16 @@ pub fn texture(c: &Call) -> Result<u64> {
     bind_handle(c, c.args[2] as u32)
 }
 pub fn image(c: &Call) -> Result<u64> {
-    let slot = c.args[2] as u32;
-    if slot >= IMAGE_HANDLE_SLOTS {
-        return Err("invalid storage image slot");
-    }
-    bind_handle(c, IMAGE_HANDLE_BASE_SLOT + slot)
+    bind_handle(c, image_row(c.args[2] as u32, 1)?)
 }
+
+fn image_row(first: u32, count: u32) -> Result<u32> {
+    if first > IMAGE_HANDLE_SLOTS || count > IMAGE_HANDLE_SLOTS - first {
+        return Err("invalid storage image range");
+    }
+    Ok(IMAGE_HANDLE_BASE_SLOT + first)
+}
+
 fn bind_handle(c: &Call, row: u32) -> Result<u64> {
     record(
         c,

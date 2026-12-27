@@ -72,6 +72,20 @@ impl EmitContext<'_> {
             let inside = self.op(Op::ULessThanEqual, boolean, &[offset, last])?;
             let valid = self.op(Op::LogicalAnd, boolean, &[room, inside])?;
             let valid = self.op(Op::LogicalAnd, boolean, &[valid, aligned])?;
+            // Lookups are shared by all global instructions. A different
+            // table may authorize a write to the same address. Keep searching
+            // for that alias instead of granting it through a tail-only table.
+            let valid = if write && d.write_extent.record_tail_only {
+                let eight = self.builder.constant(wide, &[8, 0])?;
+                let four = self.builder.constant(wide, &[4, 0])?;
+                let half = self.op(Op::BitwiseAnd, wide, &[offset, eight])?;
+                let tail = self.op(Op::INotEqual, boolean, &[half, zero64])?;
+                let word = self.op(Op::IEqual, boolean, &[width, four])?;
+                let allowed = self.op(Op::LogicalAnd, boolean, &[word, tail])?;
+                self.op(Op::LogicalAnd, boolean, &[valid, allowed])?
+            } else {
+                valid
+            };
             let hit = self.builder.reserve_id()?;
             let miss = self.builder.reserve_id()?;
             self.builder.instruction(Op::SelectionMerge, &[miss.0, 0])?;

@@ -147,6 +147,11 @@ pub enum Operation<'a> {
         groups: Dispatch,
         bindings: Bindings<'a>,
     },
+    ClearBuffer {
+        address: u64,
+        bytes: u64,
+        value: u32,
+    },
     CopyBuffer {
         source: u64,
         destination: u64,
@@ -205,8 +210,13 @@ fn is_dispatch(tag: u32) -> bool {
     matches!(tag, op::DISPATCH | op::DISPATCH_INDIRECT)
 }
 
+fn is_mesh_draw(tag: u32) -> bool {
+    matches!(tag, op::MESH_TASKS | op::MESH_TASKS_INDIRECT)
+}
+
 fn uses_bindings(tag: u32) -> bool {
     is_dispatch(tag)
+        || is_mesh_draw(tag)
         || matches!(
             tag,
             op::DRAW
@@ -214,7 +224,6 @@ fn uses_bindings(tag: u32) -> bool {
                 | op::INDEXED_INDIRECT
                 | op::INDEXED_INDIRECT_COUNT
                 | op::ARRAYS_INDIRECT_COUNT
-                | op::MESH_TASKS
         )
 }
 #[derive(Debug)]
@@ -637,8 +646,8 @@ impl Capture {
                     .select_shaders(self.shaders.iter().copied().filter(|s| s.stage == 5));
             }
             op if uses_bindings(op) => {
-                if !is_dispatch(op) && self.mesh_tasks != (op == op::MESH_TASKS) {
-                    self.mesh_tasks = op == op::MESH_TASKS;
+                if !is_dispatch(op) && self.mesh_tasks != is_mesh_draw(op) {
+                    self.mesh_tasks = is_mesh_draw(op);
                     self.bindings[0]
                         .select_shaders(graphics_stages(&self.shaders, self.mesh_tasks));
                 }
@@ -805,6 +814,15 @@ impl CommandState {
                         bindless: self.bindless.as_ref().map(bindings::BindlessState::pools),
                     },
                 }));
+            }
+            op::CLEAR_BUFFER if n == 3 => {
+                if w[1] != 0 {
+                    return Ok(Some(Operation::ClearBuffer {
+                        address: w[0],
+                        bytes: w[1],
+                        value: w[2] as u32,
+                    }));
+                }
             }
             op::COPY_BUFFER if n == 3 => {
                 return Ok(Some(Operation::CopyBuffer {
@@ -1053,28 +1071,24 @@ impl CommandState {
                     None => self.vertices.push(item),
                 }
             }
-            op::UNIFORM | op::STORAGE if n == 3 => {
+            op::UNIFORM | op::STORAGE if n >= 3 && n % 2 == 1 => {
                 let stage = w[0] as u32;
-                let size = if op == op::UNIFORM && stage != 5 {
-                    // Graphics constant banks encode their extent in 256-byte units.
-                    u64::from((w[2] as u32).wrapping_add(255) & !255)
-                } else {
-                    u64::from(w[2] as u32)
-                };
-                let range = if op == op::UNIFORM && stage != 5 && size == 0 {
-                    Range::default()
-                } else {
-                    Range {
-                        address: w[1],
-                        size,
+                let first = (w[0] >> 32) as u32;
+                let buffers = &mut self.buffers[usize::from(stage == 5)];
+                for (i, pair) in w[1..].chunks_exact(2).enumerate() {
+                    let mut range = Range {
+                        address: pair[0],
+                        size: u64::from(pair[1] as u32),
+                    };
+                    if op == op::UNIFORM && stage != 5 {
+                        // Graphics constant banks encode their extent in 256-byte units.
+                        range.size = u64::from((pair[1] as u32).wrapping_add(255) & !255);
+                        if range.size == 0 {
+                            range.address = 0;
+                        }
                     }
-                };
-                self.buffers[usize::from(stage == 5)].bind(
-                    op == op::STORAGE,
-                    stage,
-                    (w[0] >> 32) as u32,
-                    range,
-                )?;
+                    buffers.bind(op == op::STORAGE, stage, first + i as u32, range)?;
+                }
             }
             op::SAMPLER_POOL | op::TEXTURE_POOL if n == 3 => {
                 if let Some(state) = &mut self.bindless {
@@ -1094,9 +1108,10 @@ impl CommandState {
             | op::INDEXED_INDIRECT_COUNT
             | op::ARRAYS_INDIRECT_COUNT
             | op::MESH_TASKS
+            | op::MESH_TASKS_INDIRECT
                 if ((op == op::DRAW || op == op::INDEXED_INDIRECT) && n == 3)
                     || (op == op::INDEXED && n == 4)
-                    || (op == op::MESH_TASKS && n == 1)
+                    || (is_mesh_draw(op) && n == 1)
                     || (matches!(op, op::INDEXED_INDIRECT_COUNT | op::ARRAYS_INDIRECT_COUNT)
                         && n == 5) =>
             {
@@ -1106,7 +1121,7 @@ impl CommandState {
                     bindless: self.bindless.as_ref().map(bindings::BindlessState::pools),
                 };
                 let shapes = &bindings.sampled.shapes;
-                let mesh_tasks = op == op::MESH_TASKS;
+                let mesh_tasks = is_mesh_draw(op);
                 let primitive = if mesh_tasks {
                     let mesh = self
                         .shaders
@@ -1123,7 +1138,7 @@ impl CommandState {
                     w[0] as u32
                 };
                 let primitive_restart =
-                    if matches!(op, op::DRAW | op::ARRAYS_INDIRECT_COUNT | op::MESH_TASKS) {
+                    if mesh_tasks || matches!(op, op::DRAW | op::ARRAYS_INDIRECT_COUNT) {
                         None
                     } else {
                         self.primitive_restart
@@ -1152,7 +1167,13 @@ impl CommandState {
                     }
                     pipeline.shapes = shapes.clone();
                 }
-                let indirect = (op == op::INDEXED_INDIRECT || indirect_count).then(|| w[2]);
+                let indirect = match op {
+                    op::MESH_TASKS_INDIRECT => Some(w[0]),
+                    op::INDEXED_INDIRECT
+                    | op::INDEXED_INDIRECT_COUNT
+                    | op::ARRAYS_INDIRECT_COUNT => Some(w[2]),
+                    _ => None,
+                };
                 let indirect_count = if indirect_count {
                     Some(IndirectCount {
                         address: std::num::NonZeroU64::new(w[3])
@@ -1303,6 +1324,70 @@ mod tests {
         };
         assert_eq!(values(&first), [1, 2]);
         assert_eq!(values(&second), [3, 2]);
+    }
+
+    #[test]
+    fn buffer_arrays_start_at_the_requested_slot_and_round_only_graphics_uniforms() {
+        let mut state = CommandState::new(&Submission::default());
+        for (tag, stage, size) in [
+            (op::STORAGE, 1, 257),
+            (op::UNIFORM, 5, 257),
+            (op::UNIFORM, 1, 512),
+        ] {
+            state
+                .apply(Record {
+                    tag,
+                    args: &[stage | (3 << 32), 0x2000, 257, 0x4000, 0],
+                    bindings: None,
+                })
+                .unwrap();
+            let buffers = &state.buffers[usize::from(stage == 5)];
+            let get = |slot| buffers.get(tag == op::STORAGE, stage as u32, slot);
+            assert_eq!(get(2), None);
+            assert_eq!(
+                get(3),
+                Some(Range {
+                    address: 0x2000,
+                    size
+                })
+            );
+            let address = if size == 512 { 0 } else { 0x4000 };
+            assert_eq!(get(4), Some(Range { address, size: 0 }));
+        }
+    }
+
+    #[test]
+    fn indirect_mesh_tasks_select_mesh_stages_and_keep_the_argument_address() {
+        let mut state = CommandState::new(&Submission::default());
+        let mut mesh = Shader {
+            stage: AmpereShader::MESH,
+            ..Default::default()
+        };
+        let layout = abi::MeshLayout {
+            primitive_vertices: 3,
+            ..Default::default()
+        };
+        mesh.stage_layout[..size_of_val(&layout)].copy_from_slice(bytemuck::bytes_of(&layout));
+        state.shaders.extend([Shader::default(), mesh]);
+        state.primitive_restart = Some(u32::MAX);
+        let bindings = bindings::CapturedBindings::default();
+        let args = [0x1c_28b0_ba50];
+        let Some(Operation::Draw(draw)) = state
+            .apply(Record {
+                tag: op::MESH_TASKS_INDIRECT,
+                args: &args,
+                bindings: Some(&bindings),
+            })
+            .unwrap()
+        else {
+            panic!("expected indirect mesh draw");
+        };
+        assert!(draw.mesh_tasks);
+        assert_eq!(&draw.shaders[..], &[mesh]);
+        assert_eq!(draw.primitive, 4);
+        assert_eq!(draw.primitive_restart, None);
+        assert_eq!(draw.indirect, Some(args[0]));
+        assert_eq!((draw.first, draw.count), (0, 0));
     }
 
     #[test]

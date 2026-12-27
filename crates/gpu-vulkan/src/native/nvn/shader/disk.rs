@@ -255,7 +255,11 @@ impl Input {
                 depth,
             } => {
                 for v in [
-                    if bindless.is_some() { 7 } else { 1 },
+                    match bindless {
+                        Some(TextureSource::Computed { .. }) => 13,
+                        Some(TextureSource::Fixed(_)) => 7,
+                        None => 1,
+                    },
                     stage,
                     slot,
                     ty as u32,
@@ -264,8 +268,13 @@ impl Input {
                 ] {
                     word(out, v);
                 }
-                if let Some(key) = bindless {
-                    put_handle(out, key);
+                match bindless {
+                    Some(TextureSource::Fixed(key)) => put_handle(out, key),
+                    Some(TextureSource::Computed { program, element }) => {
+                        word(out, program);
+                        word(out, element);
+                    }
+                    None => {}
                 }
             }
             Input::Image {
@@ -320,6 +329,18 @@ impl Input {
                     word(out, v);
                 }
             }
+            Input::RangeTable(key, address) => {
+                let (kind, a, b) = match address {
+                    StorageAddress::Ranges { direct, indirect } => (14, direct, indirect),
+                    StorageAddress::StridedRanges { stride, indirect } => {
+                        (15, stride, u32::from(indirect))
+                    }
+                    _ => unreachable!("NVN2 compute range table"),
+                };
+                for v in [kind, 5, key.index.0, key.offset.0, a, b] {
+                    word(out, v);
+                }
+            }
             Input::PointerTable {
                 stage,
                 slot,
@@ -354,7 +375,7 @@ impl Input {
         let kind = r.u32()?;
         let stage = r.u32()?;
         // Push operands encode a block index in the stage field.
-        if kind != 6 && stage >= 6 {
+        if kind != 6 && stage > 7 {
             return None;
         }
         let buffer_slot = |r: &mut Reader<'_>| {
@@ -363,7 +384,7 @@ impl Input {
         };
         Some(match kind {
             0 => Self::Driver(stage, r.u32()?, r.u32()? as usize),
-            1 | 7 => {
+            1 | 7 | 13 => {
                 let slot = r.u32()?;
                 let ty = TextureType::try_from(r.u32()?).ok()?;
                 let scale_index = r.u32()? as usize;
@@ -378,10 +399,13 @@ impl Input {
                     ty,
                     scale_index,
                     depth,
-                    bindless: if kind >= 7 {
-                        Some(get_handle(r)?)
-                    } else {
-                        None
+                    bindless: match kind {
+                        13 => Some(TextureSource::Computed {
+                            program: r.u32()?,
+                            element: r.u32()?,
+                        }),
+                        7 => Some(TextureSource::Fixed(get_handle(r)?)),
+                        _ => None,
                     },
                 }
             }
@@ -410,6 +434,24 @@ impl Input {
                 } else {
                     Self::StorageField(stage, key, r.u32()?)
                 }
+            }
+            14 | 15 if stage == 5 => {
+                let key = CbufWordKey {
+                    index: CbufIndex(r.u32()?),
+                    offset: ByteOffset(r.u32().filter(|&v| v < 65536 && v.is_multiple_of(8))?),
+                };
+                let address = if kind == 14 {
+                    StorageAddress::Ranges {
+                        direct: r.u32()?,
+                        indirect: r.u32()?,
+                    }
+                } else {
+                    StorageAddress::StridedRanges {
+                        stride: r.u32().filter(|&s| s >= 8 && s.is_multiple_of(8))?,
+                        indirect: r.u32().filter(|&v| v <= 1)? != 0,
+                    }
+                };
+                Self::RangeTable(key, address)
             }
             10 => Self::PointerTable {
                 stage,
@@ -567,6 +609,10 @@ impl ProgramCache {
                         for (stage, (_, words)) in t.artifact.stages.iter().zip(code.iter()) {
                             out.extend_from_slice(&store(&directory, module_bytes(stage, words)?)?);
                         }
+                        if !t.descriptors.programs.is_empty() {
+                            bincode::serialize_into(&mut out, &t.descriptors.programs)
+                                .map_err(io::Error::other)?;
+                        }
                         let id = store(&directory, out)?;
                         t.disk
                             .saved
@@ -695,9 +741,20 @@ impl ProgramCache {
                         let mask = r.u32()?;
                         let inputs = r.list(4096, Input::decode)?;
                         let artifact = read_stages(&mut r)?;
-                        if !r.0.is_empty() {
-                            return None;
-                        }
+                        let programs = if r.0.is_empty() {
+                            Vec::new()
+                        } else {
+                            use bincode::Options;
+                            bincode::DefaultOptions::new()
+                                .with_fixint_encoding()
+                                .with_limit(MAX_RECORD)
+                                .deserialize::<Vec<bindless::Computed>>(r.0)
+                                .ok()?
+                        };
+                        if inputs.iter().any(|i| matches!(i,
+                            Input::Texture { bindless: Some(TextureSource::Computed { program, .. }), .. }
+                            if *program as usize >= programs.len()
+                        )) { return None; }
                         let vertex_mask = artifact
                             .stages
                             .iter()
@@ -705,7 +762,7 @@ impl ProgramCache {
                             .then_some(mask);
                         let t = Arc::new(Translation {
                             id: self.next_id(),
-                            descriptors: bindless::Plan::new(&dynamic_shapes, &inputs),
+                            descriptors: bindless::Plan::new(&dynamic_shapes, &inputs, programs),
                             dynamic_shapes,
                             texture_facts,
                             artifact,
@@ -817,11 +874,22 @@ mod native_reflection_tests {
         };
         let inputs = [
             Input::Texture {
+                stage: 7,
+                slot: 0,
+                ty: TextureType::Color2D,
+                scale_index: 2,
+                bindless: Some(TextureSource::Computed {
+                    program: 1,
+                    element: 63,
+                }),
+                depth: true,
+            },
+            Input::Texture {
                 stage: 5,
                 slot: 3,
                 ty: TextureType::Color2D,
                 scale_index: 1,
-                bindless: Some(key),
+                bindless: Some(TextureSource::Fixed(key)),
                 depth: true,
             },
             Input::TexelBuffer {
@@ -843,6 +911,26 @@ mod native_reflection_tests {
                     offset: ByteOffset(32),
                 },
                 24,
+            ),
+            Input::RangeTable(
+                CbufWordKey {
+                    index: CbufIndex(0),
+                    offset: ByteOffset(0),
+                },
+                StorageAddress::Ranges {
+                    direct: 0x20,
+                    indirect: 0xc0,
+                },
+            ),
+            Input::RangeTable(
+                CbufWordKey {
+                    index: CbufIndex(4),
+                    offset: ByteOffset(0x40),
+                },
+                StorageAddress::StridedRanges {
+                    stride: 16,
+                    indirect: true,
+                },
             ),
             Input::PointerTable {
                 stage: 4,
@@ -954,7 +1042,7 @@ mod persistence_tests {
                 vertex_mask: None,
                 dynamic_shapes: Box::new([]),
                 texture_facts: Box::new([]),
-                descriptors: bindless::Plan::new(&[], &[]),
+                descriptors: bindless::Plan::new(&[], &[], vec![]),
                 dependencies: Dependencies::new(&[]),
                 inputs: Vec::new(),
                 artifact,

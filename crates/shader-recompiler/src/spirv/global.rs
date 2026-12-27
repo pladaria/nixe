@@ -1,14 +1,19 @@
 use super::{BufferKind as K, EmitContext, Id};
 use crate::{CompileError, Result, artifact::ShaderInfo, diagnostics::FailureCategory};
-use spirv::Op;
+use spirv::{Op, Scope};
 impl EmitContext<'_> {
-    fn global_access(&mut self, info: &ShaderInfo, kind: K, write: bool) -> Result<Id> {
+    fn global_access(&mut self, info: &ShaderInfo, kind: K, op: Op) -> Result<Id> {
         let (element, size) = self.buffer_element(kind);
         let u = self.types.u32[0];
         let wide = self.types.u64;
         let boolean = self.types.bool;
         let zero = self.constants.u32_zero;
-        let return_type = if write { self.types.void } else { element };
+        let write = op != Op::Load;
+        let return_type = if op == Op::Store {
+            self.types.void
+        } else {
+            element
+        };
         let params = if write {
             vec![wide, element]
         } else {
@@ -26,7 +31,7 @@ impl EmitContext<'_> {
         for (index, descriptor) in info.storage_buffers_descriptors.iter().enumerate() {
             // Descriptor indices also include directly tracked bare pointers.
             // The NVN mask indexes guest table slots, not that compacted list.
-            if !info.uses_nvn_descriptor(descriptor) {
+            if !info.uses_nvn_descriptor(descriptor) || (write && !descriptor.is_written) {
                 continue;
             }
             let bank = descriptor.cbuf_index.0 as usize;
@@ -82,13 +87,19 @@ impl EmitContext<'_> {
                 .result(Op::BitwiseAnd, wide, &[unaligned.0, mask.0])?;
             let length = self.builder.result(Op::Load, u, &[size_pointer.0])?;
             let length = self.builder.result(Op::UConvert, wide, &[length.0])?;
-            let end = self.builder.result(Op::IAdd, wide, &[base.0, length.0])?;
+            // Only the host descriptor base is rounded down. Check the entire
+            // access against the original NVN range before indexing the SSBO.
+            let end = self
+                .builder
+                .result(Op::IAdd, wide, &[unaligned.0, length.0])?;
+            let width = self.builder.constant(wide, &[size, 0])?;
+            let limit = self.op(Op::IAdd, wide, &[address, width])?;
             let above =
                 self.builder
-                    .result(Op::UGreaterThanEqual, boolean, &[address.0, base.0])?;
+                    .result(Op::UGreaterThanEqual, boolean, &[address.0, unaligned.0])?;
             let below = self
                 .builder
-                .result(Op::ULessThan, boolean, &[address.0, end.0])?;
+                .result(Op::ULessThanEqual, boolean, &[limit.0, end.0])?;
             let inside = self
                 .builder
                 .result(Op::LogicalAnd, boolean, &[above.0, below.0])?;
@@ -109,16 +120,21 @@ impl EmitContext<'_> {
                 element_pointer,
                 &[ssbo.0, zero.0, index.0],
             )?;
-            if write {
+            if op == Op::Store {
                 self.builder.instruction(Op::Store, &[pointer.0, data.0])?;
                 self.builder.instruction(Op::Return, &[])?;
             } else {
-                let value = self.builder.result(Op::Load, element, &[pointer.0])?;
+                let value = if op == Op::Load {
+                    self.builder.result(Op::Load, element, &[pointer.0])?
+                } else {
+                    let scope = self.const_u32(Scope::Device as u32)?;
+                    self.op(op, element, &[pointer, scope, zero, data])?
+                };
                 self.builder.instruction(Op::ReturnValue, &[value.0])?;
             }
             self.builder.label(next)?;
         }
-        if write {
+        if op == Op::Store {
             self.builder.instruction(Op::Return, &[])?;
         } else {
             let zero = self.builder.constant_null(element)?;
@@ -138,12 +154,16 @@ impl EmitContext<'_> {
         {
             return self.define_range_accessors(info);
         }
-        self.objects.load_global_func_u32 = self.global_access(info, K::U32, false)?;
-        self.objects.write_global_func_u32 = self.global_access(info, K::U32, true)?;
-        self.objects.load_global_func_u32x2 = self.global_access(info, K::U32x2, false)?;
-        self.objects.write_global_func_u32x2 = self.global_access(info, K::U32x2, true)?;
-        self.objects.load_global_func_u32x4 = self.global_access(info, K::U32x4, false)?;
-        self.objects.write_global_func_u32x4 = self.global_access(info, K::U32x4, true)?;
+        self.objects.load_global_func_u32 = self.global_access(info, K::U32, Op::Load)?;
+        self.objects.write_global_func_u32 = self.global_access(info, K::U32, Op::Store)?;
+        self.objects.load_global_func_u32x2 = self.global_access(info, K::U32x2, Op::Load)?;
+        self.objects.write_global_func_u32x2 = self.global_access(info, K::U32x2, Op::Store)?;
+        self.objects.load_global_func_u32x4 = self.global_access(info, K::U32x4, Op::Load)?;
+        self.objects.write_global_func_u32x4 = self.global_access(info, K::U32x4, Op::Store)?;
+        if info.stores_global_memory && info.nvn_buffer_used != 0 {
+            self.objects.add_global = self.global_access(info, K::U32, Op::AtomicIAdd)?;
+            self.objects.max_global = self.global_access(info, K::U32, Op::AtomicUMax)?;
+        }
         Ok(())
     }
 }

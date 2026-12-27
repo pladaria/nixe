@@ -7,9 +7,89 @@ pub struct PointerTableBinding {
     pub(super) offset: u64,
     pub(super) size: u64,
     pub(super) targets: Box<[BufferRange]>,
+    pub(super) writes: Option<Box<[BufferRange]>>,
+}
+
+/// Remember locations, never pointer values. Even an old location is a safe
+/// split point when the current shader cannot write any record head.
+#[derive(Default)]
+pub(super) struct PointerFields(Vec<u64>);
+
+impl PointerFields {
+    fn observe(&mut self, device: u64) {
+        if device.is_multiple_of(16)
+            && let Err(i) = self.0.binary_search(&device)
+        {
+            // Bound fragmentation even for a table streaming new addresses.
+            if self.0.len() == 128 {
+                self.0.clear();
+                self.0.push(device);
+            } else {
+                self.0.insert(i, device);
+            }
+        }
+    }
+
+    fn written_parts(&self, device: u64, size: u64, mut emit: impl FnMut(u64, u64)) {
+        let mut start = 0;
+        let first = self.0.partition_point(|&at| at < device);
+        for &at in &self.0[first..] {
+            let offset = at - device;
+            if offset >= size {
+                break;
+            }
+            if start < offset {
+                emit(start, offset - start);
+            }
+            start = offset + 8;
+        }
+        if start < size {
+            emit(start, size - start);
+        }
+    }
 }
 
 impl Residency<'_> {
+    pub(crate) fn observe_pointer_field(&mut self, device: u64) {
+        self.runtime
+            .buffer_bindings
+            .channel
+            .pointer_fields
+            .observe(device);
+    }
+
+    /// The shader checks offsets relative to each original target. Only
+    /// aligned targets have the same record heads after ranges are merged.
+    /// Keep all ranges bound for reads and limit only this writer's coverage.
+    pub(crate) fn restrict_record_writes(
+        &self,
+        table: &mut PointerTableBinding,
+        targets: &[Option<GuestBufferRange>],
+    ) {
+        if targets
+            .iter()
+            .flatten()
+            .any(|r| !r.address.is_multiple_of(16))
+        {
+            return;
+        }
+        let fields = &self.runtime.buffer_bindings.channel.pointer_fields;
+        let mut writes = Vec::new();
+        for &range in &table.targets {
+            let Some(base) = self.buffer_cache.get(range.buffer).device_address else {
+                return;
+            };
+            fields.written_parts(base + range.offset, range.size, |at, size| {
+                writes.push(BufferRange {
+                    offset: range.offset + at,
+                    size,
+                    ..range
+                });
+            });
+        }
+        table.writes = Some(writes.into_boxed_slice());
+    }
+
     pub(crate) fn pointer_table(
         &mut self,
         targets: &[Option<GuestBufferRange>],
@@ -135,6 +215,7 @@ impl Residency<'_> {
                 offset: slice.offset,
                 size: bytes.len() as u64,
                 targets: ranges.into_boxed_slice(),
+                writes: None,
             })
         })();
         self.runtime.constructing.truncate(pinned);
@@ -212,5 +293,36 @@ impl Residency<'_> {
         }
         self.pointer_table(&targets, padding, start)
             .map(|table| HostBinding::PointerTable(Arc::new(table)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PointerFields;
+
+    fn parts(fields: &PointerFields, size: u64) -> Vec<(u64, u64)> {
+        let mut writes = Vec::new();
+        fields.written_parts(0x1000, size, |offset, len| writes.push((offset, len)));
+        writes
+    }
+
+    #[test]
+    fn only_observed_aligned_heads_are_excluded_from_the_current_write() {
+        let mut fields = PointerFields::default();
+        for at in [0x1020, 0x1000, 0x1000, 0x1018, 0xff0, 0x1040] {
+            fields.observe(at);
+        }
+        assert!(parts(&fields, 4).is_empty());
+        assert_eq!(parts(&fields, 36), [(8, 24)]);
+        assert_eq!(parts(&fields, 64), [(8, 24), (40, 24)]);
+    }
+
+    #[test]
+    fn forgetting_a_field_conservatively_covers_its_bytes_again() {
+        let mut fields = PointerFields::default();
+        for i in 0..=128 {
+            fields.observe(0x1000 + i * 16);
+        }
+        assert_eq!(parts(&fields, 64), [(0, 64)]);
     }
 }

@@ -193,6 +193,7 @@ pub trait GpuExecution: OwnerMemory + 'static {
 /// Operations that observe the ordering of a single guest NVN queue.
 pub enum NvnQueueWork {
     Submit(nixe_nvn::Submission),
+    WaitSync(Arc<nixe_nvn::Fence>),
     Flush {
         flush_for_cpu: bool,
         action: Option<FenceAction>,

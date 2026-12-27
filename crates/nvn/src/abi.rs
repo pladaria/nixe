@@ -446,6 +446,7 @@ pub(crate) fn needs_capture(tag: u32) -> bool {
             | op::INDEXED_INDIRECT_COUNT
             | op::ARRAYS_INDIRECT_COUNT
             | op::MESH_TASKS
+            | op::MESH_TASKS_INDIRECT
             | op::DISPATCH_INDIRECT
             | op::FENCE_SYNC
     )
@@ -517,6 +518,8 @@ pub(crate) mod op {
     pub const ARRAYS_INDIRECT_COUNT: u32 = 60;
     pub const MESH_TASKS: u32 = 61;
     pub const ALPHA_REF: u32 = 62;
+    pub const MESH_TASKS_INDIRECT: u32 = 63;
+    pub const CLEAR_BUFFER: u32 = 64;
 }
 
 pub const BLEND: [u8; 8] = [0, 2, 1, 2, 1, 1, 1, 0];

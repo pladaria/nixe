@@ -18,6 +18,7 @@ pub(crate) struct BufferChannel {
     // these slot bits after resource preparation has finished.
     pub(crate) index_buffer: Option<IndexBuffer>,
     pub(crate) storage_buffers: [Box<[Option<StorageBuffer>]>; 6],
+    pub(super) pointer_fields: super::pointer_table::PointerFields,
     pub(crate) texel_buffers: [Vec<Option<TexelBuffer>>; 6],
     pub(crate) compute_uniform_buffers: Box<[Option<UniformBuffer>]>,
     pub(crate) has_deleted_buffers: bool,
@@ -42,6 +43,7 @@ impl Default for BufferChannel {
             storage_buffers: std::array::from_fn(|_| {
                 vec![None; nixe_shader_recompiler::artifact::MAX_SSBOS].into_boxed_slice()
             }),
+            pointer_fields: Default::default(),
             compute_uniform_buffers: vec![None; 8].into_boxed_slice(),
             texel_buffers: Default::default(),
             has_deleted_buffers: false,
@@ -190,7 +192,7 @@ impl StorageBuffer {
             }
             Some(StorageBufferBinding::PointerTable(binding)) => {
                 remaining = u64::MAX;
-                &binding.targets
+                binding.writes.as_deref().unwrap_or(&binding.targets)
             }
             Some(StorageBufferBinding::MultiRange(binding)) if binding.sparse => &binding.sources,
             _ => &[],

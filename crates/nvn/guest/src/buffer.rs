@@ -12,7 +12,7 @@ pub fn storage(c: &Call) -> Result<u64> {
     Ok(0)
 }
 pub fn initialize(c: &Call) -> Result<u64> {
-    let [pool, offset, _size]: [u64; 3] = c.read(c.args[1] + 8)?;
+    let [pool, offset, size]: [u64; 3] = c.read(c.args[1] + 8)?;
     if pool == 0 {
         return Ok(0);
     }
@@ -25,7 +25,9 @@ pub fn initialize(c: &Call) -> Result<u64> {
     } else {
         p.cpu + offset
     };
-    c.write(c.args[0], &[cpu, p.gpu + offset])?;
+    // Keep the storage tuple at +16..+40 for the lifetime of the buffer.
+    // The builder can be reused as soon as initialization returns.
+    c.write(c.args[0], &[cpu, p.gpu + offset, pool, offset, size])?;
     Ok(1)
 }
 pub fn map(c: &Call) -> Result<u64> {
@@ -33,4 +35,13 @@ pub fn map(c: &Call) -> Result<u64> {
 }
 pub fn address(c: &Call) -> Result<u64> {
     c.read(c.args[0] + 8)
+}
+pub fn memory_pool(c: &Call) -> Result<u64> {
+    c.read(c.args[0] + 16)
+}
+pub fn memory_offset(c: &Call) -> Result<u64> {
+    c.read(c.args[0] + 24)
+}
+pub fn size(c: &Call) -> Result<u64> {
+    c.read(c.args[0] + 32)
 }

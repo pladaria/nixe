@@ -2,10 +2,129 @@
 //! words in the current uniform buffers. Resolve their combined descriptor
 //! against the active GPU pools without copying the uniform allocation.
 use super::*;
+use ir::artifact::{HandleMemory, HandleProgram, ShaderInfo};
 use smallvec::SmallVec;
+
+/// Only the expression and driver table locations persist across draws.
+/// Each evaluation reads the currently bound buffer ranges.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Computed {
+    code: HandleProgram,
+    stage: u32,
+    slots: Vec<Option<(u32, u32)>>,
+}
+
+impl Computed {
+    pub(super) fn new(
+        code: &HandleProgram,
+        info: &ShaderInfo,
+        stage: u32,
+        compute: Option<ComputeLayout>,
+    ) -> Self {
+        let slots = info
+            .storage_buffers_descriptors
+            .iter()
+            .map(|d| {
+                if d.cbuf_index.0 != 0 || d.address != StorageAddress::Direct || d.count != 1 {
+                    return None;
+                }
+                let Input::Storage(_, slot) = driver_pointer(stage, d.cbuf_offset.0, compute)?
+                else {
+                    return None;
+                };
+                Some((d.cbuf_offset.0, slot))
+            })
+            .collect();
+        Self {
+            code: code.clone(),
+            stage,
+            slots,
+        }
+    }
+}
+
+struct HandleReader<'a, 'b, 'c> {
+    program: &'a Computed,
+    bindings: &'a nixe_nvn::Bindings<'b>,
+    residency: &'a mut Residency<'c>,
+}
+
+impl HandleMemory for HandleReader<'_, '_, '_> {
+    type Error = VulkanError;
+
+    fn cbuf(&mut self, bank: u32, offset: u32) -> Result<u32, VulkanError> {
+        let stage = self.program.stage;
+        if bank == 0 {
+            let slot = self
+                .program
+                .slots
+                .iter()
+                .flatten()
+                .find_map(|&(at, slot)| (at == offset & !15).then_some(slot))
+                .ok_or_else(|| {
+                    error(format!(
+                        "unknown NVN texture handle pointer at c0[{offset:#x}]"
+                    ))
+                })?;
+            let range = self
+                .bindings
+                .buffers
+                .get(true, stage, slot)
+                .unwrap_or_default();
+            return match offset % 16 {
+                0 => Ok(range.address as u32),
+                4 => Ok((range.address >> 32) as u32),
+                8 => Ok(range.size as u32),
+                _ => Err(error("unsupported NVN texture handle pointer field")),
+            };
+        }
+        let key = CbufWordKey {
+            index: CbufIndex(bank),
+            offset: ByteOffset(offset),
+        };
+        read_cbuf(self.residency, self.bindings, stage, key).map(u32::from_le_bytes)
+    }
+
+    fn storage(&mut self, index: u32, offset: u32) -> Result<u32, VulkanError> {
+        let (_, slot) = self
+            .program
+            .slots
+            .get(index as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| {
+                error(format!(
+                    "unsupported NVN texture handle storage binding {index}"
+                ))
+            })?;
+        let Some(range) = self.bindings.buffers.get(true, self.program.stage, slot) else {
+            return Ok(0);
+        };
+        let alignment = self
+            .residency
+            .device()
+            .profile()
+            .limits
+            .min_storage_buffer_offset_alignment;
+        let base = crate::residency::aligned_storage_pointer(range.address, alignment);
+        let Some(relative) = u64::from(offset).checked_sub(range.address - base) else {
+            return Ok(0);
+        };
+        if range.address == 0 || relative + 4 > range.size {
+            return Ok(0);
+        }
+        let address = range
+            .address
+            .checked_add(relative)
+            .ok_or_else(|| error("NVN texture handle address overflow"))?;
+        read_device(self.residency, address).map(u32::from_le_bytes)
+    }
+}
 
 #[derive(Default)]
 pub(in crate::native::nvn) struct Plan {
+    pub(super) programs: Vec<Computed>,
+    computed: Vec<(u32, u32)>,
     words: Vec<(u32, CbufWordKey)>,
     handles: Vec<(HandleKey, [usize; 2], bool)>,
     shape_end: (usize, usize),
@@ -14,8 +133,11 @@ pub(in crate::native::nvn) struct Plan {
 }
 
 impl Plan {
-    pub(super) fn new(shapes: &[DynamicShape], inputs: &[Input]) -> Self {
-        let mut plan = Self::default();
+    pub(super) fn new(shapes: &[DynamicShape], inputs: &[Input], programs: Vec<Computed>) -> Self {
+        let mut plan = Self {
+            programs,
+            ..Self::default()
+        };
         for shape in shapes {
             let slot = plan.insert(shape.stage, shape.key, false);
             plan.shapes.push(slot);
@@ -29,6 +151,19 @@ impl Plan {
                 plan.bindings[index] = plan.insert(stage, key, sampler);
             }
         }
+        if !plan.programs.is_empty() {
+            plan.bindings.resize(inputs.len(), usize::MAX);
+            for (index, input) in inputs.iter().enumerate() {
+                if let Input::Texture {
+                    bindless: Some(TextureSource::Computed { program, element }),
+                    ..
+                } = *input
+                {
+                    plan.bindings[index] = plan.handles.len() + plan.computed.len();
+                    plan.computed.push((program, element));
+                }
+            }
+        }
         plan
     }
 
@@ -36,7 +171,7 @@ impl Plan {
         match *input {
             Input::Texture {
                 stage,
-                bindless: Some(key),
+                bindless: Some(TextureSource::Fixed(key)),
                 ..
             } => Some((stage, key, true)),
             Input::Image {
@@ -177,6 +312,7 @@ impl Descriptors {
     fn capture_handles(
         &mut self,
         handles: &[(HandleKey, [usize; 2], bool)],
+        computed: &[u32],
         shapes_only: bool,
         pools: nixe_nvn::BindlessPools<'_>,
         read: &mut impl FnMut(&mut [Word<4>]) -> Result<(), VulkanError>,
@@ -187,14 +323,18 @@ impl Descriptors {
             // Shape handles are a prefix. A selected plan adds its remaining
             // textures and sampler slots together in one ordered read.
             let mut requests = SmallVec::<[_; 32]>::new();
-            for &(key, [a, b], _) in &handles[first..] {
-                let primary = self.words[self.word_indices[a]];
-                let other = if key.has_secondary {
-                    self.words[self.word_indices[b]]
+            for i in first..handles.len() + computed.len() {
+                let addresses = if let Some(&(key, [a, b], _)) = handles.get(i) {
+                    let primary = self.words[self.word_indices[a]];
+                    let other = if key.has_secondary {
+                        self.words[self.word_indices[b]]
+                    } else {
+                        0
+                    };
+                    descriptor_addresses(pools, key, primary, other)?
                 } else {
-                    0
+                    pools.addresses(computed[i - handles.len()])
                 };
-                let addresses = descriptor_addresses(pools, key, primary, other)?;
                 let entry = self.handles.entry(addresses);
                 let slot = entry.index();
                 self.indices.push(slot);
@@ -206,8 +346,8 @@ impl Descriptors {
                 }
             }
             if !shapes_only {
-                for (&slot, &(_, _, sample)) in self.indices.iter().zip(handles) {
-                    if sample
+                for (i, &slot) in self.indices.iter().enumerate() {
+                    if handles.get(i).is_none_or(|h| h.2)
                         && let Some(&[_, at]) = self.handles.get_index(slot).unwrap().0.as_ref()
                         && at != 0
                     {
@@ -294,7 +434,7 @@ impl Descriptors {
         self.indices.clear();
         let second = usize::from(key.has_secondary);
         self.word_indices = self.capture_words(words[..=second].iter().copied(), cbuf, read)?;
-        self.capture_handles(&[(key, [0, second], false)], true, pools, read)?;
+        self.capture_handles(&[(key, [0, second], false)], &[], true, pools, read)?;
         Ok(self.resolve(0, pools).copied())
     }
     pub(in crate::native::nvn) fn prepare(
@@ -305,7 +445,7 @@ impl Descriptors {
         shapes_only: bool,
     ) -> Result<(), VulkanError> {
         let plan = &translation.descriptors;
-        if plan.handles.is_empty() {
+        if plan.handles.is_empty() && plan.computed.is_empty() {
             return Ok(());
         }
         self.synchronize(residency);
@@ -339,7 +479,22 @@ impl Descriptors {
         } else {
             &plan.handles[..]
         };
-        self.capture_handles(handles, shapes_only, pools, &mut |words| {
+        let mut values = SmallVec::<[u32; 8]>::new();
+        if !shapes_only {
+            for &(index, element) in &plan.computed {
+                let program = plan
+                    .programs
+                    .get(index as usize)
+                    .ok_or_else(|| error("invalid NVN texture handle program"))?;
+                let mut reader = HandleReader {
+                    program,
+                    bindings: b,
+                    residency,
+                };
+                values.push(program.code.evaluate(&mut reader, element)?);
+            }
+        }
+        self.capture_handles(handles, &values, shapes_only, pools, &mut |words| {
             read_words(residency, words)
         })
     }
@@ -393,7 +548,7 @@ pub(super) enum Word<const N: usize> {
 }
 
 impl<const N: usize> Word<N> {
-    fn value(self) -> [u8; N] {
+    pub(super) fn value(self) -> [u8; N] {
         match self {
             Self::Value(value) => value,
             Self::Address(_) => unreachable!("unread NVN operand"),
@@ -401,7 +556,7 @@ impl<const N: usize> Word<N> {
     }
 }
 
-fn read_words<const N: usize>(
+pub(super) fn read_words<const N: usize>(
     residency: &mut Residency<'_>,
     words: &mut [Word<N>],
 ) -> Result<(), VulkanError> {
@@ -468,20 +623,6 @@ fn operand<'a, const N: usize, T>(
         return Ok(Word::Value([0; N]));
     }
     load(source, offset)
-}
-
-pub(super) fn read_device<const N: usize>(
-    residency: &mut Residency<'_>,
-    address: u64,
-) -> Result<[u8; N], VulkanError> {
-    residency.flush_read_span(address, N as u64, None)?;
-    let mut word = [0; N];
-    residency
-        .runtime
-        .device_reader
-        .read_block_unsafe(address, &mut word)
-        .map_err(error)?;
-    Ok(word)
 }
 
 #[cfg(test)]

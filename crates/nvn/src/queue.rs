@@ -31,6 +31,10 @@ impl Fence {
         self.0.lock().unwrap().result.clone()
     }
 
+    pub fn is_complete(&self) -> Result<bool> {
+        self.result().transpose().map(|result| result.is_some())
+    }
+
     fn completion(&self) -> Result<()> {
         self.result().ok_or("fence woke before GPU completion")?
     }
@@ -216,6 +220,24 @@ pub fn fence(c: &Call) -> Result<u64> {
         Ok(0)
     })
 }
+pub fn queue_wait_sync(c: &Call) -> Result<u64> {
+    queue(c)?.ordered(|_| {
+        // NVN 231.40 QueueWaitSync returns false for a freshly initialized
+        // sync. Capture the current producer before the game reuses the sync.
+        let fence = c
+            .session
+            .queues
+            .lock()
+            .unwrap()
+            .syncs
+            .get(&c.args[1])
+            .cloned();
+        let Some(fence) = fence else { return Ok(0) };
+        c.session.graphics()?.backend.wait_sync(c.args[0], fence)?;
+        Ok(1)
+    })
+}
+
 pub fn wait(c: &Call) -> Result<u64> {
     let f = c
         .session
@@ -380,6 +402,10 @@ mod tests {
         fn acquire_fence(&self, _: Arc<Fence>) -> Result<()> {
             unreachable!()
         }
+        fn wait_sync(&self, queue: u64, fence: Arc<Fence>) -> Result<()> {
+            self.0.send((queue, fence, false)).unwrap();
+            Ok(())
+        }
         fn fence(&self, queue: u64, fence: Arc<Fence>, flush_for_cpu: bool) -> Result<()> {
             self.0.send((queue, fence, flush_for_cpu)).unwrap();
             Ok(())
@@ -390,6 +416,60 @@ mod tests {
         fn present(&self, _: u64, _: Texture, _: u32, _: bool, _: [u32; 4]) -> Result<()> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn queue_wait_captures_the_producer_without_parking_the_caller() {
+        let machine = Machine::new(PAGE_SIZE * 2).unwrap();
+        let space = AddressSpace::new(machine.clone(), AddressWidth::Bits32).unwrap();
+        let session = Session::for_platform(TargetPlatform::Switch2);
+        let (send, receive) = mpsc::channel();
+        session
+            .attach(Graphics {
+                surfaces: None,
+                heap: DeviceHeapMemory::new(DeviceMemory::new(machine, 32)),
+                backend: Arc::new(FenceBackend(send)),
+                display: None,
+            })
+            .unwrap();
+        let call = Call {
+            session: &session,
+            memory: &space,
+            args: [0x1000, 0x2000, 0, 0, 0, 0, 0, 0],
+            pending: Default::default(),
+        };
+        session.queues.lock().unwrap().state.insert(
+            call.args[0],
+            Arc::new(Queue {
+                upper_left: false,
+                minus_one_to_one: false,
+                capture: Mutex::new(Some(command::Capture::default())),
+            }),
+        );
+        let wait = resolve(TargetPlatform::Switch2, "nvnQueueWaitSync").unwrap();
+        assert_eq!(wait(&call), Ok(0));
+        assert!(receive.try_recv().is_err());
+        let producer = Arc::new(Fence::default());
+        session
+            .queues
+            .lock()
+            .unwrap()
+            .syncs
+            .insert(call.args[1], producer.clone());
+        assert_eq!(wait(&call), Ok(1));
+        assert!(call.pending.take().is_none());
+        session
+            .queues
+            .lock()
+            .unwrap()
+            .syncs
+            .insert(call.args[1], Arc::default());
+        let (id, captured, _) = receive.try_recv().unwrap();
+        assert_eq!(id, call.args[0]);
+        assert!(Arc::ptr_eq(&producer, &captured));
+        assert_eq!(captured.is_complete(), Ok(false));
+        producer.signal(Ok(()));
+        assert_eq!(captured.is_complete(), Ok(true));
     }
 
     #[test]

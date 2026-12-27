@@ -14,6 +14,20 @@ use nixe_nvn::{Operation, Texture};
 
 use std::rc::Rc;
 
+fn read_device<const N: usize>(
+    residency: &mut Residency<'_>,
+    address: u64,
+) -> Result<[u8; N], VulkanError> {
+    residency.flush_read_span(address, N as u64, None)?;
+    let mut word = [0; N];
+    residency
+        .runtime
+        .device_reader
+        .read_block_unsafe(address, &mut word)
+        .map_err(error)?;
+    Ok(word)
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     initialized: bool,
@@ -470,6 +484,25 @@ impl NativeExecution<'_> {
             Operation::Update { address, bytes } => {
                 self.write_nvn_buffer(address, bytes).map_err(runtime)?
             }
+            Operation::ClearBuffer {
+                address,
+                bytes,
+                value,
+            } => {
+                let dst = self
+                    .residency
+                    .device_buffer(
+                        address,
+                        bytes,
+                        vk::BufferUsageFlags::TRANSFER_DST,
+                        false,
+                        false,
+                    )
+                    .map_err(runtime)?;
+                self.residency
+                    .fill_buffer_range(dst.buffer, dst.offset, bytes, value)
+                    .map_err(runtime)?;
+            }
             Operation::CopyBuffer {
                 source,
                 destination,
@@ -533,7 +566,7 @@ impl NativeExecution<'_> {
                     .map_err(runtime)?;
             }
             Operation::Barrier(_) => unreachable!("orders are coalesced at submit"),
-            Operation::Draw(d) => {
+            Operation::Draw(mut d) => {
                 let condition = self.state.nvn.conditions.draw(queue);
                 #[cfg(feature = "execution-trace")]
                 {
@@ -545,6 +578,18 @@ impl NativeExecution<'_> {
                     self.state.nvn.draw_counts[index] += 1;
                 }
                 if let Some(predicate) = condition {
+                    // NVN2 stores (count, first), unlike Vulkan EXT's (x, y, z).
+                    // Resolve after earlier GPU writes and pass the base to the shader.
+                    if d.mesh_tasks
+                        && let Some(address) = d.indirect.take()
+                    {
+                        let args = u64::from_le_bytes(
+                            read_device(&mut self.residency, address).map_err(runtime)?,
+                        );
+                        d.count = args as u32;
+                        d.first = (args >> 32) as u32;
+                        d.instances = 1;
+                    }
                     self.draw_nvn(&d, predicate.as_ref(), selections)
                         .map_err(runtime)?;
                 }

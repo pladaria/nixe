@@ -241,22 +241,23 @@ impl Compiler {
         passes::layer(&mut self.ir, &mut p, host)?;
         passes::vendor_workaround(&mut self.ir, &p)?;
         passes::collect_interpolation(env, &mut p)?;
-        if env.metadata().isa == crate::environment::ShaderIsa::Ampere && p.info.uses_global_memory
-        {
-            if p.info.nvn_buffer_used == 0 {
-                passes::add_range_tables(&self.ir, &mut p, host)?;
-            }
-            if !host.support_int64 {
-                return Err(CompileError::new(
-                    FailureCategory::Unsupported,
-                    "Native indirect global addresses require host 64-bit integer arithmetic",
-                ));
-            }
+        let native_globals = env.metadata().isa == crate::environment::ShaderIsa::Ampere
+            && p.info.uses_global_memory;
+        if native_globals && !host.support_int64 {
+            return Err(CompileError::new(
+                FailureCategory::Unsupported,
+                "Native indirect global addresses require host 64-bit integer arithmetic",
+            ));
         }
-        // The NVN address/size table is also used by native programs that load
-        // pointers dynamically from memory. It is distinct from bare pointers
-        // discovered by the address pass; only consumed table slots participate.
-        passes::add_nvn_storage_buffers(&mut p)?;
+        // NVN2 compute can mix declared buffers with pointers selected from a
+        // uniform bank or loaded from the first field of another buffer.
+        if native_globals
+            && (p.info.nvn_buffer_used == 0 || native_compute && env.nvn_storage_table().is_some())
+        {
+            passes::add_range_tables(&self.ir, &mut p, host)?;
+        } else {
+            passes::add_nvn_storage_buffers(&mut p)?;
+        }
         self.programs.insert(Some(p))
     }
     pub fn merge_dual_vertex<E: Environment>(

@@ -14,6 +14,12 @@ mod bindless;
 mod disk;
 pub(super) use bindless::{Descriptors, read_cbuf};
 pub(in crate::native) use disk::ProgramCache;
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TextureSource {
+    Fixed(HandleKey),
+    Computed { program: u32, element: u32 },
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum Input {
     Driver(u32, u32, usize),
@@ -22,7 +28,7 @@ pub(super) enum Input {
         slot: u32,
         ty: TextureType,
         scale_index: usize,
-        bindless: Option<HandleKey>,
+        bindless: Option<TextureSource>,
         depth: bool,
     },
     Image {
@@ -37,6 +43,7 @@ pub(super) enum Input {
     Storage(u32, u32),
     StoragePointer(u32, CbufWordKey),
     StorageField(u32, CbufWordKey, u32),
+    RangeTable(CbufWordKey, StorageAddress),
     PointerTable {
         stage: u32,
         slot: u32,
@@ -201,6 +208,7 @@ impl Dependencies {
                     bindless: Some(_), ..
                 }
                 | Input::TexelBuffer { .. }
+                | Input::RangeTable(..)
                 | Input::PointerTable { .. }
                 | Input::StorageField(..) => result.bindless |= bit,
                 Input::StoragePointer(_, key) => {
@@ -442,6 +450,121 @@ fn driver_pointer(stage: u32, offset: u32, compute: Option<ComputeLayout>) -> Op
     Some(Input::Storage(stage, buffer_slot(offset, base)?))
 }
 
+fn driver_range(
+    bindings: &nixe_nvn::Bindings,
+    stage: u32,
+    offset: u32,
+    compute: Option<ComputeLayout>,
+) -> Result<Range, VulkanError> {
+    let (storage, slot) = match driver_pointer(stage, offset, compute) {
+        Some(Input::Storage(_, slot)) => (true, slot),
+        Some(Input::Uniform(_, slot, _)) => (false, slot),
+        _ => return Err(error("unknown NVN pointer field holder")),
+    };
+    Ok(bindings
+        .buffers
+        .get(storage, stage, slot)
+        .unwrap_or_default())
+}
+
+/// Keep the guest addresses intact for shader arithmetic. Only live NVN
+/// allocations may contribute a physical address to the translated table.
+pub(super) fn range_table(
+    residency: &mut Residency<'_>,
+    bindings: &nixe_nvn::Bindings,
+    pools: &nixe_nvn::PoolBounds,
+    layout: ComputeLayout,
+    key: CbufWordKey,
+    address: StorageAddress,
+) -> Result<HostBinding, VulkanError> {
+    use bindless::Word;
+    use nixe_gpu::native::GuestBufferRange;
+    let bank = key.index.0;
+    let size = match bank {
+        0 => u32::from(layout.size),
+        3..=18 => bindings
+            .buffers
+            .get(false, 5, bank - 3)
+            .map_or(0, |r| r.size.min(65536) as u32),
+        24..=31 => 256,
+        _ => return Err(error("unsupported NVN2 range table bank")),
+    };
+    let slots =
+        crate::native::pipeline_resources::range_slots(address, size.saturating_sub(key.offset.0))?;
+    if slots.is_empty() {
+        return Ok(HostBinding::NullBuffer);
+    }
+    let mut words = Vec::with_capacity(slots.len());
+    let mut sizes = Vec::with_capacity(slots.len());
+    for &(_, at) in &slots {
+        let offset = key
+            .offset
+            .0
+            .checked_add(at as u32)
+            .ok_or_else(|| error("range table offset overflow"))?;
+        if bank == 0 {
+            let range = driver_range(bindings, 5, offset, Some(layout))?;
+            words.push(Word::Value(range.address.to_le_bytes()));
+            sizes.push(range.size);
+        } else {
+            words.push(bindless::cbuf::<8>(
+                bindings,
+                5,
+                CbufWordKey {
+                    offset: ByteOffset(offset),
+                    ..key
+                },
+            )?);
+            sizes.push(0);
+        }
+    }
+    bindless::read_words(residency, &mut words)?;
+    // A selected pointer can name a holder whose first word is the target.
+    // Read all such words together, including writes by previous dispatches.
+    for ((word, size), &(indirect, _)) in words.iter_mut().zip(&mut sizes).zip(&slots) {
+        if indirect {
+            let holder = u64::from_le_bytes(word.value());
+            *word = if holder != 0
+                && (*size == 0 || *size >= 8)
+                && pools.remaining(holder).is_some_and(|n| n >= 8)
+            {
+                Word::Address(holder)
+            } else {
+                Word::Value([0; 8])
+            };
+            *size = 0;
+        }
+    }
+    bindless::read_words(residency, &mut words)?;
+    let guests: Vec<_> = words
+        .into_iter()
+        .map(|word| u64::from_le_bytes(word.value()))
+        .collect();
+    let targets: Vec<_> = guests
+        .iter()
+        .zip(sizes)
+        .map(|(&address, size)| {
+            let remaining = pools.remaining(address)?;
+            if address == 0 || !address.is_multiple_of(4) {
+                return None;
+            }
+            // @SIMPLIFICATION A bare pointer supplies no length. As in the
+            // native compute path, bound its window within the live allocation.
+            let limit = if size == 0 {
+                crate::residency::MAX_UNSIZED_STORAGE_BYTES
+            } else {
+                size
+            };
+            Some(GuestBufferRange {
+                address,
+                size: remaining.min(limit),
+            })
+        })
+        .collect();
+    let table = residency.range_table(&targets, &guests)?;
+    Ok(HostBinding::PointerTable(Arc::new(table)))
+}
+
 pub(super) fn read_storage_field(
     residency: &mut Residency<'_>,
     bindings: &nixe_nvn::Bindings,
@@ -452,15 +575,7 @@ pub(super) fn read_storage_field(
 ) -> Result<u64, VulkanError> {
     let holder = if key.index.0 == 0 {
         let compute = (stage == 5).then(|| program.usage.stages[0].shader.compute_layout());
-        let (storage, slot) = match driver_pointer(stage, key.offset.0, compute) {
-            Some(Input::Storage(_, slot)) => (true, slot),
-            Some(Input::Uniform(_, slot, _)) => (false, slot),
-            _ => return Err(error("unknown NVN pointer field holder")),
-        };
-        let range = bindings
-            .buffers
-            .get(storage, stage, slot)
-            .unwrap_or_default();
+        let range = driver_range(bindings, stage, key.offset.0, compute)?;
         if range.size != 0 && u64::from(field) + 8 > range.size {
             return Err(error("NVN pointer field exceeds buffer"));
         }
@@ -474,9 +589,7 @@ pub(super) fn read_storage_field(
     let address = holder
         .checked_add(u64::from(field))
         .ok_or_else(|| error("NVN pointer field address overflow"))?;
-    Ok(u64::from_le_bytes(bindless::read_device(
-        residency, address,
-    )?))
+    Ok(u64::from_le_bytes(read_device(residency, address)?))
 }
 
 fn handle_slot(bank: CbufIndex, offset: ByteOffset, compute: Option<ComputeLayout>) -> Option<u32> {
@@ -1053,6 +1166,7 @@ fn translate(
     let shader =
         crate::cache::compile_guest(native.compiler, ids, &config, graphics, job).map_err(error)?;
     let mut inputs = Vec::new();
+    let mut programs = Vec::new();
     let mut texture_base = 0;
     let mut image_base = 0;
     let ampere = sources
@@ -1084,8 +1198,39 @@ fn translate(
                 bytes => u64::from(bytes),
             };
         for binding in &metadata.bindings {
+            if ampere
+                && let ResourceSource::Texture(t) = &binding.source
+                && let Some(index) = t.handle_program
+            {
+                let code = metadata
+                    .info
+                    .handle_programs
+                    .get(index as usize)
+                    .ok_or_else(|| error("NVN texture handle program index out of bounds"))?;
+                let program = programs.len() as u32;
+                programs.push(bindless::Computed::new(code, &metadata.info, id, compute));
+                // The native layout expands array elements in binding order.
+                // All elements share the shader's resolution mask bit.
+                for element in 0..binding.count {
+                    inputs.push((
+                        binding.binding.0,
+                        Input::Texture {
+                            stage: id,
+                            slot: 0,
+                            ty: t.texture_type,
+                            scale_index: texture_base + binding.resource_index.0 as usize,
+                            depth: t.is_depth,
+                            bindless: Some(TextureSource::Computed { program, element }),
+                        },
+                    ));
+                }
+                continue;
+            }
             if binding.count != 1 {
-                return Err(error("NVN descriptor arrays are unsupported"));
+                return Err(error(format!(
+                    "unsupported NVN {:?} descriptor array of {} elements: {:?}",
+                    stage.stage, binding.count, binding.source
+                )));
             }
             let source = match &binding.source {
                 ResourceSource::ConstantBuffer(c) if matches!(c.index.0, 0 | 2) => Input::Driver(
@@ -1103,6 +1248,17 @@ fn translate(
                     let mut range = constants[id as usize];
                     range.size = range.size.min(uniform_bound(c.index.0));
                     Input::Constants(id, range.size)
+                }
+                ResourceSource::StorageBuffer(d)
+                    if compute.is_some() && d.address.is_range_table() =>
+                {
+                    Input::RangeTable(
+                        CbufWordKey {
+                            index: d.cbuf_index,
+                            offset: d.cbuf_offset,
+                        },
+                        d.address,
+                    )
                 }
                 ResourceSource::StorageBuffer(d)
                     if ampere && let StorageAddress::Field(offset) = d.address =>
@@ -1211,7 +1367,7 @@ fn translate(
                         ty: t.texture_type,
                         scale_index: texture_base + binding.resource_index.0 as usize,
                         depth: t.is_depth,
-                        bindless: Some(HandleKey {
+                        bindless: Some(TextureSource::Fixed(HandleKey {
                             index: t.cbuf_index,
                             offset: t.cbuf_offset,
                             shift_left: t.shift_left,
@@ -1220,7 +1376,7 @@ fn translate(
                             sec_shift_left: t.secondary_shift_left,
                             count: t.count,
                             has_secondary: t.has_secondary,
-                        }),
+                        })),
                     }
                 }
                 ResourceSource::ImageBuffer(t)
@@ -1278,7 +1434,7 @@ fn translate(
         .collect();
     let inputs: Vec<_> = inputs.into_iter().map(|i| i.1).collect();
     let translation = Arc::new(Translation {
-        descriptors: bindless::Plan::new(&dynamic_shapes, &inputs),
+        descriptors: bindless::Plan::new(&dynamic_shapes, &inputs, programs),
         dynamic_shapes: dynamic_shapes.into(),
         texture_facts: texture_facts.into(),
         vertex_mask: shader.vertex_input_mask(),

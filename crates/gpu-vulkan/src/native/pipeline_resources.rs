@@ -5,7 +5,7 @@ use crate::VulkanError;
 use crate::cache::ShaderArtifact;
 use nixe_gpu::{ShaderStage, nvidia::TextureDimension};
 use nixe_shader_recompiler::{
-    artifact::{ResourceSource as S, TextureDescriptor},
+    artifact::{ResourceSource as S, StorageAddress, TextureDescriptor},
     types::TextureType as T,
 };
 
@@ -18,6 +18,38 @@ pub(crate) struct UniformSlot {
     pub(crate) size: u32,
     pub(crate) descriptor: usize,
 }
+// Both compute frontends must emit the same number and order of table
+// entries as the global memory helpers in the shader.
+pub(super) fn range_slots(
+    address: StorageAddress,
+    available: u32,
+) -> Result<Vec<(bool, usize)>, VulkanError> {
+    let mut slots = Vec::new();
+    match address {
+        StorageAddress::Ranges { direct, indirect } => {
+            for (field, mut mask) in [(false, direct), (true, indirect)] {
+                while mask != 0 {
+                    slots.push((field, mask.trailing_zeros() as usize * 16));
+                    mask &= mask - 1;
+                }
+            }
+        }
+        StorageAddress::StridedRanges { stride, indirect }
+            if stride >= 8 && stride.is_multiple_of(8) =>
+        {
+            for at in (0..available.saturating_sub(7)).step_by(stride as usize) {
+                slots.push((indirect, at as usize));
+            }
+        }
+        _ => {
+            return Err(VulkanError::InvalidResource(
+                "invalid indexed storage table",
+            ));
+        }
+    }
+    Ok(slots)
+}
+
 pub(crate) struct StorageSlot {
     pub(crate) slot: usize,
     pub(crate) cbuf: u32,

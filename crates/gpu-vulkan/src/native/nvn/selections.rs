@@ -446,8 +446,10 @@ impl NativeExecution<'_> {
                         let mode = resources::SampledMode {
                             arrayed,
                             depth: false,
+                            mixed_depth: false,
                         };
-                        let view = resources::descriptor_view(self, input, mode, writable)?;
+                        let view = resources::descriptor_view(self, input, mode, writable)?
+                            .ok_or_else(|| error("NVN storage image requires a valid view"))?;
                         let view = self.residency.storage_image_view(view, format)?;
                         HostBinding::Image(self.residency.host_image(view)?)
                     } else {
@@ -470,6 +472,8 @@ impl NativeExecution<'_> {
                             T::ColorArray1D | T::ColorArray2D | T::ColorArrayCube
                         ),
                         depth,
+                        mixed_depth: depth
+                            && matches!(bindless, Some(shader::TextureSource::Computed { .. })),
                     };
                     // Each texture instruction selects a view of its declared dimension.
                     // An unrelated handle may still occupy an unused conditional slot.
@@ -497,7 +501,12 @@ impl NativeExecution<'_> {
                                 | (10, T::Buffer)
                         )
                     });
-                    if bindless.is_some() && input.is_some() && typed.is_none() {
+                    // A computed table can mix dimensions. Only the matching
+                    // elements can be sampled through this shader's view.
+                    if matches!(bindless, Some(shader::TextureSource::Fixed(_)))
+                        && input.is_some()
+                        && typed.is_none()
+                    {
                         return Err(error("NVN2 bindless texture target changed pipeline type"));
                     }
                     let ids = typed.map_or([0; 2], |t| t.descriptor_ids());
@@ -513,6 +522,20 @@ impl NativeExecution<'_> {
                         },
                     )
                 }
+                shader::Input::RangeTable(key, address) => (
+                    Binding::PointerTable,
+                    shader::range_table(
+                        &mut self.residency,
+                        bindings,
+                        selected
+                            .pool_bounds
+                            .as_deref()
+                            .ok_or_else(|| error("missing NVN pool bounds"))?,
+                        pipeline.usage.stages[0].shader.compute_layout(),
+                        key,
+                        address,
+                    )?,
+                ),
                 shader::Input::PointerTable {
                     stage,
                     slot,

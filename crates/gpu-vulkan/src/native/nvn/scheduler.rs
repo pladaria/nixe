@@ -28,10 +28,17 @@ pub(super) enum Replay {
     Paused(Option<EventWait>),
 }
 
+enum Suspended {
+    List {
+        wait: Option<EventWait>,
+        commands: Submission,
+        cursor: SubmissionCursor,
+    },
+    Sync(Arc<nixe_nvn::Fence>),
+}
+
 struct Blocked {
-    wait: Option<EventWait>,
-    commands: Submission,
-    cursor: SubmissionCursor,
+    work: Suspended,
     sequence: u64,
     _hold: Retained,
 }
@@ -112,28 +119,19 @@ impl NativeGpuExecution {
             return Ok(());
         }
         let wake_waiters = scheduler.has_waiters();
-        match work {
-            NvnQueueWork::Submit(mut commands) => {
-                let mut cursor = SubmissionCursor::default();
-                if let Replay::Paused(wait) =
-                    self.run_nvn_submission(queue, &mut commands, &mut cursor)?
-                {
-                    let scheduler = &mut self.state.nvn.work;
-                    let sequence = scheduler.retain(commands.allocation_bytes().max(1024))?;
-                    scheduler.parked.push_back(ParkedQueue {
-                        id: queue,
-                        head: Blocked {
-                            wait,
-                            commands,
-                            cursor,
-                            sequence,
-                            _hold: Box::new(hold),
-                        },
-                        suffix: VecDeque::new(),
-                    });
-                }
-            }
-            work => self.issue_nvn_queue_control(queue, work)?,
+        let bytes = work_bytes(&work);
+        if let Some(work) = self.start_nvn_work(queue, work)? {
+            let scheduler = &mut self.state.nvn.work;
+            let sequence = scheduler.retain(bytes)?;
+            scheduler.parked.push_back(ParkedQueue {
+                id: queue,
+                head: Blocked {
+                    work,
+                    sequence,
+                    _hold: Box::new(hold),
+                },
+                suffix: VecDeque::new(),
+            });
         }
         if wake_waiters {
             self.progress_nvn_waits()?;
@@ -151,28 +149,49 @@ impl NativeGpuExecution {
             let queues = self.state.nvn.work.parked.len();
             for _ in 0..queues {
                 let mut pending = self.state.nvn.work.parked.pop_front().unwrap();
-                if let Some(wait) = &pending.head.wait {
-                    if !self.state.nvn.events.ready(wait) {
-                        self.state.nvn.work.parked.push_back(pending);
-                        continue;
+                let bytes = match &mut pending.head.work {
+                    Suspended::List {
+                        wait,
+                        commands,
+                        cursor,
+                    } => {
+                        if let Some(event) = wait {
+                            if !self.state.nvn.events.ready(event) {
+                                self.state.nvn.work.parked.push_back(pending);
+                                continue;
+                            }
+                            self.execution()
+                                .residency
+                                .order_nvn(0x100)
+                                .map_err(runtime)?;
+                        }
+                        if let Replay::Paused(next) =
+                            self.run_nvn_submission(pending.id, commands, cursor)?
+                        {
+                            *wait = next;
+                            progressed = true;
+                            self.state.nvn.work.parked.push_back(pending);
+                            continue;
+                        }
+                        commands.allocation_bytes().max(1024)
                     }
-                    self.execution()
-                        .residency
-                        .order_nvn(0x100)
-                        .map_err(runtime)?;
-                }
+                    Suspended::Sync(fence) => {
+                        let older = self
+                            .state
+                            .nvn
+                            .work
+                            .parked
+                            .iter()
+                            .any(|q| q.head.sequence < pending.head.sequence);
+                        if !self.try_nvn_sync(fence, older)? {
+                            self.state.nvn.work.parked.push_back(pending);
+                            continue;
+                        }
+                        1024
+                    }
+                };
                 progressed = true;
-                if let Replay::Paused(wait) = self.run_nvn_submission(
-                    pending.id,
-                    &mut pending.head.commands,
-                    &mut pending.head.cursor,
-                )? {
-                    pending.head.wait = wait;
-                    self.state.nvn.work.parked.push_back(pending);
-                    continue;
-                }
-                self.state.nvn.work.retained_bytes -=
-                    pending.head.commands.allocation_bytes().max(1024);
+                self.state.nvn.work.retained_bytes -= bytes;
                 log::trace!("NVN queue {:#x} resumed", pending.id);
                 let ParkedQueue {
                     id,
@@ -187,27 +206,17 @@ impl NativeGpuExecution {
                 }) = suffix.pop_front()
                 {
                     let bytes = work_bytes(&work);
-                    match work {
-                        NvnQueueWork::Submit(mut commands) => {
-                            let mut cursor = SubmissionCursor::default();
-                            if let Replay::Paused(wait) =
-                                self.run_nvn_submission(id, &mut commands, &mut cursor)?
-                            {
-                                self.state.nvn.work.parked.push_back(ParkedQueue {
-                                    id,
-                                    head: Blocked {
-                                        wait,
-                                        commands,
-                                        cursor,
-                                        sequence,
-                                        _hold: hold,
-                                    },
-                                    suffix,
-                                });
-                                break;
-                            }
-                        }
-                        work => self.issue_nvn_queue_control(id, work)?,
+                    if let Some(work) = self.start_nvn_work(id, work)? {
+                        self.state.nvn.work.parked.push_back(ParkedQueue {
+                            id,
+                            head: Blocked {
+                                work,
+                                sequence,
+                                _hold: hold,
+                            },
+                            suffix,
+                        });
+                        break;
                     }
                     self.state.nvn.work.retained_bytes -= bytes;
                 }
@@ -219,13 +228,47 @@ impl NativeGpuExecution {
         }
     }
 
-    fn issue_nvn_queue_control(
+    fn try_nvn_sync(
+        &mut self,
+        fence: &nixe_nvn::Fence,
+        producer_may_be_parked: bool,
+    ) -> Result<bool, BackendRuntimeError> {
+        // The native queue orders all submitted producers. Only a producer
+        // still behind a guest event can require suspending this queue.
+        if !fence.is_complete().map_err(|e| runtime(error(e)))? && producer_may_be_parked {
+            return Ok(false);
+        }
+        let mut n = self.execution();
+        n.residency.invalidate_nvn_uniforms();
+        n.residency.order_nvn(0x10f).map_err(runtime)?;
+        Ok(true)
+    }
+
+    fn start_nvn_work(
         &mut self,
         queue: u64,
         work: NvnQueueWork,
-    ) -> Result<(), BackendRuntimeError> {
+    ) -> Result<Option<Suspended>, BackendRuntimeError> {
         match work {
-            NvnQueueWork::Submit(_) => unreachable!("lists use resumable replay"),
+            NvnQueueWork::Submit(mut commands) => {
+                let mut cursor = SubmissionCursor::default();
+                if let Replay::Paused(wait) =
+                    self.run_nvn_submission(queue, &mut commands, &mut cursor)?
+                {
+                    return Ok(Some(Suspended::List {
+                        wait,
+                        commands,
+                        cursor,
+                    }));
+                }
+                Ok(())
+            }
+            NvnQueueWork::WaitSync(fence) => {
+                if !self.try_nvn_sync(&fence, self.state.nvn.work.has_waiters())? {
+                    return Ok(Some(Suspended::Sync(fence)));
+                }
+                Ok(())
+            }
             NvnQueueWork::Flush {
                 flush_for_cpu,
                 action,
@@ -256,6 +299,7 @@ impl NativeGpuExecution {
                 self.state.nvn.finalize_queue(queue);
                 Ok(())
             }
-        }
+        }?;
+        Ok(None)
     }
 }

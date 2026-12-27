@@ -1,4 +1,4 @@
-//! A proven upper bound of stores relative to a constant-buffer pointer.
+//! Proven store coverage relative to a constant-buffer pointer.
 //! https://github.com/zortos293/Lichii/blob/646b5d17135a2b2701ccc7a959afd0bbbf2f6160/src/shader_recompiler/storage_write_extent.h
 
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
     Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash,
 )]
 pub struct StorageWriteExtent {
+    /// Strided range tables only. All stores are words at +8 or +12
+    /// in 16-byte records relative to their selected target.
+    pub record_tail_only: bool,
     pub bounded: bool,
     pub guarded: bool,
     pub const_end: u32,
@@ -50,6 +53,7 @@ impl StorageWriteExtent {
     }
     /// Component maxima cover all stores. One unknown store invalidates the proof.
     pub fn merge(&mut self, other: Self) {
+        self.record_tail_only &= other.record_tail_only;
         if !self.bounded || !other.bounded {
             *self = Self::default();
             return;

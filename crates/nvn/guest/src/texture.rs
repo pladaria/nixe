@@ -164,6 +164,10 @@ pub fn get_stride(c: &Call) -> Result<u64> {
     })
 }
 
+pub fn get_address(c: &Call) -> Result<u64> {
+    Ok(c.read::<Texture>(c.args[0])?.address)
+}
+
 pub fn get_memory_pool(c: &Call) -> Result<u64> {
     c.read(c.args[0] + size_of::<Texture>() as u64 + 16)
 }

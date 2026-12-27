@@ -352,7 +352,9 @@ fn ampere_pointer_fields_require_a_matching_guard_and_a_fixed_offset()
 
 #[test]
 fn bounded_global_loads_stores_and_atomics_validate() -> nixe_shader_recompiler::Result<()> {
-    use nixe_shader_recompiler::artifact::{StorageAddress, StorageBufferDescriptor};
+    use nixe_shader_recompiler::artifact::{
+        StorageAddress, StorageBufferDescriptor, StorageWriteExtent,
+    };
     let mut ir = Ir::new()?;
     let block = ir.new_block()?;
     let address = V::U64(0x10_0000_0000);
@@ -369,13 +371,19 @@ fn bounded_global_loads_stores_and_atomics_validate() -> nixe_shader_recompiler:
     program.info.uses_global_memory = true;
     program.info.stores_global_memory = true;
     program.info.used_storage_buffer_types = Type::U32 | Type::U32x2 | Type::U32x4;
-    for is_written in [false, true] {
+    // Both write tables can alias. A wide store must skip the restricted
+    // one and continue looking through the fully writable ranges.
+    for (is_written, record_tail_only) in [(false, false), (true, true), (true, false)] {
         program
             .info
             .storage_buffers_descriptors
             .push(StorageBufferDescriptor {
                 count: 1,
                 is_written,
+                write_extent: StorageWriteExtent {
+                    record_tail_only,
+                    ..Default::default()
+                },
                 address: if is_written {
                     StorageAddress::StridedRanges {
                         stride: 16,
@@ -405,8 +413,12 @@ fn bounded_global_loads_stores_and_atomics_validate() -> nixe_shader_recompiler:
     )?;
     validate(&shader, "bounded-global");
     let ops = operations(&shader.words);
+    // Both runtime-sized tables participate in both lookup functions.
+    assert_eq!(
+        ops.iter().filter(|(op, _)| *op == Op::ArrayLength).count(),
+        4
+    );
     for expected in [
-        Op::ArrayLength,
         Op::AtomicIAdd,
         Op::AtomicUMax,
         Op::ULessThanEqual,

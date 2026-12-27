@@ -61,6 +61,9 @@ impl<O: NvnOwner> Backend for Client<O> {
     fn acquire_fence(&self, fence: Arc<Fence>) -> nixe_nvn::Result<()> {
         self.execute(Work::AcquireFence(nixe_gpu::nvn_fence_action(fence)))
     }
+    fn wait_sync(&self, queue: u64, fence: Arc<Fence>) -> nixe_nvn::Result<()> {
+        self.execute(Work::WaitSync(queue, fence))
+    }
     fn fence(&self, queue: u64, fence: Arc<Fence>, flush_for_cpu: bool) -> nixe_nvn::Result<()> {
         self.execute(Work::Fence(
             queue,
@@ -137,6 +140,7 @@ pub(crate) enum Work {
     FinalizeQueue(u64),
     Fence(u64, nixe_gpu::FenceAction, bool),
     AcquireFence(nixe_gpu::FenceAction),
+    WaitSync(u64, Arc<Fence>),
     Present {
         queue: u64,
         texture: Texture,
@@ -176,6 +180,7 @@ impl Work {
             work => {
                 let (queue, work) = match work {
                     Self::Submit(queue, commands) => (queue, NvnQueueWork::Submit(commands)),
+                    Self::WaitSync(queue, fence) => (queue, NvnQueueWork::WaitSync(fence)),
                     Self::FinalizeQueue(queue) => (queue, NvnQueueWork::Finalize),
                     Self::Flush(queue) => (
                         queue,
