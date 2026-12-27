@@ -939,6 +939,25 @@ impl Residency<'_> {
         let size = if short { 4 } else { 16 };
         self.ensure_buffer_range(range.buffer, range.offset, size)?;
         let output = self.mark_buffer_usage(range.buffer, range.offset, size);
+        if counter == nixe_gpu::native::GraphicsCounter::SamplesPassed
+            && !short
+            && let Some(base) = self.buffer_cache.get(range.buffer).device_address
+        {
+            // ensure_buffer_range resolves overlapping reports on this buffer.
+            // Aliased mappings can access the same bytes through another buffer.
+            let mut aliased = false;
+            self.runtime
+                .device_memory
+                .apply_device_aliases(base + range.offset, size, |_, _| aliased = true);
+            if !aliased
+                && self
+                    .runtime
+                    .device
+                    .defer_sample_report(output, range.offset, timestamp)
+            {
+                return self.finish_buffer_write(range.buffer, range.offset, size, None);
+            }
+        }
         self.runtime.barriers.emit(&mut self.runtime.device)?;
         let (source, offset) = if counter == nixe_gpu::native::GraphicsCounter::SamplesPassed {
             (self.runtime.device.sample_report_buffer()?, 0)
@@ -968,29 +987,13 @@ impl Residency<'_> {
         address: u64,
         timestamp: u64,
     ) -> Result<(), VulkanError> {
-        let size = 16;
         let range = self.device_buffer(
             address,
-            size,
+            16,
             vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
-            true,
+            false,
             false,
         )?;
-        // Accesses through this native buffer resolve the batch before touching
-        // a report. Aliased mappings can reach those bytes through other buffers.
-        let mut aliased = false;
-        self.runtime
-            .device_memory
-            .apply_device_aliases(address, size, |_, _| aliased = true);
-        let output = self.use_buffer(range.buffer, range.offset, size)?;
-        if !aliased
-            && self
-                .runtime
-                .device
-                .defer_sample_report(output, range.offset, timestamp)
-        {
-            return self.finish_buffer_write(range.buffer, range.offset, size, None);
-        }
         self.write_counter_report(
             nixe_gpu::native::GraphicsCounter::SamplesPassed,
             range,

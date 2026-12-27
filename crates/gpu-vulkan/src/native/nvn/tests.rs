@@ -199,6 +199,96 @@ fn nvn2_sample_reports_keep_the_native_buffer_batch() -> Result<(), Box<dyn std:
 }
 
 #[test]
+fn mapped_sample_reports_keep_irregular_batches_until_access_or_pool_rollover()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(device) = support::device_for_test(ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(8192)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 8192)?]),
+        true,
+    )?;
+    let mut expected = [0x5a; 8192];
+    memory.write_block_unsafe(address, nixe_memory::WriteSource::Bytes(&expected))?;
+    let mut gpu = NativeGpuExecution::new(
+        memory.clone(),
+        device,
+        CacheConfiguration::default(),
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    {
+        let mut native = gpu.execution();
+        let residency = &mut native.residency;
+        let usage = vk::BufferUsageFlags::TRANSFER_DST;
+        residency.device_buffer(address, 8192, usage, true, false)?;
+        // Start two interleaved strides, then cross the 256-query bank boundary.
+        let offsets = [0, 64, 16, 48].into_iter().chain((96..4256).step_by(16));
+        for (index, offset) in offsets.enumerate() {
+            let device = residency.device_mut();
+            device.reset_samples_passed()?;
+            device.set_samples_enabled(true)?;
+            device.begin_samples(true);
+            let timestamp = 0x1234_5678_0000_0000 + index as u64;
+            residency.report_counter(
+                nixe_gpu::native::GraphicsCounter::SamplesPassed,
+                &[AllocationRange::new(allocation.pin(), offset, 16)?],
+                false,
+                timestamp,
+            )?;
+            assert!(residency.device().submission.has_sample_reports());
+            let start = offset as usize;
+            expected[start..start + 8].fill(0);
+            expected[start + 8..start + 16].copy_from_slice(&timestamp.to_le_bytes());
+            if index == 3 {
+                // A gap in both batches is safe. Touching the timestamp of
+                // the first batch must resolve it even with a newer one queued.
+                residency.device_buffer(address + 32, 16, usage, true, false)?;
+                assert!(residency.device().submission.has_sample_reports());
+                residency.device_buffer(address + 15, 1, usage, true, false)?;
+                assert!(!residency.device().submission.has_sample_reports());
+            }
+        }
+        // Without a reset the previous query still contributes to the sum.
+        residency.device_mut().begin_samples(true);
+        residency.report_counter(
+            nixe_gpu::native::GraphicsCounter::SamplesPassed,
+            &[AllocationRange::new(allocation.pin(), 32, 16)?],
+            false,
+            19,
+        )?;
+        assert!(!residency.device().submission.has_sample_reports());
+        expected[32..40].fill(0);
+        expected[40..48].copy_from_slice(&19u64.to_le_bytes());
+
+        // A short report must leave the following twelve bytes intact.
+        residency.device_mut().reset_samples_passed()?;
+        residency.device_mut().begin_samples(true);
+        residency.report_counter(
+            nixe_gpu::native::GraphicsCounter::SamplesPassed,
+            &[AllocationRange::new(allocation.pin(), 80, 4)?],
+            true,
+            23,
+        )?;
+        assert!(!residency.device().submission.has_sample_reports());
+        expected[80..84].fill(0);
+        residency.flush_read_span(address, 8192, None)?;
+    }
+    let mut bytes = [0; 8192];
+    memory.reader().read_block_unsafe(address, &mut bytes)?;
+    assert_eq!(&bytes[..], &expected[..]);
+    drop(gpu);
+    validation.check()?;
+    Ok(())
+}
+
+#[test]
 fn nvn2_compute_spills_respect_private_memory_size() -> Result<(), Box<dyn std::error::Error>> {
     let Some(device) = support::device_for_test(ApiPreference::Auto) else {
         return Ok(());

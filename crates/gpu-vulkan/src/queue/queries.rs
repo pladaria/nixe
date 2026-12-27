@@ -10,6 +10,7 @@ use nixe_gpu::{
     native::GraphicsCounter,
     shader_module::{Binding, DescriptorKind, ResourceId},
 };
+use smallvec::{SmallVec, smallvec};
 use std::collections::VecDeque;
 const CAPACITY: u32 = 256;
 const SCAN_BYTES: u64 = 2048 * 8;
@@ -49,11 +50,25 @@ struct ReportBatch {
     first_query: u32,
     offset: u64,
     stride: u64,
-    timestamps: Vec<u64>,
+    timestamps: SmallVec<[u64; 4]>,
 }
 impl ReportBatch {
     fn offset_at(&self, index: u64) -> u64 {
         self.offset + index * self.stride
+    }
+
+    fn overlaps(&self, buffer: vk::Buffer, offset: u64, bytes: u64) -> bool {
+        if self.destination != buffer || bytes == 0 || offset + bytes <= self.offset {
+            return false;
+        }
+        let last = self.offset_at(self.timestamps.len() as u64 - 1);
+        if offset >= last + 16 {
+            return false;
+        }
+        // A later batch can write into a gap between two strided reports.
+        // Check the preceding record and the start of the next one.
+        let within = offset.saturating_sub(self.offset) % self.stride;
+        within < 16 || bytes > self.stride - within
     }
 
     fn append(&mut self, destination: vk::Buffer, query: u32, offset: u64, timestamp: u64) -> bool {
@@ -86,7 +101,9 @@ pub(crate) struct Samples {
     free: Vec<Arc<Pool>>,
     scan: Option<Scan>,
     reset_pending: bool,
-    reports: Option<ReportBatch>,
+    // All batches belong to the current bank. Keep their issue order even
+    // when adjacent queries use different buffers or irregular strides.
+    reports: VecDeque<ReportBatch>,
 }
 impl Samples {
     pub fn pause(&mut self, dispatch: &mut crate::dispatch::Dispatch) {
@@ -105,27 +122,34 @@ impl Samples {
     }
 
     pub(crate) fn reports_overlap(&self, buffer: vk::Buffer, offset: u64, bytes: u64) -> bool {
-        self.reports.as_ref().is_some_and(|batch| {
-            let limit = batch.offset_at(batch.timestamps.len() as u64 - 1) + 16;
-            batch.destination == buffer && offset < limit && batch.offset < offset + bytes
-        })
+        self.reports
+            .iter()
+            .any(|batch| batch.overlaps(buffer, offset, bytes))
     }
 }
 
 impl QueueState {
     pub(crate) fn has_sample_reports(&self) -> bool {
-        self.samples.reports.is_some()
+        !self.samples.reports.is_empty()
     }
 
     pub(super) fn resolve_sample_reports(
         &mut self,
         dispatch: &mut crate::dispatch::Dispatch,
     ) -> Result<(), VulkanError> {
-        let Some(batch) = self.samples.reports.take() else {
-            return Ok(());
-        };
+        while let Some(batch) = self.samples.reports.pop_front() {
+            self.copy_sample_batch(dispatch, batch)?;
+        }
+        Ok(())
+    }
+
+    fn copy_sample_batch(
+        &mut self,
+        dispatch: &mut crate::dispatch::Dispatch,
+        batch: ReportBatch,
+    ) -> Result<(), VulkanError> {
         let upload = self.reserve_upload_aligned(bytemuck::cast_slice(&batch.timestamps), 8)?;
-        let stamps: Vec<_> = (0..batch.timestamps.len() as u64)
+        let stamps: SmallVec<[_; 4]> = (0..batch.timestamps.len() as u64)
             .map(|index| {
                 vk::BufferCopy::default()
                     .src_offset(upload.offset + 8 * index)
@@ -263,17 +287,17 @@ impl VulkanDevice {
         {
             return false;
         }
-        if let Some(batch) = &mut samples.reports {
-            if !batch.append(destination, bank.first, offset, timestamp) {
-                return false;
-            }
-        } else {
-            samples.reports = Some(ReportBatch {
+        if !samples
+            .reports
+            .back_mut()
+            .is_some_and(|batch| batch.append(destination, bank.first, offset, timestamp))
+        {
+            samples.reports.push_back(ReportBatch {
                 destination,
                 first_query: bank.first,
                 offset,
                 stride: 16,
-                timestamps: vec![timestamp.to_le()],
+                timestamps: smallvec![timestamp.to_le()],
             });
         }
         samples.pause(&mut self.dispatch);
@@ -281,7 +305,7 @@ impl VulkanDevice {
     }
 
     fn scan_samples(&mut self) -> Result<(), VulkanError> {
-        debug_assert!(self.submission.samples.reports.is_none());
+        debug_assert!(self.submission.samples.reports.is_empty());
         if std::mem::take(&mut self.submission.samples.reset_pending) {
             let scan = self
                 .submission
@@ -361,12 +385,14 @@ impl VulkanDevice {
             return Ok(());
         }
         samples.collect(self.submission.progress.completed());
-        if samples
-            .current
-            .as_ref()
-            .is_some_and(|bank| bank.used == CAPACITY)
+        if let Some(bank) = &samples.current
+            && bank.used == CAPACITY
         {
-            self.scan_samples()?;
+            // A reset after the last slot belongs to the next query. An
+            // empty scan here would consume it before the new bank starts.
+            if bank.first != bank.used {
+                self.scan_samples()?;
+            }
             let bank = self.submission.samples.current.take().unwrap();
             self.submission.samples.pending.push_back(Pending {
                 pool: bank.pool,
