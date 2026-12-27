@@ -418,6 +418,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_exponent_rgb_keeps_packed_texels_and_constant_alpha() {
+        let words = [
+            0x78d7ffa0u32,
+            0x1000,
+            0x00640081,
+            0x00070020,
+            0xe880077f,
+            0x80000437,
+            0x03000000,
+            0,
+        ];
+        let bytes = std::array::from_fn(|i| words[i / 4].to_le_bytes()[i % 4]);
+        let info =
+            sampled_image_info(TextureDimension::Two, 1, bytes, TextureTiling::Ampere).unwrap();
+        let format = info.image.description.format();
+        assert_eq!(format, ImageFormat::Rgb9e5Ufloat);
+        assert_eq!(format.plane_bytes_per_texel(0), Some(4));
+        assert_eq!(info.image.swizzle.0[3], ComponentSwizzle::One);
+    }
+
+    #[test]
     fn tic_view_can_select_a_single_mip_from_a_full_backing() {
         let words = [
             0x58d12483u32,

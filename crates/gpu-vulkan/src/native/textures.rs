@@ -240,10 +240,10 @@ impl NativeExecution<'_> {
             .clone();
         if slot.depth {
             let Some(description) = self.depth_comparison_description(info.description) else {
-                // @SIMPLIFICATION A mixed array is bound in full for both
-                // color and shadow instructions. Treat color-only elements
-                // as unused in the shadow array, keeping their color views.
-                // Native comparisons and equal-bit depth aliases take precedence.
+                // @SIMPLIFICATION A mixed table can include color entries
+                // unused by the shadow instruction. Bind a null view only
+                // for the incompatible comparison, preserving color views
+                // and valid depth aliases.
                 if slot.mixed_depth && !info.description.format().is_depth_stencil() {
                     return Ok(None);
                 }

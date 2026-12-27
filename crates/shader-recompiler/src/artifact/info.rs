@@ -47,6 +47,19 @@ pub enum StorageAddress {
     /// Bit i selects a pointer at cbuf_offset + 16*i, or its first field.
     /// The backend binds guest address, physical address and byte length.
     Ranges { direct: u32, indirect: u32 },
+    /// A runtime index selects a pointer every `stride` bytes from cbuf_offset.
+    /// Only complete slots in the currently bound buffer can participate.
+    StridedRanges { stride: u32, indirect: bool },
+}
+
+impl StorageAddress {
+    pub fn is_range_table(self) -> bool {
+        matches!(self, Self::Ranges { .. } | Self::StridedRanges { .. })
+    }
+
+    pub fn is_physical_table(self) -> bool {
+        matches!(self, Self::Table(_)) || self.is_range_table()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

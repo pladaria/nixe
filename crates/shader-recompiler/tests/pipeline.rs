@@ -290,11 +290,23 @@ fn ampere_pointer_fields_require_a_matching_guard_and_a_fixed_offset()
         };
         e.condition_ref(condition)?;
         let mut e = Emitter::new(&mut ir, access)?;
-        words[0] = e.i_add(words[0], lane)?;
-        let pair = e.emit(O::CompositeConstructU32x2, &words, 0)?;
+        let low = e.i_add(words[0], lane)?;
+        let pair = e.emit(O::CompositeConstructU32x2, &[low, words[1]], 0)?;
         let address = e.emit(O::PackUint2x32, &[pair], 0)?;
         let read = e.emit(O::LoadGlobal32, &[address], 0)?;
         e.emit(O::LoadGlobal64, &[address], 0)?;
+        // A wide multiply-add supplies the high product and carry separately.
+        let stride = e.i_mul_extended(lane, V::U32(16), false)?;
+        let lo = e.emit(O::CompositeExtractU32x2, &[stride, V::U32(0)], 0)?;
+        let hi = e.emit(O::CompositeExtractU32x2, &[stride, V::U32(1)], 0)?;
+        let low = e.i_add(lo, words[0])?;
+        let overflow = e.i_less_than(low, lo, false)?;
+        let carry = e.select(overflow, V::U32(1), V::U32(0))?;
+        let high = e.i_add(hi, words[1])?;
+        let high = e.i_add(high, carry)?;
+        let pair = e.emit(O::CompositeConstructU32x2, &[low, high], 0)?;
+        let address = e.emit(O::PackUint2x32, &[pair], 0)?;
+        let wide = e.emit(O::LoadGlobal128, &[address], 0)?;
         let key = CbufWordKey {
             index: CbufIndex(1),
             offset: ByteOffset(8),
@@ -321,12 +333,18 @@ fn ampere_pointer_fields_require_a_matching_guard_and_a_fixed_offset()
         let V::Inst(read) = ir.resolve(read)? else {
             panic!()
         };
+        let V::Inst(wide) = ir.resolve(wide)? else {
+            panic!()
+        };
         if accepted {
             assert_eq!(buffers[1].address, StorageAddress::Field(24));
             assert_eq!(ir.inst(read)?.opcode(), O::LoadStorage32);
             assert_eq!(ir.inst(read)?.arg(0)?, V::U32(1));
+            assert_eq!(ir.inst(wide)?.opcode(), O::LoadStorage128);
+            assert_eq!(ir.inst(wide)?.arg(0)?, V::U32(1));
         } else {
             assert_eq!(ir.inst(read)?.opcode(), O::LoadGlobal32);
+            assert_eq!(ir.inst(wide)?.opcode(), O::LoadGlobal128);
         }
     }
     Ok(())
@@ -358,9 +376,16 @@ fn bounded_global_loads_stores_and_atomics_validate() -> nixe_shader_recompiler:
             .push(StorageBufferDescriptor {
                 count: 1,
                 is_written,
-                address: StorageAddress::Ranges {
-                    direct: 0b110,
-                    indirect: 1,
+                address: if is_written {
+                    StorageAddress::StridedRanges {
+                        stride: 16,
+                        indirect: false,
+                    }
+                } else {
+                    StorageAddress::Ranges {
+                        direct: 0b110,
+                        indirect: 1,
+                    }
                 },
                 ..Default::default()
             })?;
@@ -381,6 +406,7 @@ fn bounded_global_loads_stores_and_atomics_validate() -> nixe_shader_recompiler:
     validate(&shader, "bounded-global");
     let ops = operations(&shader.words);
     for expected in [
+        Op::ArrayLength,
         Op::AtomicIAdd,
         Op::AtomicUMax,
         Op::ULessThanEqual,

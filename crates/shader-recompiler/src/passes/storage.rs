@@ -131,15 +131,22 @@ fn loaded_word(
     value: Value,
     component: u32,
 ) -> Result<Option<(InstId, Value)>> {
-    let active = conditional_phi(ir, value, block)?;
-    let operands = if let Some(add) = node(ir, active, O::IAdd32)? {
-        [arg(ir, add, 0)?, arg(ir, add, 1)?]
-    } else {
-        [value, Value::None]
-    };
+    // The high half of base + index * stride can be (base.hi + product.hi)
+    // + carry. Follow the sum without treating the product or carry as a base.
+    let mut operands = vec![value];
+    let mut sums = BTreeSet::new();
     let mut found = None;
-    for operand in operands {
+    while let Some(operand) = operands.pop() {
         let word = conditional_phi(ir, operand, block)?;
+        if let Some(add) = node(ir, word, O::IAdd32)? {
+            // A repeated sum could count the same pointer more than once.
+            if !sums.insert(add) {
+                return Ok(None);
+            }
+            operands.push(arg(ir, add, 0)?);
+            operands.push(arg(ir, add, 1)?);
+            continue;
+        }
         if let Some(extract) = node(ir, word, O::CompositeExtractU32x2)?
             && arg(ir, extract, 1)? == Value::U32(component)
             && let Some(load) = node(ir, arg(ir, extract, 0)?, O::LoadGlobal64)?

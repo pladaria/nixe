@@ -145,19 +145,24 @@ pub(super) struct ImageSlot {
 fn mixed_depth_tables(textures: &[TextureDescriptor]) -> u128 {
     let mut mask = 0;
     for (index, shadow) in textures.iter().enumerate() {
-        if shadow.is_depth
-            && shadow.count > 1
-            && shadow.handle_program.is_none()
-            && textures.iter().any(|color| {
-                !color.is_depth
-                    && color.handle_program.is_none()
-                    && color.texture_type == shadow.texture_type
-                    && color.cbuf_index == shadow.cbuf_index
-                    && color.cbuf_offset == shadow.cbuf_offset
-                    && color.shift_left == shadow.shift_left
-                    && color.size_shift == shadow.size_shift
-                    && color.count == shadow.count
-            })
+        if !shadow.is_depth {
+            continue;
+        }
+        // A handle program reads a guest table that can contain unrelated
+        // color entries even if this shader has no matching color binding.
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/renderer_vulkan/pipeline_helper.h#L422-L459
+        if shadow.handle_program.is_some()
+            || (shadow.count > 1
+                && textures.iter().any(|color| {
+                    !color.is_depth
+                        && color.handle_program.is_none()
+                        && color.texture_type == shadow.texture_type
+                        && color.cbuf_index == shadow.cbuf_index
+                        && color.cbuf_offset == shadow.cbuf_offset
+                        && color.shift_left == shadow.shift_left
+                        && color.size_shift == shadow.size_shift
+                        && color.count == shadow.count
+                }))
         {
             mask |= 1 << index;
         }
@@ -371,6 +376,22 @@ mod tests {
         artifact::ImageBufferDescriptor,
         types::{ByteOffset, CbufIndex},
     };
+
+    #[test]
+    fn memory_backed_shadow_table_can_have_unrelated_color_entries() {
+        let mut table = [TextureDescriptor {
+            is_depth: true,
+            handle_program: Some(0),
+            count: 16,
+            ..Default::default()
+        }];
+        assert_eq!(mixed_depth_tables(&table), 1);
+        table[0].is_depth = false;
+        assert_eq!(mixed_depth_tables(&table), 0);
+        table[0].is_depth = true;
+        table[0].handle_program = None;
+        assert_eq!(mixed_depth_tables(&table), 0);
+    }
 
     #[test]
     fn shadow_arrays_must_share_the_primary_color_table() {

@@ -74,8 +74,8 @@ impl NativeExecution<'_> {
         if let StorageAddress::Table(span) = slot.address {
             return self.ampere_pointer_table(memory, constants, stage, slot, input, span);
         }
-        if let StorageAddress::Ranges { direct, indirect } = slot.address {
-            return self.ampere_range_table(memory, constants, stage, slot, direct, indirect);
+        if slot.address.is_range_table() {
+            return self.ampere_range_table(memory, constants, stage, slot);
         }
         let (base, size) = constants
             .get(slot.cbuf as usize)
@@ -215,6 +215,29 @@ impl NativeExecution<'_> {
     }
 }
 
+fn range_slots(address: StorageAddress, available: u32) -> Result<Vec<(bool, usize)>, VulkanError> {
+    let mut slots = Vec::new();
+    match address {
+        StorageAddress::Ranges { direct, indirect } => {
+            for (field, mut mask) in [(false, direct), (true, indirect)] {
+                while mask != 0 {
+                    slots.push((field, mask.trailing_zeros() as usize * 16));
+                    mask &= mask - 1;
+                }
+            }
+        }
+        StorageAddress::StridedRanges { stride, indirect }
+            if stride >= 8 && stride.is_multiple_of(8) =>
+        {
+            for at in (0..available.saturating_sub(7)).step_by(stride as usize) {
+                slots.push((indirect, at as usize));
+            }
+        }
+        _ => return Err(compilation("invalid indexed storage table")),
+    }
+    Ok(slots)
+}
+
 impl NativeExecution<'_> {
     fn ampere_range_table(
         &mut self,
@@ -222,8 +245,6 @@ impl NativeExecution<'_> {
         constants: &[Option<(u64, u32)>],
         stage: usize,
         slot: &StorageSlot,
-        direct: u32,
-        indirect: u32,
     ) -> Result<(), VulkanError> {
         use nixe_gpu::native::GuestBufferRange;
         let (base, size) = constants
@@ -232,10 +253,13 @@ impl NativeExecution<'_> {
             .flatten()
             .ok_or_else(|| compilation("indexed storage uses a disabled constant buffer"))?;
         let first = u64::from(slot.offset);
-        let last = (direct | indirect)
-            .checked_ilog2()
+        let slots = range_slots(slot.address, size.min(65536).saturating_sub(slot.offset))?;
+        let last = slots
+            .iter()
+            .map(|&(_, at)| at)
+            .max()
             .ok_or_else(|| compilation("empty indexed storage table"))?;
-        let length = u64::from(last) * 16 + 8;
+        let length = last as u64 + 8;
         let table = base
             .checked_add(first)
             .filter(|_| first + length <= u64::from(size))
@@ -245,46 +269,39 @@ impl NativeExecution<'_> {
         let source = memory
             .buffer_range(table, length, false)
             .map_err(compilation)?;
-        let mut guests = Vec::new();
-        let mut targets = Vec::new();
-        for (field, mut mask) in [(false, direct), (true, indirect)] {
-            while mask != 0 {
-                let at = mask.trailing_zeros() as usize * 16;
-                mask &= mask - 1;
-                let mut address = u64::from_le_bytes(words[at..at + 8].try_into().unwrap());
-                if field && address != 0 && memory.image_device_address(address)?.is_some() {
-                    address = u64::from_le_bytes(shader::read::<8>(
-                        &mut self.residency,
-                        memory,
-                        address,
-                    )?);
-                }
-                guests.push(address);
-                // A slot can be null or carry non-pointer data on a different
-                // branch. Never publish an unmapped guest word as a device pointer.
-                if address == 0 || memory.image_device_address(address)?.is_none() {
-                    targets.push(None);
-                    continue;
-                }
-                // @SIMPLIFICATION Use the same contiguous bound as bare
-                // storage bindings when the guest supplies no byte count.
-                let bytes = memory
-                    .buffer_layout_size(address, BARE_STORAGE_BYTES)
-                    .map_err(compilation)?;
-                let range = memory
-                    .buffer_range(address, bytes, false)
-                    .map_err(compilation)?;
-                if !address.is_multiple_of(4)
-                    || range.size == 0
-                    || address.checked_add(range.size).is_none()
-                {
-                    return Err(compilation("invalid indexed storage target"));
-                }
-                targets.push(Some(GuestBufferRange {
-                    address: range.device,
-                    size: range.size.min(bytes),
-                }));
+        let mut guests = Vec::with_capacity(slots.len());
+        let mut targets = Vec::with_capacity(slots.len());
+        for (field, at) in slots {
+            let mut address = u64::from_le_bytes(words[at..at + 8].try_into().unwrap());
+            if field && address != 0 && memory.image_device_address(address)?.is_some() {
+                address =
+                    u64::from_le_bytes(shader::read::<8>(&mut self.residency, memory, address)?);
             }
+            guests.push(address);
+            // A slot can be null or carry non-pointer data on a different
+            // branch. Never publish an unmapped guest word as a device pointer.
+            if address == 0 || memory.image_device_address(address)?.is_none() {
+                targets.push(None);
+                continue;
+            }
+            // @SIMPLIFICATION Use the same contiguous bound as bare
+            // storage bindings when the guest supplies no byte count.
+            let bytes = memory
+                .buffer_layout_size(address, BARE_STORAGE_BYTES)
+                .map_err(compilation)?;
+            let range = memory
+                .buffer_range(address, bytes, false)
+                .map_err(compilation)?;
+            if !address.is_multiple_of(4)
+                || range.size == 0
+                || address.checked_add(range.size).is_none()
+            {
+                return Err(compilation("invalid indexed storage target"));
+            }
+            targets.push(Some(GuestBufferRange {
+                address: range.device,
+                size: range.size.min(bytes),
+            }));
         }
         let binding = self.residency.range_table(&targets, &guests)?;
         self.residency
@@ -435,6 +452,17 @@ impl NativeExecution<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_pointer_tables_only_include_complete_slots() {
+        let address = StorageAddress::StridedRanges {
+            stride: 16,
+            indirect: false,
+        };
+        assert_eq!(range_slots(address, 39).unwrap(), [(false, 0), (false, 16)]);
+        assert_eq!(range_slots(address, 40).unwrap().last(), Some(&(false, 32)));
+        assert!(range_slots(address, 7).unwrap().is_empty());
+    }
 
     #[test]
     fn large_compute_pool_has_the_same_reach_for_producers_and_consumers() {

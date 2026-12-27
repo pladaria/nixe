@@ -64,6 +64,8 @@ pub enum ImageFormat {
     /// five exponent bits per component, no sign bit, sampled alpha one.
     /// https://registry.khronos.org/OpenGL/extensions/EXT/EXT_packed_float.txt
     Rg11b10Ufloat,
+    /// Nine mantissa bits per RGB channel and a shared five-bit exponent.
+    Rgb9e5Ufloat,
     R32Float,
     Rg32Float,
     Rgba32Float,
@@ -369,6 +371,7 @@ impl ImageFormat {
             | Self::Bgra8Srgb
             | Self::Rg16Float
             | Self::Rg11b10Ufloat
+            | Self::Rgb9e5Ufloat
             | Self::Rgb10a2Unorm
             | Self::R32Float
             | Self::Depth24UnormStencil8Uint

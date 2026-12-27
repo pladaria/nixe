@@ -27,17 +27,23 @@ impl EmitContext<'_> {
         let low = self.op(Op::BitwiseAnd, wide, &[address, mask])?;
         let aligned = self.op(Op::IEqual, boolean, &[low, zero64])?;
         for (binding, d) in info.storage_buffers_descriptors.iter().enumerate() {
-            let StorageAddress::Ranges { direct, indirect } = d.address else {
-                continue;
-            };
-            if write && !d.is_written {
+            if !d.address.is_range_table() || (write && !d.is_written) {
                 continue;
             }
             // Three little-endian u64s per position. Unbound entries have
             // length zero. The table itself is read-only and host-owned.
             let table = self.ssbos[binding][K::U32x2 as usize];
             let ty = self.storage_types[K::U32x2 as usize].element;
-            let count = self.const_u32(3 * (direct.count_ones() + indirect.count_ones()))?;
+            let count = match d.address {
+                StorageAddress::Ranges { direct, indirect } => {
+                    self.const_u32(3 * (direct.count_ones() + indirect.count_ones()))?
+                }
+                // The descriptor covers just the translated triples for this dispatch.
+                StorageAddress::StridedRanges { .. } => {
+                    self.builder.result(Op::ArrayLength, u, &[table.0, 0])?
+                }
+                _ => unreachable!(),
+            };
             let head = self.builder.reserve_id()?;
             let body = self.builder.reserve_id()?;
             let next = self.builder.reserve_id()?;

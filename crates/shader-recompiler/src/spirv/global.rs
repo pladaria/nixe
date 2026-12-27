@@ -134,7 +134,7 @@ impl EmitContext<'_> {
         if info
             .storage_buffers_descriptors
             .iter()
-            .any(|d| matches!(d.address, crate::artifact::StorageAddress::Ranges { .. }))
+            .any(|d| d.address.is_range_table())
         {
             return self.define_range_accessors(info);
         }

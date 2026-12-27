@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Condvar, Mutex, OnceLock, RwLock, Weak,
-        atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
 mod reader;
@@ -254,7 +254,9 @@ pub(crate) struct Inner {
     pin_guard: Mutex<()>,
     interface: RwLock<Option<Weak<dyn DeviceMemoryInterface>>>,
     generation: AtomicU64,
-    counts: Box<[OnceLock<Box<[AtomicU8; LEAF_PAGES]>>]>,
+    // Independent cache entries can share a page, including more than
+    // 255 aliases. Keep all references until the last owner retires.
+    counts: Box<[OnceLock<Box<[AtomicU32; LEAF_PAGES]>>]>,
     // Number of live, watched device mappings of each canonical RAM page.
     // Device counts retain logical cache ownership across unmapped holes;
     // the physical count owns CPU protection, not a second reverse walk.
@@ -1212,7 +1214,7 @@ impl DeviceMemory {
         refreshed?;
         Ok(mapping)
     }
-    fn cached_count(&self, address: u64) -> u8 {
+    fn cached_count(&self, address: u64) -> u32 {
         self.0.counts[(address >> LEAF_SHIFT) as usize]
             .get()
             .map_or(0, |counts| {
@@ -1272,13 +1274,15 @@ impl DeviceMemory {
                 // The logical watch survives a device hole. Mapping and
                 // unmapping transfer its physical ownership exactly once.
                 let counts = self.0.counts[(at >> LEAF_SHIFT) as usize]
-                    .get_or_init(|| Box::new(std::array::from_fn(|_| AtomicU8::new(0))));
+                    .get_or_init(|| Box::new(std::array::from_fn(|_| AtomicU32::new(0))));
                 let count = &counts[((at >> 12) as usize) & (LEAF_PAGES - 1)];
-                let previous = count.fetch_add(delta as u8, Ordering::Release);
-                assert!(
-                    (delta > 0 && previous < u8::MAX) || (delta < 0 && previous > 0),
-                    "unbalanced SMMU cached-page references at {at:#x}: previous={previous}, delta={delta}"
-                );
+                // The range guard excludes other writers. Check the change
+                // before publishing it so readers never observe wraparound.
+                let previous = count.load(Ordering::Relaxed);
+                let next = previous.checked_add_signed(i32::from(delta)).unwrap_or_else(|| {
+                    panic!("unbalanced SMMU cached-page references at {at:#x}: previous={previous}, delta={delta}")
+                });
+                count.store(next, Ordering::Release);
                 if previous == if delta > 0 { 0 } else { 1 } {
                     publication.mark_changed();
                     let physical = self.0.tracked.entry(at).page().physical;
@@ -1927,6 +1931,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn overlapping_cache_entries_keep_the_page_watched_until_the_last_release() {
+        let machine = Machine::new(4 * PAGE_SIZE).unwrap();
+        let (_space, input) = cpu_pages(&machine, 0x10000, PAGE_SIZE);
+        let memory = DeviceMemory::new(machine.clone(), 34);
+        let reservation = memory.reserve(PAGE_SIZE, PAGE_SIZE).unwrap();
+        let base = reservation.address();
+        let _mapping = memory.map(base, input, true).unwrap();
+        let before = machine.tracking_statistics().protection_calls;
+        for _ in 0..512 {
+            memory
+                .update_pages_cached_count(base, PAGE_SIZE, 1)
+                .unwrap();
+        }
+        for _ in 1..512 {
+            memory
+                .update_pages_cached_count(base, PAGE_SIZE, -1)
+                .unwrap();
+        }
+        assert_eq!(memory.cached_count(base), 1);
+        assert_eq!(machine.tracking_statistics().protection_calls, before + 1);
+        memory
+            .update_pages_cached_count(base, PAGE_SIZE, -1)
+            .unwrap();
+        assert_eq!(memory.cached_count(base), 0);
+        assert_eq!(machine.tracking_statistics().protection_calls, before + 2);
     }
 
     #[test]

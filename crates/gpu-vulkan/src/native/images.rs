@@ -81,6 +81,7 @@ pub(crate) fn format(value: F) -> vk::Format {
         F::Rg32Float => vk::Format::R32G32_SFLOAT,
         F::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
         F::Rg11b10Ufloat => vk::Format::B10G11R11_UFLOAT_PACK32,
+        F::Rgb9e5Ufloat => vk::Format::E5B9G9R9_UFLOAT_PACK32,
         F::Rgb10a2Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
         F::Depth16Unorm => vk::Format::D16_UNORM,
         F::Depth24UnormStencil8Uint => vk::Format::D24_UNORM_S8_UINT,

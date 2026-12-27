@@ -91,9 +91,24 @@ fn storage_holder(ir: &Ir, p: &Program, load: InstId) -> Result<Option<(u32, u32
     Ok((analysis.fixed_offset(arg(ir, sub, 0)?) == Some(0)).then_some(holder))
 }
 
+// A zero stride denotes a single slot. Retain the stride of an unknown
+// index only if all possible positions are naturally aligned pointers.
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp#L1122-L1192
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Slots {
+    start: u32,
+    stride: u32,
+}
+
+impl Slots {
+    fn single(start: u32) -> Self {
+        Self { start, stride: 0 }
+    }
+}
+
 // Propagate a byte scale and bias backwards through a finite selection of
 // constant indices. Arithmetic is modulo 2^32, like the guest offset.
-fn offsets(ir: &Ir, block: BlockId, value: Value) -> Result<Option<BTreeSet<u32>>> {
+fn offsets(ir: &Ir, block: BlockId, value: Value) -> Result<Option<BTreeSet<Slots>>> {
     let mut work = vec![(conditional_phi(ir, value, block)?, 1u32, 0u32)];
     let mut seen = BTreeSet::new();
     let mut offsets = BTreeSet::new();
@@ -104,7 +119,7 @@ fn offsets(ir: &Ir, block: BlockId, value: Value) -> Result<Option<BTreeSet<u32>
                 if offset >= 65536 || !offset.is_multiple_of(8) {
                     return Ok(None);
                 }
-                offsets.insert(offset);
+                offsets.insert(Slots::single(offset));
                 continue;
             }
             Value::Inst(id) => id,
@@ -127,10 +142,9 @@ fn offsets(ir: &Ir, block: BlockId, value: Value) -> Result<Option<BTreeSet<u32>
                     work.push((inst.arg(i)?, scale, bias));
                 }
             }
-            O::IAdd32 | O::ShiftLeftLogical32 | O::IMul32 => {
-                let Value::U32(n) = arg(ir, id, 1)? else {
-                    return Ok(None);
-                };
+            O::IAdd32 | O::ShiftLeftLogical32 | O::IMul32
+                if let Value::U32(n) = arg(ir, id, 1)? =>
+            {
                 let (s, b) = match inst.opcode() {
                     O::IAdd32 => (scale, bias.wrapping_add(scale.wrapping_mul(n))),
                     O::ShiftLeftLogical32 if n < 32 => (scale << n, bias),
@@ -139,9 +153,28 @@ fn offsets(ir: &Ir, block: BlockId, value: Value) -> Result<Option<BTreeSet<u32>
                 };
                 work.push((inst.arg(0)?, s, b));
             }
+            _ if scale >= 8
+                && scale.is_multiple_of(8)
+                && bias.is_multiple_of(8)
+                && bias < 65536 =>
+            {
+                offsets.insert(Slots {
+                    start: bias,
+                    stride: scale,
+                });
+            }
             _ => return Ok(None),
         }
     }
+    // A phi can include both an array index and specific elements of it.
+    let arrays: Vec<_> = offsets.iter().copied().filter(|s| s.stride != 0).collect();
+    offsets.retain(|s| {
+        !arrays.iter().any(|a| {
+            s.start >= a.start
+                && (s.start - a.start).is_multiple_of(a.stride)
+                && (s.stride == 0 || (s.stride == a.stride && s.start != a.start))
+        })
+    });
     Ok((!offsets.is_empty()).then_some(offsets))
 }
 
@@ -153,7 +186,7 @@ fn unsupported(p: &Program, message: impl Into<String>) -> CompileError {
 
 // Map the dynamic source of every remaining memory operation. Only accept
 // one level of indirection through an unmodified pointer's first field.
-fn candidate_slots(ir: &Ir, p: &Program) -> Result<BTreeMap<(u32, u32, bool), bool>> {
+fn candidate_slots(ir: &Ir, p: &Program) -> Result<BTreeMap<(u32, Slots, bool), bool>> {
     let mut owners = BTreeMap::new();
     let mut globals = Vec::new();
     for &block in &p.post_order {
@@ -190,7 +223,9 @@ fn candidate_slots(ir: &Ir, p: &Program) -> Result<BTreeMap<(u32, u32, bool), bo
                         "storage load does not resolve to a direct buffer's first pointer field",
                     ));
                 };
-                *candidates.entry((bank, offset, true)).or_default() |= written;
+                *candidates
+                    .entry((bank, Slots::single(offset), true))
+                    .or_default() |= written;
                 continue;
             }
             let field = ir.inst(pair)?.opcode() == O::LoadGlobal64;
@@ -256,7 +291,25 @@ pub(crate) fn add_range_tables(
     }
     let candidates = candidate_slots(ir, program)?;
     let mut groups = BTreeMap::<_, (u32, u32)>::new();
-    for ((bank, offset, field), written) in candidates {
+    for ((bank, slots, field), written) in candidates {
+        let offset = slots.start;
+        if slots.stride != 0 {
+            program
+                .info
+                .storage_buffers_descriptors
+                .push(StorageBufferDescriptor {
+                    cbuf_index: CbufIndex(bank),
+                    cbuf_offset: ByteOffset(offset),
+                    count: 1,
+                    is_written: written,
+                    address: StorageAddress::StridedRanges {
+                        stride: slots.stride,
+                        indirect: field,
+                    },
+                    ..Default::default()
+                })?;
+            continue;
+        }
         // A mask covers 32 positions at 16-byte intervals. Keep the two
         // 8-byte halves of a record in separate masks.
         let start = (offset & !511) | (offset & 15);
@@ -341,7 +394,10 @@ mod tests {
             if field == 0 {
                 assert_eq!(
                     slots?,
-                    BTreeMap::from([((0, 96, true), false), ((0, 112, true), false)])
+                    BTreeMap::from([
+                        ((0, Slots::single(96), true), false),
+                        ((0, Slots::single(112), true), false)
+                    ])
                 );
             } else {
                 let error = slots.unwrap_err();
@@ -349,6 +405,28 @@ mod tests {
                 assert!(error.message.contains("first pointer field"));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_index_keeps_its_stride_and_alignment() -> Result<()> {
+        let mut ir = Ir::new()?;
+        let block = ir.new_block()?;
+        let mut e = Emitter::new(&mut ir, block)?;
+        let lane = e.emit(O::LaneId, &[], 0)?;
+        let cond = e.emit(O::IEqual, &[lane, Value::U32(0)], 0)?;
+        let index = e.select(cond, Value::U32(2), lane)?;
+        let scaled = e.emit(O::ShiftLeftLogical32, &[index, Value::U32(4)], 0)?;
+        let offset = e.i_add(scaled, Value::U32(224))?;
+        let misaligned = e.i_add(scaled, Value::U32(4))?;
+        assert_eq!(
+            offsets(&ir, block, offset)?,
+            Some(BTreeSet::from([Slots {
+                start: 224,
+                stride: 16
+            }]))
+        );
+        assert_eq!(offsets(&ir, block, misaligned)?, None);
         Ok(())
     }
 

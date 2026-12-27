@@ -144,6 +144,8 @@ pub(super) fn decode_sampled_texture_format(
         (0x1b, [7, 7, 7, 7], _, false) => Some(ImageFormat::R16Float),
         (0x0c, [7, 7, 7, 7], _, false) => Some(ImageFormat::Rg16Float),
         (0x03, [7, 7, 7, 7], _, false) => Some(ImageFormat::Rgba16Float),
+        // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/format_lookup_table.cpp#L139-L140
+        (0x20, [7, 7, 7, 7], _, false) => Some(ImageFormat::Rgb9e5Ufloat),
         (0x21, [7, 7, 7, 7], _, false) => Some(ImageFormat::Rg11b10Ufloat),
         (0x09, [2, 2, 2, 2], _, false) => Some(ImageFormat::Rgb10a2Unorm),
         (0x0f, [7, 7, 7, 7], _, false) => Some(ImageFormat::R32Float),
