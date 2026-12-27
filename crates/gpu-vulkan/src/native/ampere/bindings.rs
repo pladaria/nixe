@@ -556,28 +556,37 @@ impl ResourceBindings {
     ) -> Reuse {
         // The uniform journal cannot prove that data read through a shader
         // storage pointer is unchanged. Re-evaluate those programs on every draw.
-        if !self.computed.is_empty()
-            || groups.into_iter().enumerate().any(|(stage, group)| {
-                group.is_some_and(|g| binds[g as usize] & self.binds[stage] != 0)
-            })
-        {
+        if !self.computed.is_empty() {
             return Reuse::Full;
         }
-        if writes.is_empty() {
+        // A bank rebind changes where its words come from, even if neither
+        // the old nor the new location appears in the write journal.
+        let rebound = std::array::from_fn(|stage| {
+            groups[stage].map_or(0, |g| binds[g as usize] & self.binds[stage])
+        });
+        if writes.is_empty() && rebound == [0; 5] {
             return Reuse::Ready;
         }
-        let mut clean = self.inputs.retain(memory, identity, writes);
+        let mut clean = self.inputs.retain(memory, identity, writes, rebound);
         self.dirty_handles = 0;
         for (index, entry) in self.entries.iter().enumerate() {
-            let mut valid = self.words[entry.word].retain(memory, identity, writes);
-            if matches!(
-                entry.expression,
-                HandleSource::Direct {
-                    secondary: Some(_),
-                    ..
-                }
-            ) {
-                valid &= self.words[entry.word + 1].retain(memory, identity, writes);
+            let HandleSource::Direct { primary, secondary } = entry.expression else {
+                return Reuse::Full;
+            };
+            let mask = rebound[entry.stage as usize];
+            let mut valid = self.words[entry.word].retain(
+                memory,
+                identity,
+                writes,
+                mask & (1 << primary.cbuf) != 0,
+            );
+            if let Some(second) = secondary {
+                valid &= self.words[entry.word + 1].retain(
+                    memory,
+                    identity,
+                    writes,
+                    mask & (1 << second.cbuf) != 0,
+                );
             }
             if !valid {
                 // Both words belong to one handle. A write beyond the mask
@@ -771,7 +780,7 @@ mod tests {
                             shift: 0,
                         },
                         secondary: Some(ImageHandle {
-                            cbuf: 1,
+                            cbuf: if slot == 0 { 2 } else { 1 },
                             offset: offset + 4,
                             shift: 12,
                         }),
@@ -827,6 +836,23 @@ mod tests {
             assert_eq!(bindings.descriptor_epoch, header_epoch);
             assert_eq!(bindings.dirty_handles, dirty);
         }
+        // Only the secondary word of handle zero uses bank two. Rebinding
+        // its group moves that word without writing either location.
+        for (i, word) in bindings.words.iter_mut().enumerate() {
+            *word = ReadSlot::observed_word(identity, span, 4 * i as u64);
+        }
+        let epoch = cache.runtime.uniform_streams.begin_draw();
+        let writes = cache.runtime.uniform_streams.draw_writes(epoch).unwrap();
+        let reuse = bindings.retain_delta(
+            &memory,
+            identity,
+            [Some(3), None, None, None, None],
+            [0, 0, 0, 4, 0],
+            &writes,
+        );
+        assert!(reuse == Reuse::Partial);
+        assert_eq!(bindings.descriptor_epoch, 1);
+        assert_eq!(bindings.dirty_handles, 1);
         Ok(())
     }
 

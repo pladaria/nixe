@@ -463,7 +463,10 @@ impl NativeExecution<'_> {
 }
 impl NativeGpuExecution {
     fn fence_caches(&mut self, signal: FenceSignal) -> Result<(), VulkanError> {
-        self.residency.caches.sync_guest_memory();
+        let report = matches!(signal, FenceSignal::RetainReport(_));
+        if !report {
+            self.residency.caches.sync_guest_memory();
+        }
         let mut residency = self.residency.access();
         let (flushes, work) = residency.commit_fence_downloads()?;
         // Seal deferred readbacks at the signal without making the fence
@@ -476,6 +479,11 @@ impl NativeGpuExecution {
         }
         let ready = residency.runtime.fences.commit(work, flushes, signal)?;
         drop(residency);
+        // An idle report fence only releases the mapping. Any publication,
+        // outstanding CPU read or earlier fence still breaks the draw proof.
+        if report && ready.is_none() {
+            self.residency.caches.sync_guest_memory();
+        }
         if let Some(action) = ready {
             action(Ok(())).map_err(VulkanError::Memory)?;
         }

@@ -199,6 +199,109 @@ fn nvn2_sample_reports_keep_the_native_buffer_batch() -> Result<(), Box<dyn std:
 }
 
 #[test]
+fn consecutive_ampere_reports_track_bytes_and_preserve_fence_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nixe_gpu_ampere::{GraphicsCounter::SamplesPassed, Rasterizer, Source};
+    let Some(device) = support::device_for_test(ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4 << 20)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let backing = Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]);
+    let _mapping = memory.map(address, Arc::clone(&backing), true)?;
+    let mut expected = [0x5a; 128];
+    memory.write_block_unsafe(address, nixe_memory::WriteSource::Bytes(&expected))?;
+    let mut gpu = NativeGpuExecution::new(
+        memory.clone(),
+        device,
+        CacheConfiguration::default(),
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    gpu.execution().residency.device_buffer(
+        address,
+        128,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        true,
+        false,
+    )?;
+    let mut alias = None;
+    for offset in [64, 16, 96, 48, 0] {
+        let lease = Arc::new(());
+        if offset == 96 {
+            let weak = Arc::downgrade(&lease);
+            gpu.residency
+                .runtime
+                .fences
+                .sync_operation(Box::new(move |result| {
+                    assert_eq!(weak.strong_count(), 2);
+                    result
+                }));
+        } else if offset == 0 {
+            alias = Some(memory.map(0x20000, Arc::clone(&backing), true)?);
+        }
+        let target = nixe_gpu::ReportTarget {
+            device_address: (offset != 48).then_some(address + offset),
+            ranges: vec![AllocationRange::new(allocation.pin(), offset, 16)?],
+            retention: Some(Box::new(lease.clone())),
+        };
+        // Open the same observation window as PreviousDraw after collecting
+        // earlier producers, including the initial upload and previous report.
+        gpu.execution().residency.collect_uniform_writes();
+        let epoch = gpu.residency.runtime.uniform_streams.begin_draw();
+        gpu.reset_counter(Source::default(), SamplesPassed)
+            .map_err(String::from)?;
+        {
+            let mut native = gpu.execution();
+            let device = native.residency.device_mut();
+            device.set_samples_enabled(true)?;
+            device.begin_samples(true);
+        }
+        gpu.report_counter(
+            Source::default(),
+            SamplesPassed,
+            target,
+            false,
+            100 + offset,
+        )
+        .map_err(String::from)?;
+        gpu.residency.runtime.fences.wait_pending()?;
+        assert_eq!(Arc::strong_count(&lease), 1);
+        gpu.execution().residency.collect_uniform_writes();
+        let writes = gpu.residency.runtime.uniform_streams.draw_writes(epoch);
+        if matches!(offset, 64 | 16) {
+            let writes = writes.expect("idle mapped report keeps the draw journal");
+            let base = memory.physical_address(address).unwrap().get();
+            for byte in 0..128 {
+                assert_eq!(
+                    writes.touches_physical(base + byte, 1),
+                    (offset..offset + 16).contains(&byte)
+                );
+            }
+        } else {
+            // Ordered publication, physical-only target and device alias.
+            assert!(writes.is_none());
+        }
+        let start = offset as usize;
+        expected[start..start + 8].fill(0);
+        expected[start + 8..start + 16].copy_from_slice(&(100 + offset).to_le_bytes());
+    }
+    gpu.execution()
+        .residency
+        .flush_read_span(address, 128, None)?;
+    let mut bytes = [0; 128];
+    memory.reader().read_block_unsafe(address, &mut bytes)?;
+    assert_eq!(bytes, expected);
+    drop(alias);
+    drop(gpu);
+    validation.check()?;
+    Ok(())
+}
+
+#[test]
 fn mapped_sample_reports_keep_irregular_batches_until_access_or_pool_rollover()
 -> Result<(), Box<dyn std::error::Error>> {
     let Some(device) = support::device_for_test(ApiPreference::Auto) else {

@@ -142,8 +142,10 @@ impl<const N: usize> ReadSlot<N> {
         memory: &nixe_memory::device_memory::DeviceMemory,
         identity: [u64; 2],
         writes: &crate::residency::DrawWrites<'_>,
+        rebound: bool,
     ) -> bool {
         self.retained = self.retained
+            && !rebound
             && self.mapping == Some(identity)
             && self.length != 0
             && if let Some((_, host)) = self
@@ -261,8 +263,8 @@ mod tests {
             bytes: 2,
         }])?;
         let writes = cache.runtime.uniform_streams.draw_writes(epoch).unwrap();
-        assert!(!direct.retain(&device, identity, &writes));
-        assert!(captured.retain(&device, identity, &writes));
+        assert!(!direct.retain(&device, identity, &writes, false));
+        assert!(captured.retain(&device, identity, &writes, false));
         assert_eq!(direct.bytes, [1; 4]);
         assert_eq!(captured.bytes, [2; 4]);
         // An unrelated write must not resurrect a stale input. Its location
@@ -273,9 +275,9 @@ mod tests {
             bytes: 4,
         }])?;
         let writes = cache.runtime.uniform_streams.draw_writes(epoch).unwrap();
-        assert!(!direct.retain(&device, identity, &writes));
-        assert!(captured.retain(&device, identity, &writes));
-        assert!(!captured.retain(&device, [17, identity[1] + 1], &writes));
+        assert!(!direct.retain(&device, identity, &writes, false));
+        assert!(captured.retain(&device, identity, &writes, false));
+        assert!(!captured.retain(&device, [17, identity[1] + 1], &writes, false));
         Ok(())
     }
 }

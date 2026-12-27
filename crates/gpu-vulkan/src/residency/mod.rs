@@ -927,15 +927,36 @@ impl Residency<'_> {
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
         )?;
         self.write_counter_report(counter, range, short, timestamp)
+            .map(drop)
     }
 
+    /// Use the device address captured under the live guest mapping. The
+    /// buffer cache can reuse the region even for irregular report offsets.
+    pub(crate) fn write_mapped_counter_report(
+        &mut self,
+        counter: nixe_gpu::native::GraphicsCounter,
+        address: u64,
+        short: bool,
+        timestamp: u64,
+    ) -> Result<bool, VulkanError> {
+        let range = self.device_buffer(
+            address,
+            if short { 4 } else { 16 },
+            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
+            false,
+            false,
+        )?;
+        self.write_counter_report(counter, range, short, timestamp)
+    }
+
+    /// True only when a single query was queued in the current render pass.
     fn write_counter_report(
         &mut self,
         counter: nixe_gpu::native::GraphicsCounter,
         range: BufferRange,
         short: bool,
         timestamp: u64,
-    ) -> Result<(), VulkanError> {
+    ) -> Result<bool, VulkanError> {
         let size = if short { 4 } else { 16 };
         self.ensure_buffer_range(range.buffer, range.offset, size)?;
         let output = self.mark_buffer_usage(range.buffer, range.offset, size);
@@ -955,7 +976,8 @@ impl Residency<'_> {
                     .device
                     .defer_sample_report(output, range.offset, timestamp)
             {
-                return self.finish_buffer_write(range.buffer, range.offset, size, None);
+                self.finish_buffer_write(range.buffer, range.offset, size, None)?;
+                return Ok(true);
             }
         }
         self.runtime.barriers.emit(&mut self.runtime.device)?;
@@ -979,27 +1001,7 @@ impl Residency<'_> {
         if !short {
             self.write_buffer(range.buffer, range.offset + 8, &timestamp.to_le_bytes())?;
         }
-        Ok(())
-    }
-
-    pub(crate) fn write_nvn2_sample_report(
-        &mut self,
-        address: u64,
-        timestamp: u64,
-    ) -> Result<(), VulkanError> {
-        let range = self.device_buffer(
-            address,
-            16,
-            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
-            false,
-            false,
-        )?;
-        self.write_counter_report(
-            nixe_gpu::native::GraphicsCounter::SamplesPassed,
-            range,
-            false,
-            timestamp,
-        )
+        Ok(false)
     }
     pub(crate) fn has_recorded_work(&self) -> bool {
         let device = &self.runtime.device;

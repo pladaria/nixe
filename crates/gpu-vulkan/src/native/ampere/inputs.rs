@@ -158,10 +158,12 @@ impl Inputs {
         memory: &nixe_memory::device_memory::DeviceMemory,
         identity: [u64; 2],
         writes: &crate::residency::DrawWrites<'_>,
+        rebound: [u32; 5],
     ) -> bool {
         let mut clean = true;
         for word in &mut self.words {
-            clean &= word.slot.retain(memory, identity, writes);
+            let changed = rebound[word.stage as usize] & (1 << word.run.key.index.0) != 0;
+            clean &= word.slot.retain(memory, identity, writes, changed);
         }
         clean
     }

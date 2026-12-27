@@ -168,7 +168,7 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
         &mut self,
         source: Source,
         counter: GraphicsCounter,
-        target: &[nixe_memory::AllocationRange],
+        target: nixe_gpu::ReportTarget,
         short: bool,
         timestamp: u64,
     ) -> Result<()>;

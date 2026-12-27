@@ -20,6 +20,8 @@ pub(crate) struct FenceFlushes {
 pub(crate) enum FenceSignal {
     Deferred(Option<nixe_gpu::FenceAction>),
     ResolvedReduction(nixe_gpu::FenceAction),
+    /// Only releases the backing of an already journaled native query.
+    RetainReport(nixe_gpu::FenceAction),
 }
 struct Fence {
     work: Option<WorkTicket>,
@@ -299,9 +301,15 @@ impl FenceManager {
         let idle = !state.active && state.pending.is_empty();
         let empty = work.is_none() && flushes.is_none() && self.uncommitted_operations.is_empty();
         match signal {
-            FenceSignal::ResolvedReduction(action) if empty && idle => return Ok(Some(action)),
+            FenceSignal::ResolvedReduction(action) | FenceSignal::RetainReport(action)
+                if empty && idle =>
+            {
+                return Ok(Some(action));
+            }
             FenceSignal::Deferred(None) if empty => return Ok(None),
-            FenceSignal::Deferred(Some(action)) | FenceSignal::ResolvedReduction(action) => {
+            FenceSignal::Deferred(Some(action))
+            | FenceSignal::ResolvedReduction(action)
+            | FenceSignal::RetainReport(action) => {
                 self.uncommitted_operations.push(action);
             }
             FenceSignal::Deferred(None) => {}

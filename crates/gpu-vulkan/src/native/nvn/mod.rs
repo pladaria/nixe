@@ -455,7 +455,14 @@ impl NativeExecution<'_> {
                     if self.state.nvn.sample_reports_on_cpu() {
                         self.residency.write_nvn_sample_report(address, ticks)
                     } else {
-                        self.residency.write_nvn2_sample_report(address, ticks)
+                        self.residency
+                            .write_mapped_counter_report(
+                                nixe_gpu::native::GraphicsCounter::SamplesPassed,
+                                address,
+                                false,
+                                ticks,
+                            )
+                            .map(drop)
                     }
                     .map_err(runtime)?;
                     selections.count_samples = true;

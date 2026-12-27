@@ -828,23 +828,13 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
         short: bool,
     ) -> Result<()> {
         let bytes = if short { 4 } else { 16 };
-        let capture = GpuMemory::new(self.memory.space)
-            .capture(address, bytes)
+        let target = GpuMemory::new(self.memory.space)
+            .report_target(address, bytes)
             .map_err(|e| e.to_string().into_boxed_str())?;
-        let ranges = capture
-            .ranges
-            .capture(0, bytes)
-            .map_err(|e| e.to_string().into_boxed_str())?;
-        let source = self.source;
         let timestamp = self.timestamp();
-        let renderer = &mut self.renderer.gpu;
-        renderer.report_counter(source, counter, &ranges, short, timestamp)?;
-        renderer
-            .signal_fence(Some(Box::new(move |result| {
-                drop(capture);
-                result
-            })))
-            .map_err(|e| e.to_string().into())
+        self.renderer
+            .gpu
+            .report_counter(self.source, counter, target, short, timestamp)
     }
     fn blit(&mut self, source: Source, operation: &ampere::blit::Blit) -> Result<()> {
         self.renderer.blit(source, self.memory.space, operation)

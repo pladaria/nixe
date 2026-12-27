@@ -408,7 +408,11 @@ impl model::Rasterizer for NativeGpuExecution {
         source: model::Source,
         counter: model::GraphicsCounter,
     ) -> model::Result<()> {
-        self.ampere.delta.invalidate();
+        // Resetting the sample bank changes no draw inputs. A submission
+        // made by flush_ampere_work is covered by the previous draw's tick.
+        if counter != model::GraphicsCounter::SamplesPassed {
+            self.ampere.delta.invalidate();
+        }
         self.execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.flush_ampere_work()?;
@@ -425,19 +429,38 @@ impl model::Rasterizer for NativeGpuExecution {
         &mut self,
         source: model::Source,
         counter: model::GraphicsCounter,
-        target: &[nixe_memory::AllocationRange],
+        target: nixe_gpu::ReportTarget,
         short: bool,
         timestamp: u64,
     ) -> model::Result<()> {
-        self.ampere.delta.invalidate();
-        self.execution()
+        let deferred = self
+            .execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.flush_ampere_work()?;
+                if let Some(address) = target.device_address {
+                    return native
+                        .residency
+                        .write_mapped_counter_report(counter, address, short, timestamp);
+                }
                 native
                     .residency
-                    .report_counter(counter, target, short, timestamp)
+                    .report_counter(counter, &target.ranges, short, timestamp)?;
+                Ok(false)
             })
-            .map_err(|e| e.to_string().into())
+            .map_err(|e| e.to_string().into_boxed_str())?;
+        let release: nixe_gpu::FenceAction = Box::new(move |result| {
+            drop(target);
+            result
+        });
+        let signal = if deferred {
+            // finish_buffer_write recorded the result and timestamp in the
+            // physical write journal used by the next draw's observations.
+            FenceSignal::RetainReport(release)
+        } else {
+            self.ampere.delta.invalidate();
+            FenceSignal::Deferred(Some(release))
+        };
+        self.fence_caches(signal).map_err(|e| e.to_string().into())
     }
     fn fragment_barrier(&mut self, source: model::Source, before_depth: bool) -> model::Result<()> {
         self.ampere.delta.invalidate();
