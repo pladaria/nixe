@@ -263,6 +263,23 @@ fn check_timestamp_readbacks(policy: BufferDownloadPolicy) -> Result<(), VulkanE
     assert_eq!(ram(address + 8)?, 12);
     r.read_buffer_memory(address + 8, 8)?;
     assert_eq!(ram(address + 8)?, 14);
+
+    // Two known reports on the same page need only their producer. The
+    // CPU-owned gap between them must not cause another GPU submission.
+    for offset in [0, page - 16] {
+        let data: [u8; 16] = bytemuck::cast([0u64, 15 + offset]);
+        r.write_buffer(buffer.buffer, buffer.offset + offset, &data)?;
+        r.remember_nvn_timestamp(address + offset, data, memory.generation(), true)?;
+    }
+    let work = r.flush()?;
+    let native = r.buffer_cache.native_readback_bytes;
+    let published = r.buffer_cache.canonical_readback_bytes;
+    r.read_buffer_memory(address + 8, 8)?;
+    assert_eq!(r.device().scheduled_tick(), work.tick());
+    assert_eq!(r.buffer_cache.native_readback_bytes, native);
+    assert_eq!(r.buffer_cache.canonical_readback_bytes - published, 32);
+    assert_eq!(ram(address + 8)?, 15);
+    assert_eq!(ram(address + page - 8)?, 15 + page - 16);
     drop(r);
     drop(cache);
     validation.check()

@@ -336,27 +336,41 @@ impl Residency<'_> {
         size: u64,
         value: u32,
     ) -> Result<WorkTicket, VulkanError> {
+        if size == 0 {
+            return Ok(self.runtime.device.current_work());
+        }
+        self.check_buffer_range(id, offset, size)?;
+        // Synchronize the whole overwrite before staging either edge. A
+        // partial write would otherwise upload the rest of the dirty page.
+        self.synchronize_buffer_overwrite(id, offset, size)?;
         let pattern = value.to_le_bytes();
         let prefix = ((4 - offset % 4) % 4).min(size);
         if prefix != 0 {
-            self.write_buffer(id, offset, &pattern[..prefix as usize])?;
+            self.stage_buffer_write(id, offset, &pattern[..prefix as usize])?;
         }
+        let aligned_value = value.rotate_right(prefix as u32 * 8);
         let middle = (size - prefix) / 4 * 4;
         if middle != 0 {
-            self.fill_buffer(
-                id,
-                offset + prefix,
-                middle,
-                value.rotate_right((prefix % 4) as u32 * 8),
-            )?;
+            let buffer = self.mark_buffer_usage(id, offset + prefix, middle);
+            self.runtime.barriers.emit(&mut self.runtime.device)?;
+            unsafe {
+                self.runtime.device.dispatch.cmd_fill_buffer(
+                    buffer,
+                    offset + prefix,
+                    middle,
+                    aligned_value,
+                );
+            }
         }
         let tail = size - prefix - middle;
         if tail != 0 {
-            let bytes: Vec<_> = (0..tail)
-                .map(|i| pattern[((prefix + middle + i) % 4) as usize])
-                .collect();
-            self.write_buffer(id, offset + prefix + middle, &bytes)?;
+            self.stage_buffer_write(
+                id,
+                offset + prefix + middle,
+                &aligned_value.to_le_bytes()[..tail as usize],
+            )?;
         }
+        self.finish_buffer_write(id, offset, size, None)?;
         Ok(self.runtime.device.current_work())
     }
     pub fn fill_buffer(
@@ -366,24 +380,12 @@ impl Residency<'_> {
         size: u64,
         value: u32,
     ) -> Result<WorkTicket, VulkanError> {
-        if !offset.is_multiple_of(4) || !size.is_multiple_of(4) {
+        if size == 0 || !offset.is_multiple_of(4) || !size.is_multiple_of(4) {
             return Err(VulkanError::InvalidResource(
-                "native fill requires a four-byte aligned interval; byte masks require a conversion helper",
+                "native fill requires a nonempty four-byte aligned interval",
             ));
         }
-        if self.buffer_cache.get(id).device_address.is_some() {
-            self.ensure_buffer_range(id, offset, size)?;
-        }
-        let buffer = self.use_buffer(id, offset, size)?;
-        self.runtime.barriers.emit(&mut self.runtime.device)?;
-        {
-            let device = &mut self.runtime.device;
-            unsafe {
-                device.dispatch.cmd_fill_buffer(buffer, offset, size, value);
-            }
-        };
-        self.finish_buffer_write(id, offset, size, None)?;
-        Ok(self.runtime.device.current_work())
+        self.fill_buffer_range(id, offset, size, value)
     }
     pub(super) fn checked_image_rect(
         &self,

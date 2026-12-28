@@ -899,16 +899,7 @@ impl Residency<'_> {
         let size = bytes.len() as u64;
         self.check_buffer_range(id, offset, size)?;
         self.synchronize_buffer_overwrite(id, offset, size)?;
-        let slice = self
-            .runtime
-            .device
-            .submission
-            .reserve_upload_aligned(bytes, 4)?;
-        self.record_buffer_upload(
-            id,
-            slice,
-            &mut [vk::BufferCopy::default().dst_offset(offset).size(size)],
-        )?;
+        self.stage_buffer_write(id, offset, bytes)?;
         self.finish_buffer_write(id, offset, size, None)?;
         Ok(self.runtime.device.current_work())
     }
@@ -997,10 +988,11 @@ impl Residency<'_> {
                 true,
             )
         };
-        self.finish_buffer_write(range.buffer, range.offset, size, None)?;
         if !short {
-            self.write_buffer(range.buffer, range.offset + 8, &timestamp.to_le_bytes())?;
+            self.stage_buffer_write(range.buffer, range.offset + 8, &timestamp.to_le_bytes())?;
         }
+        // Publish the admitted range once after recording both parts of the report.
+        self.finish_buffer_write(range.buffer, range.offset, size, None)?;
         Ok(false)
     }
     pub(crate) fn has_recorded_work(&self) -> bool {

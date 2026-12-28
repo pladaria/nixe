@@ -108,6 +108,46 @@ impl RangeSet {
         ranges.drain(first..last);
     }
 
+    /// Subtract a sorted batch without shifting the remaining tail for
+    /// every removed interval. A cut can span several disjoint ranges.
+    pub fn subtract_set(&mut self, other: &Self) {
+        let mut cuts = other.ranges.as_slice();
+        if cuts.len() <= 4 {
+            // Avoid rebuilding a large span for a few distant edits.
+            for &(start, end) in cuts.iter().rev() {
+                self.subtract(start, end - start);
+            }
+            return;
+        }
+        let first = self.ranges.partition_point(|&(_, end)| end <= cuts[0].0);
+        let limit = cuts.last().unwrap().1;
+        let last = self.ranges.partition_point(|&(start, _)| start < limit);
+        if first == last {
+            return;
+        }
+        let mut kept = Vec::new();
+        for &(mut start, end) in &self.ranges[first..last] {
+            while let Some(&(lo, hi)) = cuts.first() {
+                if lo >= end {
+                    break;
+                }
+                if start < lo {
+                    kept.push((start, lo));
+                }
+                start = start.max(hi);
+                if hi >= end {
+                    // This cut may also reach the following range.
+                    break;
+                }
+                cuts = &cuts[1..];
+            }
+            if start < end {
+                kept.push((start, end));
+            }
+        }
+        self.ranges.splice(first..last, kept);
+    }
+
     pub fn append(&mut self, other: &mut Self) {
         if self.is_empty() {
             std::mem::swap(self, other);
@@ -184,6 +224,33 @@ mod tests {
                 }
                 assert_eq!(coverage(&set), expected);
             }
+        }
+    }
+
+    #[test]
+    fn batch_subtraction_matches_individual_cuts() {
+        let mut state = 0x4abc_1234u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            u64::from(state)
+        };
+        for i in 0..512 {
+            let mut original = RangeSet::default();
+            let mut cuts = RangeSet::default();
+            for _ in 0..i % 40 {
+                original.insert(next() % 1024, 1 + next() % 64);
+            }
+            for _ in 0..i % 31 {
+                cuts.insert(next() % 1024, 1 + next() % 48);
+            }
+            let mut expected = original.clone();
+            for (start, size) in cuts.iter() {
+                expected.subtract(start, size);
+            }
+            original.subtract_set(&cuts);
+            assert_eq!(original, expected, "case {i}");
         }
     }
 

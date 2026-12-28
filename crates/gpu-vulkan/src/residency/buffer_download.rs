@@ -678,12 +678,21 @@ impl BufferCache {
                 }
             }
         }
+        self.gpu_modified_ranges.subtract_set(&clean);
+        if read {
+            self.read_download_ranges.subtract_set(&clean);
+        }
+        // All changes are visible now. Check each affected tracker page
+        // once, including pages that still contain newer GPU writes.
+        let page = nixe_memory::PAGE_SIZE;
+        let mut checked_end = 0;
         for (address, bytes) in clean.iter() {
-            self.gpu_modified_ranges.subtract(address, bytes);
-            if read {
-                self.read_download_ranges.subtract(address, bytes);
+            let end = (address + bytes).div_ceil(page) * page;
+            if end > checked_end {
+                let begin = address.max(checked_end);
+                self.release_clean_read_traps(begin, end - begin);
+                checked_end = end;
             }
-            self.release_clean_read_traps(address, bytes);
         }
         Ok(())
     }
@@ -735,12 +744,14 @@ impl BufferCache {
                 if deferred {
                     write_ranges.insert(at, bytes);
                 }
-                while let Some((next, len)) = dirty.next_if(|&(next, _)| {
+                while let Some((next, len)) = dirty.next_if(|&(next, width)| {
+                    // A host timestamp at either end would leave the gap as
+                    // a standalone GPU copy when we split the sources below.
                     next / page == (stop - 1) / page
                         && (self.timestamp_writes.is_empty()
                             || self
                                 .timestamp_writes
-                                .range(stop.saturating_sub(15)..next)
+                                .range(at.saturating_sub(15)..next + width)
                                 .next()
                                 .is_none())
                 }) {

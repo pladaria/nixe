@@ -83,6 +83,19 @@ impl Residency<'_> {
         bytes: &[u8],
     ) -> Result<(), VulkanError> {
         self.check_buffer_range(id, offset, bytes.len() as u64)?;
+        self.stage_buffer_write(id, offset, bytes)?;
+        self.runtime.statistics.cpu_uploaded_bytes += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Record one part of a validated transfer. The caller owns synchronization
+    /// and publishes the complete write range after recording all parts.
+    pub(super) fn stage_buffer_write(
+        &mut self,
+        id: BufferId,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), VulkanError> {
         let slice = self
             .runtime
             .device
@@ -94,9 +107,7 @@ impl Residency<'_> {
             &mut [vk::BufferCopy::default()
                 .dst_offset(offset)
                 .size(bytes.len() as u64)],
-        )?;
-        self.runtime.statistics.cpu_uploaded_bytes += bytes.len() as u64;
-        Ok(())
+        )
     }
     pub(super) fn read_buffer_native(
         &mut self,

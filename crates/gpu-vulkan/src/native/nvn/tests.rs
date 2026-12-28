@@ -135,6 +135,62 @@ fn buffer_clear_is_visible_to_indirect_arguments_and_preserves_neighbors()
 }
 
 #[test]
+fn cold_buffer_clear_uploads_only_untouched_page_edges() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(device) = support::device_for_test(ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let page = nixe_memory::PAGE_SIZE;
+    let allocation = machine.account(4 << 20)?.allocate(2 * page)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 2 * page)?]),
+        true,
+    )?;
+    let mut expected = vec![0x5a; 2 * page as usize];
+    memory.write_block_unsafe(address, nixe_memory::WriteSource::Bytes(&expected))?;
+    let mut gpu = NativeGpuExecution::new(
+        memory.clone(),
+        device,
+        CacheConfiguration::default(),
+        64 << 20,
+        BufferDownloadPolicy::OnRead,
+    )?;
+    let mut native = gpu.execution();
+    let value = 0x78563412u32;
+    for (offset, bytes, upload) in [(0, page, 0), (page + 1, page - 2, 2)] {
+        let before = native.residency.statistics().cpu_uploaded_bytes;
+        native.issue_nvn(
+            1,
+            Operation::ClearBuffer {
+                address: address + offset,
+                bytes,
+                value,
+            },
+            &mut selections::Queue::default(),
+        )?;
+        assert_eq!(
+            native.residency.statistics().cpu_uploaded_bytes - before,
+            upload
+        );
+        for i in 0..bytes {
+            expected[(offset + i) as usize] = value.to_le_bytes()[i as usize % 4];
+        }
+    }
+    native.residency.flush_read_span(address, 2 * page, None)?;
+    let mut actual = vec![0; expected.len()];
+    memory.reader().read_block_unsafe(address, &mut actual)?;
+    assert_eq!(actual, expected);
+    drop(native);
+    drop(gpu);
+    validation.check()?;
+    Ok(())
+}
+
+#[test]
 fn nvn2_sample_reports_keep_the_native_buffer_batch() -> Result<(), Box<dyn std::error::Error>> {
     let Some(device) = support::device_for_test(ApiPreference::Auto) else {
         return Ok(());
