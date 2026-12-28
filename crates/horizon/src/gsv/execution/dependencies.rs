@@ -214,6 +214,11 @@ impl Dependencies {
         };
         target.max(self.unplaced)
     }
+    /// Remember the non-RAM dependencies before GuestSync advances them.
+    /// A deferred draw can still write when that boundary flushes it.
+    pub fn acquire_prefix(&self) -> Option<u64> {
+        (!self.pending_draw).then_some(self.cache.max(self.qmd_unplaced).max(self.synced))
+    }
     /// Coherent reads must include cache writers: only their execution
     /// establishes the GPU-owned ranges.
     pub fn target(&self, space: &GpuAddressSpace, address: u64, bytes: u64) -> u64 {
@@ -319,6 +324,20 @@ mod tests {
         assert_eq!(dependencies.synced_commands, 20);
         assert_eq!(dependencies.cache, 30);
     }
+    #[test]
+    fn acquire_prefix_covers_cache_writes_sync_and_deferred_producers() {
+        let mut d = Dependencies::default();
+        assert_eq!(d.acquire_prefix(), Some(0));
+        d.cache(40);
+        assert_eq!(d.acquire_prefix(), Some(40));
+        d.sync(50);
+        assert_eq!(d.acquire_prefix(), Some(50));
+        d.unplaced_qmd(1, 60);
+        assert_eq!(d.acquire_prefix(), Some(60));
+        d.pending_draw = true;
+        assert_eq!(d.acquire_prefix(), None);
+    }
+
     #[test]
     fn command_admission_uses_every_resolved_extent_and_the_synchronized_prefix() {
         let mut d = Dependencies::default();

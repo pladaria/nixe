@@ -57,6 +57,28 @@ impl PendingWait {
         })
     }
 
+    pub fn first_read(
+        &mut self,
+        memory: &Memory<'_>,
+        writer: &mut ampere::ordered::Writer<Control>,
+        waiters: &Waiters,
+        dependencies: &dependencies::Dependencies,
+        prefix: Option<u64>,
+    ) -> Result<Readiness> {
+        // finish_draws placed the preceding stores. Check the pinned word,
+        // including aliases, before allowing unrelated work to overlap.
+        // GPU-owned reads and possible writers still require the idle hook.
+        if let Some(prefix) = prefix
+            && writer.admitted(prefix.max(dependencies.ram_physical_target(self.wait.physical, 4)))
+            && let Some(value) = self.read_word(memory, &waiters.wake)?
+            && self.wait.acquire.matches(value)
+        {
+            writer.publish_if_due();
+            return Ok(Readiness::Ready);
+        }
+        self.ready(memory, writer, waiters)
+    }
+
     pub fn ready(
         &mut self,
         memory: &Memory<'_>,
@@ -459,8 +481,27 @@ mod tests {
         assert!(!waits.active());
         assert!(!recv.ready());
 
-        store(0);
+        // An independent match leaves the boundary in the queue.
+        let mut dependencies = dependencies::Dependencies::default();
+        writer.append_control(Control::GuestSync).unwrap();
+        assert!(
+            start()
+                .first_read(&memory, &mut writer, &waits, &dependencies, Some(0))
+                .unwrap()
+                == Readiness::Ready
+        );
+        writer.flush().unwrap();
+        assert!(matches!(
+            recv.try_recv(),
+            Some(Read::Control(Control::GuestSync))
+        ));
+        recv.complete();
+        assert!(!waits.active());
+
+        // A preceding producer invalidates the apparent match before completion.
+        writer.append_control(Control::GuestSync).unwrap();
         let mut pending = start();
+        dependencies.note_physical(pending.wait.physical, 4, writer.position());
         let destination = pending.wait.capture.ranges.capture(0, 4).unwrap();
         thread::scope(|scope| {
             let waits = &waits;
@@ -468,6 +509,13 @@ mod tests {
                 let wait = |recv: &mut nixe_gpu::ordered::Receiver<Control>| {
                     recv.wait(|| false, || false, || Ok::<_, ()>(None)).unwrap()
                 };
+                assert!(wait(&mut recv));
+                assert!(matches!(
+                    recv.try_recv(),
+                    Some(Read::Control(Control::GuestSync))
+                ));
+                store(0);
+                recv.complete();
                 for i in 0..3 {
                     assert!(wait(&mut recv));
                     assert!(matches!(
@@ -482,7 +530,12 @@ mod tests {
                 }
                 assert!(!wait(&mut recv));
             });
-            assert!(pending.ready(&memory, &mut writer, waits).unwrap() == Readiness::Ready);
+            assert!(
+                pending
+                    .first_read(&memory, &mut writer, waits, &dependencies, Some(0))
+                    .unwrap()
+                    == Readiness::Ready
+            );
             assert!(!waits.active());
             let mut blocked = start();
             assert!(blocked.ready(&memory, &mut writer, waits).unwrap() == Readiness::Poll);

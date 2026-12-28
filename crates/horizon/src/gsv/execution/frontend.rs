@@ -353,11 +353,18 @@ pub(super) fn run(
                 let progress = channel.execute(source, input.bytes, &mut host)?;
                 work.offset += progress.words;
                 if let Some(acquire) = progress.acquire {
+                    let prefix = host.dependencies.acquire_prefix();
                     host.finish_draws(Some(Control::GuestSync))?;
                     host.dependencies.sync(host.writer.position());
                     let mut pending_wait = semaphore::PendingWait::new(acquire, &host.memory)?;
                     let readiness = pending_wait
-                        .ready(&host.memory, host.writer, waiters)
+                        .first_read(
+                            &host.memory,
+                            host.writer,
+                            waiters,
+                            host.dependencies,
+                            prefix,
+                        )
                         .map_err(|e| acquire.source.error(e))?;
                     if readiness == Readiness::Ready {
                         immediate_acquires += 1;

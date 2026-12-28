@@ -39,16 +39,26 @@ const HANDOFF_SPINS: u32 = 256;
 /// Learn short queue gaps without reading a clock on the command path. Long
 /// dependencies reduce the active wait; successful spins estimate the next gap.
 /// The sleep handshake remains independent of this bounded performance policy.
-struct SpinLimit(u32);
+struct SpinLimit {
+    current: u32,
+    min: u32,
+    max: u32,
+}
 impl SpinLimit {
-    fn new() -> Self {
-        Self(256)
+    fn new(min: u32, max: u32) -> Self {
+        Self {
+            current: 2 * min,
+            min,
+            max,
+        }
     }
-    fn completed(&mut self, spins: u32) {
-        self.0 = ((self.0 * 3 + spins * 2 + 64) / 4).clamp(128, 1024);
-    }
-    fn expired(&mut self) {
-        self.0 = (self.0 / 2).max(128);
+    fn observe(&mut self, spins: u32) {
+        self.current = if spins == self.current {
+            self.current / 2
+        } else {
+            (self.current * 3 + spins * 2 + 64) / 4
+        }
+        .clamp(self.min, self.max);
     }
 }
 #[derive(Debug)]
@@ -196,7 +206,8 @@ pub struct Sender<T: WordEncoding> {
     published: u64,
     publish_every: u64,
     idle: bool,
-    spins: SpinLimit,
+    writer_spins: SpinLimit,
+    drain_spins: SpinLimit,
     #[cfg(feature = "performance-counters")]
     pub wait: Duration,
     #[cfg(feature = "performance-counters")]
@@ -301,7 +312,11 @@ pub fn channel<T: WordEncoding + Send>(capacity: usize) -> (Sender<T>, Receiver<
             published: 0,
             publish_every: PUBLISH_WORDS,
             idle: false,
-            spins: SpinLimit::new(),
+            writer_spins: SpinLimit::new(128, 1024),
+            // Semaphore drains also wait for the renderer's idle hook.
+            // Keep a longer handoff window without spinning up to the old
+            // drain ceiling on every long compute or readback dependency.
+            drain_spins: SpinLimit::new(1024, 16384),
             #[cfg(feature = "performance-counters")]
             wait: Duration::ZERO,
             #[cfg(feature = "performance-counters")]
@@ -414,7 +429,12 @@ impl<T: WordEncoding> Sender<T> {
         if registered {
             s.wait_target.0.store(position, Ordering::SeqCst);
         }
-        let limit = if quiet { 16384 } else { self.spins.0 };
+        let policy = if quiet {
+            &mut self.drain_spins
+        } else {
+            &mut self.writer_spins
+        };
+        let limit = policy.current;
         let mut spins = 0;
         loop {
             let sleeping = spins == limit;
@@ -447,13 +467,7 @@ impl<T: WordEncoding> Sender<T> {
         if registered || spins == limit {
             s.wait_target.0.store(u64::MAX, Ordering::Relaxed);
         }
-        if !quiet {
-            if spins < limit {
-                self.spins.completed(spins);
-            } else {
-                self.spins.expired();
-            }
-        }
+        policy.observe(spins);
         if self.read == self.position {
             self.publish_every = EARLY_PUBLISH_WORDS;
         }
@@ -776,6 +790,22 @@ mod tests {
         fn record_words(_: u64) -> usize {
             1
         }
+    }
+
+    #[test]
+    fn long_drains_back_off_without_changing_writer_waits() {
+        let (mut producer, _consumer) = channel::<u32>(1024);
+        let writer = producer.writer_spins.current;
+        let drain = &mut producer.drain_spins;
+        for _ in 0..32 {
+            drain.observe(drain.current - 1);
+        }
+        assert_eq!(drain.current, drain.max);
+        for _ in 0..32 {
+            drain.observe(drain.current);
+        }
+        assert_eq!(drain.current, drain.min);
+        assert_eq!(producer.writer_spins.current, writer);
     }
 
     #[test]
