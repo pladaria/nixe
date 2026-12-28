@@ -403,6 +403,95 @@ fn read_ahead_learns_versions_and_preserves_partial_overwrites() -> Result<(), V
 }
 
 #[test]
+fn deferred_reads_stage_page_windows_but_only_own_the_captured_bytes() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let page = nixe_memory::PAGE_SIZE;
+    let allocation = machine.account(4 << 20)?.allocate(2 * page)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 2 * page)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(
+        memory.clone(),
+        device,
+        64 << 20,
+        BufferDownloadPolicy::ReadAhead,
+    )?;
+    let mut r = cache.access();
+    let b = r.device_buffer(
+        address,
+        2 * page,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        false,
+        false,
+    )?;
+    for value in [1, 2] {
+        r.fill_buffer(b.buffer, b.offset, 8, value)?;
+        r.buffer_cache.note_read_back(address, 4);
+        r.read_buffer_memory(address, 8)?;
+    }
+
+    // The buffer has stale nonzero bytes in the CPU-owned gap.
+    r.fill_buffer(b.buffer, b.offset, 72, 3)?;
+    r.buffer_cache.claim_cpu_write(address + 8, 56);
+    let before = r.buffer_cache.native_readback_bytes;
+    let published = r.buffer_cache.canonical_readback_bytes;
+    r.record_early_downloads()?;
+    assert!(r.buffer_cache.pending_read(address, 8).is_some());
+    assert!(r.buffer_cache.pending_read(address + 8, 56).is_none());
+    assert!(r.buffer_cache.pending_read(address + 64, 8).is_some());
+
+    // Lose one captured word to the CPU and gain a new GPU word inside
+    // the gap. Neither can be published or cleaned by this snapshot.
+    r.buffer_cache.claim_cpu_write(address + 4, 4);
+    r.fill_buffer(b.buffer, b.offset + 32, 4, 4)?;
+    r.finish_buffer_reads(address, 4)?;
+    assert_eq!(r.buffer_cache.native_readback_bytes - before, 72);
+    assert_eq!(r.buffer_cache.canonical_readback_bytes - published, 12);
+    let mut words = [0u32; 18];
+    memory
+        .reader()
+        .read_block_unsafe(address, bytemuck::cast_slice_mut(&mut words))?;
+    assert_eq!(&words[..2], &[3, 2]);
+    assert_eq!(&words[2..16], &[0; 14]);
+    assert_eq!(&words[16..], &[3, 3]);
+    assert!(r.buffer_cache.gpu_modified_ranges.contains(address + 32, 4));
+
+    // An earlier snapshot in the middle splits the next transfer in two.
+    let before = r.buffer_cache.native_readback_bytes;
+    r.record_early_downloads()?;
+    assert!(r.buffer_cache.pending_read(address + 32, 4).is_some());
+    r.fill_buffer(b.buffer, b.offset, 4, 5)?;
+    r.fill_buffer(b.buffer, b.offset + 64, 4, 6)?;
+    r.record_early_downloads()?;
+    r.finish_buffer_reads(address, 4)?;
+    assert_eq!(r.buffer_cache.native_readback_bytes - before, 12);
+    memory
+        .reader()
+        .read_block_unsafe(address, bytemuck::cast_slice_mut(&mut words))?;
+    assert_eq!((words[0], words[8], words[16]), (5, 4, 6));
+
+    // A CPU request covering both pages can combine the first two
+    // words, but must start a new window for the third.
+    let before = r.buffer_cache.native_readback_bytes;
+    for offset in [page - 64, page - 16, page + 16] {
+        r.fill_buffer(b.buffer, b.offset + offset, 4, 7)?;
+    }
+    r.read_buffer_memory(address + page - 64, 84)?;
+    assert_eq!(r.buffer_cache.native_readback_bytes - before, 52 + 4);
+    drop(r);
+    drop(cache);
+    validation.check()
+}
+
+#[test]
 fn read_ahead_pauses_until_two_fresh_versions_are_read() -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
         return Ok(());

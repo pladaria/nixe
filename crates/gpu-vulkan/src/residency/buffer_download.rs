@@ -63,15 +63,11 @@ fn download_inputs(
     Ok(inputs)
 }
 impl Download {
-    fn new(source: DownloadSource, publications: Vec<Publication>) -> Self {
-        let mut ranges = RangeSet::default();
-        for publication in &publications {
-            ranges.insert(publication.address, publication.bytes);
-        }
+    fn single(source: DownloadSource, publication: Publication) -> Self {
         Self {
             source,
-            publications,
-            write_ranges: ranges,
+            write_ranges: RangeSet::from_range(publication.address, publication.bytes),
+            publications: vec![publication],
         }
     }
     fn work(&self) -> WorkTicket {
@@ -118,14 +114,14 @@ impl ReadDownload {
         bytes: u64,
         inputs: Vec<(u64, nixe_memory::AllocationRange)>,
     ) -> Self {
-        Self::new(Download::new(
+        Self::new(Download::single(
             DownloadSource::Vulkan(ticket),
-            vec![Publication {
+            Publication {
                 address,
                 bytes,
                 inputs,
                 source: PublicationSource::Staging(0),
-            }],
+            },
         ))
     }
 }
@@ -571,14 +567,14 @@ impl BufferCache {
             }
             // Use the fence publication rules for overlapping CPU stores and
             // release the read trap only after the completed bytes land.
-            let download = Download::new(
+            let download = Download::single(
                 DownloadSource::Host(timestamp.work, Arc::clone(progress)),
-                vec![Publication {
+                Publication {
                     address,
                     bytes: 16,
                     inputs: vec![(0, timestamp.target.unwrap())],
                     source: PublicationSource::Timestamp(timestamp.bytes, 0),
-                }],
+                },
             );
             self.publish_download(download, PublicationKind::Fence)?;
             nixe_gpu::trace::event("nvn_timestamp_publish", address, timestamp.work.tick(), 16);
@@ -707,6 +703,75 @@ enum DownloadKind {
     Current,
 }
 
+impl BufferCache {
+    /// Pin and stage nearby writes together within one buffer. A queued read
+    /// must remember exactly which bytes it owned when recorded. A later GPU
+    /// write in a gap must neither receive the old data nor be marked clean.
+    fn download_windows(
+        &self,
+        start: u64,
+        size: u64,
+        kind: DownloadKind,
+        write_ranges: &mut RangeSet,
+        mut stage: impl FnMut(u64, u64) -> Result<(), VulkanError>,
+    ) -> Result<(), VulkanError> {
+        if matches!(kind, DownloadKind::Fence) {
+            for (at, bytes) in self.gpu_modified_ranges.intersections(start, size) {
+                write_ranges.insert(at, bytes);
+                stage(at, bytes)?;
+            }
+            return Ok(());
+        }
+
+        let page = nixe_memory::PAGE_SIZE;
+        let deferred = matches!(kind, DownloadKind::Read | DownloadKind::Early);
+        let mut uncovered = |begin, end| -> Result<(), VulkanError> {
+            let mut dirty = self
+                .gpu_modified_ranges
+                .intersections(begin, end - begin)
+                .peekable();
+            while let Some((at, bytes)) = dirty.next() {
+                let mut stop = at + bytes;
+                if deferred {
+                    write_ranges.insert(at, bytes);
+                }
+                while let Some((next, len)) = dirty.next_if(|&(next, _)| {
+                    next / page == (stop - 1) / page
+                        && (self.timestamp_writes.is_empty()
+                            || self
+                                .timestamp_writes
+                                .range(stop.saturating_sub(15)..next)
+                                .next()
+                                .is_none())
+                }) {
+                    if deferred {
+                        write_ranges.insert(next, len);
+                    }
+                    stop = next + len;
+                }
+                if !deferred {
+                    // The current owner can select the exact bytes at publication.
+                    write_ranges.insert(at, stop - at);
+                }
+                stage(at, stop - at)?;
+            }
+            Ok(())
+        };
+        // Never bridge an earlier snapshot, even on the same page.
+        let mut next = start;
+        for (at, bytes) in self.read_download_ranges.intersections(start, size) {
+            if next < at {
+                uncovered(next, at)?;
+            }
+            next = at + bytes;
+        }
+        if next < start + size {
+            uncovered(next, start + size)?;
+        }
+        Ok(())
+    }
+}
+
 impl Residency<'_> {
     pub(crate) fn remember_nvn_timestamp(
         &mut self,
@@ -769,8 +834,7 @@ impl Residency<'_> {
         Ok(())
     }
 
-    /// Group copies by source buffer in one staging reservation. Ordered reads
-    /// can span gaps and select the exact dirty bytes at publication.
+    /// Group copies by source buffer in one staging reservation.
     fn record_buffer_downloads(
         &mut self,
         ranges: impl Iterator<Item = (u64, u64)> + Clone,
@@ -802,6 +866,7 @@ impl Residency<'_> {
             }
         }
         let mut publications = Vec::new();
+        let mut write_ranges = RangeSet::default();
         let mut groups: Vec<(BufferId, Vec<vk::BufferCopy>)> = Vec::new();
         let mut total = 0u64;
         let mut latest_timestamp = None::<WorkTicket>;
@@ -897,7 +962,7 @@ impl Residency<'_> {
                         });
                         Ok(())
                     };
-                    let mut add_range = |start: u64, size: u64| -> Result<(), VulkanError> {
+                    let add_range = |start: u64, size: u64| -> Result<(), VulkanError> {
                         if !current_timestamps || self.buffer_cache.timestamp_writes.is_empty() {
                             return add_copy(&mut publications, start, size);
                         }
@@ -945,42 +1010,13 @@ impl Residency<'_> {
                         }
                         Ok(())
                     };
-                    // Current reads hold the buffer owner through publication.
-                    // Within one dirty page, stage a single span instead of pinning
-                    // and downloading each word. Never bridge a clean page, a
-                    // prior snapshot or a buffer boundary. Deferred copies must
-                    // capture exact ownership now because it can change later.
-                    let mut dirty = self
-                        .buffer_cache
-                        .gpu_modified_ranges
-                        .intersections(start, size)
-                        .peekable();
-                    while let Some((start, size)) = dirty.next() {
-                        let mut end = start + size;
-                        if matches!(kind, DownloadKind::Current) {
-                            while let Some((at, len)) =
-                                dirty.next_if(|&(at, _)| at / page == (end - 1) / page)
-                            {
-                                end = at + len;
-                            }
-                        }
-                        let mut next = start;
-                        if !matches!(kind, DownloadKind::Fence) {
-                            for (covered, count) in self
-                                .buffer_cache
-                                .read_download_ranges
-                                .intersections(start, end - start)
-                            {
-                                if next < covered {
-                                    add_range(next, covered - next)?;
-                                }
-                                next = covered + count;
-                            }
-                        }
-                        if next < end {
-                            add_range(next, end - next)?;
-                        }
-                    }
+                    self.buffer_cache.download_windows(
+                        start,
+                        size,
+                        kind,
+                        &mut write_ranges,
+                        add_range,
+                    )?;
                 }
                 at = stop;
             }
@@ -996,13 +1032,14 @@ impl Residency<'_> {
             self.buffer_cache.early_bytes += total;
         }
         if groups.is_empty() {
-            return Ok(Some(Download::new(
-                DownloadSource::Host(
+            return Ok(Some(Download {
+                source: DownloadSource::Host(
                     latest_timestamp.expect("timestamp-only publication has a producer"),
                     Arc::clone(&self.runtime.device.submission.progress),
                 ),
                 publications,
-            )));
+                write_ranges,
+            }));
         }
         let (slice, ticket) = self
             .runtime
@@ -1061,10 +1098,11 @@ impl Residency<'_> {
             self.runtime.device.dispatch.copy_barrier(true);
         }
         host_read_barrier(&mut self.runtime.device, target, slice.offset, total);
-        Ok(Some(Download::new(
-            DownloadSource::Vulkan(ticket),
+        Ok(Some(Download {
+            source: DownloadSource::Vulkan(ticket),
             publications,
-        )))
+            write_ranges,
+        }))
     }
     pub(crate) fn read_ahead_after_dispatch(&mut self) -> Result<(), VulkanError> {
         if self.buffer_cache.download_policy == BufferDownloadPolicy::ReadAhead {
