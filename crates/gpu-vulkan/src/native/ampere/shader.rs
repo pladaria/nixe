@@ -419,7 +419,7 @@ pub(super) fn read_into(
     read_from_span(residency, memory, address, bytes, source)
 }
 
-fn read_from_span(
+pub(super) fn read_from_span(
     residency: &mut Residency<'_>,
     memory: &mut impl RenderMemory,
     address: u64,

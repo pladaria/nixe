@@ -213,7 +213,7 @@ pub(crate) struct StageResources {
     pub(crate) storage: Box<[StorageSlot]>,
     pub(crate) texels: Box<[TexelSlot]>,
     pub(in crate::native) images: Box<[ImageSlot]>,
-    pub(in crate::native) handle_info: Option<std::sync::Arc<crate::cache::GuestStageMetadata>>,
+    pub(in crate::native) handle_info: Option<super::handles::HandlePrograms>,
 }
 pub(crate) struct PipelineResources {
     pub(crate) uses_render_area: bool,
@@ -378,12 +378,23 @@ impl PipelineResources {
                     .iter()
                     .find(|s| select_stage(s.stage) == stage)
                     .and_then(|s| s.guest.as_ref());
+                let handle_info = info
+                    .filter(|i| !i.info.handle_programs.is_empty())
+                    .map(|i| {
+                        super::handles::HandlePrograms::new(
+                            i,
+                            images[stage]
+                                .iter()
+                                .map(|s| s.handle)
+                                .chain(texels[stage].iter().map(|s| s.handle)),
+                        )
+                    });
                 StageResources {
                     uniforms: std::mem::take(&mut uniforms[stage]).into_boxed_slice(),
                     storage: std::mem::take(&mut storage[stage]).into_boxed_slice(),
                     images: std::mem::take(&mut images[stage]).into_boxed_slice(),
                     texels: std::mem::take(&mut texels[stage]).into_boxed_slice(),
-                    handle_info: info.filter(|i| !i.info.handle_programs.is_empty()).cloned(),
+                    handle_info,
                 }
             }),
         })

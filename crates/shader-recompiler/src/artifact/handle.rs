@@ -95,6 +95,47 @@ impl HandleProgram {
             }
         }
     }
+    /// Byte step of a single storage load whose offset is affine in Index.
+    /// Track only the coefficient of Index in the validated stack program.
+    /// The interpreter still computes the live, index-independent term.
+    pub fn storage_stride(&self) -> Option<u32> {
+        use HandleOp::*;
+        let [code @ .., Storage(_)] = self.code.as_slice() else {
+            return None;
+        };
+        let mut stack = [0u32; 64];
+        let mut slots = [0u32; 256];
+        let mut depth = 0;
+        for (i, &op) in code.iter().enumerate() {
+            let slope = match op {
+                Immediate(_) | Cbuf(..) => 0,
+                Index => 1,
+                Load(slot) => slots[usize::from(slot)],
+                Tee(slot) => {
+                    slots[usize::from(slot)] = stack[depth - 1];
+                    continue;
+                }
+                Add | Sub | Mul | Shl | And => {
+                    depth -= 2;
+                    let (a, b) = (stack[depth], stack[depth + 1]);
+                    match (op, code[i - 1]) {
+                        (Add, _) => a.wrapping_add(b),
+                        (Sub, _) => a.wrapping_sub(b),
+                        (Mul, Immediate(n)) => a.wrapping_mul(n),
+                        (Shl, Immediate(n)) => a.checked_shl(n).unwrap_or(0),
+                        (And, _) if a == 0 && b == 0 => 0,
+                        _ => return None,
+                    }
+                }
+                // In particular, never hoist a dynamic or nested memory read.
+                _ => return None,
+            };
+            stack[depth] = slope;
+            depth += 1;
+        }
+        (stack[0] != 0).then_some(stack[0])
+    }
+
     pub fn evaluate<M: HandleMemory>(&self, memory: &mut M, element: u32) -> Result<u32, M::Error> {
         let mut stack = [0u32; 64];
         let mut slots = [0u32; 256];
@@ -171,5 +212,50 @@ impl HandleProgram {
             depth += 1;
         }
         Ok(stack[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HandleOp::*, HandleProgram};
+
+    #[test]
+    fn affine_storage_offsets_preserve_wrapping_steps_and_shared_values() {
+        let program = HandleProgram::new(vec![
+            Cbuf(0, 40),
+            Tee(0),
+            Index,
+            Immediate(96),
+            Mul,
+            Immediate(96),
+            Add,
+            Add,
+            Load(0),
+            Immediate(!15),
+            And,
+            Sub,
+            Storage(2),
+        ])
+        .unwrap();
+        assert_eq!(program.storage_stride(), Some(96));
+        let reverse =
+            HandleProgram::new(vec![Cbuf(1, 0), Index, Immediate(2), Shl, Sub, Storage(0)])
+                .unwrap();
+        assert_eq!(reverse.storage_stride(), Some(0u32.wrapping_sub(4)));
+    }
+
+    #[test]
+    fn array_analysis_excludes_variable_steps_and_intermediate_reads() {
+        for code in [
+            vec![Index, Cbuf(0, 0), Mul, Storage(0)],
+            vec![Index, Immediate(15), And, Storage(0)],
+            vec![Index, Index, Mul, Storage(0)],
+            vec![Index, Storage(1), Storage(0)],
+            vec![Index, CbufDynamic(1), Storage(0)],
+            vec![Index, Storage(1), Immediate(1), Add],
+            vec![Cbuf(0, 4), Storage(0)],
+        ] {
+            assert_eq!(HandleProgram::new(code).unwrap().storage_stride(), None);
+        }
     }
 }

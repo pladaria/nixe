@@ -327,6 +327,7 @@ impl ResourceBindings {
                     continue;
                 }
                 let banks = constants(stage as u8);
+                let mut span: Option<nixe_gpu::native::ReadSpan> = None;
                 inputs.evaluate_handles(&mut self.computed, alignment, |word| {
                     let address = match word {
                         HandleWord::Constant(cbuf, offset) => {
@@ -344,8 +345,21 @@ impl ResourceBindings {
                         }
                         HandleWord::Global(address) => address,
                     };
-                    shader::read::<4>(&mut execution.residency, memory, address)
-                        .map(u32::from_le_bytes)
+                    // Consecutive array elements often share one translation.
+                    // Only a new lookup can release the mapping guard. Retain
+                    // no span across fragmented reads or outside this stage.
+                    if span.is_none_or(|s| s.at(address, 4).is_none()) {
+                        span = memory.read_span(address, 4).map_err(compilation)?;
+                    }
+                    let mut bytes = [0; 4];
+                    shader::read_from_span(
+                        &mut execution.residency,
+                        memory,
+                        address,
+                        &mut bytes,
+                        span,
+                    )?;
+                    Ok(u32::from_le_bytes(bytes))
                 })?;
             }
         }

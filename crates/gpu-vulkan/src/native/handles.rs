@@ -2,12 +2,74 @@
 //! hardware-specific word reads differ between Maxwell and Ampere.
 //! https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/shader_handle_program.h
 use super::pipeline_resources::{HandleSource, StageResources};
+use crate::cache::GuestStageMetadata;
 use crate::{VulkanError, residency::aligned_storage_pointer};
 use nixe_shader_recompiler::artifact::{HandleMemory, MAX_SSBOS, ShaderInfo, StorageAddress};
+use std::sync::Arc;
 
 pub(super) enum HandleWord {
     Constant(u32, u32),
     Global(u64),
+}
+
+pub(super) struct HandlePrograms {
+    metadata: Arc<GuestStageMetadata>,
+    runs: Box<[Run]>,
+}
+
+struct Run {
+    index: usize,
+    element: u32,
+    start: usize,
+    end: usize,
+    stride: Option<u32>,
+}
+
+impl HandlePrograms {
+    pub(super) fn new(
+        metadata: &Arc<GuestStageMetadata>,
+        handles: impl Iterator<Item = HandleSource>,
+    ) -> Self {
+        let mut runs: Vec<Run> = Vec::new();
+        // Keep image/texel evaluation order. ABI expansion may interleave
+        // stages, repeat an element, or leave gaps in the output slots.
+        for handle in handles {
+            let HandleSource::Program {
+                index,
+                element,
+                slot,
+            } = handle
+            else {
+                continue;
+            };
+            if let Some(last) = runs.last_mut()
+                && last.index == index
+                && last.end == slot
+                && element.checked_sub(last.element).map(|d| d as usize) == Some(slot - last.start)
+            {
+                if last.end == last.start + 1 {
+                    last.stride = metadata
+                        .info
+                        .handle_programs
+                        .get(index)
+                        .and_then(|p| p.storage_stride());
+                }
+                last.end += 1;
+            } else {
+                runs.push(Run {
+                    index,
+                    element,
+                    start: slot,
+                    end: slot + 1,
+                    stride: None,
+                });
+            }
+        }
+        Self {
+            metadata: Arc::clone(metadata),
+            runs: runs.into_boxed_slice(),
+        }
+    }
 }
 
 // These caches last for one stage of one draw or dispatch. A pointer and
@@ -19,6 +81,7 @@ struct HandleReader<'a, F> {
     words: [(u32, u32, u32); 16],
     count: usize,
     bases: [Option<u64>; MAX_SSBOS],
+    last_storage: (u64, u32),
 }
 
 impl StageResources {
@@ -28,13 +91,13 @@ impl StageResources {
         alignment: u64,
         read: impl FnMut(HandleWord) -> Result<u32, VulkanError>,
     ) -> Result<(), VulkanError> {
-        let metadata = self
+        let programs = self
             .handle_info
             .as_ref()
             .ok_or(VulkanError::InvalidResource(
                 "computed texture handle has no shader metadata",
             ))?;
-        let info = &metadata.info;
+        let info = &programs.metadata.info;
         let mut reader = HandleReader {
             info,
             read,
@@ -42,28 +105,39 @@ impl StageResources {
             words: [(0, 0, 0); 16],
             count: 0,
             bases: [None; MAX_SSBOS],
+            last_storage: (0, 0),
         };
-        for handle in self
-            .images
-            .iter()
-            .map(|image| &image.handle)
-            .chain(self.texels.iter().map(|texel| &texel.handle))
-        {
-            let HandleSource::Program {
-                index,
-                element,
-                slot,
-            } = *handle
-            else {
+        for run in &programs.runs {
+            let program =
+                info.handle_programs
+                    .get(run.index)
+                    .ok_or(VulkanError::InvalidResource(
+                        "texture handle program index out of range",
+                    ))?;
+            let (first, rest) = values[run.start..run.end].split_first_mut().unwrap();
+            *first = program.evaluate(&mut reader, run.element)?;
+            if rest.is_empty() {
                 continue;
-            };
-            let program = info
-                .handle_programs
-                .get(index)
-                .ok_or(VulkanError::InvalidResource(
-                    "texture handle program index out of range",
-                ))?;
-            values[slot] = program.evaluate(&mut reader, element)?;
+            }
+            // Only reuse the first offset if every constant read was cached.
+            // A full word cache may have left an input live on later elements.
+            if let Some(stride) = run.stride
+                && reader.count < reader.words.len()
+            {
+                let (base, mut offset) = reader.last_storage;
+                if base == 0 {
+                    rest.fill(0);
+                    continue;
+                }
+                for value in rest {
+                    offset = offset.wrapping_add(stride);
+                    *value = (reader.read)(HandleWord::Global(add(base, offset)?))?;
+                }
+            } else {
+                for (i, value) in rest.iter_mut().enumerate() {
+                    *value = program.evaluate(&mut reader, run.element + i as u32 + 1)?;
+                }
+            }
         }
         Ok(())
     }
@@ -133,6 +207,7 @@ impl<F: FnMut(HandleWord) -> Result<u32, VulkanError>> HandleMemory for HandleRe
             self.bases[binding] = Some(base);
             base
         };
+        self.last_storage = (base, offset);
         if base == 0 {
             return Ok(0);
         }
@@ -162,6 +237,7 @@ mod tests {
             words: [(0, 0, 0); 16],
             count: 0,
             bases: [None; MAX_SSBOS],
+            last_storage: (0, 0),
             read: |word| {
                 reads += 1;
                 Ok(match word {
