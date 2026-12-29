@@ -1,0 +1,23 @@
+@nsobid-E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348
+
+// The Legend of Zelda Ocarina of Time | Switch 2 | v131072
+// Texture Pool x2 by RsMan-Dev, adapted from Lichii.
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/file_sys/patch_manager.cpp#L135-L145
+//
+// Double the initial pool size requested by the game's graphics allocator.
+// This costs extra memory and can prevent allocation failures at high
+// resolution. The game's resolution policy stays unchanged.
+// To activate this patch, change the directive below to @enabled and restart the game.
+
+@flag offset_shift 0x100
+@disabled
+
+// Replace the store of the pool parameters with a call into main's padding.
+00C2A36C D56FC094
+
+// Double x8, store x8 and x9 at sp + 0x10, then return to 00C2A370.
+03C462C0 08F97FD3E82701A9C0035FD6
+
+@stop

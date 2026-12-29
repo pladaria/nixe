@@ -1,0 +1,44 @@
+@nsobid-E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348
+
+// The Legend of Zelda Ocarina of Time | Switch 2 | v131072
+// Texture heap compaction interval, adapted from Lichii.
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/core/file_sys/patch_manager.cpp#L695-L741
+//
+// Allow at most one new texture heap compaction request per guest second.
+// Less frequent compaction can increase fragmentation. The pool size is
+// controlled independently by Texture Pool x2.
+// To activate this patch, change the directive below to @enabled and restart the game.
+//
+// The helper uses executable padding and 16 bytes of zero-initialized BSS
+// at main + 04E9D200 for the last accepted tick and an initialization flag.
+
+@flag offset_shift 0x100
+@disabled
+
+// Redirect the manager's bit test to the interval check.
+00777278 D31E4014
+
+// Keep the original skip when bit 1 of w8 is clear. Otherwise save x8-x11
+// and NZCV. If CNTFRQ_EL0 is zero, allow the request without timing it.
+0177EDC4 88DD0F36E827BEA9EA2F01A90B423BD5
+0177EDD4 08E03BD588DFFFB493FEFF17
+
+// Sample CNTPCT_EL0. Accept the first eligible request immediately.
+0177E828 29E03BD5EAB801F04A0108914A0540F9
+0177E838 8A0600B41B000014
+
+// Skip if fewer than CNTFRQ_EL0 ticks have elapsed since the last request.
+0177E8A8 EAB801F04A0141F92A010ACB5F0108EB
+0177E8B8 8305005413000014
+
+// Record the accepted timestamp and set the initialization flag.
+0177E908 EAB801F04A010891280080D2492100A9
+0177E918 2C000014
+
+// Restore the saved state and rejoin the original skip or allow path.
+0177E968 0B421BD5EA2F41A9E827C2A845E2BF17  // Skip at 00777288
+0177E9C8 0B421BD5EA2F41A9E827C2A82AE2BF17  // Allow at 0077727C
+
+@stop
