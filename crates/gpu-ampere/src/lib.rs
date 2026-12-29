@@ -83,11 +83,18 @@ impl Source {
     }
 }
 
-/// Native preparation consumes generation-specific state with static dispatch.
-/// Canonical memory, cache ownership and queue/fence execution stay shared.
+/// A counter write into one live mapping needs only its device address and
+/// backing lease. A write spanning mappings retains the full physical capture.
+pub enum CounterTarget<Lease> {
+    Mapped { address: u64, lease: Lease },
+    Captured(nixe_gpu::ReportTarget),
+}
+
 /// Completed report bytes in retained physical backing, after actual publication.
 pub type ReportPublication =
     std::sync::Arc<dyn Fn(&[nixe_memory::AllocationRange], &[u8]) + Send + Sync>;
+/// Native preparation consumes generation-specific state with static dispatch.
+/// Canonical memory, cache ownership and queue/fence execution stay shared.
 pub trait Rasterizer: nixe_gpu::GpuExecution {
     fn bind_report_publication(&mut self, observer: ReportPublication);
     fn command_memory(&self) -> std::sync::Arc<dyn nixe_gpu::command_memory::CommandMemory>;
@@ -168,7 +175,7 @@ pub trait Rasterizer: nixe_gpu::GpuExecution {
         &mut self,
         source: Source,
         counter: GraphicsCounter,
-        target: nixe_gpu::ReportTarget,
+        target: CounterTarget<impl Send + 'static>,
         short: bool,
         timestamp: u64,
     ) -> Result<()>;

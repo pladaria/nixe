@@ -257,7 +257,7 @@ fn nvn2_sample_reports_keep_the_native_buffer_batch() -> Result<(), Box<dyn std:
 #[test]
 fn consecutive_ampere_reports_track_bytes_and_preserve_fence_order()
 -> Result<(), Box<dyn std::error::Error>> {
-    use nixe_gpu_ampere::{GraphicsCounter::SamplesPassed, Rasterizer, Source};
+    use nixe_gpu_ampere::{CounterTarget, GraphicsCounter::SamplesPassed, Rasterizer, Source};
     let Some(device) = support::device_for_test(ApiPreference::Auto) else {
         return Ok(());
     };
@@ -299,10 +299,18 @@ fn consecutive_ampere_reports_track_bytes_and_preserve_fence_order()
         } else if offset == 0 {
             alias = Some(memory.map(0x20000, Arc::clone(&backing), true)?);
         }
-        let target = nixe_gpu::ReportTarget {
-            device_address: (offset != 48).then_some(address + offset),
-            ranges: vec![AllocationRange::new(allocation.pin(), offset, 16)?],
-            retention: Some(Box::new(lease.clone())),
+        let target = match offset {
+            // Exercise captures with and without a contiguous device address.
+            16 | 48 => CounterTarget::Captured(nixe_gpu::ReportTarget {
+                device_address: (offset == 16).then_some(address + offset),
+                ranges: vec![AllocationRange::new(allocation.pin(), offset, 16)?],
+                retention: Some(Box::new(lease.clone())),
+            }),
+            // Single mappings cover idle release, ordered release and an alias.
+            _ => CounterTarget::Mapped {
+                address: address + offset,
+                lease: lease.clone(),
+            },
         };
         // Open the same observation window as PreviousDraw after collecting
         // earlier producers, including the initial upload and previous report.

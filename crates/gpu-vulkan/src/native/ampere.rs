@@ -429,7 +429,7 @@ impl model::Rasterizer for NativeGpuExecution {
         &mut self,
         source: model::Source,
         counter: model::GraphicsCounter,
-        target: nixe_gpu::ReportTarget,
+        target: model::CounterTarget<impl Send + 'static>,
         short: bool,
         timestamp: u64,
     ) -> model::Result<()> {
@@ -437,15 +437,24 @@ impl model::Rasterizer for NativeGpuExecution {
             .execution()
             .record(FrontendSubmissionId::new(source.submission), |native| {
                 native.flush_ampere_work()?;
-                if let Some(address) = target.device_address {
-                    return native
-                        .residency
-                        .write_mapped_counter_report(counter, address, short, timestamp);
-                }
+                let address = match &target {
+                    model::CounterTarget::Mapped { address, .. } => *address,
+                    model::CounterTarget::Captured(capture) => {
+                        let Some(address) = capture.device_address else {
+                            native.residency.report_counter(
+                                counter,
+                                &capture.ranges,
+                                short,
+                                timestamp,
+                            )?;
+                            return Ok(false);
+                        };
+                        address
+                    }
+                };
                 native
                     .residency
-                    .report_counter(counter, &target.ranges, short, timestamp)?;
-                Ok(false)
+                    .write_mapped_counter_report(counter, address, short, timestamp)
             })
             .map_err(|e| e.to_string().into_boxed_str())?;
         let release: nixe_gpu::FenceAction = Box::new(move |result| {

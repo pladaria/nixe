@@ -829,7 +829,7 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
     ) -> Result<()> {
         let bytes = if short { 4 } else { 16 };
         let target = GpuMemory::new(self.memory.space)
-            .report_target(address, bytes)
+            .counter_target(address, bytes)
             .map_err(|e| e.to_string().into_boxed_str())?;
         let timestamp = self.timestamp();
         self.renderer

@@ -693,6 +693,28 @@ impl<'a> GpuMemory<'a> {
         self.commit(address, bytes)?;
         self.capture_mapped(address, bytes)
     }
+    pub(super) fn counter_target(
+        &mut self,
+        address: u64,
+        bytes: u64,
+    ) -> Result<nixe_gpu_ampere::CounterTarget<Backing>, MemoryError> {
+        use nixe_gpu_ampere::CounterTarget;
+
+        if let Some((base, mapping)) = self.mappings.at(address)
+            && bytes != 0
+            && bytes <= mapping.end - address
+        {
+            // The mapping was built from this source, which already owns all
+            // its pages. Retain the source through the fence without pinning
+            // the bytes twice or extending the lifetime of the SMMU mapping.
+            return Ok(CounterTarget::Mapped {
+                address: mapping.physical.address() + (address - base),
+                lease: mapping.source.clone(),
+            });
+        }
+        self.report_target(address, bytes)
+            .map(CounterTarget::Captured)
+    }
     pub(super) fn report_target(
         &mut self,
         address: u64,
@@ -1095,6 +1117,71 @@ mod tests {
         space.destroy_region(a, bytes).unwrap();
         space.destroy_region(b, bytes).unwrap();
         assert_eq!(account.used_bytes(), 0);
+    }
+
+    #[test]
+    fn counter_target_retains_the_original_pages_without_holding_the_device_mapping() {
+        let machine = nixe_memory::Machine::new(4 << 20).unwrap();
+        let account = machine.account(1 << 20).unwrap();
+        let device = DeviceMemory::new(machine, 32);
+        let mut space = GpuAddressSpace::new(
+            DeviceHeapMemory::new(device.clone()),
+            AddressSpaceId::new(1),
+        );
+        let bytes = 2 * PAGE_SIZE;
+        space
+            .create_region(VA_START, bytes, account.clone(), RegionKind::GpuOnly)
+            .unwrap();
+        space.commit_native_pages(VA_START, bytes).unwrap();
+        space
+            .modify_kind(VA_START + PAGE_SIZE, PAGE_SIZE, 2)
+            .unwrap();
+        let start = VA_START + bytes - 16;
+        let expected = space.image_device_address(start).unwrap().unwrap();
+        let space = RwLock::new(space);
+        let target = GpuMemory::new(&space).counter_target(start, 16).unwrap();
+        assert!(
+            matches!(&target, nixe_gpu_ampere::CounterTarget::Mapped { address, .. } if *address == expected)
+        );
+        let mut space = space.write().unwrap();
+        space.unmap(VA_START, bytes).unwrap();
+        assert!(device.physical_address(expected).is_none());
+        assert_eq!(account.used_bytes(), bytes);
+        space.commit_native_pages(start, 16).unwrap();
+        assert_eq!(account.used_bytes(), bytes + PAGE_SIZE);
+        drop(target);
+        assert_eq!(account.used_bytes(), PAGE_SIZE);
+    }
+
+    #[test]
+    fn counter_target_captures_both_sides_of_a_mapping_boundary() {
+        let machine = nixe_memory::Machine::new(4 << 20).unwrap();
+        let account = machine.account(1 << 20).unwrap();
+        let device = DeviceMemory::new(machine, 32);
+        let mut space = GpuAddressSpace::new(DeviceHeapMemory::new(device), AddressSpaceId::new(1));
+        space
+            .create_region(
+                VA_START,
+                2 * PAGE_SIZE,
+                account.clone(),
+                RegionKind::GpuOnly,
+            )
+            .unwrap();
+        space.commit_native_pages(VA_START, PAGE_SIZE).unwrap();
+        let start = VA_START + PAGE_SIZE - 8;
+        let expected = space.image_device_address(start).unwrap().unwrap();
+        let space = RwLock::new(space);
+        let mut memory = GpuMemory::new(&space);
+        let nixe_gpu_ampere::CounterTarget::Captured(target) =
+            memory.counter_target(start, 16).unwrap()
+        else {
+            panic!("cross-mapping counter must retain both leases");
+        };
+        assert_eq!(target.device_address, Some(expected));
+        assert_eq!(target.ranges.len(), 2);
+        assert_eq!(account.used_bytes(), 2 * PAGE_SIZE);
+        assert!(memory.counter_target(VA_START + 2 * PAGE_SIZE, 4).is_err());
+        assert!(memory.counter_target(u64::MAX - 3, 16).is_err());
     }
 
     #[test]
