@@ -16,6 +16,29 @@ pub(super) fn same_storage(a: ImageFootprint, b: ImageFootprint) -> bool {
         _ => a.storage.same_block_shape(b.storage) && a.gobs_per_row() == b.gobs_per_row(),
     }
 }
+// Offset of the first mapped byte within a plane, allocation, and physical address.
+// The offset distinguishes sparse planes with different leading holes.
+type Origin = (u64, nixe_memory::AllocationId, u64);
+
+fn spans(plane: &Footprint, bytes: u64) -> impl Iterator<Item = (Origin, u64)> + '_ {
+    let start = plane.bounds().start;
+    let end = start + bytes;
+    let spans = plane.mapping().spans();
+    let first = spans.partition_point(|s| s.logical + s.bytes <= start);
+    spans[first..]
+        .iter()
+        .take_while(move |s| s.logical < end)
+        .map(move |s| {
+            let begin = s.logical.max(start);
+            let origin = (
+                begin - start,
+                s.allocation,
+                s.start.get() + (begin - s.logical),
+            );
+            (origin, (s.logical + s.bytes).min(end) - begin)
+        })
+}
+
 pub(super) fn same_backing(a: &Footprint, b: &Footprint) -> bool {
     if a.mapping().machine() != b.mapping().machine() {
         return false;
@@ -23,28 +46,51 @@ pub(super) fn same_backing(a: &Footprint, b: &Footprint) -> bool {
     let ar = a.bounds();
     let br = b.bounds();
     let bytes = (ar.end - ar.start).min(br.end - br.start);
-    fn spans(
-        mapping: &nixe_memory::PhysicalMapping,
-        start: u64,
-        bytes: u64,
-    ) -> impl Iterator<Item = (u64, nixe_memory::AllocationId, u64, u64)> + '_ {
-        mapping.spans().iter().filter_map(move |span| {
-            let begin = span.logical.max(start);
-            let end = (span.logical + span.bytes).min(start + bytes);
-            if begin >= end {
-                return None;
-            }
-            Some((
-                begin - start,
-                span.allocation,
-                span.start.get() + begin - span.logical,
-                end - begin,
-            ))
-        })
-    }
-    let mut lhs = spans(a.mapping(), ar.start, bytes).peekable();
-    lhs.peek().is_some() && lhs.eq(spans(b.mapping(), br.start, bytes))
+    let mut lhs = spans(a, bytes).peekable();
+    lhs.peek().is_some() && lhs.eq(spans(b, bytes))
 }
+
+// Trimming two planes to the shorter length cannot change the first mapped
+// origin of a nonempty match. Device ranges alone can miss physical aliases.
+// Keep both destination order and the full source order for duplicate origins.
+fn visit_plane_pairs(
+    targets: &[Arc<Footprint>],
+    sources: &[Arc<Footprint>],
+    mut visit: impl FnMut(usize, usize),
+) {
+    // A single short mip chain costs less to scan than to index.
+    if targets.len().min(sources.len()) < 4 || targets.len().saturating_mul(sources.len()) <= 256 {
+        for i in 0..targets.len() {
+            for j in 0..sources.len() {
+                visit(i, j);
+            }
+        }
+        return;
+    }
+    let origin = |plane: &Footprint| {
+        let bounds = plane.bounds();
+        spans(plane, bounds.end - bounds.start)
+            .next()
+            .map(|(key, _)| key)
+    };
+    let mut index = rustc_hash::FxHashMap::<Origin, smallvec::SmallVec<[usize; 1]>>::default();
+    index.reserve(sources.len());
+    for (j, source) in sources.iter().enumerate() {
+        if let Some(key) = origin(source) {
+            index.entry(key).or_default().push(j);
+        }
+    }
+    for (i, target) in targets.iter().enumerate() {
+        if let Some(key) = origin(target)
+            && let Some(matches) = index.get(&key)
+        {
+            for &j in matches {
+                visit(i, j);
+            }
+        }
+    }
+}
+
 impl Residency<'_> {
     pub(in crate::residency) fn register_image_aliases(
         &mut self,
@@ -75,14 +121,17 @@ impl Residency<'_> {
             }
             let mut forward = Vec::new();
             let mut backward = Vec::new();
-            for (&destination, target_geometry) in
-                target.planes.iter().zip(&target.contents.geometry)
-            {
-                let WriteDomain::Image(target_domain) = target_geometry.domain() else {
-                    unreachable!("image geometry");
-                };
-                for (&from, source_geometry) in source.planes.iter().zip(&source.contents.geometry)
-                {
+            visit_plane_pairs(
+                &target.contents.geometry,
+                &source.contents.geometry,
+                |i, j| {
+                    let destination = target.planes[i];
+                    let target_geometry = &target.contents.geometry[i];
+                    let from = source.planes[j];
+                    let source_geometry = &source.contents.geometry[j];
+                    let WriteDomain::Image(target_domain) = target_geometry.domain() else {
+                        unreachable!("image geometry");
+                    };
                     let WriteDomain::Image(source_domain) = source_geometry.domain() else {
                         unreachable!("image geometry");
                     };
@@ -104,10 +153,10 @@ impl Residency<'_> {
                         || from.block_extent != destination.block_extent
                         || !same_storage(target_domain, source_domain)
                     {
-                        continue;
+                        return;
                     }
                     if !same_backing(target_geometry, source_geometry) {
-                        continue;
+                        return;
                     }
                     let extent = vk::Extent3D {
                         width: destination.extent.width.min(from.extent.width),
@@ -148,8 +197,8 @@ impl Residency<'_> {
                                 .extent(extent),
                         ],
                     });
-                }
-            }
+                },
+            );
             if !forward.is_empty() {
                 let tick = self.texture_cache.images[id].modification_tick;
                 let other_tick = self.texture_cache.images[other].modification_tick;
@@ -366,5 +415,74 @@ impl TextureCache {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nixe_memory::{AllocationRange, Machine, PAGE_SIZE, PhysicalMapping};
+
+    #[test]
+    fn indexed_aliases_keep_duplicate_origins_and_compare_sparse_prefixes() {
+        let machine = Machine::new(2 * PAGE_SIZE).unwrap();
+        let allocation = machine
+            .account(2 * PAGE_SIZE)
+            .unwrap()
+            .allocate(PAGE_SIZE)
+            .unwrap();
+        let mapping = |start, bytes| {
+            PhysicalMapping::new(&[AllocationRange::new(allocation.pin(), start, bytes).unwrap()])
+                .unwrap()
+        };
+        let plane = |mapping, start, bytes| {
+            Footprint::new(mapping, WriteDomain::Buffer { start, bytes }).unwrap()
+        };
+        let sparse = |hole, tail| {
+            PhysicalMapping::sparse(
+                machine.identity(),
+                128,
+                &[(hole, mapping(48, 16)), (80, mapping(tail, 16))],
+            )
+            .unwrap()
+        };
+        let dense = mapping(0, PAGE_SIZE);
+        let mut sources: Vec<_> = (0..32)
+            .map(|i| plane(Arc::clone(&dense), i * 32, 32))
+            .collect();
+        sources.extend([
+            plane(mapping(32, 16), 0, 16),
+            plane(sparse(16, 96), 0, 128),
+            plane(sparse(16, 128), 0, 128),
+            plane(sparse(32, 96), 0, 128),
+        ]);
+        let mut targets: Vec<_> = (0..16)
+            .rev()
+            .map(|i| plane(mapping(i * 32, 16), 0, 16))
+            .collect();
+        targets.extend([
+            plane(sparse(16, 96), 0, 128),
+            plane(sparse(16, 96), 0, 64),
+            plane(sparse(16, 96), 0, 8),
+        ]);
+        let mut matches = Vec::new();
+        let mut visits = 0;
+        visit_plane_pairs(&targets, &sources, |i, j| {
+            visits += 1;
+            if same_backing(&targets[i], &sources[j]) {
+                matches.push((i, j));
+            }
+        });
+        let mut expected = Vec::new();
+        for i in 0..16 {
+            expected.push((i, 15 - i));
+            if i == 14 {
+                expected.push((i, 32));
+            }
+        }
+        expected.extend([(16, 33), (17, 33), (17, 34)]);
+        assert_eq!(matches, expected);
+        // The divergent tail needs a full comparison even with the same origin.
+        assert_eq!(visits, expected.len() + 1);
     }
 }

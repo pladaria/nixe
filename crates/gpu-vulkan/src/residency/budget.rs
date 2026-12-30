@@ -14,6 +14,14 @@ enum Pressure {
     Critical,
 }
 
+/// The original producers remain live and CPU-tracked until the copy completes.
+/// Only one group may be staged, so a later eviction cannot publish ahead of it.
+pub(super) struct PendingEviction {
+    download: texture_download::ImageDownload,
+    victims: Vec<(ImageId, u64)>,
+    epoch: u64,
+}
+
 /// Physical occupancy and collectible demand have different lifetimes.
 /// Driver heap usage includes reusable space inside native blocks. Keep that
 /// space separate from external allocations and subtract retiring owners only
@@ -120,14 +128,17 @@ impl MemoryPressure {
         self.total_critical = total;
         self.total_expected = total.saturating_sub((total / 8).min(GIB));
     }
+    fn critical_excess(&self, main: u64, total: u64, spilled: u64) -> u64 {
+        main.saturating_sub(self.main_critical)
+            .max(total.saturating_sub(self.total_critical))
+            .max(spilled.saturating_sub(self.spill_critical))
+    }
     fn level(&self, budget: &AllocationBudget) -> Pressure {
         // A host fallback is still demand for device-local residency.
-        let main = budget.main_live().saturating_add(budget.spilled());
+        let spilled = budget.spilled();
+        let main = budget.main_live().saturating_add(spilled);
         let total = budget.live();
-        if main > self.main_critical
-            || total > self.total_critical
-            || budget.spilled() > self.spill_critical
-        {
+        if self.critical_excess(main, total, spilled) != 0 {
             Pressure::Critical
         } else if main > self.main_expected || total > self.total_expected {
             Pressure::Expected
@@ -329,6 +340,10 @@ impl Residency<'_> {
         presentation: bool,
         advance_epoch: bool,
     ) -> Result<(), VulkanError> {
+        // Poll at owner boundaries, but keep the normal collection cadence.
+        // Immediately starting another group on every completion can charge
+        // hundreds of MiB of guest RAM writes to a single frame.
+        self.finish_eviction()?;
         let now = Instant::now();
         if !presentation
             && now.duration_since(self.runtime.maintenance_at) < Duration::from_millis(16)
@@ -431,6 +446,9 @@ impl Residency<'_> {
         if level < minimum {
             return Ok(());
         }
+        if image && allow_costly && self.runtime.pending_eviction.is_some() {
+            return Ok(());
+        }
         let critical = minimum == Pressure::Critical;
         let age = match (image, critical) {
             (false, false) => 150,
@@ -440,6 +458,9 @@ impl Residency<'_> {
             (true, true) if self.runtime.pressure.urgent => 1,
             (true, true) => 10,
         };
+        let mut images = Vec::new();
+        let mut reclaim = 0u64;
+        let mut staging = 0u64;
         // Walk oldest to newest. Skipped protected entries do not spend the
         // deletion quota; restarting at the head permits the emergency pass
         // to visit them only if ordinary reclamation was insufficient.
@@ -470,6 +491,36 @@ impl Residency<'_> {
             {
                 continue;
             }
+            if image && allow_costly && self.can_group_eviction(id) {
+                // Never plan past the first possible exit from critical pressure.
+                // Actual charges stay live until publication and retirement.
+                let budget = &self.runtime.budget;
+                let spilled = budget.spilled();
+                let excess = self.runtime.pressure.critical_excess(
+                    budget.main_live().saturating_add(spilled),
+                    budget.live(),
+                    spilled,
+                );
+                let entry = self.texture_cache.get(id);
+                for plane in entry.planes.iter() {
+                    staging = staging.next_multiple_of(64) + (plane.end().unwrap() - plane.offset);
+                }
+                // Bound both the retained staging and the amount of CPU
+                // publication per poll. A single larger image stays indivisible.
+                if !images.is_empty() && staging > texture_download::EVICTION_BATCH_BYTES {
+                    break;
+                }
+                reclaim += entry.original.allocation_bytes();
+                images.push((id, entry.modification_tick));
+                *remaining -= 1;
+                if reclaim >= excess {
+                    break;
+                }
+                continue;
+            }
+            if !images.is_empty() {
+                break;
+            }
             self.evict_resource(resource)?;
             *remaining -= 1;
             if self.runtime.pressure.level(&self.runtime.budget) < minimum {
@@ -477,6 +528,77 @@ impl Residency<'_> {
             }
         }
         self.cache_lru_mut(image).scan = None;
+        if !images.is_empty() {
+            self.stage_eviction(images)?;
+        }
+        Ok(())
+    }
+
+    fn can_group_eviction(&self, id: ImageId) -> bool {
+        let entry = self.texture_cache.get(id);
+        entry.gpu_modified
+            && entry.cpu_tracked
+            && entry.current()
+            && !entry.dma.mixed_authority
+            && !entry.reactive_download
+            && !entry.forced_flushed
+            && entry.sparse.is_none()
+            && entry.scaled.is_none()
+            && entry.description.samples == vk::SampleCountFlags::TYPE_1
+            && self.texture_cache.pending_downloads.is_empty()
+    }
+
+    fn stage_eviction(&mut self, victims: Vec<(ImageId, u64)>) -> Result<(), VulkanError> {
+        debug_assert!(self.runtime.pending_eviction.is_none());
+        let retained = self.runtime.constructing.len();
+        self.runtime
+            .constructing
+            .extend(victims.iter().map(|&(id, _)| Resource::Image(id)));
+        // Reserve the same ticket for covered images too. A new GPU use or
+        // slot reuse after the flush cannot carry this sealed ticket.
+        let result = self.record_eviction(victims.iter().map(|&(id, _)| id));
+        self.runtime.constructing.truncate(retained);
+        let download = result?;
+        for &(id, _) in &victims {
+            self.touch(Resource::Image(id));
+            self.texture_cache.images[id].contents.last_use = Some(download.work);
+        }
+        self.flush()?;
+        self.runtime.pending_eviction = Some(PendingEviction {
+            download,
+            victims,
+            epoch: self.runtime.epoch,
+        });
+        Ok(())
+    }
+
+    fn finish_eviction(&mut self) -> Result<(), VulkanError> {
+        let Some(pending) = &self.runtime.pending_eviction else {
+            return Ok(());
+        };
+        let work = pending.download.work;
+        if self.runtime.device.poll_work(work)? == crate::WorkStatus::Pending {
+            return Ok(());
+        }
+        let pending = self.runtime.pending_eviction.take().unwrap();
+        // CPU invalidation, new uses and readbacks can all intervene.
+        // Revalidate the whole coverage proof before publishing any plane.
+        if pending.victims.iter().all(|&(id, version)| {
+            self.texture_cache.images.get(id).is_some_and(|entry| {
+                entry.modification_tick == version
+                    && entry.contents.last_use == Some(work)
+                    && entry.contents.touched == pending.epoch
+                    && self.can_group_eviction(id)
+                    && self.evictable(Resource::Image(id))
+            })
+        }) {
+            self.texture_cache
+                .publish_image_download(pending.download)?;
+            for (id, _) in pending.victims {
+                self.retire_entry(Resource::Image(id))?;
+                self.runtime.statistics.evictions += 1;
+            }
+        }
         Ok(())
     }
 

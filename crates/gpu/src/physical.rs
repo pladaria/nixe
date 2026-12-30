@@ -279,6 +279,15 @@ impl ImageStorage {
             offset
         }
     }
+    /// Byte column and row within one 64 × 8 byte GOB.
+    #[inline]
+    fn gob_coordinates(self, offset: u64) -> (u64, u64) {
+        let within = self.gob_offset(offset);
+        (
+            ((within >> 3) & 32) + ((within >> 1) & 16) + (within & 15),
+            ((within >> 5) & 6) + ((within >> 4) & 1),
+        )
+    }
 }
 /// Coordinates are compressed blocks or samples when the image uses those
 /// representations. Each aspect names only its actual bytes in a packed block.
@@ -653,6 +662,47 @@ impl ImageFootprint {
         }
         Ok((row_bytes, size))
     }
+    /// Native origin when all 64 × 8 bytes belong to this rectangle.
+    fn full_gob_native(self, x: u64, y: u64) -> Option<u64> {
+        let packed = u64::from(self.packed_bytes);
+        (self.aspect_bytes == self.packed_bytes
+            && self.native_element_bytes == self.packed_bytes
+            && x >= u64::from(self.rect.x) * packed
+            && x + 64 <= u64::from(self.rect.x + self.rect.width) * packed
+            && y >= u64::from(self.rect.y)
+            && y + 8 <= u64::from(self.rect.y + self.rect.height))
+        .then(|| self.native_base + y * self.native_row_pitch + x)
+    }
+
+    /// Traverse in physical order without resolving the block, column and
+    /// packed lane for each unit. A 64-byte line contains two pairs of
+    /// adjacent rows. The second pair depends on the platform's GOB order.
+    #[inline]
+    fn visit_full_gob(
+        self,
+        address: u64,
+        native: u64,
+        visit: &mut impl FnMut(ByteIntersection) -> bool,
+    ) -> bool {
+        let row = self.native_row_pitch;
+        let (x, y) = self.storage.gob_coordinates(32);
+        let pair = y * row + x;
+        for line in (0..512).step_by(64) {
+            let (x, y) = self.storage.gob_coordinates(line);
+            let block = native + y * row + x;
+            for (i, stride) in [0, row, pair, pair + row].into_iter().enumerate() {
+                if !visit(ByteIntersection {
+                    start: ArenaOffset::new(address + line + i as u64 * 16),
+                    bytes: 16,
+                    native: block + stride,
+                }) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Inverse of `offset` within validated storage. Returns byte X, row Y
     /// and the consecutive byte count. Padding and other depth slices can
     /// produce coordinates outside the image.
@@ -695,16 +745,12 @@ impl ImageFootprint {
                         plane_bytes - within_block % plane_bytes,
                     );
                 }
-                let gob = self.storage.gob_offset(in_row % 512);
-                let x = (in_row / block_bytes) * 64
-                    + (gob / 256) * 32
-                    + ((gob / 32) & 1) * 16
-                    + gob % 16;
+                let (x, y) = self.storage.gob_coordinates(in_row % 512);
+                let x = (in_row / block_bytes) * 64 + x;
                 let y = block_row * (8 << block_height_log2)
                     + (within_block % plane_bytes / 512) * 8
-                    + ((gob / 64) & 3) * 2
-                    + ((gob / 16) & 1);
-                (x, y, 16 - gob % 16)
+                    + y;
+                (x, y, 16 - offset % 16)
             }
         }
     }
@@ -1376,19 +1422,34 @@ impl Footprint {
                             if base != gob_base {
                                 gob_base = base;
                                 gob_origin = image.coordinates(base);
+                                // Split GOBs, other depth slices, cropped
+                                // edges and packed aspects need exact clipping.
+                                let (x, y, run) = gob_origin;
+                                if offset == base
+                                    && end - at >= 512
+                                    && run == 16
+                                    && let Some(native) = image.full_gob_native(x, y)
+                                {
+                                    if !image.visit_full_gob(
+                                        begin + at - logical,
+                                        native,
+                                        &mut visit,
+                                    ) {
+                                        return Ok(());
+                                    }
+                                    at += 512;
+                                    continue;
+                                }
                             }
                             let physical_within = offset & 511;
-                            let within = image.storage.gob_offset(physical_within);
                             if gob_origin.2 > 16 {
                                 (0, gob_origin.1, gob_origin.2 - physical_within)
                             } else {
+                                let (x, y) = image.storage.gob_coordinates(physical_within);
                                 (
-                                    gob_origin.0
-                                        + ((within >> 3) & 32)
-                                        + ((within >> 1) & 16)
-                                        + (within & 15),
-                                    gob_origin.1 + ((within >> 5) & 6) + ((within >> 4) & 1),
-                                    16 - (within & 15),
+                                    gob_origin.0 + x,
+                                    gob_origin.1 + y,
+                                    16 - (physical_within & 15),
                                 )
                             }
                         }
@@ -1870,6 +1931,80 @@ mod tests {
             .unwrap();
         assert_eq!(copied, 33 * 5);
         assert!(crop(end - 1).is_err());
+    }
+
+    #[test]
+    fn fragmented_gob_publication_preserves_crops_and_other_depth_slices() {
+        use nixe_memory::Machine;
+        let memory = Machine::new(1 << 20).unwrap();
+        let allocation = memory.account(1 << 20).unwrap().allocate(1 << 20).unwrap();
+        let pins = [
+            AllocationRange::new(allocation.pin(), 65536, 557).unwrap(),
+            AllocationRange::new(allocation.pin(), 0, 65536).unwrap(),
+        ];
+        let mapping = PhysicalMapping::new(&pins).unwrap();
+        let initial = vec![0xcd; mapping.bytes() as usize];
+        let native: Vec<_> = (0..256 * 25).map(|i| (i % 251) as u8).collect();
+        for storage in [
+            ImageStorage::BlockLinear {
+                row_alignment_log2: 1,
+                block_height_log2: 1,
+                block_depth_log2: 1,
+            },
+            ImageStorage::BlockLinearAmpere {
+                row_alignment_log2: 1,
+                block_height_log2: 1,
+                block_depth_log2: 1,
+            },
+        ] {
+            for depth in 0..2 {
+                let mut image = ImageFootprint::packed_rect(
+                    [49, 25],
+                    depth,
+                    4,
+                    storage,
+                    ByteRect {
+                        x: 3,
+                        y: 3,
+                        width: 43,
+                        height: 21,
+                    },
+                );
+                image.base = 19;
+                image.native_base = 128;
+                image.native_row_pitch = 256;
+                let plane = Footprint::new(mapping.clone(), WriteDomain::Image(image)).unwrap();
+                let mut expected = initial.clone();
+                for y in 3..24 {
+                    for x in 12..184 {
+                        expected[(image.base + image.offset(x, y)) as usize] =
+                            native[(y * image.native_row_pitch + x) as usize];
+                    }
+                }
+                memory.write_resolved(&pins, &initial).unwrap();
+                memory
+                    .write_resources(&pins, |writer| {
+                        plane.publish_resource(writer, image.native_base, &native)
+                    })
+                    .unwrap();
+                let mut actual = vec![0; expected.len()];
+                memory.capture_stream(&pins, &mut actual).unwrap();
+                assert_eq!(actual, expected);
+
+                // A query may stop in the middle of a complete GOB.
+                let logical = image.base + image.offset(64, 8);
+                let start = mapping.spans()[1].start.get() + logical - mapping.spans()[1].logical;
+                let mut count = 0;
+                plane
+                    .visit(1, ArenaOffset::new(start), 512, |run| {
+                        assert_eq!(run.start.get(), start + count * 16);
+                        count += 1;
+                        count < 5
+                    })
+                    .unwrap();
+                assert_eq!(count, 5);
+            }
+        }
     }
 
     #[test]

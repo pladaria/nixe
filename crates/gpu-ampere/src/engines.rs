@@ -42,7 +42,6 @@ pub struct Draw {
 }
 pub trait PreparationHost {
     fn set_source(&mut self, source: Source);
-    fn invalidate_draw_reuse(&mut self);
     fn copy(&mut self, operation: &nixe_gpu::native::MemoryCopy) -> Result<()>;
     fn try_fill(&mut self, address: u64, bytes: u64, word: u32) -> Result<bool>;
     fn read_into(&mut self, address: u64, destination: &mut [u8]) -> Result<()>;
@@ -1013,7 +1012,6 @@ mod primitive_tests {
         fn set_source(&mut self, source: Source) {
             self.source = source;
         }
-        fn invalidate_draw_reuse(&mut self) {}
         fn try_fill(&mut self, address: u64, bytes: u64, word: u32) -> Result<bool> {
             self.fills.push((address, bytes, word));
             Ok(true)

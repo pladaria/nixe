@@ -2,12 +2,58 @@
 //! https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/texture_cache/texture_cache.h#L614-L664
 use super::*;
 use crate::transfer::host_read_barrier;
-use nixe_gpu::physical::WriteDomain;
+use nixe_gpu::physical::{ImageStorage, WriteDomain};
 
 const NVN_READBACK_HISTORY: usize = 16;
 const NVN_READBACK_MAX_BYTES: u64 = 1 << 20;
-// Reuse a bounded staging buffer while draining sparse tiles on eviction.
-const SPARSE_READBACK_BATCH_BYTES: u64 = 32 << 20;
+// Reuse bounded staging while draining tiles or whole images under pressure.
+pub(super) const EVICTION_BATCH_BYTES: u64 = 32 << 20;
+
+/// Only count complete rows of blocks. An incomplete final block row,
+/// interleaved depth slices, packed aspects or alignment padding could
+/// otherwise hide bytes belonging to an older image.
+fn add_dense_rows(plane: &Footprint, writes: &mut RangeSet) {
+    let WriteDomain::Image(image) = plane.domain() else {
+        return;
+    };
+    if image.depth_slice != 0
+        || image.rect.x != 0
+        || image.rect.y != 0
+        || image.aspect_bytes != image.packed_bytes
+    {
+        return;
+    }
+    let width = u64::from(image.rect.width) * u64::from(image.packed_bytes);
+    let rows = u64::from(image.rect.height);
+    let rows = match image.storage {
+        ImageStorage::Pitch { row_pitch } if row_pitch == width => rows,
+        ImageStorage::BlockLinear {
+            block_height_log2,
+            block_depth_log2: 0,
+            ..
+        }
+        | ImageStorage::BlockLinearAmpere {
+            block_height_log2,
+            block_depth_log2: 0,
+            ..
+        } if image.gobs_per_row() * 64 == width => {
+            let height = 8 << block_height_log2;
+            rows / height * height
+        }
+        _ => return,
+    };
+    let end = image.base + width * rows;
+    for span in plane.mapping().spans() {
+        if span.logical >= end {
+            break;
+        }
+        let start = span.logical.max(image.base);
+        let stop = (span.logical + span.bytes).min(end);
+        if start < stop {
+            writes.insert(span.start.get() + (start - span.logical), stop - start);
+        }
+    }
+}
 
 pub(super) struct NvnReadback {
     image: ImageId,
@@ -44,7 +90,7 @@ impl ImageEntry {
 }
 
 pub(super) struct ImageDownload {
-    work: WorkTicket,
+    pub(super) work: WorkTicket,
     ticket: crate::ReadbackTicket,
     planes: Vec<PlaneDownload>,
     // Keep source images alive until their copies and publication retire.
@@ -518,7 +564,7 @@ impl Residency<'_> {
                 continue;
             }
             let mut offset = batch_size.next_multiple_of(64);
-            if offset + size > SPARSE_READBACK_BATCH_BYTES && !regions.is_empty() {
+            if offset + size > EVICTION_BATCH_BYTES && !regions.is_empty() {
                 let download = self.record_image_readback_regions(
                     vec![Arc::clone(&source)],
                     std::mem::take(&mut regions),
@@ -553,6 +599,51 @@ impl Residency<'_> {
         Ok(())
     }
 
+    /// Eviction order is LRU order, not modification order. Only count
+    /// writes that both publish later in this group and have a newer version.
+    /// https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L522-L587
+    pub(super) fn record_eviction(
+        &mut self,
+        ids: impl DoubleEndedIterator<Item = ImageId> + ExactSizeIterator,
+    ) -> Result<ImageDownload, VulkanError> {
+        let mut selected = Vec::with_capacity(ids.len());
+        let mut writes = RangeSet::default();
+        for id in ids.rev() {
+            let image = self.texture_cache.get(id);
+            writes.clear();
+            for &later in &selected {
+                let other = self.texture_cache.get(later);
+                if other.modification_tick > image.modification_tick {
+                    for plane in &other.contents.geometry {
+                        add_dense_rows(plane, &mut writes);
+                    }
+                }
+            }
+            for plane in &image.contents.geometry {
+                if !writes.is_empty() && plane.covered_by_writes(&writes)? {
+                    continue;
+                }
+                // Equal mappings also let us compare two padded rectangles
+                // directly, without treating any holes as published bytes.
+                if selected.iter().any(|&later| {
+                    let other = self.texture_cache.get(later);
+                    other.modification_tick > image.modification_tick
+                        && other
+                            .contents
+                            .geometry
+                            .iter()
+                            .any(|p| p.mapping() == plane.mapping() && p.covers(plane))
+                }) {
+                    continue;
+                }
+                selected.push(id);
+                break;
+            }
+        }
+        selected.reverse();
+        self.record_texture_downloads(&selected, dma_upload::DmaUse::Evict)?
+            .ok_or(VulkanError::InvalidResource("empty image eviction"))
+    }
     pub(super) fn download_image_memory(&mut self, id: ImageId) -> Result<(), VulkanError> {
         let entry = self.texture_cache.get(id);
         if !entry.gpu_modified || !entry.synchronized {
@@ -924,7 +1015,10 @@ impl TextureCache {
             }
         }
     }
-    fn publish_image_download(&mut self, download: ImageDownload) -> Result<(), VulkanError> {
+    pub(super) fn publish_image_download(
+        &mut self,
+        download: ImageDownload,
+    ) -> Result<(), VulkanError> {
         let data = download.ticket.completed()?;
         // DownloadMemory orders images by modification tick, then consumes
         // FullDownloadCopies in image order. Later aliases publish last.
@@ -995,4 +1089,57 @@ impl TextureCache {
         }
         Ok(())
     }
+}
+
+#[test]
+fn dense_writes_stop_at_partial_blocks_and_physical_gaps() -> Result<(), nixe_memory::MemoryError> {
+    use nixe_gpu::physical::{ByteRect, ImageFootprint};
+    use nixe_memory::{AllocationRange, Machine, PhysicalMapping};
+
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(8192)?.allocate(8192)?;
+    let mapping = PhysicalMapping::new(&[
+        AllocationRange::new(allocation.pin(), 4096, 768)?,
+        AllocationRange::new(allocation.pin(), 0, 3328)?,
+    ])?;
+    for storage in [
+        ImageStorage::BlockLinear {
+            row_alignment_log2: 0,
+            block_height_log2: 1,
+            block_depth_log2: 0,
+        },
+        ImageStorage::BlockLinearAmpere {
+            row_alignment_log2: 0,
+            block_height_log2: 1,
+            block_depth_log2: 0,
+        },
+    ] {
+        let mut image = ImageFootprint::packed_rect(
+            [16, 19],
+            0,
+            4,
+            storage,
+            ByteRect {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 19,
+            },
+        );
+        image.base = 256;
+        let mut writes = RangeSet::default();
+        let plane = Footprint::new(mapping.clone(), WriteDomain::Image(image))?;
+        add_dense_rows(&plane, &mut writes);
+        let mut expected = RangeSet::from_range(mapping.spans()[0].start.get() + 256, 512);
+        expected.insert(mapping.spans()[1].start.get(), 512);
+        assert_eq!(writes, expected);
+        assert!(!plane.covered_by_writes(&writes)?);
+
+        writes.clear();
+        image.aspect_bytes = 3;
+        let depth = Footprint::new(mapping.clone(), WriteDomain::Image(image))?;
+        add_dense_rows(&depth, &mut writes);
+        assert!(writes.is_empty());
+    }
+    Ok(())
 }

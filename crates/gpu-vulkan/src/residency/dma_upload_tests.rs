@@ -892,6 +892,179 @@ fn encoded_copy_patches_a_partial_gpu_owned_bc6h_image() -> Result<(), VulkanErr
     validation.check()
 }
 
+fn start_eviction(r: &mut Residency<'_>, image: ImageId) -> Result<WorkTicket, VulkanError> {
+    let writes = r.flush()?;
+    r.runtime
+        .device
+        .wait_for_work(writes, std::time::Duration::MAX)?;
+    for _ in 0..32 {
+        r.maintain_budget(true)?;
+        if r.runtime.pending_eviction.is_some() {
+            let work = r.texture_cache.get(image).contents.last_use.unwrap();
+            assert!(work.tick() > writes.tick());
+            assert_eq!(r.runtime.device.scheduled_tick(), work.tick());
+            return Ok(work);
+        }
+    }
+    panic!("expected a deferred eviction under critical pressure");
+}
+
+#[test]
+fn eviction_only_skips_images_fully_replaced_by_later_newer_writes() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(8192)?.allocate(8192)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 8192)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(memory.clone(), device, 1, BufferDownloadPolicy::OnRead)?;
+    let mut r = cache.access();
+    let mut surface = |offset, width, height, value| -> Result<_, VulkanError> {
+        let layout = ImageMemoryLayout {
+            storage: ImageStorage::Pitch { row_pitch: 64 },
+            layer_stride: 4096,
+        };
+        let id = r.insert_guest_image(
+            &info(
+                address + offset,
+                ImageFormat::R32Uint,
+                width,
+                height,
+                layout,
+            ),
+            &SPACE,
+        )?;
+        r.clear_color_image(id, 0, vk::ClearColorValue { uint32: [value; 4] })?;
+        Ok(id)
+    };
+    let whole = surface(0, 16, 16, 1)?;
+    let top = surface(0, 16, 8, 2)?;
+    let narrow = surface(512, 15, 8, 3)?;
+    let bottom = surface(512, 16, 8, 4)?;
+    let mut pixels = [0; 1024];
+
+    let publish = |r: &mut Residency<'_>, ids: &[ImageId]| {
+        let download = r.record_eviction(ids.iter().copied())?;
+        let work = r.flush()?;
+        r.runtime
+            .device
+            .wait_for_work(work, std::time::Duration::MAX)?;
+        r.texture_cache.publish_image_download(download)
+    };
+    // The last column still belongs to the original surface.
+    publish(&mut r, &[whole, top, narrow])?;
+    let partial = r.statistics().native_readback_bytes;
+    assert_eq!(partial, 1024 + 512 + 480);
+    memory.reader().read_block_unsafe(address, &mut pixels)?;
+    assert_eq!(pixels[1020..], 1u32.to_le_bytes());
+
+    // A later position in the LRU alone does not establish a newer version.
+    publish(&mut r, &[top, whole])?;
+    let reversed = r.statistics().native_readback_bytes;
+    assert_eq!(reversed - partial, 512 + 1024);
+    memory.reader().read_block_unsafe(address, &mut pixels)?;
+    assert_eq!(pixels[..4], 1u32.to_le_bytes());
+
+    // Under critical pressure the two halves together replace the full
+    // image, and the bottom half also replaces the narrow rectangle.
+    let work = start_eviction(&mut r, bottom)?;
+    assert_eq!(r.statistics().evictions, 0);
+    assert_eq!(r.statistics().native_readback_bytes, reversed);
+    assert!(r.texture_cache.region_gpu_modified(address, 1024));
+    r.runtime
+        .device
+        .wait_for_work(work, std::time::Duration::MAX)?;
+    r.maintain_budget_pressure()?;
+    assert_eq!(r.statistics().evictions, 4);
+    assert_eq!(r.statistics().native_readback_bytes - reversed, 1024);
+    memory.reader().read_block_unsafe(address, &mut pixels)?;
+    for (row, value) in pixels.chunks_exact(512).zip([2u32, 4]) {
+        assert!(row.chunks_exact(4).all(|p| p == value.to_le_bytes()));
+    }
+    drop(r);
+    validation.check()
+}
+
+#[test]
+fn stale_eviction_cannot_replace_gpu_or_cpu_writes() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(4096)?.allocate(4096)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 4096)?]),
+        true,
+    )?;
+    let mut cache = VulkanResidency::new(memory.clone(), device, 1, BufferDownloadPolicy::OnRead)?;
+    let mut r = cache.access();
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::Pitch { row_pitch: 64 },
+        layer_stride: 4096,
+    };
+    let surface = info(address, ImageFormat::R32Uint, 16, 16, layout);
+    let id = r.insert_guest_image(&surface, &SPACE)?;
+    let clear = |r: &mut Residency<'_>, value| {
+        r.clear_color_image(id, 0, vk::ClearColorValue { uint32: [value; 4] })
+    };
+    clear(&mut r, 1)?;
+    let pending = start_eviction(&mut r, id)?;
+    clear(&mut r, 2)?;
+    r.runtime
+        .device
+        .wait_for_work(pending, std::time::Duration::MAX)?;
+    r.maintain_budget_pressure()?;
+    assert!(r.texture_cache.binding_current(id));
+    assert_eq!(r.statistics().native_readback_bytes, 0);
+
+    // Reusing a logical slot cannot transfer ownership of a sealed copy.
+    let pending = start_eviction(&mut r, id)?;
+    r.texture_cache.delete_image(id);
+    assert_eq!(r.insert_guest_image(&surface, &SPACE)?, id);
+    clear(&mut r, 3)?;
+    r.runtime
+        .device
+        .wait_for_work(pending, std::time::Duration::MAX)?;
+    r.maintain_budget_pressure()?;
+    assert!(r.texture_cache.binding_current(id));
+    assert_eq!(r.statistics().native_readback_bytes, 0);
+
+    // An intervening CPU read must see the latest producer exactly once.
+    start_eviction(&mut r, id)?;
+    r.download_texture_memory(address, 4, true)?;
+    let mut word = [0; 4];
+    memory.reader().read_block_unsafe(address, &mut word)?;
+    assert_eq!(word, 3u32.to_le_bytes());
+    r.maintain_budget_pressure()?;
+    assert_eq!(r.statistics().native_readback_bytes, 1024);
+
+    clear(&mut r, 4)?;
+    let pending = start_eviction(&mut r, id)?;
+    r.texture_cache.write_memory(address, 4096);
+    memory.write_block_unsafe(address, WriteSource::Bytes(&[0x5a; 4096]))?;
+    r.runtime
+        .device
+        .wait_for_work(pending, std::time::Duration::MAX)?;
+    r.maintain_budget_pressure()?;
+    assert_eq!(r.statistics().native_readback_bytes, 1024);
+    let mut pixels = [0; 1024];
+    memory.reader().read_block_unsafe(address, &mut pixels)?;
+    assert_eq!(pixels, [0x5a; 1024]);
+    drop(r);
+    validation.check()
+}
+
 #[test]
 fn image_budget_reclaims_unused_original_storage() -> Result<(), VulkanError> {
     let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {

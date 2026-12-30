@@ -72,6 +72,9 @@ pub(super) struct ResourceBindings {
     // by its secondary word when present.
     words: Box<[ReadSlot<4>]>,
     computed: Box<[u32]>,
+    // Bits refer to deduplicated entries, not to the program's output slots.
+    // None means a live expression falls outside the partial update mask.
+    live_handles: Option<u64>,
     dirty_handles: u64,
     image_entries: Vec<usize>,
     pub bindings: ImageBindings,
@@ -93,6 +96,7 @@ impl ResourceBindings {
             entries: Vec::new(),
             words: Default::default(),
             computed: vec![0; resources.computed_handle_count].into_boxed_slice(),
+            live_handles: Some(0),
             dirty_handles: 0,
             image_entries: Vec::with_capacity(resources.texture_count),
             bindings: ImageBindings::new(resources),
@@ -125,10 +129,12 @@ impl ResourceBindings {
             }
         }
         let mut word_count = 0;
-        for entry in &mut result.entries {
+        for (index, entry) in result.entries.iter_mut().enumerate() {
             if let HandleSource::Direct { secondary, .. } = entry.expression {
                 entry.word = word_count;
                 word_count += 1 + usize::from(secondary.is_some());
+            } else if let Some(mask) = result.live_handles {
+                result.live_handles = (index < u64::BITS as usize).then(|| mask | (1 << index));
             }
         }
         result.words = std::iter::repeat_with(ReadSlot::default)
@@ -568,24 +574,29 @@ impl ResourceBindings {
         binds: [u32; 5],
         writes: &crate::residency::DrawWrites<'_>,
     ) -> Reuse {
-        // The uniform journal cannot prove that data read through a shader
-        // storage pointer is unchanged. Re-evaluate those programs on every draw.
-        if !self.computed.is_empty() {
+        // Storage pointers and their contents always need live evaluation.
+        // Only their resulting indices select headers. Keep the independent
+        // direct words and header proofs when the program is evaluated again.
+        let Some(live) = self.live_handles else {
             return Reuse::Full;
-        }
+        };
+        self.dirty_handles = live;
         // A bank rebind changes where its words come from, even if neither
         // the old nor the new location appears in the write journal.
         let rebound = std::array::from_fn(|stage| {
             groups[stage].map_or(0, |g| binds[g as usize] & self.binds[stage])
         });
         if writes.is_empty() && rebound == [0; 5] {
-            return Reuse::Ready;
+            return if live == 0 {
+                Reuse::Ready
+            } else {
+                Reuse::Partial
+            };
         }
         let mut clean = self.inputs.retain(memory, identity, writes, rebound);
-        self.dirty_handles = 0;
         for (index, entry) in self.entries.iter().enumerate() {
             let HandleSource::Direct { primary, secondary } = entry.expression else {
-                return Reuse::Full;
+                continue;
             };
             let mask = rebound[entry.stage as usize];
             let mut valid = self.words[entry.word].retain(
@@ -867,6 +878,77 @@ mod tests {
         assert!(reuse == Reuse::Partial);
         assert_eq!(bindings.descriptor_epoch, 1);
         assert_eq!(bindings.dirty_handles, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn computed_entries_stay_live_without_invalidating_independent_handles()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::residency::{BufferDownloadPolicy, VulkanResidency};
+        use nixe_memory::{Machine, device_memory::DeviceMemory};
+        let Some(vulkan) = support::device_for_test(crate::ApiPreference::Auto) else {
+            return Ok(());
+        };
+        let memory = DeviceMemory::new(Machine::new(16 << 20)?, 32);
+        let mut cache = VulkanResidency::new(
+            memory.clone(),
+            vulkan,
+            64 << 20,
+            BufferDownloadPolicy::OnRead,
+        )?;
+        let epoch = cache.runtime.uniform_streams.begin_draw();
+        let writes = cache.runtime.uniform_streams.draw_writes(epoch).unwrap();
+        for index in [1, 63, 64] {
+            let mut stages: [StageResources; 6] = Default::default();
+            stages[0].texels = (0..index + 2)
+                .map(|slot| TexelSlot {
+                    slot,
+                    descriptor: slot,
+                    handle: if slot < index {
+                        HandleSource::Direct {
+                            primary: ImageHandle {
+                                cbuf: 0,
+                                offset: slot as u32 * 4,
+                                shift: 0,
+                            },
+                            secondary: None,
+                        }
+                    } else {
+                        HandleSource::Program {
+                            index: 0,
+                            element: 0,
+                            slot: 0,
+                        }
+                    },
+                    storage_format: None,
+                })
+                .collect();
+            let mut bindings = ResourceBindings::new(
+                &PipelineResources {
+                    uses_render_area: false,
+                    computed_handle_count: 1,
+                    uses_tessellation_levels: false,
+                    stages,
+                    texture_count: 0,
+                },
+                &[],
+            )?;
+            assert_eq!(bindings.entries.len(), index + 1);
+            bindings.dirty_handles = u64::MAX;
+            let reuse = bindings.retain_delta(
+                &memory,
+                [17, memory.generation()],
+                [Some(0), None, None, None, None],
+                [0; 5],
+                &writes,
+            );
+            if index < 64 {
+                assert!(reuse == Reuse::Partial);
+                assert_eq!(bindings.dirty_handles, 1 << index);
+            } else {
+                assert!(reuse == Reuse::Full);
+            }
+        }
         Ok(())
     }
 

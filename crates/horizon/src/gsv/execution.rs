@@ -778,9 +778,6 @@ impl<E: ampere::Rasterizer + nixe_gpu::GpuPresentation> PreparationHost for Back
     fn set_source(&mut self, source: Source) {
         self.source = source;
     }
-    fn invalidate_draw_reuse(&mut self) {
-        self.renderer.gpu.invalidate_draw_reuse(false);
-    }
     fn constant_writer<'b>(
         &'b mut self,
         target: &'b mut ampere::ConstantBinding,

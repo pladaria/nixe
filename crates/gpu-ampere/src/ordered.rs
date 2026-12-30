@@ -509,8 +509,10 @@ impl Preparation {
                         continue;
                     }
                     MACRO_END => {
+                        // Settle pending primitives and stores before the MME
+                        // read. This internal boundary does not publish guest
+                        // memory. The next draw still checks intervening writes.
                         self.flush(host)?;
-                        host.invalidate_draw_reuse();
                         1
                     }
                     _ => unreachable!("admitted ordered method record"),
