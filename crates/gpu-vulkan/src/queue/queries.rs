@@ -10,7 +10,7 @@ use nixe_gpu::{
     native::GraphicsCounter,
     shader_module::{Binding, DescriptorKind, ResourceId},
 };
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 const CAPACITY: u32 = 256;
 const SCAN_BYTES: u64 = 2048 * 8;
@@ -43,16 +43,29 @@ struct Scan {
     descriptors: DescriptorCache,
 }
 
-/// A run of reset-to-report windows that each ended in one native query.
-/// Vulkan can write those results directly to equally spaced guest records.
+/// Equally spaced guest reports. A run either copies consecutive native
+/// queries or writes zeros for windows without any samples since reset.
 struct ReportBatch {
     destination: vk::Buffer,
-    first_query: u32,
+    first_query: Option<u32>,
     offset: u64,
     stride: u64,
-    timestamps: SmallVec<[u64; 4]>,
+    // Native queries write the first word. Empty reports upload both words.
+    words: SmallVec<[u64; 4]>,
 }
 impl ReportBatch {
+    fn count(&self) -> u64 {
+        let words = if self.first_query.is_some() { 1 } else { 2 };
+        (self.words.len() / words) as u64
+    }
+
+    fn push(&mut self, timestamp: u64) {
+        if self.first_query.is_none() {
+            self.words.push(0);
+        }
+        self.words.push(timestamp.to_le());
+    }
+
     fn offset_at(&self, index: u64) -> u64 {
         self.offset + index * self.stride
     }
@@ -61,7 +74,7 @@ impl ReportBatch {
         if self.destination != buffer || bytes == 0 || offset + bytes <= self.offset {
             return false;
         }
-        let last = self.offset_at(self.timestamps.len() as u64 - 1);
+        let last = self.offset_at(self.count() - 1);
         if offset >= last + 16 {
             return false;
         }
@@ -71,9 +84,18 @@ impl ReportBatch {
         within < 16 || bytes > self.stride - within
     }
 
-    fn append(&mut self, destination: vk::Buffer, query: u32, offset: u64, timestamp: u64) -> bool {
-        let count = self.timestamps.len() as u32;
-        if self.destination != destination || query != self.first_query + count {
+    fn append(
+        &mut self,
+        destination: vk::Buffer,
+        query: Option<u32>,
+        offset: u64,
+        timestamp: u64,
+    ) -> bool {
+        let count = self.count() as u32;
+        if self.destination != destination
+            || count == CAPACITY
+            || query != self.first_query.map(|first| first + count)
+        {
             return false;
         }
         if count == 1 {
@@ -87,7 +109,7 @@ impl ReportBatch {
         } else if offset != self.offset_at(u64::from(count)) {
             return false;
         }
-        self.timestamps.push(timestamp.to_le());
+        self.push(timestamp);
         true
     }
 }
@@ -106,6 +128,14 @@ pub(crate) struct Samples {
     reports: VecDeque<ReportBatch>,
 }
 impl Samples {
+    pub(crate) fn empty_since_reset(&self) -> bool {
+        self.reset_pending
+            && self
+                .current
+                .as_ref()
+                .is_none_or(|bank| bank.first == bank.used)
+    }
+
     pub fn pause(&mut self, dispatch: &mut crate::dispatch::Dispatch) {
         if let Some((pool, index)) = self.active.take() {
             dispatch.end_query(pool, index);
@@ -148,15 +178,28 @@ impl QueueState {
         dispatch: &mut crate::dispatch::Dispatch,
         batch: ReportBatch,
     ) -> Result<(), VulkanError> {
-        let upload = self.reserve_upload_aligned(bytemuck::cast_slice(&batch.timestamps), 8)?;
-        let stamps: SmallVec<[_; 4]> = (0..batch.timestamps.len() as u64)
+        let count = batch.count();
+        let upload = self.reserve_upload_aligned(bytemuck::cast_slice(&batch.words), 8)?;
+        let bytes = if batch.first_query.is_some() { 8 } else { 16 };
+        let regions: SmallVec<[_; 4]> = (0..count)
             .map(|index| {
                 vk::BufferCopy::default()
-                    .src_offset(upload.offset + 8 * index)
-                    .dst_offset(batch.offset_at(index) + 8)
-                    .size(8)
+                    .src_offset(upload.offset + bytes * index)
+                    .dst_offset(batch.offset_at(index) + (16 - bytes))
+                    .size(bytes)
             })
             .collect();
+        #[cfg(feature = "execution-trace")]
+        {
+            self.statistics.sample_report_copies += 1;
+            self.statistics.sample_reports_batched += count;
+        }
+        let Some(first) = batch.first_query else {
+            // SAFETY: admission checked each 16-byte destination and the
+            // stride precludes overlap. The queue retains the staging slice.
+            unsafe { dispatch.cmd_copy_buffer(upload.buffer, batch.destination, &regions, true) };
+            return Ok(());
+        };
         let pool = self
             .samples
             .current
@@ -164,18 +207,13 @@ impl QueueState {
             .expect("sample report bank")
             .pool
             .handle;
-        #[cfg(feature = "execution-trace")]
-        {
-            self.statistics.sample_report_copies += 1;
-            self.statistics.sample_reports_batched += stamps.len() as u64;
-        }
         dispatch.copy_sample_reports(
             pool,
-            batch.first_query,
+            first,
             batch.destination,
             (batch.offset, batch.stride),
             upload.buffer,
-            &stamps,
+            &regions,
         );
         Ok(())
     }
@@ -275,30 +313,46 @@ impl VulkanDevice {
         destination: vk::Buffer,
         offset: u64,
         timestamp: u64,
+        empty: bool,
     ) -> bool {
         let samples = &mut self.submission.samples;
         let Some(bank) = &samples.current else {
             return false;
         };
-        if !samples.reset_pending
-            || !offset.is_multiple_of(8)
-            || bank.used != bank.first + 1
-            || samples.active.is_none()
-        {
+        if !samples.reset_pending || !offset.is_multiple_of(8) {
             return false;
         }
+        let query = if bank.used == bank.first + 1 && samples.active.is_some() {
+            Some(bank.first)
+        } else if empty
+            && samples.reports.len() < CAPACITY as usize
+            && (!samples.reports.is_empty()
+                || self
+                    .submission
+                    .recording
+                    .is_some_and(|i| self.submission.slots[i].active_render_pass.is_some()))
+        {
+            // Conditional rendering can suppress all draws after a reset.
+            // Keep the open pass and the reset for subsequent draws. A
+            // paused query still contributes to used and cannot take this path.
+            None
+        } else {
+            return false;
+        };
         if !samples
             .reports
             .back_mut()
-            .is_some_and(|batch| batch.append(destination, bank.first, offset, timestamp))
+            .is_some_and(|batch| batch.append(destination, query, offset, timestamp))
         {
-            samples.reports.push_back(ReportBatch {
+            let mut batch = ReportBatch {
                 destination,
-                first_query: bank.first,
+                first_query: query,
                 offset,
                 stride: 16,
-                timestamps: smallvec![timestamp.to_le()],
-            });
+                words: SmallVec::new(),
+            };
+            batch.push(timestamp);
+            samples.reports.push_back(batch);
         }
         samples.pause(&mut self.dispatch);
         true

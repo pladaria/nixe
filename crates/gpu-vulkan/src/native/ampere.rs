@@ -452,9 +452,13 @@ impl model::Rasterizer for NativeGpuExecution {
                         address
                     }
                 };
-                native
-                    .residency
-                    .write_mapped_counter_report(counter, address, short, timestamp)
+                native.residency.write_mapped_counter_report(
+                    counter,
+                    address,
+                    short,
+                    timestamp,
+                    crate::residency::ReportOrder::Fenced,
+                )
             })
             .map_err(|e| e.to_string().into_boxed_str())?;
         let release: nixe_gpu::FenceAction = Box::new(move |result| {

@@ -461,6 +461,7 @@ impl NativeExecution<'_> {
                                 address,
                                 false,
                                 ticks,
+                                crate::residency::ReportOrder::Inline,
                             )
                             .map(drop)
                     }

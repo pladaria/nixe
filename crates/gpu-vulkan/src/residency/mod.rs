@@ -402,6 +402,15 @@ pub enum BufferDownloadPolicy {
     ReadAhead,
 }
 
+/// Ampere can retain a report mapping until its fence without invalidating
+/// draw state. Inline NVN replay has no such fence and uses the native scan
+/// for empty windows. Deferring those increased queue waits during replay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportOrder {
+    Inline,
+    Fenced,
+}
+
 /// Resource access scoped to a native operation. The buffer cache is locked
 /// only by buffer consumers and alias/coherence operations.
 /// https://github.com/eden-emulator/mirror/blob/de7e6e01d43e8cf2ec193d74fa053b0d7949955f/src/video_core/renderer_vulkan/vk_rasterizer.cpp#L236-L258
@@ -919,7 +928,7 @@ impl Residency<'_> {
             mapping,
             vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
         )?;
-        self.write_counter_report(counter, range, short, timestamp)
+        self.write_counter_report(counter, range, short, timestamp, ReportOrder::Inline)
             .map(drop)
     }
 
@@ -931,6 +940,7 @@ impl Residency<'_> {
         address: u64,
         short: bool,
         timestamp: u64,
+        order: ReportOrder,
     ) -> Result<bool, VulkanError> {
         let range = self.device_buffer(
             address,
@@ -939,16 +949,17 @@ impl Residency<'_> {
             false,
             false,
         )?;
-        self.write_counter_report(counter, range, short, timestamp)
+        self.write_counter_report(counter, range, short, timestamp, order)
     }
 
-    /// True only when a single query was queued in the current render pass.
+    /// True only when the sample report joined the deferred copy queue.
     fn write_counter_report(
         &mut self,
         counter: nixe_gpu::native::GraphicsCounter,
         range: BufferRange,
         short: bool,
         timestamp: u64,
+        order: ReportOrder,
     ) -> Result<bool, VulkanError> {
         let size = if short { 4 } else { 16 };
         self.ensure_buffer_range(range.buffer, range.offset, size)?;
@@ -963,14 +974,25 @@ impl Residency<'_> {
             self.runtime
                 .device_memory
                 .apply_device_aliases(base + range.offset, size, |_, _| aliased = true);
-            if !aliased
-                && self
-                    .runtime
-                    .device
-                    .defer_sample_report(output, range.offset, timestamp)
-            {
-                self.finish_buffer_write(range.buffer, range.offset, size, None)?;
-                return Ok(true);
+            if !aliased {
+                let device = &mut self.runtime.device;
+                let empty =
+                    order == ReportOrder::Fenced && device.submission.samples.empty_since_reset();
+                if device.defer_sample_report(output, range.offset, timestamp, empty) {
+                    self.finish_buffer_write(range.buffer, range.offset, size, None)?;
+                    return Ok(true);
+                }
+                if empty {
+                    // Outside a batch the complete report is already known.
+                    // Leave the reset pending for the next real query.
+                    self.stage_buffer_write(
+                        range.buffer,
+                        range.offset,
+                        bytemuck::bytes_of(&[0_u64, timestamp.to_le()]),
+                    )?;
+                    self.finish_buffer_write(range.buffer, range.offset, size, None)?;
+                    return Ok(false);
+                }
             }
         }
         self.runtime.barriers.emit(&mut self.runtime.device)?;

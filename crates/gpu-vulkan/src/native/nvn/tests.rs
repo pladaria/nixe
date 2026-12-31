@@ -395,6 +395,76 @@ fn mapped_sample_reports_keep_irregular_batches_until_access_or_pool_rollover()
         let residency = &mut native.residency;
         let usage = vk::BufferUsageFlags::TRANSFER_DST;
         residency.device_buffer(address, 8192, usage, true, false)?;
+        // A reset can be followed by several reports without any draw.
+        // Mix those with native queries, leaving gaps between the records.
+        for (i, offset) in [0, 32, 64, 96, 128].into_iter().enumerate() {
+            let device = residency.device_mut();
+            if i != 2 {
+                device.reset_samples_passed()?;
+            }
+            if i == 0 || i == 4 {
+                device.set_samples_enabled(true)?;
+                device.begin_samples(true);
+            }
+            let timestamp = 0xa000_0000_0000_0000 + offset;
+            assert!(residency.write_mapped_counter_report(
+                nixe_gpu::native::GraphicsCounter::SamplesPassed,
+                address + offset,
+                false,
+                timestamp,
+                crate::residency::ReportOrder::Fenced,
+            )?);
+            let start = offset as usize;
+            expected[start..start + 8].fill(0);
+            expected[start + 8..start + 16].copy_from_slice(&timestamp.to_le_bytes());
+        }
+        residency.device_buffer(address + 48, 16, usage, true, false)?;
+        assert!(residency.device().submission.has_sample_reports());
+        residency.device_buffer(address + 96, 1, usage, true, false)?;
+        assert!(!residency.device().submission.has_sample_reports());
+        residency.flush_read_span(address, 160, None)?;
+        let mut mixed = [0; 160];
+        memory.reader().read_block_unsafe(address, &mut mixed)?;
+        assert_eq!(mixed, &expected[..160]);
+
+        // A paused native query is not an empty window. An immediate
+        // report after another reset must not inherit that query.
+        let device = residency.device_mut();
+        device.reset_samples_passed()?;
+        device.set_samples_enabled(true)?;
+        device.begin_samples(true);
+        device.set_samples_enabled(false)?;
+        assert!(!device.submission.samples.empty_since_reset());
+        device.reset_samples_passed()?;
+        assert!(device.submission.samples.empty_since_reset());
+        assert!(!residency.write_mapped_counter_report(
+            nixe_gpu::native::GraphicsCounter::SamplesPassed,
+            address + 144,
+            false,
+            73,
+            crate::residency::ReportOrder::Fenced,
+        )?);
+        assert!(residency.device().submission.samples.empty_since_reset());
+        // Inline replay consumes the pending reset through the native scan.
+        assert!(!residency.write_mapped_counter_report(
+            nixe_gpu::native::GraphicsCounter::SamplesPassed,
+            address + 160,
+            false,
+            74,
+            crate::residency::ReportOrder::Inline,
+        )?);
+        assert!(!residency.device().submission.samples.empty_since_reset());
+        expected[160..168].fill(0);
+        expected[168..176].copy_from_slice(&74u64.to_le_bytes());
+        expected[144..152].fill(0);
+        expected[152..160].copy_from_slice(&73u64.to_le_bytes());
+        residency.flush_read_span(address + 144, 32, None)?;
+        let mut tail = [0; 32];
+        memory
+            .reader()
+            .read_block_unsafe(address + 144, &mut tail)?;
+        assert_eq!(tail, &expected[144..176]);
+
         // Start two interleaved strides, then cross the 256-query bank boundary.
         let offsets = [0, 64, 16, 48].into_iter().chain((96..4256).step_by(16));
         for (index, offset) in offsets.enumerate() {
