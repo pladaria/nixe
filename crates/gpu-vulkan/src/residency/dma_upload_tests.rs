@@ -892,6 +892,51 @@ fn encoded_copy_patches_a_partial_gpu_owned_bc6h_image() -> Result<(), VulkanErr
     validation.check()
 }
 
+#[test]
+fn urgent_collection_protects_recent_images_and_reclaims_idle_ones() -> Result<(), VulkanError> {
+    let Some(device) = support::device_for_test(crate::ApiPreference::Auto) else {
+        return Ok(());
+    };
+    let validation = device.validation_monitor();
+    let machine = Machine::new(16 << 20)?;
+    let allocation = machine.account(8192)?.allocate(8192)?;
+    let memory = DeviceMemory::new(machine, 32);
+    let address = 0x10000;
+    let _mapping = memory.map(
+        address,
+        Arc::from([AllocationRange::new(allocation.pin(), 0, 8192)?]),
+        true,
+    )?;
+    // Force critical pressure with a host spill without exhausting the device.
+    let mut cache = VulkanResidency::new(memory, device, 1, BufferDownloadPolicy::OnRead)?;
+    let mut r = cache.access();
+    let _spill = r.runtime.budget.charge_heap(2, 1);
+    let layout = ImageMemoryLayout {
+        storage: ImageStorage::Pitch { row_pitch: 256 },
+        layer_stride: 4096,
+    };
+    let mut create = |base| -> Result<_, VulkanError> {
+        let id = r.insert_guest_image(&info(base, ImageFormat::R32Uint, 64, 16, layout), &SPACE)?;
+        r.prepare_image(id, false, false)?;
+        Ok(id)
+    };
+    let hot = create(address)?;
+    let cold = create(address + 4096)?;
+    let work = r.flush()?;
+    r.runtime
+        .device
+        .wait_for_work(work, std::time::Duration::MAX)?;
+    for _ in 0..10 {
+        r.prepare_image(hot, false, false)?;
+        r.maintain_budget(true)?;
+        assert!(r.texture_cache.images.get(hot).is_some());
+    }
+    assert!(r.texture_cache.images.get(cold).is_none());
+    assert_eq!(r.statistics().evictions, 1);
+    drop(r);
+    validation.check()
+}
+
 fn start_eviction(r: &mut Residency<'_>, image: ImageId) -> Result<WorkTicket, VulkanError> {
     let writes = r.flush()?;
     r.runtime

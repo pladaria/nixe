@@ -455,7 +455,10 @@ impl Residency<'_> {
             (true, false) if level >= Pressure::Expected => 25,
             (true, false) => 50,
             (false, true) => 60,
-            (true, true) if self.runtime.pressure.urgent => 1,
+            // The epoch advances before collection. Age one includes images
+            // used in the frame that just ended. Under urgent pressure raise
+            // the quota, keeping the same minimum age for the working set.
+            // https://github.com/zortos293/Lichii/blob/d17f0eee8befc4de714c16dcd47c9aa1fdbd941b/src/video_core/texture_cache/texture_cache.h#L174-L187
             (true, true) => 10,
         };
         let mut images = Vec::new();
